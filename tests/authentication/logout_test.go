@@ -7,7 +7,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -17,8 +18,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
@@ -152,7 +154,7 @@ func testBackchannelWinsAgainstSuccessfulRefreshInFlight(t *testing.T) {
 	f.idp.Refresh(func(w http.ResponseWriter, r *http.Request) {
 		started <- r.PostForm.Get("refresh_token")
 		<-release
-		if err := json.NewEncoder(w).Encode(next); err != nil {
+		if err := json.MarshalWrite(w, next); err != nil {
 			t.Error("failed to return successful refresh")
 		}
 	})
@@ -223,18 +225,22 @@ func testBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
 	}()
 	waitLock := func(query string, args ...any) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
+		waitCtx, waitCancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer waitCancel()
+		pending := errors.New("advisory lock waiter not yet observed")
+		_, err := backoff.Retry(waitCtx, func() (struct{}, error) {
 			var blocked int
-			if err := f.pool.QueryRow(t.Context(), query, args...).Scan(&blocked); err != nil {
-				t.Fatal(err)
+			if err := f.pool.QueryRow(waitCtx, query, args...).Scan(&blocked); err != nil {
+				return struct{}{}, backoff.Permanent(err)
 			}
 			if blocked >= 1 {
-				return
+				return struct{}{}, nil
 			}
-			time.Sleep(10 * time.Millisecond)
+			return struct{}{}, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+		if err != nil {
+			t.Fatalf("timed out waiting for advisory lock waiter: %v", err)
 		}
-		t.Fatal("timed out waiting for advisory lock waiter")
 	}
 	waitLock(`SELECT count(*) FROM pg_locks
 		WHERE locktype='advisory' AND NOT granted AND objsubid=2
@@ -299,7 +305,7 @@ func testLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 				close(started)
 				select {
 				case <-ctx.Done():
-					return uuid.Nil, ctx.Err()
+					return uuid.Nil(), ctx.Err()
 				case <-resume:
 					return uuid.MustParse(account), nil
 				}
@@ -424,22 +430,28 @@ func testConcurrentLogoutAndCallbackSerializeWithoutDeadlock(t *testing.T) {
 				unlock()
 				<-cbDone
 			}()
-			deadline := time.Now().Add(3 * time.Second)
-			for {
-				var waiting int
-				if err := f.pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks
-					WHERE locktype='advisory' AND NOT granted AND objsubid=2
-					AND classid=(hashtext(current_schema())::bit(32)::bigint)::oid AND objid=2::oid`).Scan(&waiting); err != nil {
-					t.Fatal(err)
+			waitLock := func(label, query string, args ...any) {
+				t.Helper()
+				waitCtx, waitCancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer waitCancel()
+				pending := errors.New("lock waiter not yet observed")
+				_, err := backoff.Retry(waitCtx, func() (struct{}, error) {
+					var waiters int
+					if err := f.pool.QueryRow(waitCtx, query, args...).Scan(&waiters); err != nil {
+						return struct{}{}, backoff.Permanent(err)
+					}
+					if waiters >= 1 {
+						return struct{}{}, nil
+					}
+					return struct{}{}, pending
+				}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+				if err != nil {
+					t.Fatalf("timed out waiting for %s: %v", label, err)
 				}
-				if waiting >= 1 {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("timed out waiting for callback trigger pause")
-				}
-				time.Sleep(10 * time.Millisecond)
 			}
+			waitLock("callback trigger pause", `SELECT count(*) FROM pg_locks
+				WHERE locktype='advisory' AND NOT granted AND objsubid=2
+				AND classid=(hashtext(current_schema())::bit(32)::bigint)::oid AND objid=2::oid`)
 			logoutDone := make(chan *httptest.ResponseRecorder, 1)
 			go func() {
 				req := post(tc.path, original, "", "")
@@ -456,23 +468,10 @@ func testConcurrentLogoutAndCallbackSerializeWithoutDeadlock(t *testing.T) {
 			prevDigest.Write([]byte("prev\x00" + f.idp.Issuer + "\x00" + f.cfg.ClientID + "\x00"))
 			prevDigest.Write(prevHash[:])
 			prevSum := prevDigest.Sum(nil)
-			deadline = time.Now().Add(3 * time.Second)
-			for {
-				var waiters int
-				if err := f.pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks
-					WHERE locktype='advisory' AND NOT granted AND objsubid=2
-					AND classid=$1::oid AND objid=$2::oid`,
-					binary.BigEndian.Uint32(prevSum[:4]), binary.BigEndian.Uint32(prevSum[4:8])).Scan(&waiters); err != nil {
-					t.Fatal(err)
-				}
-				if waiters >= 1 {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("timed out waiting for concurrent logout to wait on prevLock")
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			waitLock("concurrent logout to wait on prevLock", `SELECT count(*) FROM pg_locks
+				WHERE locktype='advisory' AND NOT granted AND objsubid=2
+				AND classid=$1::oid AND objid=$2::oid`,
+				binary.BigEndian.Uint32(prevSum[:4]), binary.BigEndian.Uint32(prevSum[4:8]))
 			unlock()
 			cbResp, logResp := <-cbDone, <-logoutDone
 			if cbResp.Code == http.StatusServiceUnavailable || logResp.Code == http.StatusServiceUnavailable {
@@ -506,7 +505,11 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 		expect(t, f.api, post(logout, c, "", "").WithContext(ctx), 204)
 		var sawUnavailable bool
 		for line := range strings.Lines(logs.String()) {
-			var entry struct{ Content, Action, Outcome string }
+			var entry struct {
+				Content string `json:"content"`
+				Action  string `json:"action"`
+				Outcome string `json:"outcome"`
+			}
 			if json.Unmarshal([]byte(line), &entry) == nil &&
 				entry.Content == "browser authentication" &&
 				entry.Action == "revocation" && entry.Outcome == "unavailable" {
@@ -544,7 +547,11 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 		cancel()
 		<-done
 		for line := range strings.Lines(logs.String()) {
-			var entry struct{ Content, Action, Outcome string }
+			var entry struct {
+				Content string `json:"content"`
+				Action  string `json:"action"`
+				Outcome string `json:"outcome"`
+			}
 			if json.Unmarshal([]byte(line), &entry) == nil &&
 				entry.Content == "browser authentication" && entry.Action == "revocation" {
 				t.Fatalf("canceled revocation unexpectedly recorded outcome %q: %s", entry.Outcome, logs.String())

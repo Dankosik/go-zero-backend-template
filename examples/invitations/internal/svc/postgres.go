@@ -3,8 +3,8 @@ package svc
 import (
 	"context"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -146,7 +146,7 @@ func (inv Invitations) save(ctx context.Context, db postgres.Observer, tx pgx.Tx
 	if err := RecheckCreateTx(ctx, tx, actor); err != nil {
 		return createResult{}, false, err
 	}
-	created := types.Created{ID: uuid.NewString()}
+	created := types.Created{ID: uuid.New().String()}
 	candidate, err := receipt(created, email)
 	if err != nil {
 		return createResult{}, false, err

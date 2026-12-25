@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -102,9 +102,9 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 
 	startEscalatedPayment := func(tb *testing.T, maxAttempts int) (string, string, int64) {
 		tb.Helper()
-		resID := uuid.NewString()
-		acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
-			ReservationID: resID, OrderID: uuid.NewString(), AmountMinor: 3500, Currency: "USD", PaymentToken: "tok_synth_ok",
+		resID := uuid.New().String()
+		acc, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+			ReservationID: resID, OrderID: uuid.New().String(), AmountMinor: 3500, Currency: "USD", PaymentToken: "tok_synth_ok",
 		})
 		check(tb, err)
 		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=2 WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
@@ -139,7 +139,7 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 				check(t, err)
 
 				_, err = payrecover.Run(ctx, workerPool, payrecover.Approval{
-					ID: uuid.NewString(), PaymentID: payID, Action: payrecover.ActionRequeueInquiry,
+					ID: uuid.New().String(), PaymentID: payID, Action: payrecover.ActionRequeueInquiry,
 					Actor: "ops-pay", Reason: "must fail on " + mode,
 					ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
 					ExpectedJobState: "cancelled", ExpectedJobAttempt: 2, Budget: 1,
@@ -167,9 +167,9 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 		}
 
 		t.Run("running_job_rejected", func(t *testing.T) {
-			resRun := uuid.NewString()
-			accRun, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
-				ReservationID: resRun, OrderID: uuid.NewString(), AmountMinor: 3600, Currency: "USD", PaymentToken: "tok_synth_ok",
+			resRun := uuid.New().String()
+			accRun, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+				ReservationID: resRun, OrderID: uuid.New().String(), AmountMinor: 3600, Currency: "USD", PaymentToken: "tok_synth_ok",
 			})
 			check(t, err)
 			started := make(chan struct{})
@@ -187,7 +187,7 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 			<-started
 
 			_, err = payrecover.Run(ctx, workerPool, payrecover.Approval{
-				ID: uuid.NewString(), PaymentID: accRun.PaymentID, Action: payrecover.ActionRequeueInquiry,
+				ID: uuid.New().String(), PaymentID: accRun.PaymentID, Action: payrecover.ActionRequeueInquiry,
 				Actor: "ops-pay", Reason: "must fail while running",
 				ExpectedStatus: "dispatching", ExpectedDispatchCount: 1, ExpectedInquiryCount: 0,
 				ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
@@ -222,7 +222,7 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 				check(t, err)
 
 				_, err = payrecover.Run(ctx, workerPool, payrecover.Approval{
-					ID: uuid.NewString(), PaymentID: payID, Action: payrecover.ActionRequeueInquiry,
+					ID: uuid.New().String(), PaymentID: payID, Action: payrecover.ActionRequeueInquiry,
 					Actor: "ops-pay", Reason: tc.name,
 					ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
 					ExpectedJobState: "discarded", ExpectedJobAttempt: tc.expectedAttempt, Budget: 1,
@@ -247,7 +247,7 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 	t.Run("requeueInquiryCapsSingleAdditionalAttemptWhilePreDispatchKeepsBudget", func(t *testing.T) {
 		resCap, payCap, jobCap := startEscalatedPayment(t, 10)
 		rep, err := payrecover.Run(ctx, workerPool, payrecover.Approval{
-			ID: uuid.NewString(), PaymentID: payCap, Action: payrecover.ActionRequeueInquiry,
+			ID: uuid.New().String(), PaymentID: payCap, Action: payrecover.ActionRequeueInquiry,
 			Actor: "ops-pay", Reason: "exactly one additional inquiry",
 			ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
 			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2, Budget: 1,
@@ -269,9 +269,9 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 		assertCounts(t, resCap, 1, 2, 1)
 		assertFacts(t, resCap, 0, 0)
 
-		resPre := uuid.NewString()
-		accPre, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
-			ReservationID: resPre, OrderID: uuid.NewString(), AmountMinor: 3700, Currency: "USD", PaymentToken: "tok_synth_ok",
+		resPre := uuid.New().String()
+		accPre, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+			ReservationID: resPre, OrderID: uuid.New().String(), AmountMinor: 3700, Currency: "USD", PaymentToken: "tok_synth_ok",
 		})
 		check(t, err)
 		_, err = payAdmin.Exec(ctx, `UPDATE app.payments SET status='retryable' WHERE payment_id=$1`, accPre.PaymentID)
@@ -279,7 +279,7 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='discarded', attempt=2, max_attempts=10, finalized_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, accPre.PaymentID)
 		check(t, err)
 		preRep, err := payrecover.Run(ctx, workerPool, payrecover.Approval{
-			ID: uuid.NewString(), PaymentID: accPre.PaymentID, Action: payrecover.ActionRetryPreDispatch,
+			ID: uuid.New().String(), PaymentID: accPre.PaymentID, Action: payrecover.ActionRetryPreDispatch,
 			Actor: "ops-pay", Reason: "pre-dispatch keeps configured attempt budget",
 			ExpectedStatus: "retryable", ExpectedDispatchCount: 0, ExpectedInquiryCount: 0,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
@@ -306,7 +306,7 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 			go func(op string) {
 				<-start
 				rep, runErr := payrecover.Run(ctx, workerPool, payrecover.Approval{
-					ID: uuid.NewString(), PaymentID: payRace, Action: payrecover.ActionRequeueInquiry,
+					ID: uuid.New().String(), PaymentID: payRace, Action: payrecover.ActionRequeueInquiry,
 					Actor: op, Reason: "concurrent requeue inquiry",
 					ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
 					ExpectedJobState: "cancelled", ExpectedJobAttempt: 2, Budget: 1,
@@ -334,7 +334,7 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 
 		resLost, payLost, jobLost := startEscalatedPayment(t, 10)
 		approval := payrecover.Approval{
-			ID: uuid.NewString(), PaymentID: payLost, Action: payrecover.ActionRequeueInquiry,
+			ID: uuid.New().String(), PaymentID: payLost, Action: payrecover.ActionRequeueInquiry,
 			Actor: "ops-pay", Reason: "requeue with lost commit reply",
 			ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
 			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2, Budget: 1,

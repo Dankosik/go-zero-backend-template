@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zeromicro/go-zero/rest"
 
@@ -148,7 +149,7 @@ func TestMountedPaymentValidationGuards(t *testing.T) {
 			} else {
 				bodyReader = bytes.NewReader(nil)
 			}
-			req := httptest.NewRequest(tc.method, tc.target, bodyReader)
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, bodyReader)
 			for k, v := range tc.headers {
 				req.Header.Set(k, v)
 			}
@@ -203,8 +204,8 @@ func TestFailureRedactsRawErrors(t *testing.T) {
 		{err: errors.Join(web.ErrServe, context.DeadlineExceeded), want: "serve_failed"},
 		{err: context.Canceled, want: "startup_canceled"},
 		{err: context.DeadlineExceeded, want: "startup_timeout"},
-		{err: &pgconn.PgError{Code: "57014"}, want: "postgres_timeout"},
-		{err: &pgconn.PgError{Code: "53300"}, want: "postgres_unavailable"},
+		{err: &pgconn.PgError{Code: pgerrcode.QueryCanceled}, want: "postgres_timeout"},
+		{err: &pgconn.PgError{Code: pgerrcode.TooManyConnections}, want: "postgres_unavailable"},
 		{err: errors.New("raw pg password=secret"), want: "unexpected_error"},
 	}
 	for _, tc := range cases {

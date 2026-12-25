@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -790,27 +791,29 @@ func TestOutageTimeoutAuthTLSAndRecovery(t *testing.T) {
 
 func TestCacheBypassWithoutClientAndUntrustedClock(t *testing.T) {
 	rec := captureOutcomes(t)
-	noCache, err := display.New(nil, fastPolicy(false), cardCodec())
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := card{ID: 30, Title: "direct", Revision: 1}
-	got, found, err := noCache.Get(t.Context(), cardKey(30), display.Public, func(context.Context) (card, bool, error) {
-		return want, true, nil
-	})
-	if err != nil || !found || got != want || !rec.has("cache_bypass") {
-		t.Fatalf("cache-less bypass failed: got=%+v found=%t err=%v", got, found, err)
-	}
-	noCache.Invalidate(t.Context(), cardKey(30))
+	synctest.Test(t, func(t *testing.T) {
+		noCache, err := display.New(nil, fastPolicy(false), cardCodec())
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := card{ID: 30, Title: "direct", Revision: 1}
+		got, found, err := noCache.Get(t.Context(), cardKey(30), display.Public, func(context.Context) (card, bool, error) {
+			return want, true, nil
+		})
+		if err != nil || !found || got != want || !rec.has("cache_bypass") {
+			t.Fatalf("cache-less bypass failed: got=%+v found=%t err=%v", got, found, err)
+		}
+		noCache.Invalidate(t.Context(), cardKey(30))
 
-	rec.reset()
-	_, _, err = noCache.Get(t.Context(), cardKey(30), display.Public, func(context.Context) (card, bool, error) {
-		time.Sleep(260 * time.Millisecond)
-		return want, true, nil
+		rec.reset()
+		_, _, err = noCache.Get(t.Context(), cardKey(30), display.Public, func(context.Context) (card, bool, error) {
+			time.Sleep(260 * time.Millisecond)
+			return want, true, nil
+		})
+		if !errors.Is(err, display.ErrUnavailable) || !rec.has("source_stale") {
+			t.Fatalf("cache-less mode did not enforce monotonic MaxAge: %v", err)
+		}
 	})
-	if !errors.Is(err, display.ErrUnavailable) || !rec.has("source_stale") {
-		t.Fatalf("cache-less mode did not enforce monotonic MaxAge: %v", err)
-	}
 
 	srv := startRespServer(t, "127.0.0.1:0", nil)
 	srv.setRaw(cardKey(31), []byte("cached"), time.Minute)
@@ -819,7 +822,7 @@ func TestCacheBypassWithoutClientAndUntrustedClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv.takeCmds()
-	got, found, err = untrusted.Get(t.Context(), cardKey(31), display.Public, func(context.Context) (card, bool, error) {
+	got, found, err := untrusted.Get(t.Context(), cardKey(31), display.Public, func(context.Context) (card, bool, error) {
 		return card{ID: 31, Title: "primary", Revision: 2}, true, nil
 	})
 	if err != nil || !found || got.Revision != 2 || len(srv.takeCmds()) != 0 {

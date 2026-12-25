@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/messaging/orders/internal/handler"

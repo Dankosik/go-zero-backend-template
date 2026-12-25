@@ -5,21 +5,18 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
-	"io"
-	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
@@ -40,87 +37,8 @@ import (
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
-
-type payProxy struct {
-	ln     net.Listener
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	active atomic.Int64
-	total  atomic.Int64
-	mu     sync.Mutex
-	closed bool
-	conns  []net.Conn
-}
-
-func startPayProxy(t *testing.T, target string) *payProxy {
-	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	check(t, err)
-	pCtx, pCancel := context.WithCancel(context.Background())
-	p := &payProxy{ln: ln, cancel: pCancel}
-	p.wg.Go(func() {
-		for {
-			client, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			upstream, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(pCtx, "tcp4", target)
-			if err != nil {
-				_ = client.Close()
-				continue
-			}
-			p.mu.Lock()
-			if p.closed {
-				p.mu.Unlock()
-				_ = client.Close()
-				_ = upstream.Close()
-				return
-			}
-			p.conns = append(p.conns, client, upstream)
-			p.total.Add(1)
-			p.active.Add(1)
-			p.mu.Unlock()
-			p.wg.Go(func() {
-				var done sync.WaitGroup
-				done.Add(2)
-				go func() {
-					defer done.Done()
-					_, _ = io.Copy(upstream, client)
-					_ = upstream.Close()
-					_ = client.Close()
-				}()
-				go func() {
-					defer done.Done()
-					_, _ = io.Copy(client, upstream)
-					_ = client.Close()
-					_ = upstream.Close()
-				}()
-				done.Wait()
-				p.active.Add(-1)
-			})
-		}
-	})
-	t.Cleanup(p.Close)
-	return p
-}
-
-func (p *payProxy) Addr() string          { return p.ln.Addr().String() }
-func (p *payProxy) Stats() (int64, int64) { return p.active.Load(), p.total.Load() }
-
-func (p *payProxy) Close() {
-	p.cancel()
-	_ = p.ln.Close()
-	p.mu.Lock()
-	p.closed = true
-	conns := p.conns
-	p.conns = nil
-	p.mu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
-	}
-	p.wg.Wait()
-}
 
 func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
@@ -161,7 +79,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	rawPubCfg := brk.Config(broker.Publisher)
 	parsedBroker, err := url.Parse(rawPubCfg.URL)
 	check(t, err)
-	natsProxy := startPayProxy(t, parsedBroker.Host)
+	natsProxy := probe.StartCountingProxy(t, parsedBroker.Host)
 	proxiedJS := rawPubCfg
 	proxiedJS.URL = "tls://" + natsProxy.Addr()
 
@@ -185,16 +103,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 
 	waitSQL := func(t *testing.T, conn *pgx.Conn, sql string, args ...any) {
 		t.Helper()
-		deadline := time.Now().Add(20 * time.Second)
-		for time.Now().Before(deadline) {
-			var ok bool
-			check(t, conn.QueryRow(ctx, sql, args...).Scan(&ok))
-			if ok {
-				return
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		t.Fatalf("condition timed out: %s", sql)
+		pgtest.AwaitSQL(t, conn, 20*time.Second, 25*time.Millisecond, sql, args...)
 	}
 
 	inserter, err := jobenqueue.NewInserter()
@@ -202,13 +111,13 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	onSettled, err := outcome.NewOnSettledTx()
 	check(t, err)
 
-	tenant := uuid.Must(uuid.NewV7())
-	buyerPrincipal := uuid.Must(uuid.NewV7())
+	tenant := uuid.NewV7()
+	buyerPrincipal := uuid.NewV7()
 
 	recordSettledOutcome := func(t *testing.T, resID, orderID uuid.UUID, status provider.ChargeStatus, declineCode string) (paymentID, eventID string, pubJobID int64) {
 		t.Helper()
-		paymentID = uuid.Must(uuid.NewV7()).String()
-		eventID = uuid.Must(uuid.NewV7()).String()
+		paymentID = uuid.NewV7().String()
+		eventID = uuid.NewV7().String()
 		o := payworker.Outcome{
 			EventID:       eventID,
 			TenantID:      tenant.String(),
@@ -267,27 +176,27 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	check(t, err)
 	seedReservation := func(t *testing.T) (uuid.UUID, uuid.UUID) {
 		t.Helper()
-		resID := uuid.Must(uuid.NewV7())
-		orderID := uuid.Must(uuid.NewV7())
+		resID := uuid.NewV7()
+		orderID := uuid.NewV7()
 		_, err := invAdmin.Exec(ctx, `INSERT INTO app.stock_reservation
 			(tenant_id, reservation_id, order_id, principal_id, request_key, sku, quantity)
 			VALUES ($1,$2,$3,$4,$5,$6,1)`,
-			tenant, resID, orderID, buyerPrincipal, uuid.Must(uuid.NewV7()), sku)
+			tenant, resID, orderID, buyerPrincipal, uuid.NewV7(), sku)
 		check(t, err)
 		return resID, orderID
 	}
 
 	t.Run("maintains_retained_payment_jobs_without_executing_charges", func(t *testing.T) {
-		stuckPayID := uuid.Must(uuid.NewV7()).String()
-		pendingPayID := uuid.Must(uuid.NewV7()).String()
+		stuckPayID := uuid.NewV7().String()
+		pendingPayID := uuid.NewV7().String()
 		for _, pid := range []string{stuckPayID, pendingPayID} {
 			check(t, pgx.BeginFunc(ctx, payAppPool, func(tx pgx.Tx) error {
 				_, err := payenqueue.StartTx(ctx, tx, inserter, payenqueue.Spec{
 					PaymentID:     pid,
 					TenantID:      tenant.String(),
 					PrincipalID:   buyerPrincipal.String(),
-					ReservationID: uuid.Must(uuid.NewV7()).String(),
-					OrderID:       uuid.Must(uuid.NewV7()).String(),
+					ReservationID: uuid.NewV7().String(),
+					OrderID:       uuid.NewV7().String(),
 					AmountMinor:   1000,
 					Currency:      "USD",
 					PaymentToken:  "tok_never_run",

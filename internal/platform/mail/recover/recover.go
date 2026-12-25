@@ -2,6 +2,7 @@ package mailrecover
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -9,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -407,15 +407,11 @@ func primaryJobSnapshot(primary *jobRow) (*int64, string, int) {
 	if primary == nil {
 		return nil, JobStateMissing, 0
 	}
-	id := primary.id
-	return &id, string(primary.state), primary.attempt
+	return new(primary.id), string(primary.state), primary.attempt
 }
 
 func applyMailAction(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, h Handler, verified VerifiedMessage) (verificationMode, replacementID string, err error) {
-	settleWait := h.DispatchSettleWait
-	if settleWait == 0 {
-		settleWait = defaultDispatchSettleWait
-	}
+	settleWait := cmp.Or(h.DispatchSettleWait, defaultDispatchSettleWait)
 	switch a.Action {
 	case ActionRetry:
 		return VerificationNone, "", applyRetry(ctx, tx, d, jobs, primary, prior, a, h)
@@ -643,8 +639,7 @@ func applyConfirmAccepted(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []
 		}
 		mode = VerificationProviderRetrieved
 		if !verified.AcceptedAt.IsZero() {
-			ts := verified.AcceptedAt.UTC()
-			acceptedAt = &ts
+			acceptedAt = new(verified.AcceptedAt.UTC())
 		}
 	}
 	tag, err := tx.Exec(ctx, `UPDATE app.mail_deliveries
@@ -1060,29 +1055,22 @@ func sameDecision(r recordedDecision, a Approval) bool {
 func insertDecision(ctx context.Context, tx pgx.Tx, a Approval, d deliveryRow, jobID *int64, jobState string, jobAttempt int, verificationMode, replacementID string) error {
 	var provName, provMsgID *string
 	if a.ProviderName != "" {
-		v := a.ProviderName
-		provName = &v
+		provName = new(a.ProviderName)
 	}
 	if a.ProviderMessageID != "" {
-		v := a.ProviderMessageID
-		provMsgID = &v
+		provMsgID = new(a.ProviderMessageID)
 	}
-	var replUUID *uuid.UUID
-	if replacementID != "" {
-		parsed, err := uuid.Parse(replacementID)
-		if err != nil {
-			return ErrUnavailable
-		}
-		replUUID = &parsed
+	if replacementID != "" && !strict.ValidUUID(replacementID) {
+		return ErrUnavailable
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO app.mail_delivery_recovery
 		(decision_id, delivery_id, river_job_id, action, actor, reason, dependent_outcome,
 		 evidence_ref, risk_acknowledged, prior_status, prior_job_state, prior_attempt_count,
 		 prior_job_attempt, provider_name, provider_message_id, verification_mode, replacement_delivery_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid)`,
 		a.ID, d.delivery.ID, jobID, a.Action, a.Actor, a.Reason, a.DependentOutcome,
 		a.EvidenceRef, a.RiskAcknowledged, d.status, jobState, d.attemptCount,
-		jobAttempt, provName, provMsgID, verificationMode, replUUID)
+		jobAttempt, provName, provMsgID, verificationMode, replacementID)
 	return err
 }
 
@@ -1183,11 +1171,7 @@ func populateDiagnostics(ctx context.Context, tx pgx.Tx, d deliveryRow, h Handle
 	}
 	if !prepared.Eligible {
 		r.Eligible = new(false)
-		reason := strings.TrimSpace(prepared.CancelReason)
-		if reason == "" {
-			reason = "ineligible"
-		}
-		r.EligibilityReason = reason
+		r.EligibilityReason = cmp.Or(strings.TrimSpace(prepared.CancelReason), "ineligible")
 		return
 	}
 	req, err := mailworker.BuildRequest(d.delivery, prepared)

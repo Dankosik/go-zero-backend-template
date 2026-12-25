@@ -11,10 +11,12 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/zeromicro/go-zero/rest"
 	"golang.org/x/net/dns/dnsmessage"
 	"google.golang.org/grpc"
@@ -44,9 +46,8 @@ func routeDNS(t *testing.T) *atomic.Bool {
 		return (&net.Dialer{}).DialContext(ctx, network, socket.LocalAddr().String())
 	}}
 	var ipv6 atomic.Bool
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	var wg sync.WaitGroup
+	wg.Go(func() {
 		var buf [1500]byte
 		for {
 			n, caller, err := socket.ReadFrom(buf[:])
@@ -85,11 +86,11 @@ func routeDNS(t *testing.T) *atomic.Bool {
 				return
 			}
 		}
-	}()
+	})
 	t.Cleanup(func() {
 		net.DefaultResolver = old
 		socket.Close()
-		<-done
+		wg.Wait()
 	})
 	return &ipv6
 }
@@ -267,18 +268,25 @@ func TestPeerAddressChange(t *testing.T) {
 	start := time.Now()
 	ipv6.Store(true)
 	server.Stop()
-	for failures := 0; ; failures++ {
-		reply, err := client.GetRate(t.Context(), req)
+	retryCtx, cancelRetry := context.WithTimeout(t.Context(), time.Minute)
+	defer cancelRetry()
+	failures := 0
+	reply, err = backoff.Retry(retryCtx, func() (*ratesv1.GetRateResponse, error) {
+		reply, err := client.GetRate(retryCtx, req)
 		if err == nil {
-			if reply.GetRateBps() != 250 || before.calls.Load() != 1 || after.calls.Load() != 1 {
-				t.Fatal("expected exactly one lookup per responder")
-			}
-			t.Logf("DNS change, old server retired, %d failed lookups, recovery in %v", failures, time.Since(start))
-			return
+			return reply, nil
 		}
-		if status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "Unavailable" || time.Since(start) > time.Minute {
-			t.Fatalf("failed to recover after %d lookups: %v", failures+1, err)
+		failures++
+		if status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "Unavailable" {
+			return nil, backoff.Permanent(err)
 		}
-		time.Sleep(250 * time.Millisecond)
+		return nil, err
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(250*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("failed to recover after %d lookups: %v", failures, err)
 	}
+	if reply.GetRateBps() != 250 || before.calls.Load() != 1 || after.calls.Load() != 1 {
+		t.Fatal("expected exactly one lookup per responder")
+	}
+	t.Logf("DNS change, old server retired, %d failed lookups, recovery in %v", failures, time.Since(start))
 }

@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/cenkalti/backoff/v7"
 )
 
 const (
@@ -204,17 +206,17 @@ func TestRolloutCommitLossDrain(t *testing.T) {
 	}
 	drainCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	for {
+	r, err := backoff.Retry(drainCtx, func() (reply, error) {
 		r := v1.request(drainCtx, "/readyz", "", "")
 		if r.status == 503 {
-			r.expect(t, 503, "unavailable")
-			break
+			return r, nil
 		}
-		if drainCtx.Err() != nil {
-			t.Fatalf("v1 readiness stayed %d after TERM", r.status)
-		}
-		time.Sleep(10 * time.Millisecond)
+		return r, fmt.Errorf("v1 readiness stayed %d after TERM", r.status)
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatal(err)
 	}
+	r.expect(t, 503, "unavailable")
 	v1.request(ctx, "/livez", "", "").expect(t, 200, "")
 	v1.request(ctx, invitationsPath, rolloutKeyC, invitationEmail).expect(t, 503, "unavailable")
 	v2.request(ctx, "/readyz", "", "").expect(t, 200, "")

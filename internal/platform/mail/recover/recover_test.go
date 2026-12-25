@@ -1,7 +1,7 @@
 package mailrecover_test
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"path/filepath"
@@ -264,8 +264,8 @@ func TestLoadApprovalSecurityGuards(t *testing.T) {
 
 func TestRunFileRejectsInvalidApprovalBeforeBuildAndRedactsBuildError(t *testing.T) {
 	type fileCfg struct {
-		Operator     string `yaml:"Operator"`
-		ApprovalFile string `yaml:"ApprovalFile"`
+		Operator     string `json:"Operator" yaml:"Operator"`
+		ApprovalFile string `json:"ApprovalFile" yaml:"ApprovalFile"`
 	}
 	base := func(c *fileCfg) mailrecover.Config {
 		return mailrecover.Config{Operator: c.Operator, ApprovalFile: c.ApprovalFile}

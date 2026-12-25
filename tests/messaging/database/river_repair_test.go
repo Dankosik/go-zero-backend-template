@@ -5,14 +5,15 @@ package database_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river/rivertype"
@@ -357,7 +358,7 @@ func TestRiverRepairRetryTx(t *testing.T) {
 			check(t, err)
 
 			_, err = jobrepair.RetryTx(ctx, tx, client, target)
-			if state(err) != "55P03" || errors.Is(err, jobrepair.ErrNotFound) || errors.Is(err, jobrepair.ErrMismatch) || errors.Is(err, jobrepair.ErrRunning) {
+			if state(err) != pgerrcode.LockNotAvailable || errors.Is(err, jobrepair.ErrNotFound) || errors.Is(err, jobrepair.ErrMismatch) || errors.Is(err, jobrepair.ErrRunning) {
 				t.Fatalf("lock timeout got %v (SQLSTATE %s), want 55P03", err, state(err))
 			}
 			var alive int
@@ -370,7 +371,7 @@ func TestRiverRepairRetryTx(t *testing.T) {
 			defer func() { _ = tx.Rollback(ctx) }()
 
 			_, err = jobrepair.RetryTx(ctx, tx, client, target)
-			if state(err) != "42501" || errors.Is(err, jobrepair.ErrNotFound) || errors.Is(err, jobrepair.ErrMismatch) {
+			if state(err) != pgerrcode.InsufficientPrivilege || errors.Is(err, jobrepair.ErrNotFound) || errors.Is(err, jobrepair.ErrMismatch) {
 				t.Fatalf("app role retry got %v (SQLSTATE %s), want 42501", err, state(err))
 			}
 		})
@@ -539,7 +540,7 @@ func TestRiverRepairRetryTx(t *testing.T) {
 					return
 				}
 				if _, err := tx.Exec(ctx, `INSERT INTO app.river_repair_audit_test (decision_id, job_id, actor) VALUES ($1, $2, $3)`,
-					uuid.NewString(), raceID, name); err != nil {
+					uuid.New().String(), raceID, name); err != nil {
 					results <- outcome{err: err}
 					return
 				}
@@ -561,7 +562,7 @@ func TestRiverRepairRetryTx(t *testing.T) {
 		}
 
 		commitID := insertJob(t, wantKind, wantQueue, "discarded", 1, 1, true, "")
-		decisionID := uuid.NewString()
+		decisionID := uuid.New().String()
 		gate := c.Gate(t, "orders_worker")
 		gatePool, err := postgres.NewWorkerPool(ctx, "orders", gate.Config)
 		check(t, err)

@@ -103,4 +103,80 @@ func TestLocalVerification(t *testing.T) {
 	if _, _, err := o.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {
 		t.Fatal("release accepted in local mode")
 	}
+	if err := os.Remove(filepath.Join(dir, "manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing.json"), filepath.Join(dir, "manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := o.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {
+		t.Fatal("dangling manifest symlink accepted in local mode")
+	}
+}
+
+func TestManifestRejectsSymlinksAndNonRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	realSQL := filepath.Join(dir, "real.sql")
+	if err := os.WriteFile(realSQL, []byte("SELECT true;"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkSQL := filepath.Join(dir, "verify.sql")
+	if err := os.Symlink(realSQL, linkSQL); err != nil {
+		t.Fatal(err)
+	}
+	o := Options{Dir: filepath.Join(dir, "migrations"), VerifyFile: linkSQL}
+	if _, _, err := o.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {
+		t.Fatal("symlink verify.sql accepted")
+	}
+	emptySQL := filepath.Join(dir, "empty.sql")
+	if err := os.WriteFile(emptySQL, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o.VerifyFile = emptySQL
+	if _, _, err := o.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {
+		t.Fatal("empty verify.sql accepted")
+	}
+	o.VerifyFile = dir
+	if _, _, err := o.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {
+		t.Fatal("directory verify.sql accepted")
+	}
+	o.VerifyFile = realSQL + string(os.PathSeparator)
+	if _, _, err := o.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {
+		t.Fatal("trailing separator verify.sql accepted")
+	}
+
+	releaseDir := t.TempDir()
+	verifyPath := filepath.Join(releaseDir, "verify.sql")
+	sqlBytes := []byte("SELECT true;")
+	if err := os.WriteFile(verifyPath, sqlBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binary, err := executableDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := manifest{
+		Owner: "example", Target: "example/migrate", Revision: strings.Repeat("a", 40),
+		Image: digest([]byte("image")), Binary: binary, Check: digest(sqlBytes),
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realManifest := filepath.Join(releaseDir, "real-manifest.json")
+	if err := os.WriteFile(realManifest, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realManifest, filepath.Join(releaseDir, "manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	relOpts := Options{
+		Owner:      "example",
+		Dir:        filepath.Join(releaseDir, "migrations"),
+		VerifyFile: verifyPath,
+		Release:    &Release{Image: m.Image, Revision: m.Revision, Manifest: digest(data)},
+	}
+	if _, _, err := relOpts.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {
+		t.Fatal("symlink manifest.json accepted in release mode")
+	}
 }

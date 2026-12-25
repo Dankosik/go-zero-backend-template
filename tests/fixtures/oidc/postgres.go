@@ -2,13 +2,13 @@ package identitytest
 
 import (
 	"context"
+	"crypto/rand"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -22,7 +22,7 @@ func Pool(t testing.TB) *pgxpool.Pool {
 	if err != nil {
 		t.Fatal("invalid P15_DATABASE_URL")
 	}
-	schema := "auth_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	schema := "auth_" + strings.ToLower(rand.Text())
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema
 	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {

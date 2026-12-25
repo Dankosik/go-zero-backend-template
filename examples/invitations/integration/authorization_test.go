@@ -4,7 +4,7 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +13,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
@@ -47,7 +48,7 @@ func newSite(t *testing.T) *invitationSite {
 	site := &invitationSite{
 		testDB: startDB(t),
 		issuer: identitytest.New(t, "team-web", "team-api", "invitations.get invitations.create"),
-		team:   uuid.NewString(), account: uuid.NewString(),
+		team:   uuid.New().String(), account: uuid.New().String(),
 	}
 	site.exec(t, "INSERT INTO app.invitation_accounts VALUES ($1,'admin',$2)", site.issuer.Issuer, site.account)
 	site.exec(t, `INSERT INTO app.team_members (team_id,account_id,active,can_invite,can_read_invitations)
@@ -241,13 +242,13 @@ func TestProtectedInvitation(t *testing.T) {
 		TenantID: site.team, PrincipalID: site.account,
 		Operation: string(svc.CreateInvitation), Key: strings.Trim(key, `"`),
 	}.Ref()
-	if dbOpRef != wantOpRef || !strings.Contains(signals, `"op_ref":"`+wantOpRef+`"`) || !strings.Contains(signals, `"phase":"membership"`) || !strings.Contains(signals, `"cause":"42501"`) {
+	if dbOpRef != wantOpRef || !strings.Contains(signals, `"op_ref":"`+wantOpRef+`"`) || !strings.Contains(signals, `"phase":"membership"`) || !strings.Contains(signals, `"cause":"`+pgerrcode.InsufficientPrivilege+`"`) {
 		t.Fatalf("missing correlated op_ref %q (db=%q) or membership 42501 diagnostic", wantOpRef, dbOpRef)
 	}
 }
 
 type accessOutcome struct {
-	Status int
+	Status int    `json:"status"`
 	Kind   string `json:"caller_kind"`
 	Reason string `json:"access_reason"`
 }
@@ -257,7 +258,7 @@ func checkAccessLog(t *testing.T, signals string, want []accessOutcome) {
 	var got []accessOutcome
 	for line := range strings.Lines(signals) {
 		var event struct {
-			Content string
+			Content string `json:"content"`
 			accessOutcome
 		}
 		if json.Unmarshal([]byte(line), &event) != nil {
@@ -512,7 +513,7 @@ func TestInvitationWinner(t *testing.T) {
 			t.Cleanup(pool.Close)
 			other := site.mount(t, pool, site.team)
 			logs := logtest.NewCollector(t)
-			k := `"` + uuid.NewString() + `"`
+			k := `"` + uuid.New().String() + `"`
 			attempt := func(api *replica, body string) *http.Request {
 				r := site.post(t, api, body)
 				r.Header.Set("Idempotency-Key", k)
@@ -559,7 +560,7 @@ func TestInvitationWinner(t *testing.T) {
 
 func TestInvitationScope(t *testing.T) {
 	site := newSite(t)
-	team, account := uuid.NewString(), uuid.NewString()
+	team, account := uuid.New().String(), uuid.New().String()
 	a := site.mount(t, site.App, site.team)
 	b := site.mount(t, site.App, team)
 	original := create(t, a.Server, site.post(t, a, payload))

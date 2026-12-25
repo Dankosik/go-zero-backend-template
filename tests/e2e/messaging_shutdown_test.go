@@ -10,8 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/tests/fixtures/broker"
@@ -80,7 +80,7 @@ func TestOrdersShutdown(t *testing.T) {
 			addr, api := l.startOrders(t, gate.Config, nil)
 			release := barrier(t, db, "draft_request", true)
 			result := make(chan reply, 1)
-			id := uuid.NewString()
+			id := uuid.New().String()
 			go func() { result <- request(t.Context(), addr, id, draftBody) }()
 			blocked(t, db, "orders_app", true)
 			gate.Hold()
@@ -114,7 +114,7 @@ func TestOrdersShutdown(t *testing.T) {
 				api.await(t, "Got signal")
 				reused := false
 				ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(conn httptrace.GotConnInfo) { reused = conn.Reused }})
-				rejected := uuid.NewString()
+				rejected := uuid.New().String()
 				request(ctx, addr, rejected, draftBody).expect(t, 503, "unavailable")
 				if !reused {
 					t.Fatal("drain check missed the existing connection")

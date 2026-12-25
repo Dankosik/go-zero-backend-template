@@ -5,12 +5,12 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -363,10 +363,7 @@ func beginKnownChargeInquiryTx(ctx context.Context, tx pgx.Tx, job *river.Job[pa
 		}
 		return claimResult{}, river.JobCancel(payenqueue.ErrReconciliationRequired)
 	}
-	attemptID, err := uuid.NewV7()
-	if err != nil {
-		return claimResult{}, err
-	}
+	attemptID := uuid.NewV7()
 	var uncertainArg *time.Time
 	if hadUncertain {
 		uncertainArg = &effectiveUncertain
@@ -462,10 +459,7 @@ func (w *Worker) beginFreshPaymentTx(ctx context.Context, tx pgx.Tx, job *river.
 		return claimResult{mode: modeDone}, nil
 	}
 
-	attemptID, err := uuid.NewV7()
-	if err != nil {
-		return claimResult{}, err
-	}
+	attemptID := uuid.NewV7()
 	outbound, err := w.Provider.PrepareCharge(provider.ChargeRequest{
 		PaymentID:     p.ID,
 		ReservationID: p.ReservationID,
@@ -513,10 +507,7 @@ func (w *Worker) beginFreshPaymentTx(ctx context.Context, tx pgx.Tx, job *river.
 }
 
 func (*Worker) startInquiryTx(ctx context.Context, tx pgx.Tx, job *river.Job[payenqueue.Args], paymentID uuid.UUID, p Payment, effectiveUncertain time.Time) (claimResult, error) {
-	attemptID, err := uuid.NewV7()
-	if err != nil {
-		return claimResult{}, err
-	}
+	attemptID := uuid.NewV7()
 	if _, err := tx.Exec(ctx, `UPDATE app.payments
 		SET status = 'reconciling',
 			active_attempt_id = $2,
@@ -557,10 +548,7 @@ func (w *Worker) startGuardedPostTx(ctx context.Context, tx pgx.Tx, job *river.J
 		}
 		return claimResult{}, river.JobCancel(payenqueue.ErrReconciliationRequired)
 	}
-	attemptID, err := uuid.NewV7()
-	if err != nil {
-		return claimResult{}, err
-	}
+	attemptID := uuid.NewV7()
 	outbound, err := w.Provider.PrepareCharge(provider.ChargeRequest{
 		PaymentID:     p.ID,
 		ReservationID: p.ReservationID,
@@ -933,12 +921,9 @@ func commitPaymentStatusUpdate(persistCtx context.Context, tx pgx.Tx, query stri
 }
 
 func (w *Worker) finalizeSucceededTx(ctx context.Context, tx pgx.Tx, job *river.Job[payenqueue.Args], paymentID, attemptID uuid.UUID, p Payment, res provider.ChargeResult, evidenceSource string) error {
-	eventID, err := uuid.NewV7()
-	if err != nil {
-		return payenqueue.ErrUnconfirmed
-	}
+	eventID := uuid.NewV7()
 	var decidedAt time.Time
-	err = tx.QueryRow(ctx, `UPDATE app.payments
+	err := tx.QueryRow(ctx, `UPDATE app.payments
 		SET status = 'succeeded',
 			payment_token = NULL,
 			active_attempt_id = NULL,
@@ -994,10 +979,7 @@ type declineSpec struct {
 }
 
 func (w *Worker) finalizeDeclinedTx(ctx context.Context, tx pgx.Tx, job *river.Job[payenqueue.Args], paymentID, attemptID uuid.UUID, p Payment, d declineSpec) error {
-	eventID, err := uuid.NewV7()
-	if err != nil {
-		return payenqueue.ErrUnconfirmed
-	}
+	eventID := uuid.NewV7()
 	var provNameArg, provChargeArg *string
 	if d.providerName != "" {
 		provNameArg = &d.providerName
@@ -1010,7 +992,7 @@ func (w *Worker) finalizeDeclinedTx(ctx context.Context, tx pgx.Tx, job *river.J
 		resolvedProvCharge string
 		decidedAt          time.Time
 	)
-	err = tx.QueryRow(ctx, `UPDATE app.payments
+	err := tx.QueryRow(ctx, `UPDATE app.payments
 		SET status = 'declined',
 			payment_token = NULL,
 			active_attempt_id = NULL,
@@ -1059,12 +1041,9 @@ func (w *Worker) finalizeDeclinedTx(ctx context.Context, tx pgx.Tx, job *river.J
 }
 
 func (w *Worker) declinePreSendAndComplete(ctx context.Context, tx pgx.Tx, job *river.Job[payenqueue.Args], paymentID uuid.UUID, p Payment, declineCode string) error {
-	eventID, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
+	eventID := uuid.NewV7()
 	var decidedAt time.Time
-	err = tx.QueryRow(ctx, `UPDATE app.payments
+	err := tx.QueryRow(ctx, `UPDATE app.payments
 		SET status = 'declined',
 			payment_token = NULL,
 			active_attempt_id = NULL,

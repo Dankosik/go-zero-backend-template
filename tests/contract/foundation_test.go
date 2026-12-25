@@ -70,7 +70,7 @@ func TestFoundation(t *testing.T) {
 			req.Header.Set("Baggage", "test="+marker)
 			res := send(req)
 			res.check(t, 200, paidReply)
-			parts := strings.Split(res.traceparent, "-")
+			parts := strings.Split(res.Header.Get("Traceparent"), "-")
 			if len(parts) != 4 || len(parts[1]) != 32 || parts[1] == untrusted || parts[3] != "00" {
 				t.Fatal("expected a fresh unsampled HTTP trace")
 			}

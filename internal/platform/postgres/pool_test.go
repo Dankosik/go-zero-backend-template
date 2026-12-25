@@ -318,6 +318,10 @@ func TestConstructorsRejectInvalidTargets(t *testing.T) {
 func TestConstructorsRejectInvalidFiles(t *testing.T) {
 	ctx, base, _ := testConfig(t)
 	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.Symlink(base.CAFile, "system"); err != nil {
+		t.Fatal(err)
+	}
 	for _, path := range []string{"", filepath.Join(dir, "missing"), dir, "system", testFile(t, "ca.pem", "invalid certificate")} {
 		cfg := base
 		cfg.CAFile = path
@@ -341,4 +345,102 @@ func TestConstructorsRejectAmbientPostgresSettings(t *testing.T) {
 			requireRefusal(t, ctx, cfg.Database, cfg, postgres.ErrConfig)
 		})
 	}
+}
+
+func TestNewPoolIgnoresAmbientHomeRootCert(t *testing.T) {
+	ctx, cfg, ca := testConfig(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+
+	writeAmbient := func(t *testing.T, data []byte, mode os.FileMode) string {
+		t.Helper()
+		home := t.TempDir()
+		pgDir := filepath.Join(home, ".postgresql")
+		if err := os.MkdirAll(pgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(pgDir, "root.crt")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if mode != 0o600 {
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+		}
+		t.Setenv("HOME", home)
+		return path
+	}
+
+	assertConfiguredTLS := func(t *testing.T, pool *pgxpool.Pool) {
+		t.Helper()
+		secure := pool.Config().ConnConfig.TLSConfig
+		if secure == nil {
+			t.Fatal("expected TLSConfig to be set")
+		}
+		if secure.ClientCAs != nil {
+			t.Fatal("ambient $HOME/.postgresql/root.crt leaked into TLSConfig.ClientCAs")
+		}
+		if !roots.Equal(secure.RootCAs) {
+			t.Fatal("TLSConfig.RootCAs did not match configured CAFile")
+		}
+	}
+
+	t.Run("invalid_pem", func(t *testing.T) {
+		writeAmbient(t, []byte("invalid certificate"), 0o600)
+		pool, err := postgres.NewPool(ctx, cfg.Database, cfg)
+		if err != nil {
+			t.Fatalf("NewPool failed with invalid ambient root.crt: %v", err)
+		}
+		defer pool.Close()
+		assertConfiguredTLS(t, pool)
+	})
+
+	if os.Geteuid() != 0 {
+		t.Run("unreadable", func(t *testing.T) {
+			writeAmbient(t, []byte("unreadable"), 0o000)
+			pool, err := postgres.NewPool(ctx, cfg.Database, cfg)
+			if err != nil {
+				t.Fatalf("NewPool failed with unreadable ambient root.crt: %v", err)
+			}
+			defer pool.Close()
+			assertConfiguredTLS(t, pool)
+		})
+	}
+
+	t.Run("valid_pem", func(t *testing.T) {
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ambientTemplate := &x509.Certificate{
+			SerialNumber: big.NewInt(2), IsCA: true, BasicConstraintsValid: true,
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			DNSNames: []string{"ambient.test"},
+		}
+		ambientDER, err := x509.CreateCertificate(rand.Reader, ambientTemplate, ambientTemplate, pub, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ambientCA, err := x509.ParseCertificate(ambientDER)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ambientPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ambientDER})
+		writeAmbient(t, ambientPEM, 0o600)
+
+		pool, err := postgres.NewPool(ctx, cfg.Database, cfg)
+		if err != nil {
+			t.Fatalf("NewPool failed with valid ambient root.crt: %v", err)
+		}
+		defer pool.Close()
+		assertConfiguredTLS(t, pool)
+		if _, err := ambientCA.Verify(x509.VerifyOptions{
+			Roots:   pool.Config().ConnConfig.TLSConfig.RootCAs,
+			DNSName: "ambient.test",
+		}); err == nil {
+			t.Fatal("ambient $HOME/.postgresql/root.crt was trusted by TLSConfig.RootCAs")
+		}
+	})
 }

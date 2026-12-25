@@ -1,14 +1,13 @@
 package repair_test
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	eventsrepair "example.com/backend/examples/invitations/events/repair"
 	outboxrepair "example.com/backend/internal/platform/outbox/repair"
@@ -18,9 +17,9 @@ import (
 func TestRepairConfigAndApproval(t *testing.T) {
 	dir := t.TempDir()
 	valid := eventsrepair.Approval{
-		ID:               uuid.Must(uuid.NewV7()).String(),
+		ID:               uuid.NewV7().String(),
 		JobID:            7,
-		EventID:          uuid.Must(uuid.NewV7()).String(),
+		EventID:          uuid.NewV7().String(),
 		State:            "discarded",
 		Attempt:          1,
 		Actor:            "ops-invitations",
@@ -67,9 +66,9 @@ func TestRepairConfigAndApproval(t *testing.T) {
 		mod  func(*eventsrepair.Approval)
 	}{
 		{name: "operator_mismatch", cfg: eventsrepair.Config{Operator: "other-operator", ApprovalFile: validPath}},
-		{name: "nil_approval_id", mod: func(a *eventsrepair.Approval) { a.ID = uuid.Nil.String() }},
+		{name: "nil_approval_id", mod: func(a *eventsrepair.Approval) { a.ID = uuid.Nil().String() }},
 		{name: "non_positive_job_id", mod: func(a *eventsrepair.Approval) { a.JobID = 0 }},
-		{name: "non_v7_event_id", mod: func(a *eventsrepair.Approval) { a.EventID = uuid.NewString() }},
+		{name: "non_v7_event_id", mod: func(a *eventsrepair.Approval) { a.EventID = uuid.New().String() }},
 		{name: "invalid_state", mod: func(a *eventsrepair.Approval) { a.State = "running" }},
 		{name: "negative_attempt", mod: func(a *eventsrepair.Approval) { a.Attempt = -1 }},
 		{name: "blank_reason", mod: func(a *eventsrepair.Approval) { a.Reason = "   " }},

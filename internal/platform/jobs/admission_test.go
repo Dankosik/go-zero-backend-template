@@ -2,7 +2,7 @@ package jobs
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
@@ -221,7 +221,10 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		if tc.outcome == "cancelled" {
 			wantReason = errors.Unwrap(tc.want).Error()
 		}
-		var entry struct{ Outcome, Reason string }
+		var entry struct {
+			Outcome string `json:"outcome"`
+			Reason  string `json:"reason"`
+		}
 		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != tc.outcome || entry.Reason != wantReason || strings.Contains(log.String(), "private") {
 			t.Errorf("worker returned %v, unexpected attempt log %s", tc.returned, log.String())
 		}
@@ -382,9 +385,9 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 					t.Fatalf("remote cancel (%s) returned %v, want JobCancel(%s)", tc.name, err, tc.wantReason)
 				}
 				var entry struct {
-					Outcome   string
-					Reason    string
-					Exhausted bool
+					Outcome   string `json:"outcome"`
+					Reason    string `json:"reason"`
+					Exhausted bool   `json:"exhausted"`
 				}
 				if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != tc.wantReason || entry.Exhausted || strings.Contains(log.String(), "private") {
 					t.Fatalf("unexpected remote cancel (%s) log %s", tc.name, log.String())
@@ -426,7 +429,10 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		if _, ok := errors.AsType[*river.JobCancelError](err); !ok || errors.Unwrap(err).Error() != "job_failed" {
 			t.Fatalf("duplicate next returned %v, want JobCancel(job_failed)", err)
 		}
-		var entry struct{ Outcome, Reason string }
+		var entry struct {
+			Outcome string `json:"outcome"`
+			Reason  string `json:"reason"`
+		}
 		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != "job_failed" {
 			t.Fatalf("unexpected log %s", log.String())
 		}
@@ -457,7 +463,10 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		if _, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(err, safeTokenError("mail_conflict")) {
 			t.Fatalf("downgraded work cancel returned %v, want JobCancel(mail_conflict)", err)
 		}
-		var entry struct{ Outcome, Reason string }
+		var entry struct {
+			Outcome string `json:"outcome"`
+			Reason  string `json:"reason"`
+		}
 		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != "mail_conflict" {
 			t.Fatalf("unexpected log %s", log.String())
 		}
@@ -473,7 +482,10 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		if !errors.Is(err, errFailed) {
 			t.Fatalf("live context canceled error returned %v, want errFailed", err)
 		}
-		var entry struct{ Outcome, Reason string }
+		var entry struct {
+			Outcome string `json:"outcome"`
+			Reason  string `json:"reason"`
+		}
 		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "failed" || entry.Reason != "job_failed" || strings.Contains(log.String(), "private") {
 			t.Fatalf("unexpected live context canceled log %s", log.String())
 		}
@@ -492,7 +504,10 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		if !errors.Is(err, safeTokenError("payment_unconfirmed")) {
 			t.Fatalf("non-comparable cause returned %v, want payment_unconfirmed", err)
 		}
-		var entry struct{ Outcome, Reason string }
+		var entry struct {
+			Outcome string `json:"outcome"`
+			Reason  string `json:"reason"`
+		}
 		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "failed" || entry.Reason != "payment_unconfirmed" || strings.Contains(log.String(), "private") {
 			t.Fatalf("unexpected non-comparable cause log %s", log.String())
 		}
@@ -520,7 +535,10 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		if !errors.Is(err, errFailed) {
 			t.Fatalf("nil middleware returned %v, want errFailed", err)
 		}
-		var entry struct{ Outcome, Reason string }
+		var entry struct {
+			Outcome string `json:"outcome"`
+			Reason  string `json:"reason"`
+		}
 		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "failed" || entry.Reason != "job_failed" {
 			t.Fatalf("unexpected nil middleware log %s", log.String())
 		}

@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -85,10 +85,7 @@ func ReserveTx(ctx context.Context, tx pgx.Tx, actor Actor, req ReserveRequest, 
 	if err := authorize(ctx, tx, actor, ActionReserve, requested); err != nil {
 		return Reservation{}, false, err
 	}
-	id, err := uuid.NewV7()
-	if err != nil {
-		return Reservation{}, false, err
-	}
+	id := uuid.NewV7()
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return Reservation{}, false, err
@@ -246,8 +243,7 @@ func scanReservation(row pgx.Row) (Reservation, error) {
 		}
 		res.Reason = Reason(*reason)
 		res.EvidenceRef = *evidence
-		t := decidedAt.UTC()
-		res.DecidedAt = &t
+		res.DecidedAt = new(decidedAt.UTC())
 	}
 	return res, nil
 }

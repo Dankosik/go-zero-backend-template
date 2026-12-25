@@ -4,15 +4,15 @@ package adoption_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/postgres"
@@ -32,7 +32,7 @@ func TestInventoryAdoption(t *testing.T) {
 	for _, file := range []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql"} {
 		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
 	}
-	for _, pkg := range []string{"endpoint", "idempotency", "runtime", "secretfile", "postgres", "web"} {
+	for _, pkg := range []string{"endpoint", "idempotency", "runtime", "secretfile", "tlsroots", "postgres", "web"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	dst := filepath.Join(dir, inventoryProductApp)
@@ -102,8 +102,8 @@ func TestInventoryAdoption(t *testing.T) {
 	check(t, err)
 	t.Cleanup(admin.Close)
 
-	tenant := uuid.Must(uuid.NewV7())
-	principal := uuid.Must(uuid.NewV7())
+	tenant := uuid.NewV7()
+	principal := uuid.NewV7()
 	const sku = "ADOPT-QTY-3"
 	_, err = admin.Exec(ctx, "INSERT INTO app.stock_item (tenant_id, sku, available) VALUES ($1, $2, 3)", tenant, sku)
 	check(t, err)
@@ -111,8 +111,8 @@ func TestInventoryAdoption(t *testing.T) {
 	appCfg := cluster.Config("inventory_app")
 	outFile := filepath.Join(bin, "result.json")
 
-	order1 := uuid.Must(uuid.NewV7())
-	resKey1 := uuid.Must(uuid.NewV7())
+	order1 := uuid.NewV7()
+	resKey1 := uuid.NewV7()
 	first := runInventoryRuntime(t, runtimeBin, serviceDir, appCfg, outFile,
 		"reserve", tenant.String(), principal.String(), order1.String(), resKey1.String(), sku, "2")
 	if first.Err != "" || first.Outcome != "created" || first.Quantity != 2 || first.ID == "" {
@@ -122,8 +122,8 @@ func TestInventoryAdoption(t *testing.T) {
 	check(t, err)
 	assertAdoptedInventoryState(t, ctx, admin, tenant, sku, 1, 1, 2, 0)
 
-	order2 := uuid.Must(uuid.NewV7())
-	resKey2 := uuid.Must(uuid.NewV7())
+	order2 := uuid.NewV7()
+	resKey2 := uuid.NewV7()
 	second := runInventoryRuntime(t, runtimeBin, serviceDir, appCfg, outFile,
 		"reserve", tenant.String(), principal.String(), order2.String(), resKey2.String(), sku, "2")
 	if second.Err != "unavailable" {
@@ -131,7 +131,7 @@ func TestInventoryAdoption(t *testing.T) {
 	}
 	assertAdoptedInventoryState(t, ctx, admin, tenant, sku, 1, 1, 2, 0)
 
-	relKey := uuid.Must(uuid.NewV7())
+	relKey := uuid.NewV7()
 	rel1 := runInventoryRuntime(t, runtimeBin, serviceDir, appCfg, outFile,
 		"release", tenant.String(), principal.String(), res1ID.String(), order1.String(), relKey.String(), "payment_declined", "pay-adopt-qty")
 	if rel1.Err != "" || rel1.Outcome != "released" || rel1.Replayed || rel1.ReservationID != res1ID.String() {
@@ -194,18 +194,17 @@ const inventoryRuntimeCheckSource = `package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"time"
+	"uuid"
 
 	"example.org/acme/internal/platform/idempotency"
 	"example.org/acme/internal/platform/postgres"
 	"example.org/acme/services/inventory/internal/stock"
-
-	"github.com/google/uuid"
 )
 
 type output struct {

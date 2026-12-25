@@ -1,6 +1,7 @@
 package resendworker
 
 import (
+	"cmp"
 	"context"
 	"time"
 
@@ -59,9 +60,7 @@ func (l Local) Run(ctx context.Context, pool *pgxpool.Pool, transport mailworker
 	if maxWorkers < 0 {
 		return jobs.ErrRegistry
 	}
-	if maxWorkers == 0 {
-		maxWorkers = 1
-	}
+	maxWorkers = cmp.Or(maxWorkers, 1)
 	w := &mailworker.Worker{
 		Pool:        pool,
 		Transport:   transport,

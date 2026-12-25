@@ -6,7 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -16,10 +16,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -72,17 +72,17 @@ func TestBookingPortalValidation(t *testing.T) {
 	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/realms/test/protocol/openid-connect/certs":
-			_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
+			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
 		case "/realms/test/protocol/openid-connect/token":
 			if err := r.ParseForm(); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			nowSec := time.Now().Unix()
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"access_token": sign(jwt.MapClaims{
 					"iss": issuerURL, "aud": "booking-rpc", "client_id": "booking-portal", "azp": "booking-portal",
-					"sub": "employee", "sid": "s1", "jti": uuid.NewString(),
+					"sub": "employee", "sid": "s1", "jti": uuid.New().String(),
 					"scope": r.PostForm.Get("scope"), "iat": nowSec, "exp": nowSec + 30,
 				}),
 				"token_type":        "Bearer",
@@ -192,12 +192,12 @@ func TestBookingPortalValidation(t *testing.T) {
 	nowSec := time.Now().Unix()
 	fullTok := sign(jwt.MapClaims{
 		"iss": issuerURL, "aud": "booking-portal", "client_id": "booking-web", "azp": "booking-web",
-		"sub": "employee", "sid": "s1", "jti": uuid.NewString(),
+		"sub": "employee", "sid": "s1", "jti": uuid.New().String(),
 		"scope": "booking.read booking.write", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
 	readTok := sign(jwt.MapClaims{
 		"iss": issuerURL, "aud": "booking-portal", "client_id": "booking-web", "azp": "booking-web",
-		"sub": "employee", "sid": "s1", "jti": uuid.NewString(),
+		"sub": "employee", "sid": "s1", "jti": uuid.New().String(),
 		"scope": "booking.read", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
 
@@ -213,7 +213,7 @@ func TestBookingPortalValidation(t *testing.T) {
 		return w
 	}
 
-	key := `"` + uuid.NewString() + `"`
+	key := `"` + uuid.New().String() + `"`
 	badBody := strings.NewReader("{")
 	badReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/reservations", badBody)
 	badReq.Header.Set("Authorization", "Bearer "+readTok)
@@ -228,7 +228,7 @@ func TestBookingPortalValidation(t *testing.T) {
 		t.Fatalf("bad key HTTP %d, want 400", w.Code)
 	}
 
-	createdID := uuid.NewString()
+	createdID := uuid.New().String()
 	rpcReply, rpcErr = &bookingv1.CreateReservationResponse{Id: new(createdID)}, nil
 	w := call(fullTok, key, `{"room":"R1"}`)
 	if w.Code != http.StatusCreated || w.Header().Get("Location") != "/v1/reservations/"+createdID {
@@ -240,7 +240,10 @@ func TestBookingPortalValidation(t *testing.T) {
 		getReq.Header.Set("Authorization", "Bearer "+tok)
 		getW := httptest.NewRecorder()
 		router.Serve(getW, getReq)
-		var got struct{ ID, Room string }
+		var got struct {
+			ID   string `json:"id"`
+			Room string `json:"room"`
+		}
 		if getW.Code != http.StatusOK || getW.Header().Get("Cache-Control") != "no-store" ||
 			json.Unmarshal(getW.Body.Bytes(), &got) != nil || got.ID != createdID || got.Room != "R1" {
 			t.Fatalf("GET Location HTTP %d body=%s", getW.Code, getW.Body.String())
@@ -268,8 +271,8 @@ func TestBookingPortalValidation(t *testing.T) {
 			gw := httptest.NewRecorder()
 			router.Serve(gw, r)
 			var p struct {
-				Status int
-				Code   string
+				Status int    `json:"status"`
+				Code   string `json:"code"`
 			}
 			if gw.Code != tc.wantHTTP || json.Unmarshal(gw.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
 				t.Fatalf("get/%s: got %d %s, want %d %s", tc.name, gw.Code, p.Code, tc.wantHTTP, tc.wantCode)
@@ -307,8 +310,8 @@ func TestBookingPortalValidation(t *testing.T) {
 			defer func() { nowFn = time.Now }()
 			w := call(fullTok, key, `{"room":"R1"}`)
 			var p struct {
-				Status int
-				Code   string
+				Status int    `json:"status"`
+				Code   string `json:"code"`
 			}
 			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
 				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)

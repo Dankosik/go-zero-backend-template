@@ -4,8 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 const canonicalUUIDLen = 36
@@ -23,7 +22,7 @@ func Key(header http.Header) (string, error) {
 		return "", ErrKey
 	}
 	id, err := uuid.Parse(raw)
-	if err != nil || id == uuid.Nil {
+	if err != nil || id == uuid.Nil() {
 		return "", ErrKey
 	}
 	return id.String(), nil

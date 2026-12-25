@@ -3,7 +3,8 @@ package enqueue
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"testing"
 
 	"github.com/riverqueue/river/rivertype"
@@ -41,7 +42,7 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 	if gotEmpty["traceparent"] != wantTP || gotEmpty["op_ref"] != "0123456789abcdef" {
 		t.Fatalf("empty metadata = %v, want traceparent %q and op_ref", gotEmpty, wantTP)
 	}
-	var gotExisting map[string]json.RawMessage
+	var gotExisting map[string]jsontext.Value
 	if err := json.Unmarshal(existing.Metadata, &gotExisting); err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +52,7 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 		string(gotExisting["sequence"]) != `9007199254740993` {
 		t.Fatalf("existing metadata mutated: %s", string(existing.Metadata))
 	}
-	var nested map[string]json.RawMessage
+	var nested map[string]jsontext.Value
 	if err := json.Unmarshal(gotExisting["nested"], &nested); err != nil {
 		t.Fatal(err)
 	}

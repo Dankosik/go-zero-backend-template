@@ -2,11 +2,13 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -37,15 +39,19 @@ func RPC(t *testing.T, check func(context.Context, grpc.ClientConnInterface)) {
 	case "healthy":
 	case "drain":
 		fmt.Println("SMOKE_TERM")
-		for {
+		stillServing := errors.New("RPC health still serving")
+		_, err := backoff.Retry(ctx, func() (struct{}, error) {
 			_, err := health.Check(ctx, &healthpb.HealthCheckRequest{})
 			if status.Code(err) == codes.Unavailable {
-				break
+				return struct{}{}, nil
 			}
 			if err != nil {
-				t.Fatal(err)
+				return struct{}{}, backoff.Permanent(err)
 			}
-			time.Sleep(10 * time.Millisecond)
+			return struct{}{}, stillServing
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+		if err != nil {
+			t.Fatal(err)
 		}
 		fmt.Println("SMOKE_WAIT_CLOSED")
 		WaitClosed(t, os.Getenv("SMOKE_ADDR"), 2*time.Second)

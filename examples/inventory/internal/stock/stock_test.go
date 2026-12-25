@@ -5,8 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
@@ -45,17 +44,17 @@ func TestValidReasonRejectsTimeoutAndWrongOutcome(t *testing.T) {
 
 func TestStoreFailsClosedOnZeroValueAndInvalidInputs(t *testing.T) {
 	ctx := t.Context()
-	actor := stock.Actor{TenantID: uuid.Must(uuid.NewV7()), PrincipalID: uuid.Must(uuid.NewV7())}
+	actor := stock.Actor{TenantID: uuid.NewV7(), PrincipalID: uuid.NewV7()}
 	validReserve := stock.ReserveRequest{
-		OrderID:  uuid.Must(uuid.NewV7()),
+		OrderID:  uuid.NewV7(),
 		SKU:      "SKU-1",
 		Quantity: 1,
-		Key:      uuid.Must(uuid.NewV7()),
+		Key:      uuid.NewV7(),
 	}
 	validRelease := stock.DecisionRequest{
-		ReservationID: uuid.Must(uuid.NewV7()),
+		ReservationID: uuid.NewV7(),
 		OrderID:       validReserve.OrderID,
-		Key:           uuid.Must(uuid.NewV7()),
+		Key:           uuid.NewV7(),
 		Reason:        stock.ReasonPaymentDeclined,
 		EvidenceRef:   "pay-1",
 	}
@@ -150,7 +149,7 @@ func TestStoreFailsClosedOnZeroValueAndInvalidInputs(t *testing.T) {
 	if _, err := s.Release(ctx, actor, validRelease); !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("Release with nil DB = %v, want ErrTarget", err)
 	}
-	if _, err := s.Get(ctx, actor, uuid.Nil); !errors.Is(err, stock.ErrInvalidInput) {
+	if _, err := s.Get(ctx, actor, uuid.Nil()); !errors.Is(err, stock.ErrInvalidInput) {
 		t.Fatalf("Get with nil ID = %v, want ErrInvalidInput", err)
 	}
 	if _, err := s.Get(ctx, actor, validRelease.ReservationID); !errors.Is(err, postgres.ErrTarget) {

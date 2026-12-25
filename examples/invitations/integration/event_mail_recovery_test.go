@@ -5,8 +5,9 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +16,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nats-io/nats.go"
@@ -87,8 +89,8 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 	check(t, err)
 
 	t.Run("pending_to_accepted_and_job_cleanup_race", func(t *testing.T) {
-		eventID := uuid.Must(uuid.NewV7())
-		invID := uuid.Must(uuid.NewV7()).String()
+		eventID := uuid.NewV7()
+		invID := uuid.NewV7().String()
 		msg, err := producer.Created(eventID.String(), invID, time.Now().UTC())
 		check(t, err)
 		d := inbox.Delivery{
@@ -159,8 +161,8 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 	})
 
 	t.Run("concurrent_delivery_between_inbox_and_mail_read", func(t *testing.T) {
-		eventID := uuid.Must(uuid.NewV7())
-		invID := uuid.Must(uuid.NewV7()).String()
+		eventID := uuid.NewV7()
+		invID := uuid.NewV7().String()
 		msg, err := producer.Created(eventID.String(), invID, time.Now().UTC())
 		check(t, err)
 		d := inbox.Delivery{
@@ -192,14 +194,14 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 	})
 
 	t.Run("conflicting_delivery_refused_before_spending_redrive_budget", func(t *testing.T) {
-		invID := uuid.Must(uuid.NewV7()).String()
+		invID := uuid.NewV7().String()
 		_, err := admin.Exec(ctx, `INSERT INTO app.mail_deliveries
 			(delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
 			VALUES ($1, $2, 'other_kind', $3, 'invitation', 1, now() + interval '1 hour')`,
-			uuid.Must(uuid.NewV7()), "invitation:"+invID, invID)
+			uuid.NewV7(), "invitation:"+invID, invID)
 		check(t, err)
 
-		eventID := uuid.Must(uuid.NewV7())
+		eventID := uuid.NewV7()
 		msg, err := producer.Created(eventID.String(), invID, time.Now().UTC())
 		check(t, err)
 		d := inbox.Delivery{
@@ -212,7 +214,7 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 		check(t, admin.QueryRow(ctx, "SELECT quarantine_id::text FROM app.inbox_quarantine WHERE stream_sequence=3").Scan(&caseID))
 
 		_, err = redrive.Run(ctx, pool, redrive.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
+			ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
 			CaseID: caseID, Action: redrive.ActionRedrive, Reason: "attempt redrive against conflicting delivery", Budget: 1,
 		}, redrive.Handler{Apply: apply, Match: mailsub.Match})
 		if !errors.Is(err, redrive.ErrDenied) {
@@ -227,8 +229,8 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 			SELECT 'mail_send_v1', 'mail', jsonb_build_object('delivery_id', gen_random_uuid()::text), 5, 'completed', now()
 			FROM generate_series(1, 20000)`)
 		check(t, err)
-		eventID := uuid.Must(uuid.NewV7())
-		invID := uuid.Must(uuid.NewV7()).String()
+		eventID := uuid.NewV7()
+		invID := uuid.NewV7().String()
 		msg, err := producer.Created(eventID.String(), invID, time.Now().UTC())
 		check(t, err)
 		d := inbox.Delivery{
@@ -475,11 +477,11 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 
 	enqueueEvent, err := producer.New()
 	check(t, err)
-	teamID := uuid.Must(uuid.NewV7()).String()
-	creatorID := uuid.Must(uuid.NewV7()).String()
+	teamID := uuid.NewV7().String()
+	creatorID := uuid.NewV7().String()
 	createAndPublish := func(email string, wantSeq uint64) (string, string) {
 		t.Helper()
-		invID := uuid.Must(uuid.NewV7()).String()
+		invID := uuid.NewV7().String()
 		check(t, pgx.BeginFunc(ctx, invAppPool, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, `INSERT INTO app.invitations (team_id, id, created_by, email) VALUES ($1,$2,$3,$4)`,
 				teamID, invID, creatorID, email); err != nil {
@@ -580,7 +582,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 	}
 
 	rep1, _, err := runRedrive(redrive.Approval{
-		ID: uuid.Must(uuid.NewV7()).String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
+		ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
 		CaseID: case1, Action: redrive.ActionRedrive, Reason: "recover lost final delivery", Budget: 1,
 	})
 	check(t, err)
@@ -603,7 +605,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 		t.Fatalf("unexpected repeat scan after recovery: %+v", repeatScan)
 	}
 	if _, _, err := runRedrive(redrive.Approval{
-		ID: uuid.Must(uuid.NewV7()).String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
+		ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
 		CaseID: case1, Action: redrive.ActionRedrive, Reason: "repeat redrive must fail", Budget: 1,
 	}); err == nil {
 		t.Fatal("second redrive on already resolved case succeeded")
@@ -640,20 +642,17 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 	var wg sync.WaitGroup
 	var ordinaryErr, redriveErr error
 	var raceReport redrive.Report
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		<-startRace
 		ordinaryErr = inbox.Process(ctx, mailWorkerPool, deliv2, applyFn)
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		<-startRace
 		raceReport, _, redriveErr = runRedrive(redrive.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
+			ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
 			CaseID: case2, Action: redrive.ActionRedrive, Reason: "concurrent redrive vs ordinary delivery", Budget: 1,
 		})
-	}()
+	})
 	close(startRace)
 	wg.Wait()
 	if ordinaryErr != nil || redriveErr != nil || raceReport.State != redrive.StateResolvedRedriven {
@@ -680,7 +679,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 	}
 
 	check(t, inbox.Process(ctx, mailWorkerPool, deliv2, applyFn))
-	dupEvt2 := uuid.Must(uuid.NewV7())
+	dupEvt2 := uuid.NewV7()
 	dupMsg2, err := producer.Created(dupEvt2.String(), inv2, time.Now().UTC())
 	check(t, err)
 	check(t, inbox.Process(ctx, mailWorkerPool, inbox.Delivery{
@@ -696,11 +695,8 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 
 	raw1, err := invStream.GetMsg(ctx, 1)
 	check(t, err)
-	otherInv := uuid.Must(uuid.NewV7()).String()
-	conflictHdr := make(nats.Header, len(raw1.Header))
-	for k, vals := range raw1.Header {
-		conflictHdr[k] = slices.Clone(vals)
-	}
+	otherInv := uuid.NewV7().String()
+	conflictHdr := nats.Header(http.Header(raw1.Header).Clone())
 	conflictHdr["ce-subject"] = []string{otherInv}
 	conflictBytes := append([]byte{10, byte(len(otherInv))}, otherInv...)
 	conflictAck, err := publisher.Publish(ctx, contract.Stream, &nats.Msg{
@@ -713,7 +709,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 
 	v2Binding := contract.Created
 	v2Binding.Type = "example.invitations.created.v2"
-	v2Msg, err := v2Binding.Encode(uuid.Must(uuid.NewV7()).String(), otherInv, 1, time.Now().UTC(), conflictBytes)
+	v2Msg, err := v2Binding.Encode(uuid.NewV7().String(), otherInv, 1, time.Now().UTC(), conflictBytes)
 	check(t, err)
 	v2Ack, err := publisher.Publish(ctx, contract.Stream, &nats.Msg{
 		Subject: v2Msg.Subject, Header: v2Msg.Header, Data: v2Msg.Data,
@@ -741,7 +737,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 		WHERE stream_generation='g1' AND stream_sequence=4 AND failure_code='missing'`).Scan(&incompatCase))
 	for _, cid := range []string{conflictCase, incompatCase} {
 		if _, _, err := runRedrive(redrive.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
+			ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
 			CaseID: cid, Action: redrive.ActionRedrive, Reason: "must refuse conflict or incompatible", Budget: 1,
 		}); err == nil {
 			t.Fatalf("redrive of %s unexpectedly succeeded", cid)
@@ -770,7 +766,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 		SET state='disposed', resolved_by='ops-owner', resolved_at=clock_timestamp(), note='verified with producer archive'
 		WHERE logical_consumer=$1 AND stream_generation='g1' AND from_sequence=5 AND to_sequence=5 AND state='open'`
 	_, err = mailWorkerPool.Exec(ctx, closeGapSQL, mailsub.LogicalConsumer)
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != "42501" {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != pgerrcode.InsufficientPrivilege {
 		t.Fatalf("mail_worker closing reconcile gap = %v, want SQLSTATE 42501", err)
 	}
 	migratorConn, err := pgx.Connect(ctx, cluster.DSN("mail_migrator"))
@@ -790,7 +786,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 		t.Fatalf("recreated stream under g1 output = %q", out)
 	}
 
-	g2Msg, err := producer.Created(uuid.Must(uuid.NewV7()).String(), uuid.Must(uuid.NewV7()).String(), time.Now().UTC())
+	g2Msg, err := producer.Created(uuid.NewV7().String(), uuid.NewV7().String(), time.Now().UTC())
 	check(t, err)
 	_, err = publisher.Publish(ctx, contract.Stream, &nats.Msg{Subject: g2Msg.Subject, Header: g2Msg.Header, Data: g2Msg.Data})
 	check(t, err)

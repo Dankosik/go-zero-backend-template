@@ -11,8 +11,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/google/uuid"
-
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 )
@@ -196,7 +194,7 @@ func validSubject(subject string) bool {
 
 func ValidID(s string) bool {
 	id, ok := strict.ParseUUID(s)
-	return ok && id.Version() == 7 && id.Variant() == uuid.RFC4122
+	return ok && id[6]>>4 == 7 && id[8]>>6 == 2
 }
 
 func ExtractID(m Message) string {

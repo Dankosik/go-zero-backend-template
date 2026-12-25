@@ -7,8 +7,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -20,6 +20,7 @@ import (
 	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/internal/platform/idempotency"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
+	"example.com/backend/internal/platform/mail/recover/resendcmd"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/postgres"
@@ -163,14 +164,14 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 	recoverHandler := mailrecover.Handler{
 		Prepare:            prepare.Prepare,
 		Transport:          workerClient,
-		Verify:             resendVerify(opClient),
+		Verify:             resendcmd.NewVerifier(opClient),
 		CheckAccess:        prepare.CheckSourceAccess,
 		DispatchSettleWait: 100 * time.Millisecond,
 	}
 
 	createInvitation := func(tb *testing.T, email string) (string, string) {
 		tb.Helper()
-		invID := uuid.NewString()
+		invID := uuid.New().String()
 		tx, err := appPool.Begin(ctx)
 		check(tb, err)
 		_, err = tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
@@ -202,10 +203,10 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 
 	t.Run("normal_completed_delivery_has_zero_backlog_and_op_ref_receipt", func(t *testing.T) {
 		scope := idempotency.Scope{
-			TenantID:    uuid.NewString(),
-			PrincipalID: uuid.NewString(),
+			TenantID:    uuid.New().String(),
+			PrincipalID: uuid.New().String(),
 			Operation:   "invitations.create",
-			Key:         uuid.NewString(),
+			Key:         uuid.New().String(),
 		}
 		_, err := admin.Exec(ctx, `INSERT INTO app.request_receipt
 			(tenant_id, principal_id, operation, idempotency_key, comparison_version, intent, response_version, http_status, response)
@@ -296,7 +297,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 
 		callsBefore := mailSrv.Calls()
 		_, retryErr := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID:                 uuid.NewString(),
+			ID:                 uuid.New().String(),
 			DeliveryID:         delID,
 			Action:             mailrecover.ActionRetry,
 			Actor:              "oncall-operator",
@@ -312,7 +313,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		}
 
 		confirmed, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID:                   uuid.NewString(),
+			ID:                   uuid.New().String(),
 			DeliveryID:           delID,
 			Action:               mailrecover.ActionConfirmAccepted,
 			Actor:                "oncall-operator",
@@ -366,7 +367,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 
 		future := time.Now().UTC().Add(time.Hour)
 		reissued, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID:                 uuid.NewString(),
+			ID:                 uuid.New().String(),
 			DeliveryID:         delID,
 			Action:             mailrecover.ActionReissue,
 			Actor:              "oncall-operator",
@@ -432,7 +433,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		expect(t, admin, `SELECT errors[cardinality(errors)]->>'error'='mail_rate_limited'
 			FROM app.river_job WHERE id=$1`, rep.RiverJobID)
 		retried, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID:                 uuid.NewString(),
+			ID:                 uuid.New().String(),
 			DeliveryID:         delID,
 			Action:             mailrecover.ActionRetry,
 			Actor:              "oncall-operator",

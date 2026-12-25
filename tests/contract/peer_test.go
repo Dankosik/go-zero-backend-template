@@ -95,7 +95,7 @@ func beginQuote(t *testing.T, quotes string) pendingQuote {
 	select {
 	case rpc = <-peer.entered:
 	case early := <-result:
-		t.Fatalf("no lookup before HTTP %d: %s %v", early.status, early.body, early.err)
+		t.Fatalf("no lookup before HTTP %d: %s %v", early.Status, early.Body, early.Err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("lookup did not start")
 	}
@@ -159,7 +159,7 @@ func checkPeer(t *testing.T, quotes string) {
 		case <-time.After(time.Second):
 			t.Fatal("HTTP cancellation did not reach Rates")
 		}
-		if err := (<-q.result).err; !errors.Is(err, context.Canceled) {
+		if err := (<-q.result).Err; !errors.Is(err, context.Canceled) {
 			t.Fatalf("HTTP cancellation: %v", err)
 		}
 		q.api.wait(t)

@@ -3,7 +3,7 @@
 package authentication_test
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"net/http"
 	"slices"
@@ -78,7 +78,11 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	observed.WriteString(logs.String())
 	var logged, traced []string
 	for line := range strings.Lines(logs.String()) {
-		var entry struct{ Content, Action, Outcome string }
+		var entry struct {
+			Content string `json:"content"`
+			Action  string `json:"action"`
+			Outcome string `json:"outcome"`
+		}
 		if json.Unmarshal([]byte(line), &entry) != nil {
 			t.Fatal("invalid structured log entry")
 		}

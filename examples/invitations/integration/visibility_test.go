@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/examples/invitations/internal/svc"
@@ -38,7 +38,7 @@ func invitationIssuer(t *testing.T) (*identitytest.Provider, *identity.Trust, id
 func TestInvitationAssembly(t *testing.T) {
 	db := startDB(t)
 	provider, trust, profile := invitationIssuer(t)
-	team := uuid.NewString()
+	team := uuid.New().String()
 	inv := svc.Invitations{DB: db.App}
 	reject := func(service *svc.ServiceContext, err error) {
 		t.Helper()
@@ -98,8 +98,8 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 	db := startDB(t)
 	provider, trust, profile := invitationIssuer(t)
 	ctx := t.Context()
-	actor := svc.Actor{TenantID: uuid.NewString(), PrincipalID: uuid.NewString()}
-	id := uuid.NewString()
+	actor := svc.Actor{TenantID: uuid.New().String(), PrincipalID: uuid.New().String()}
+	id := uuid.New().String()
 	exec := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := db.Admin.Exec(ctx, sql, args...); err != nil {
@@ -167,9 +167,9 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 	concealed()
 	exec("UPDATE app.invitations SET access_revoked=false")
 	read(id, 200, "")
-	exec("UPDATE app.invitations SET created_by=$1", uuid.NewString())
+	exec("UPDATE app.invitations SET created_by=$1", uuid.New().String())
 	concealed()
-	exec("UPDATE app.invitations SET created_by=$1, team_id=$2", actor.PrincipalID, uuid.NewString())
+	exec("UPDATE app.invitations SET created_by=$1, team_id=$2", actor.PrincipalID, uuid.New().String())
 	concealed()
 	exec("UPDATE app.invitations SET team_id=$1", actor.TenantID)
 	read(id, 200, "")

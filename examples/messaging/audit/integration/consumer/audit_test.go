@@ -7,11 +7,11 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"reflect"
+	"slices"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/proto"
@@ -48,10 +48,9 @@ func database(t *testing.T) (*pgtest.Cluster, *pgxpool.Pool, *pgx.Conn) {
 
 func delivery(t *testing.T, seq uint64) inbox.Delivery {
 	t.Helper()
-	id, err := uuid.NewV7()
-	check(t, err)
+	id := uuid.NewV7()
 	m, err := drafted.Encode(id.String(), time.Now(), &v1.OrderDrafted{
-		DraftId: uuid.NewString(), ProductId: uuid.NewString(), Quantity: proto.Int32(3),
+		DraftId: uuid.New().String(), ProductId: uuid.New().String(), Quantity: proto.Int32(3),
 		AmountMinor: proto.Int64(500), Currency: "USD", OfferRevision: proto.Int64(7),
 	})
 	check(t, err)
@@ -69,16 +68,7 @@ func expectSQL(t *testing.T, db *pgx.Conn, query string, args ...any) {
 
 func awaitWaiter(t *testing.T, db *pgx.Conn, lock string, timeout time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		var waiting bool
-		check(t, db.QueryRow(t.Context(), `SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND locktype=$1)`, lock).Scan(&waiting))
-		if waiting {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("no concurrent transaction waiting on", lock)
+	pgtest.AwaitSQL(t, db, timeout, 5*time.Millisecond, `SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND locktype=$1)`, lock)
 }
 
 func TestAuditInbox(t *testing.T) {
@@ -136,7 +126,7 @@ func TestAuditInbox(t *testing.T) {
         WHERE stream_sequence=6 AND failure_class='permanent' AND event_id IS NULL AND attempt_count=2`).Scan(&headers, &data))
 	got, err := event.UnmarshalHeader(headers)
 	check(t, err)
-	if !reflect.DeepEqual(got, invalid.Message.Header) || !bytes.Equal(data, invalid.Message.Data) {
+	if !maps.EqualFunc(got, invalid.Message.Header, slices.Equal) || !bytes.Equal(data, invalid.Message.Data) {
 		t.Fatal("incomplete malformed evidence")
 	}
 	invalid.Message.Data = nil

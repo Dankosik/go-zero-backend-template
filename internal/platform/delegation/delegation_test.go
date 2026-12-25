@@ -6,7 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -230,14 +230,14 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 				}
 				return
 			}
-			_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
+			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
 		case "/realms/test/protocol/openid-connect/token":
 			if err := r.ParseForm(); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			nowSec := time.Now().Unix()
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"access_token": sign("k1", jwt.MapClaims{
 					"iss": issuerURL, "aud": r.PostForm.Get("audience"),
 					"client_id": "portal-api", "azp": "portal-api",
@@ -442,8 +442,8 @@ func TestWriteRPCProblems(t *testing.T) {
 	checkProblem := func(t *testing.T, w *httptest.ResponseRecorder, wantHTTP int, wantCode string) {
 		t.Helper()
 		var p struct {
-			Status int
-			Code   string
+			Status int    `json:"status"`
+			Code   string `json:"code"`
 		}
 		if w.Code != wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != wantCode {
 			t.Fatalf("got %d %s, want %d %s", w.Code, p.Code, wantHTTP, wantCode)

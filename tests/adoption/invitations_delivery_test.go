@@ -3,11 +3,15 @@
 package adoption_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cenkalti/backoff/v7"
 
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -91,15 +95,23 @@ func (i *invitations) runDispatch(t *testing.T) {
 		"--mount", bind(i.scratch+"/hosts", "/etc/hosts"),
 		"--mount", bind(config, "/config"),
 	}, i.runtime, "-f", "/config/worker.yaml")
-	deadline := time.Now().Add(20 * time.Second)
-	for i.psql(t, "invitations", `SELECT count(*) FROM app.mail_deliveries d
-		JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-		WHERE d.status='accepted' AND d.provider_name='resend' AND d.provider_message_id='adopt-msg-1'
-			AND d.accepted_at IS NOT NULL AND d.finalized_at IS NOT NULL AND j.state='completed'`) != "1" {
-		if time.Now().After(deadline) || docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
-			t.Fatal("worker did not complete the mail delivery")
+	pollCtx, pollCancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer pollCancel()
+	pending := errors.New("delivery not yet completed")
+	_, err := backoff.Retry(pollCtx, func() (struct{}, error) {
+		if i.psql(t, "invitations", `SELECT count(*) FROM app.mail_deliveries d
+			JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.status='accepted' AND d.provider_name='resend' AND d.provider_message_id='adopt-msg-1'
+				AND d.accepted_at IS NOT NULL AND d.finalized_at IS NOT NULL AND j.state='completed'`) == "1" {
+			return struct{}{}, nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		if docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
+			return struct{}{}, backoff.Permanent(errors.New("worker stopped before completing mail delivery"))
+		}
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(100*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatal("worker did not complete the mail delivery")
 	}
 	stop(t, id)
 	i.output(t, id)

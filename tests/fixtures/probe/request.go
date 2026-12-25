@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/cenkalti/backoff/v7"
 )
 
 const Marker = "smoke-sensitive-probe"
@@ -65,11 +67,19 @@ func SendWith(client *http.Client, req *http.Request, limit int64) HTTPResult {
 }
 
 func WaitReady(ctx context.Context, address string, want int, limit int64) HTTPResult {
-	for {
+	pending := errors.New("service not ready")
+	r, _ := backoff.Retry(ctx, func() (HTTPResult, error) {
 		r := Get(ctx, address+"/readyz", limit)
-		if r.Status == want || r.Status != 0 && r.Err != nil || r.Status >= 300 && r.Status < 400 || ctx.Err() != nil {
-			return r
+		if r.Status != 0 && r.Err != nil {
+			return r, backoff.Permanent(r.Err)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		if r.Status == want || r.Status >= 300 && r.Status < 400 {
+			return r, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return r, backoff.Permanent(err)
+		}
+		return r, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	return r
 }

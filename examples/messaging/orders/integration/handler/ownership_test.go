@@ -5,14 +5,14 @@ package handler_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -35,7 +35,7 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 	service, replica := mountWithConfig(t, singleCfg, target, buyer.Access(""))
 
 	t.Run("releases_connection_before_catalog_and_replays_offline", func(t *testing.T) {
-		k1 := `"` + uuid.NewString() + `"`
+		k1 := `"` + uuid.New().String() + `"`
 		first := post(ctx, replica, body, k1)
 		if first.Code != http.StatusCreated {
 			t.Fatalf("seed draft returned %d %s", first.Code, first.Body.String())
@@ -56,7 +56,7 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 			}
 		}
 
-		k2 := `"` + uuid.NewString() + `"`
+		k2 := `"` + uuid.New().String() + `"`
 		resCh := make(chan *httptest.ResponseRecorder, 1)
 		go func() { resCh <- post(ctx, replica, body, k2) }()
 		select {
@@ -70,7 +70,7 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 		if got := service.Drafts.Store.Pool.Stat().AcquiredConns(); got != 0 {
 			t.Fatalf("Create held %d pool connections during Catalog RPC", got)
 		}
-		concurrentCancel := cancelDraft(ctx, replica, seedDraft.DraftID, 1, `"`+uuid.NewString()+`"`)
+		concurrentCancel := cancelDraft(ctx, replica, seedDraft.DraftID, 1, `"`+uuid.New().String()+`"`)
 		if concurrentCancel.Code != http.StatusOK {
 			t.Fatalf("concurrent cancel during Catalog RPC returned %d %s", concurrentCancel.Code, concurrentCancel.Body.String())
 		}
@@ -97,7 +97,7 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 	})
 
 	t.Run("busy_pool_create_returns_503_and_cancel_observes_slow_acquire", func(t *testing.T) {
-		seed := post(ctx, replica, body, `"`+uuid.NewString()+`"`)
+		seed := post(ctx, replica, body, `"`+uuid.New().String()+`"`)
 		if seed.Code != http.StatusCreated {
 			t.Fatalf("seed draft returned %d %s", seed.Code, seed.Body.String())
 		}
@@ -107,7 +107,7 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 		held, err := service.Drafts.Store.Pool.Acquire(ctx)
 		check(t, err)
 		start := time.Now()
-		busyCreate := post(ctx, replica, body, `"`+uuid.NewString()+`"`)
+		busyCreate := post(ctx, replica, body, `"`+uuid.New().String()+`"`)
 		elapsed := time.Since(start)
 		held.Release()
 		if busyCreate.Code != http.StatusServiceUnavailable || elapsed >= 500*time.Millisecond {
@@ -127,7 +127,7 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 			close(released)
 		})
 		defer func() { <-released }()
-		cancelResp := cancelDraft(ctx, replica, draft.DraftID, 1, `"`+uuid.NewString()+`"`)
+		cancelResp := cancelDraft(ctx, replica, draft.DraftID, 1, `"`+uuid.New().String()+`"`)
 		if cancelResp.Code != http.StatusOK {
 			t.Fatalf("slow-acquire Cancel = %d %s, want 200", cancelResp.Code, cancelResp.Body.String())
 		}

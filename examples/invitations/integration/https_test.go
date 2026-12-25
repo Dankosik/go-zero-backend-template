@@ -3,15 +3,15 @@
 package integration_test
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
@@ -32,7 +32,7 @@ func TestInvitationHTTPS(t *testing.T) {
 	c := app.Config{
 		ListenOn: "127.0.0.1:8443", TimeoutMillis: 2000, MaxBytes: 512, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
 		TLS:    web.TLS{CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"},
-		TeamID: uuid.NewString(),
+		TeamID: uuid.New().String(),
 	}
 	c.Identity.Profile = identity.Profile{ClientID: "team-web", Audience: "team-api"}
 	issuer := identitytest.New(t, "team-web", "team-api", "invitations.get invitations.create")
@@ -50,7 +50,7 @@ func TestInvitationHTTPS(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	account, id := uuid.NewString(), uuid.NewString()
+	account, id := uuid.New().String(), uuid.New().String()
 	exec("INSERT INTO app.invitation_accounts VALUES ($1,'admin',$2)", issuer.Issuer, account)
 	exec("INSERT INTO app.team_members (team_id,account_id,active,can_invite,can_read_invitations) VALUES ($1,$2,true,true,true)", c.TeamID, account)
 	exec("INSERT INTO app.invitations (team_id,id,created_by,email) VALUES ($1,$2,$3,'alex@example.test')", c.TeamID, id, account)
@@ -115,15 +115,18 @@ func TestInvitationHTTPS(t *testing.T) {
 		}
 		if status >= 400 {
 			var problem struct {
-				Code   string
-				Status int
+				Code   string `json:"code"`
+				Status int    `json:"status"`
 			}
 			if json.Unmarshal(data, &problem) != nil || problem.Code != code || problem.Status != status ||
 				res.Header.Get("Content-Type") != "application/problem+json" {
 				t.Fatalf("%s %s: expected %d %s, got %d %s", method, path, status, code, problem.Status, problem.Code)
 			}
 		} else if status == 200 && wantChecks == 1 {
-			var item struct{ ID, Email string }
+			var item struct {
+				ID    string `json:"id"`
+				Email string `json:"email"`
+			}
 			if json.Unmarshal(data, &item) != nil || item.ID != id || item.Email != "alex@example.test" {
 				t.Fatal("verified author did not receive their invitation")
 			}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -238,13 +239,13 @@ func TestRollback(t *testing.T) {
 		{"panic", "", "ROLLBACK", nil},
 		{"cancel", "", "ROLLBACK", context.Canceled},
 		{"stale", "", "ROLLBACK", ErrConflict},
-		{"update", "55P03", "ROLLBACK", ErrUnavailable},
-		{"constraint", "23514", "COMMIT", ErrAborted},
-		{"serialization", "40001", "COMMIT", ErrUnavailable},
-		{"deadlock", "40P01", "COMMIT", ErrUnavailable},
-		{"unknown_statement", "40003", "COMMIT", ErrOutcomeUnknown},
-		{"unknown_transaction", "08007", "COMMIT", ErrOutcomeUnknown},
-		{"aborted", "22012", "SELECT COMMIT", ErrAborted},
+		{"update", pgerrcode.LockNotAvailable, "ROLLBACK", ErrUnavailable},
+		{"constraint", pgerrcode.CheckViolation, "COMMIT", ErrAborted},
+		{"serialization", pgerrcode.SerializationFailure, "COMMIT", ErrUnavailable},
+		{"deadlock", pgerrcode.DeadlockDetected, "COMMIT", ErrUnavailable},
+		{"unknown_statement", pgerrcode.StatementCompletionUnknown, "COMMIT", ErrOutcomeUnknown},
+		{"unknown_transaction", pgerrcode.TransactionResolutionUnknown, "COMMIT", ErrOutcomeUnknown},
+		{"aborted", pgerrcode.DivisionByZero, "SELECT COMMIT", ErrAborted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := int64(40 + i)

@@ -3,7 +3,7 @@ package identity_test
 import (
 	"bufio"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -120,9 +120,9 @@ func checkBearerProblem(t *testing.T, resp *http.Response, want int, wantCode st
 	t.Helper()
 	defer resp.Body.Close()
 	var problem struct {
-		Status int
-		Code   string
-		Title  string
+		Status int    `json:"status"`
+		Code   string `json:"code"`
+		Title  string `json:"title"`
 	}
 	codes := map[int]string{
 		400: "invalid_request", 401: "unauthorized", 403: "forbidden",
@@ -397,7 +397,7 @@ func TestBearerTelemetry(t *testing.T) {
 		}
 		logs.Reset()
 		recorder.Reset()
-		r := httptest.NewRequest(http.MethodPost, "/items?private-query", strings.NewReader(`{"name":"private-body"}`))
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items?private-query", strings.NewReader(`{"name":"private-body"}`))
 		r.Header["Authorization"] = tc.auth
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Cookie", "other=private-cookie")

@@ -3,8 +3,8 @@ package producer
 import (
 	"context"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/invitations/events/contract"
@@ -33,11 +33,7 @@ func New() (func(context.Context, pgx.Tx, string) error, error) {
 	}
 	routes := Routes()
 	return func(ctx context.Context, tx pgx.Tx, invitation string) error {
-		id, err := uuid.NewV7()
-		if err != nil {
-			return err
-		}
-		msg, err := Created(id.String(), invitation, time.Now())
+		msg, err := Created(uuid.NewV7().String(), invitation, time.Now())
 		if err != nil {
 			return err
 		}

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/redis/go-redis/v9"
 
 	display "example.com/backend/internal/platform/redis"
@@ -53,20 +54,21 @@ func TestCloseClients(t *testing.T) {
 	next.Release()
 	done := make(chan error, 1)
 	go func() { done <- s.Close() }()
-	for {
+	pending := errors.New("pool still admitting")
+	_, err = backoff.Retry(ctx, func() (struct{}, error) {
 		select {
 		case err := <-done:
 			t.Fatalf("close returned while the database lease was active (success=%t)", err == nil)
 		default:
 		}
-		next, err = pool.Acquire(ctx)
+		next, err := pool.Acquire(ctx)
 		if err != nil {
-			break
+			return struct{}{}, nil
 		}
 		next.Release()
-		time.Sleep(time.Millisecond)
-	}
-	if ctx.Err() != nil {
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil || ctx.Err() != nil {
 		t.Fatal("database pool did not close admission")
 	}
 	if err := cache.Get(ctx, key).Err(); !errors.Is(err, redis.ErrClosed) {

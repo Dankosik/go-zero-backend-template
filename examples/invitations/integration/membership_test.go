@@ -7,8 +7,9 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -21,9 +22,9 @@ func TestCurrentMembership(t *testing.T) {
 	db := startDB(t)
 	ctx := t.Context()
 	check(t, svc.CheckMembership(ctx, db.App))
-	member := svc.Actor{TenantID: uuid.NewString(), PrincipalID: uuid.NewString()}
-	reader := svc.Actor{TenantID: uuid.NewString(), PrincipalID: member.PrincipalID}
-	outsider := svc.Actor{TenantID: member.TenantID, PrincipalID: uuid.NewString()}
+	member := svc.Actor{TenantID: uuid.New().String(), PrincipalID: uuid.New().String()}
+	reader := svc.Actor{TenantID: uuid.New().String(), PrincipalID: member.PrincipalID}
+	outsider := svc.Actor{TenantID: member.TenantID, PrincipalID: uuid.New().String()}
 	if _, err := db.Admin.Exec(ctx, `INSERT INTO app.team_members
 		(team_id,account_id,active,can_invite,can_read_invitations)
 		VALUES ($1,$2,true,true,true), ($3,$2,true,false,true)`,
@@ -68,7 +69,7 @@ func TestCurrentMembership(t *testing.T) {
 func TestMembershipGrants(t *testing.T) {
 	db := startDB(t)
 	ctx := t.Context()
-	member := svc.Actor{TenantID: uuid.NewString(), PrincipalID: uuid.NewString()}
+	member := svc.Actor{TenantID: uuid.New().String(), PrincipalID: uuid.New().String()}
 	if _, err := db.Admin.Exec(ctx, `INSERT INTO app.team_members
 		(team_id,account_id,active,can_invite,can_read_invitations)
 		VALUES ($1,$2,true,false,true)`, member.TenantID, member.PrincipalID); err != nil {
@@ -76,7 +77,7 @@ func TestMembershipGrants(t *testing.T) {
 	}
 	for _, statement := range []string{"UPDATE app.team_members SET can_invite=true", "DELETE FROM app.team_members"} {
 		_, err := db.App.Exec(ctx, statement)
-		if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+		if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
 			t.Fatalf("expected insufficient privilege for %s, got %v", statement, err)
 		}
 		var invited bool

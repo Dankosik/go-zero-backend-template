@@ -1,6 +1,6 @@
 # Apply one service's migrations
 
-Copy `postgres`, `endpoint`, `secretfile`; keep [migration command](../../../../examples/invitations/cmd/migrate/main.go) separate from API. Supply owner, runtime roles, ordered Goose SQL, and read-only `verify.sql` returning one row with single boolean `true` (checking constraints and grants). Provision DB and logins first.
+Copy `postgres`, `endpoint`, `secretfile`, `tlsroots`; keep [migration command](../../../../examples/invitations/cmd/migrate/main.go) separate from API. Supply owner, runtime roles, ordered Goose SQL, and read-only `verify.sql` returning one row with single boolean `true` (checking constraints and grants). Provision DB and logins first.
 
 Run in the directory containing `migrations/` and `verify.sql` with `DATA_ADDRESS`, `DATA_CA_FILE`, `DATA_PASSWORD_FILE` (direct endpoint, `<owner>_migrator`, clean env with no ambient `PG*`):
 

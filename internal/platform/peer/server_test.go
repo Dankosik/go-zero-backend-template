@@ -177,7 +177,7 @@ func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 	otel.SetTracerProvider(provider)
 	t.Cleanup(func() {
 		otel.SetTracerProvider(prev)
-		if err := provider.Shutdown(context.Background()); err != nil {
+		if err := provider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
 			t.Error(err)
 		}
 	})
@@ -267,10 +267,10 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 	t.Cleanup(func() {
 		otel.SetTracerProvider(prevTP)
 		otel.SetMeterProvider(prevMP)
-		if err := tp.Shutdown(context.Background()); err != nil {
+		if err := tp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
 			t.Error(err)
 		}
-		if err := mp.Shutdown(context.Background()); err != nil {
+		if err := mp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
 			t.Error(err)
 		}
 	})
@@ -457,18 +457,18 @@ func freeTestAddr(t *testing.T) string {
 
 func waitServerReady(t *testing.T, conn *grpc.ClientConn) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	client := healthpb.NewHealthClient(conn)
 	for {
-		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
-		ok := rpcclient.Ready(ctx, conn)
-		cancel()
-		if ok {
+		resp, err := client.Check(ctx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+		if err == nil && resp.GetStatus() == healthpb.HealthCheckResponse_SERVING {
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("peer server did not become ready")
+		if status.Code(err) != codes.DeadlineExceeded || ctx.Err() != nil || time.Until(deadline) <= rpcclient.CallerReserve {
+			t.Fatalf("peer server did not become ready: resp=%v err=%v", resp, err)
 		}
-		time.Sleep(15 * time.Millisecond)
 	}
 }
 
@@ -1116,42 +1116,41 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 			t.Fatalf("unprotected Health/List = %v, want Unimplemented", err)
 		}
 
-		base := health.NewServer()
-		base.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-		var directCalls atomic.Int32
-		rhs := &readinessHealthServer{
-			base: base,
-			ready: []func(context.Context) bool{
-				func(ctx context.Context) bool {
-					directCalls.Add(1)
-					<-ctx.Done()
-					return false
+		synctest.Test(t, func(t *testing.T) {
+			base := health.NewServer()
+			base.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+			rhs := &readinessHealthServer{
+				base: base,
+				ready: []func(context.Context) bool{
+					func(ctx context.Context) bool {
+						<-ctx.Done()
+						return false
+					},
 				},
-			},
-		}
-		cancelCtx, cancel := context.WithCancel(t.Context())
-		go func() {
-			time.Sleep(10 * time.Millisecond)
-			cancel()
-		}()
-		if _, err := rhs.Check(cancelCtx, &healthpb.HealthCheckRequest{}); status.Code(err) != codes.Canceled {
-			t.Fatalf("canceled readiness Check = %v, want Canceled", err)
-		}
-		deadlineCtx, expire := context.WithTimeout(t.Context(), 15*time.Millisecond)
-		defer expire()
-		if _, err := rhs.Check(deadlineCtx, &healthpb.HealthCheckRequest{}); status.Code(err) != codes.DeadlineExceeded {
-			t.Fatalf("timed-out readiness Check = %v, want DeadlineExceeded", err)
-		}
+			}
+			cancelCtx, cancel := context.WithCancel(t.Context())
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				cancel()
+			}()
+			if _, err := rhs.Check(cancelCtx, &healthpb.HealthCheckRequest{}); status.Code(err) != codes.Canceled {
+				t.Fatalf("canceled readiness Check = %v, want Canceled", err)
+			}
+			deadlineCtx, expire := context.WithTimeout(t.Context(), 15*time.Millisecond)
+			defer expire()
+			if _, err := rhs.Check(deadlineCtx, &healthpb.HealthCheckRequest{}); status.Code(err) != codes.DeadlineExceeded {
+				t.Fatalf("timed-out readiness Check = %v, want DeadlineExceeded", err)
+			}
 
-		rhs.ready[0] = func(context.Context) bool {
-			directCalls.Add(1)
-			base.Shutdown()
-			return true
-		}
-		resp, err := rhs.Check(t.Context(), &healthpb.HealthCheckRequest{})
-		if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
-			t.Fatalf("drain during last probe = (%v, %v), want NOT_SERVING", resp, err)
-		}
+			rhs.ready[0] = func(context.Context) bool {
+				base.Shutdown()
+				return true
+			}
+			resp, err := rhs.Check(t.Context(), &healthpb.HealthCheckRequest{})
+			if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
+				t.Fatalf("drain during last probe = (%v, %v), want NOT_SERVING", resp, err)
+			}
+		})
 	})
 }
 

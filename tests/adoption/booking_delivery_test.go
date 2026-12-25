@@ -7,8 +7,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,15 +20,17 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
+	"go.yaml.in/yaml/v2"
 	"golang.org/x/mod/modfile"
 
+	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/mailtest"
@@ -37,23 +40,6 @@ import (
 )
 
 const bookingProductApp = "services/booking"
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
 
 func TestBookingAdoption(t *testing.T) {
 	t.Parallel()
@@ -144,7 +130,7 @@ func TestBookingAdoption(t *testing.T) {
 		}
 	}
 
-	keyR1 := uuid.NewString()
+	keyR1 := uuid.New().String()
 	idR1 := createBookingHTTPS(t, baseCtx, client, "https://"+apiAddr, token, keyR1, "R1", http.StatusCreated)
 	if replayR1 := createBookingHTTPS(t, baseCtx, client, "https://"+apiAddr, token, keyR1, "R1", http.StatusCreated); replayR1 != idR1 {
 		t.Fatalf("base booking replay returned %q, want %q", replayR1, idR1)
@@ -152,7 +138,7 @@ func TestBookingAdoption(t *testing.T) {
 	baseLogs := stopBookingProc(t, baseProc, "base-api")
 	assertBookingShutdownOrder(t, baseLogs)
 	assertBookingLogsRedacted(t, baseLogs, probe.Marker, token, keyR1, idR1, "employee@example.test")
-	assertBookingSessionsZero(t, baseCtx, admin, "booking_app")
+	assertBookingSessionsZero(t, admin, "booking_app")
 
 	const productExclusion = "github.com/riverqueue/river@v0.51.1"
 	run(t, dir, "go", "mod", "edit", "-exclude="+productExclusion)
@@ -232,7 +218,7 @@ func TestBookingAdoption(t *testing.T) {
 		t.Fatalf("expected startup refusal without mail grant, got err=%v out=%s", refusedErr, refusedOut)
 	}
 	assertBookingLogsRedacted(t, string(refusedOut), probe.Marker, token, workerPass)
-	assertBookingSessionsZero(t, jobsCtx, admin, "booking_app")
+	assertBookingSessionsZero(t, admin, "booking_app")
 	_, err = admin.Exec(jobsCtx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
 	check(t, err)
 
@@ -246,7 +232,7 @@ func TestBookingAdoption(t *testing.T) {
 	if readyResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("/readyz without mail grant = %d, want 503", readyResp.StatusCode)
 	}
-	createBookingHTTPS(t, jobsCtx, client, "https://"+apiAddr, token, uuid.NewString(), "R2", http.StatusServiceUnavailable)
+	createBookingHTTPS(t, jobsCtx, client, "https://"+apiAddr, token, uuid.New().String(), "R2", http.StatusServiceUnavailable)
 	var rolledBack bool
 	check(t, admin.QueryRow(jobsCtx, `SELECT (SELECT count(*) FROM app.reservations WHERE room='R2')=0
 		AND NOT EXISTS(TABLE app.mail_deliveries) AND NOT EXISTS(TABLE app.river_job)`).Scan(&rolledBack))
@@ -256,12 +242,12 @@ func TestBookingAdoption(t *testing.T) {
 	_, err = admin.Exec(jobsCtx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
 	check(t, err)
 
-	keyR2 := uuid.NewString()
+	keyR2 := uuid.New().String()
 	idR2 := createBookingHTTPS(t, jobsCtx, client, "https://"+apiAddr, token, keyR2, "R2", http.StatusCreated)
 	jobsLogs1 := stopBookingProc(t, jobsProc, "jobs-api-1")
 	assertBookingShutdownOrder(t, jobsLogs1)
 	assertBookingLogsRedacted(t, jobsLogs1, probe.Marker, token, keyR2, idR2, "employee@example.test")
-	assertBookingSessionsZero(t, jobsCtx, admin, "booking_app")
+	assertBookingSessionsZero(t, admin, "booking_app")
 
 	jobsProc2 := startBookingProc(t, jobsAPI, apiCfgFile, client, "https://"+apiAddr)
 	if replayR2 := createBookingHTTPS(t, jobsCtx, client, "https://"+apiAddr, token, keyR2, "R2", http.StatusCreated); replayR2 != idR2 {
@@ -270,33 +256,33 @@ func TestBookingAdoption(t *testing.T) {
 	jobsLogs2 := stopBookingProc(t, jobsProc2, "jobs-api-2")
 	assertBookingShutdownOrder(t, jobsLogs2)
 	assertBookingLogsRedacted(t, jobsLogs2, probe.Marker, token, keyR2, idR2, "employee@example.test")
-	assertBookingSessionsZero(t, jobsCtx, admin, "booking_app")
+	assertBookingSessionsZero(t, admin, "booking_app")
 
 	workerCtx, workerCancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer workerCancel()
 
 	mailSrv := mailtest.Start(t)
 	workerCfgFile := filepath.Join(tlsDir, "worker.yaml")
-	write(t, workerCfgFile, []byte(fmt.Sprintf(`Postgres:
-  Address: %s
-  Database: booking
-  User: booking_worker
-  PasswordFile: %s
-  CAFile: %s
-  MaxConns: 8
-Mail:
-  BaseURL: %s
-  AccountID: %s
-  APIKeyFile: %s
-  CAFile: %s
-  From: Booking <no-reply@example.test>
-  RequestTimeoutMillis: 2000
-  MaxWorkers: 2
-`, appCfg.Address, workerPassFile, appCfg.CAFile, mailSrv.URL, mailSrv.AccountID, mailSrv.APIKeyFile, mailSrv.CAFile)))
+	workerCfg, err := yaml.Marshal(struct {
+		Postgres postgres.Config `yaml:"Postgres"`
+		Mail     resend.Config   `yaml:"Mail"`
+	}{
+		Postgres: postgres.Config{
+			Address:      appCfg.Address,
+			Database:     "booking",
+			User:         "booking_worker",
+			PasswordFile: workerPassFile,
+			CAFile:       appCfg.CAFile,
+			MaxConns:     8,
+		},
+		Mail: mailSrv.Config("Booking <no-reply@example.test>"),
+	})
+	check(t, err)
+	write(t, workerCfgFile, workerCfg)
 
 	workerCmd := exec.CommandContext(workerCtx, jobsWorker, "-f", workerCfgFile)
 	workerCmd.Env = cleanPGEnv(os.Environ())
-	var workerOut syncBuffer
+	var workerOut probe.SyncBuffer
 	workerCmd.Stdout, workerCmd.Stderr = &workerOut, &workerOut
 	check(t, workerCmd.Start())
 	workerDone := false
@@ -307,26 +293,33 @@ Mail:
 		}
 	})
 
-	var deliveryID string
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+	pollCtx, pollCancel := context.WithTimeout(workerCtx, 20*time.Second)
+	defer pollCancel()
+	pending := errors.New("delivery not yet completed")
+	deliveryID, err := backoff.Retry(pollCtx, func() (string, error) {
+		var id string
 		var ok bool
-		err := admin.QueryRow(workerCtx, `SELECT d.delivery_id::text,
+		err := admin.QueryRow(pollCtx, `SELECT d.delivery_id::text,
 			d.status='accepted' AND d.provider_name='resend' AND d.accepted_at IS NOT NULL
 			AND d.finalized_at IS NOT NULL AND j.state='completed'
 			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.source_id=$1`, idR2).Scan(&deliveryID, &ok)
+			WHERE d.source_id=$1`, idR2).Scan(&id, &ok)
 		if err == nil && ok {
-			break
+			return id, nil
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("booking worker did not complete delivery: err=%v out=%s", err, workerOut.String())
+		if err != nil {
+			return "", err
 		}
+		return "", pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("booking worker did not complete delivery: err=%v out=%s", err, workerOut.String())
 	}
 	check(t, workerCmd.Process.Signal(syscall.SIGTERM))
 	check(t, workerCmd.Wait())
 	workerDone = true
 	assertBookingLogsRedacted(t, workerOut.String(), probe.Marker, workerPass, mailSrv.APIKey, "employee@example.test")
-	assertBookingSessionsZero(t, workerCtx, admin, "booking_worker")
+	assertBookingSessionsZero(t, admin, "booking_worker")
 
 	stored, found := mailSrv.ByKey(deliveryID)
 	if !found || len(mailSrv.Accepted()) != 1 || stored.To[0] != "employee@example.test" ||
@@ -393,13 +386,9 @@ func runBookingMigrate(t *testing.T, binary, workdir string, cfg postgres.Config
 }
 
 func cleanPGEnv(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, entry := range env {
-		if !strings.HasPrefix(entry, "PG") {
-			out = append(out, entry)
-		}
-	}
-	return out
+	return slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
+		return strings.HasPrefix(entry, "PG")
+	})
 }
 
 func freeLoopbackAddr(t *testing.T) string {
@@ -411,40 +400,63 @@ func freeLoopbackAddr(t *testing.T) string {
 	return addr
 }
 
+type bookingTLSConfig struct {
+	CertFile string `yaml:"CertFile"`
+	KeyFile  string `yaml:"KeyFile"`
+}
+
+type bookingIdentityConfig struct {
+	Issuer   string `yaml:"Issuer"`
+	CAFile   string `yaml:"CAFile"`
+	ClientID string `yaml:"ClientID"`
+	Audience string `yaml:"Audience"`
+}
+
+type bookingAPIConfig struct {
+	ListenOn           string                `yaml:"ListenOn"`
+	TimeoutMillis      int64                 `yaml:"TimeoutMillis"`
+	ShutdownWaitMillis int64                 `yaml:"ShutdownWaitMillis"`
+	MaxBytes           int64                 `yaml:"MaxBytes"`
+	MaxConcurrent      int                   `yaml:"MaxConcurrent"`
+	TLS                bookingTLSConfig      `yaml:"TLS"`
+	Identity           bookingIdentityConfig `yaml:"Identity"`
+	Postgres           postgres.Config       `yaml:"Postgres"`
+}
+
 func writeBookingAPIConfig(t *testing.T, path, listenOn, certDir, issuerCA, issuerURL string, pg postgres.Config) {
 	t.Helper()
-	write(t, path, []byte(fmt.Sprintf(`ListenOn: %s
-TimeoutMillis: 2000
-ShutdownWaitMillis: 5000
-MaxBytes: 4096
-MaxConcurrent: 8
-TLS:
-  CertFile: %s/server.crt
-  KeyFile: %s/server.key
-Identity:
-  Issuer: %s
-  CAFile: %s
-  ClientID: booking-web
-  Audience: booking-api
-Postgres:
-  Address: %s
-  Database: %s
-  User: %s
-  PasswordFile: %s
-  CAFile: %s
-  MaxConns: 4
-`, listenOn, certDir, certDir, issuerURL, issuerCA, pg.Address, pg.Database, pg.User, pg.PasswordFile, pg.CAFile)))
+	pg.MaxConns = 4
+	raw, err := yaml.Marshal(bookingAPIConfig{
+		ListenOn:           listenOn,
+		TimeoutMillis:      2000,
+		ShutdownWaitMillis: 5000,
+		MaxBytes:           4096,
+		MaxConcurrent:      8,
+		TLS: bookingTLSConfig{
+			CertFile: certDir + "/server.crt",
+			KeyFile:  certDir + "/server.key",
+		},
+		Identity: bookingIdentityConfig{
+			Issuer:   issuerURL,
+			CAFile:   issuerCA,
+			ClientID: "booking-web",
+			Audience: "booking-api",
+		},
+		Postgres: pg,
+	})
+	check(t, err)
+	write(t, path, raw)
 }
 
 type bookingProc struct {
 	cmd  *exec.Cmd
-	logs *syncBuffer
+	logs *probe.SyncBuffer
 	done bool
 }
 
 func startBookingProc(t *testing.T, binary, cfgFile string, client *http.Client, baseURL string) *bookingProc {
 	t.Helper()
-	logs := &syncBuffer{}
+	logs := &probe.SyncBuffer{}
 	cmd := exec.CommandContext(t.Context(), binary, "-f", cfgFile)
 	cmd.Env = cleanPGEnv(os.Environ())
 	cmd.Stdout, cmd.Stderr = logs, logs
@@ -456,18 +468,28 @@ func startBookingProc(t *testing.T, binary, cfgFile string, client *http.Client,
 			_ = p.cmd.Wait()
 		}
 	})
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		resp, err := client.Get(baseURL + "/readyz")
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return p
-			}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pending := errors.New("booking API not ready")
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/readyz", http.NoBody)
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("booking API did not become ready: %s", logs.String())
+		resp, err := client.Do(req)
+		if err != nil {
+			return struct{}{}, err
 		}
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return struct{}{}, nil
+		}
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("booking API did not become ready: %s", logs.String())
 	}
+	return p
 }
 
 func stopBookingProc(t *testing.T, p *bookingProc, name string) string {
@@ -552,16 +574,7 @@ func createBookingHTTPS(t *testing.T, ctx context.Context, client *http.Client, 
 	return out.ID
 }
 
-func assertBookingSessionsZero(t *testing.T, ctx context.Context, admin *pgx.Conn, role string) {
+func assertBookingSessionsZero(t *testing.T, admin *pgx.Conn, role string) {
 	t.Helper()
-	var count int
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		check(t, admin.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE usename=$1", role).Scan(&count))
-		if count == 0 {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("role %s kept %d active sessions after shutdown", role, count)
-		}
-	}
+	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = $1", role)
 }

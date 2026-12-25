@@ -4,7 +4,7 @@ package booking_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +13,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
@@ -225,12 +226,14 @@ func TestBookingProtectedAPI(t *testing.T) {
 
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, reservations, strings.NewReader(`{"room":"R1"}`))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	req.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	req.Header.Set("Authorization", "Bearer "+p.SignAccess(t, map[string]any{
 		"sub": "employee", "scope": "booking.read booking.write",
 	}))
 	w := expect(t, server.Serve, req, http.StatusCreated)
-	var out struct{ ID string }
+	var out struct {
+		ID string `json:"id"`
+	}
 	check(t, json.Unmarshal(w.Body.Bytes(), &out))
 	var ok bool
 	check(t, admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM app.reservations WHERE reservation_id=$1)=1
@@ -312,7 +315,9 @@ func TestBookingMailDelivery(t *testing.T) {
 		if wantStatus != http.StatusCreated {
 			return ""
 		}
-		var out struct{ ID string }
+		var out struct {
+			ID string `json:"id"`
+		}
 		check(t, json.Unmarshal(w.Body.Bytes(), &out))
 		return out.ID
 	}
@@ -321,7 +326,7 @@ func TestBookingMailDelivery(t *testing.T) {
 	_, err = admin.Exec(ctx, "REVOKE INSERT (send_by) ON app.mail_deliveries FROM booking_app")
 	check(t, err)
 	expect(t, server.Serve, get(t, "/readyz", nil), http.StatusServiceUnavailable)
-	postRoom("R1", uuid.NewString(), http.StatusServiceUnavailable)
+	postRoom("R1", uuid.New().String(), http.StatusServiceUnavailable)
 	check(t, admin.QueryRow(ctx, `SELECT NOT EXISTS(TABLE app.reservations)
 		AND NOT EXISTS(TABLE app.mail_deliveries) AND NOT EXISTS(TABLE app.river_job)`).Scan(&ok))
 	if !ok {
@@ -331,14 +336,14 @@ func TestBookingMailDelivery(t *testing.T) {
 	check(t, err)
 	expect(t, server.Serve, get(t, "/readyz", nil), http.StatusOK)
 
-	keyR1 := uuid.NewString()
+	keyR1 := uuid.New().String()
 	resR1 := postRoom("R1", keyR1, http.StatusCreated)
 	if replayID := postRoom("R1", keyR1, http.StatusCreated); replayID != resR1 {
 		t.Fatalf("replay returned %q, want %q", replayID, resR1)
 	}
 	_, err = admin.Exec(ctx, "CREATE UNIQUE INDEX one_notice_per_kind ON app.mail_deliveries (source_kind)")
 	check(t, err)
-	keyR2 := uuid.NewString()
+	keyR2 := uuid.New().String()
 	postRoom("R2", keyR2, http.StatusServiceUnavailable)
 	check(t, admin.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(reservation_id = $1)
 		AND (SELECT count(*) = 1 FROM app.mail_deliveries)
@@ -353,8 +358,8 @@ func TestBookingMailDelivery(t *testing.T) {
 	if replayID := postRoom("R2", keyR2, http.StatusCreated); replayID != resR2 {
 		t.Fatalf("replay after rollback returned %q, want %q", replayID, resR2)
 	}
-	resR3 := postRoom("R3", uuid.NewString(), http.StatusCreated)
-	resR4 := postRoom("R4", uuid.NewString(), http.StatusCreated)
+	resR3 := postRoom("R3", uuid.New().String(), http.StatusCreated)
+	resR4 := postRoom("R4", uuid.New().String(), http.StatusCreated)
 
 	check(t, admin.QueryRow(ctx, `SELECT count(*)=4 FROM app.mail_deliveries
 		WHERE source_kind='booking_confirmation' AND template_name='booking_confirmation'
@@ -420,14 +425,7 @@ func TestBookingMailDelivery(t *testing.T) {
 			stop()
 			check(t, <-done)
 		}()
-		for {
-			var matched bool
-			check(t, admin.QueryRow(ctx, cond, args...).Scan(&matched))
-			if matched {
-				return
-			}
-			time.Sleep(15 * time.Millisecond)
-		}
+		pgtest.AwaitSQL(t, admin, 15*time.Second, 15*time.Millisecond, cond, args...)
 	}
 
 	runUntil(`SELECT count(*)=4 FROM app.river_job WHERE queue=$1 AND attempt >= 1 AND state <> 'running'`, mailenqueue.Queue)
@@ -478,7 +476,7 @@ func TestBookingMailDelivery(t *testing.T) {
 
 	_, err = admin.Exec(ctx, "UPDATE app.office_staff SET rooms = ARRAY['R1','R3','R4','R5','R6','R7','R8','R9']")
 	check(t, err)
-	resR5 := postRoom("R5", uuid.NewString(), http.StatusCreated)
+	resR5 := postRoom("R5", uuid.New().String(), http.StatusCreated)
 	var delR5 string
 	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", resR5).Scan(&delR5))
 	_, err = admin.Exec(ctx, "DELETE FROM app.booking_contacts")
@@ -517,7 +515,7 @@ func TestBookingMailDelivery(t *testing.T) {
 
 	_, err = admin.Exec(ctx, "DELETE FROM app.booking_contacts")
 	check(t, err)
-	resR6 := postRoom("R6", uuid.NewString(), http.StatusCreated)
+	resR6 := postRoom("R6", uuid.New().String(), http.StatusCreated)
 	var delR6 string
 	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", resR6).Scan(&delR6))
 	callsBeforeR6 := mailSrv.Calls()
@@ -536,7 +534,7 @@ func TestBookingMailDelivery(t *testing.T) {
 	_, err = admin.Exec(ctx, `INSERT INTO app.booking_contacts (customer_id, email)
 		SELECT customer_id, 'restored@example.test' FROM app.office_staff`)
 	check(t, err)
-	resR8 := postRoom("R8", uuid.NewString(), http.StatusCreated)
+	resR8 := postRoom("R8", uuid.New().String(), http.StatusCreated)
 	var delR8 string
 	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", resR8).Scan(&delR8))
 	mailSrv.QueueFor(delR8, mailtest.Action{DropAfterAccept: true})
@@ -561,7 +559,7 @@ func TestBookingMailDelivery(t *testing.T) {
 	runUntil(`SELECT status='accepted' AND provider_replayed=true AND attempt_count=2
 		FROM app.mail_deliveries WHERE delivery_id=$1`, delR8)
 
-	resR9 := postRoom("R9", uuid.NewString(), http.StatusCreated)
+	resR9 := postRoom("R9", uuid.New().String(), http.StatusCreated)
 	var delR9 string
 	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", resR9).Scan(&delR9))
 	mailSrv.QueueFor(delR9, mailtest.Action{DropAfterAccept: true})
@@ -578,7 +576,7 @@ func TestBookingMailDelivery(t *testing.T) {
 		t.Fatalf("changed contact email after uncertain made %d HTTP calls, want 0", mailSrv.Calls()-callsBeforeR9Drift)
 	}
 
-	resR7 := postRoom("R7", uuid.NewString(), http.StatusCreated)
+	resR7 := postRoom("R7", uuid.New().String(), http.StatusCreated)
 	var delR7 string
 	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", resR7).Scan(&delR7))
 	_, err = admin.Exec(ctx, "DELETE FROM app.office_staff")
@@ -704,10 +702,16 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	rpcClient := bookingv1.NewBookingServiceClient(conn)
 	healthClient := health.NewHealthClient(conn)
 
-	for deadline := time.Now().Add(5 * time.Second); !rpcclient.Ready(ctx, conn); time.Sleep(25 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("booking RPC did not become ready with the mail grant")
+	readyCtx, stopReady := context.WithTimeout(ctx, 5*time.Second)
+	defer stopReady()
+	pending := errors.New("rpc not ready")
+	if _, err := backoff.Retry(readyCtx, func() (struct{}, error) {
+		if rpcclient.Ready(readyCtx, conn) {
+			return struct{}{}, nil
 		}
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatal("booking RPC did not become ready with the mail grant")
 	}
 
 	rpcCtx := func() context.Context {
@@ -729,7 +733,9 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		if wantStatus != http.StatusCreated {
 			return ""
 		}
-		var out struct{ ID string }
+		var out struct {
+			ID string `json:"id"`
+		}
 		check(t, json.Unmarshal(w.Body.Bytes(), &out))
 		return out.ID
 	}
@@ -737,7 +743,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	short, stopShort := context.WithTimeout(rpcCtx(), 500*time.Millisecond)
 	var trailer metadata.MD
 	_, shortErr := rpcClient.CreateReservation(short, &bookingv1.CreateReservationRequest{
-		RequestKey: new(uuid.NewString()),
+		RequestKey: new(uuid.New().String()),
 		Room:       new("R3"),
 	}, grpc.Trailer(&trailer))
 	stopShort()
@@ -754,7 +760,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		t.Fatalf("RPC health without mail grant = %v, want NOT_SERVING", hc.GetStatus())
 	}
 	_, rpcErr := rpcClient.CreateReservation(rpcCtx(), &bookingv1.CreateReservationRequest{
-		RequestKey: new(uuid.NewString()),
+		RequestKey: new(uuid.New().String()),
 		Room:       new("R3"),
 	})
 	if status.Code(rpcErr) != codes.Unavailable {
@@ -771,7 +777,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	if !rpcclient.Ready(ctx, conn) {
 		t.Fatal("booking RPC did not recover after the mail grant was restored")
 	}
-	keyRPCFirst := uuid.NewString()
+	keyRPCFirst := uuid.New().String()
 	rpcCreated, err := rpcClient.CreateReservation(rpcCtx(), &bookingv1.CreateReservationRequest{
 		RequestKey: new(keyRPCFirst),
 		Room:       new("R1"),
@@ -788,7 +794,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		t.Fatal("RPC create + HTTP replay did not produce exactly 1 reservation, 1 delivery and 1 job")
 	}
 
-	keyHTTPFirst := uuid.NewString()
+	keyHTTPFirst := uuid.New().String()
 	httpCreatedID := postHTTP("R2", keyHTTPFirst, http.StatusCreated)
 	rpcReplay, err := rpcClient.CreateReservation(rpcCtx(), &bookingv1.CreateReservationRequest{
 		RequestKey: new(keyHTTPFirst),
@@ -815,13 +821,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	run, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- mailWorker.Run(run, workerPool, client, 0, 2*time.Second) }()
-	for {
-		check(t, admin.QueryRow(ctx, `SELECT count(*)=2 FROM app.mail_deliveries WHERE status='accepted'`).Scan(&ok))
-		if ok {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, admin, 15*time.Second, 15*time.Millisecond, `SELECT count(*)=2 FROM app.mail_deliveries WHERE status='accepted'`)
 	stop()
 	check(t, <-done)
 	if len(mailSrv.Accepted()) != 2 {

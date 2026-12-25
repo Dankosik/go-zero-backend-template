@@ -5,8 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"example.com/backend/internal/platform/identity/bearer"
 )

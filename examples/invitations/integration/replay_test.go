@@ -7,8 +7,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/invitations/internal/svc"
@@ -17,8 +17,8 @@ import (
 func TestAuthorizeReplay(t *testing.T) {
 	db := startDB(t)
 	ctx := t.Context()
-	actor := svc.Actor{TenantID: uuid.NewString(), PrincipalID: uuid.NewString()}
-	savedID := uuid.NewString()
+	actor := svc.Actor{TenantID: uuid.New().String(), PrincipalID: uuid.New().String()}
+	savedID := uuid.New().String()
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := db.Admin.Exec(ctx, query, args...); err != nil {
@@ -32,15 +32,15 @@ func TestAuthorizeReplay(t *testing.T) {
 		}
 	}
 
-	colleague := svc.Actor{TenantID: actor.TenantID, PrincipalID: uuid.NewString()}
-	otherTeam := svc.Actor{TenantID: uuid.NewString(), PrincipalID: actor.PrincipalID}
+	colleague := svc.Actor{TenantID: actor.TenantID, PrincipalID: uuid.New().String()}
+	otherTeam := svc.Actor{TenantID: uuid.New().String(), PrincipalID: actor.PrincipalID}
 	for _, admin := range []svc.Actor{actor, colleague, otherTeam} {
 		exec(`INSERT INTO app.team_members (team_id, account_id, active, can_invite, can_read_invitations)
 			VALUES ($1, $2, true, true, true)`, admin.TenantID, admin.PrincipalID)
 	}
 	exec(`INSERT INTO app.invitations (team_id, created_by, id, email)
 		VALUES ($1, $2, $3, 'alex@example.test'), ($1, $2, $4, 'pat@example.test')`,
-		actor.TenantID, actor.PrincipalID, savedID, uuid.NewString())
+		actor.TenantID, actor.PrincipalID, savedID, uuid.New().String())
 	if err := svc.AuthorizeReplay(ctx, db.App, actor, savedID); err != nil {
 		t.Fatal(err)
 	}

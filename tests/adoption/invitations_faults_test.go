@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgerrcode"
+
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -164,8 +166,8 @@ func (i *invitations) faults(t *testing.T) {
 		stop(t, app)
 		logs := i.output(t, app)
 		invitationDiagnostic(t, logs, "write", "failed", "failed")
-		invitationDiagnostic(t, logs, "write", "timeout", "57014")
-		if strings.Contains(logs, "discarded invitation fixture") || strings.Contains(logs, "P0001") {
+		invitationDiagnostic(t, logs, "write", "timeout", pgerrcode.QueryCanceled)
+		if strings.Contains(logs, "discarded invitation fixture") || strings.Contains(logs, pgerrcode.RaiseException) {
 			t.Fatal("unclassified driver error in application output")
 		}
 		server, err := exec.CommandContext(t.Context(), "docker", "logs", i.pg).CombinedOutput()
@@ -176,8 +178,15 @@ func (i *invitations) faults(t *testing.T) {
 	t.Run("collectorOutage", func(t *testing.T) {
 		client := i.startProbe(t, "TestInvitationsCollectorOutage")
 		waitLog(t, client, "collector endpoint ready")
-		telemetryConfig := i.config + "\nTelemetry:\n  Enabled: true\n  Endpoint: 127.0.0.1:4318\n  CAFile: /config/ca.crt\n  SampleRatio: 1\n  ExportIntervalMs: 100\n"
-		write(t, i.scratch+"/invitations_app/service.yaml", []byte(telemetryConfig))
+		telemetryCfg := parseInvitationsConfig(t, i.config)
+		telemetryCfg.Telemetry = &invitationsTelemetryYAML{
+			Enabled:          true,
+			Endpoint:         "127.0.0.1:4318",
+			CAFile:           "/config/ca.crt",
+			SampleRatio:      1,
+			ExportIntervalMs: 100,
+		}
+		write(t, i.scratch+"/invitations_app/service.yaml", marshalInvitationsConfig(t, telemetryCfg))
 		app := i.start(t, "65532:65532", "/app", []string{
 			"--pid", "container:" + i.network,
 			"--mount", bind(i.scratch+"/api", "/app"),

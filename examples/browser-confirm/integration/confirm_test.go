@@ -12,8 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -73,7 +74,7 @@ func TestAppRoleCanConfirmButCannotRegisterEmployees(t *testing.T) {
 		t.Fatalf("app did not confirm the linked employee: %v", err)
 	}
 	_, err = rolePool.Exec(ctx, "INSERT INTO employees VALUES (gen_random_uuid(), 'issuer', 'new-customer')")
-	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
 		t.Fatalf("expected insufficient privilege for employee registration, got %v", err)
 	}
 	for _, revoke := range []struct {
@@ -111,7 +112,7 @@ func TestEmployeeMatchRequiresExactPair(t *testing.T) {
 	resolve := svc.Employees(pool)
 	for _, login := range []bool{true, false} {
 		for _, pair := range [][2]string{{issuer + "/other", "Employee"}, {issuer, "employee"}, {issuer, "new-customer"}} {
-			if got, err := resolve(ctx, browser.AccountQuery{Issuer: pair[0], Subject: pair[1], Provision: login}); !errors.Is(err, browser.ErrForbidden) || got != uuid.Nil {
+			if got, err := resolve(ctx, browser.AccountQuery{Issuer: pair[0], Subject: pair[1], Provision: login}); !errors.Is(err, browser.ErrForbidden) || got != uuid.Nil() {
 				t.Fatalf("unlinked pair %q on login=%v returned %s, %v", pair, login, got, err)
 			}
 		}
@@ -126,7 +127,7 @@ func TestEmployeeMatchRequiresExactPair(t *testing.T) {
 	if _, err := pool.Exec(ctx, "ALTER TABLE employees RENAME TO unavailable"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := resolve(ctx, browser.AccountQuery{Issuer: issuer, Subject: "Employee", Provision: true}); err == nil || errors.Is(err, browser.ErrForbidden) || got != uuid.Nil {
+	if got, err := resolve(ctx, browser.AccountQuery{Issuer: issuer, Subject: "Employee", Provision: true}); err == nil || errors.Is(err, browser.ErrForbidden) || got != uuid.Nil() {
 		t.Fatalf("missing table was not reported as a storage error, got %s, %v", got, err)
 	}
 }

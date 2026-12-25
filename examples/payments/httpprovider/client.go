@@ -4,9 +4,8 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
+	"encoding/json/v2"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -213,7 +212,7 @@ func (c *Client) PrepareCharge(req provider.ChargeRequest) (provider.OutboundCha
 		Currency:       req.Currency,
 		PaymentToken:   req.PaymentToken,
 	}
-	body, err := json.Marshal(payload)
+	body, err := json.Marshal(payload, jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
 	if err != nil {
 		return provider.OutboundCharge{}, &provider.Error{
 			Kind: provider.OutcomeRejectedPermanent,
@@ -293,7 +292,7 @@ func (c *Client) sendCharge(ctx context.Context, idemKey, attemptID string, body
 
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusAccepted {
 		var wc wireCharge
-		if err := jsonv2.Unmarshal(resp.Body, &wc); err != nil {
+		if err := json.Unmarshal(resp.Body, &wc); err != nil {
 			return provider.ChargeResult{}, invalidReply()
 		}
 		charge, err := c.parseCharge(wc, "")
@@ -336,7 +335,7 @@ func (c *Client) inquireByID(ctx context.Context, paymentID, providerChargeID st
 		return provider.InquiryResult{Found: false}, err
 	}
 	var wc wireCharge
-	if err := jsonv2.Unmarshal(raw, &wc); err != nil {
+	if err := json.Unmarshal(raw, &wc); err != nil {
 		return provider.InquiryResult{}, invalidReply()
 	}
 	res, err := c.parseCharge(wc, "")
@@ -364,7 +363,7 @@ func (c *Client) inquireByMerchantRef(ctx context.Context, paymentID, legacyID s
 		return provider.InquiryResult{Found: false}, err
 	}
 	var list listChargesResponse
-	if err := jsonv2.Unmarshal(raw, &list); err != nil || list.Charges == nil {
+	if err := json.Unmarshal(raw, &list); err != nil || list.Charges == nil {
 		return provider.InquiryResult{}, invalidReply()
 	}
 	if len(list.Charges) == 0 {
@@ -423,7 +422,7 @@ func (c *Client) inquireRaw(ctx context.Context, endpoint string) ([]byte, bool,
 	switch resp.StatusCode {
 	case http.StatusNotFound:
 		var failure apiError
-		if len(raw) != 0 && (jsonv2.Unmarshal(raw, &failure) != nil || failure.Code != "not_found") {
+		if len(raw) != 0 && (json.Unmarshal(raw, &failure) != nil || failure.Code != "not_found") {
 			return nil, false, invalidReply()
 		}
 		return nil, false, nil
@@ -530,7 +529,7 @@ func (c *Client) parseCharge(wc wireCharge, legacyID string) (provider.ChargeRes
 func classifyPostFailure(status int, raw []byte) error {
 	var parsed apiError
 	if status >= 400 && status < 500 && jsontext.Value(raw).Kind() == jsontext.KindBeginObject {
-		if err := jsonv2.Unmarshal(raw, &parsed); err != nil {
+		if err := json.Unmarshal(raw, &parsed); err != nil {
 			return invalidReply()
 		}
 	}

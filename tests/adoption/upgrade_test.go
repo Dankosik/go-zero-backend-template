@@ -3,8 +3,10 @@
 package adoption_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +14,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cenkalti/backoff/v7"
+	"github.com/jackc/pgerrcode"
 
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -159,15 +164,20 @@ func (l *lab) rejectDelivery(t *testing.T, d delivery) {
 
 func waitLog(t *testing.T, id, needle string) {
 	t.Helper()
-	end := time.Now().Add(20 * time.Second)
-	for {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	pending := errors.New("log barrier not yet observed")
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
 		if strings.Contains(docker(t, "logs", id), needle) {
-			return
+			return struct{}{}, nil
 		}
-		if time.Now().After(end) || docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
-			t.Fatalf("missing barrier %s in isolated observer", needle)
+		if docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
+			return struct{}{}, backoff.Permanent(errors.New("isolated observer exited"))
 		}
-		time.Sleep(25 * time.Millisecond)
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("missing barrier %s in isolated observer", needle)
 	}
 }
 
@@ -180,7 +190,7 @@ func (l *lab) rejectProjection(t *testing.T, reason string) {
 	t.Helper()
 	out := expectExit(t, l.another(t, "5432", false), 1)
 	if !strings.Contains(out, `"phase":"ready"`) || !strings.Contains(out, `"outcome":"`+reason+`"`) ||
-		reason == "unavailable" && !strings.Contains(out, `"cause":"42703"`) ||
+		reason == "unavailable" && !strings.Contains(out, `"cause":"`+pgerrcode.UndefinedColumn+`"`) ||
 		!strings.Contains(out, `"phase":"postgres_closed"`) || strings.Contains(out, "listen_failed") {
 		t.Fatal("candidate did not reject its projection before serving")
 	}

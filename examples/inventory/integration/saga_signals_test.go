@@ -4,13 +4,13 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os/exec"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -31,8 +31,8 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 	defer cancel()
 
 	e := newSagaEnv(t, ctx)
-	tenant := uuid.Must(uuid.NewV7())
-	buyer := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	tenant := uuid.NewV7()
+	buyer := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
 	payRO := pgtest.DiagnosticReader(t, e.payAdmin, "payments_saga.sql", "outbox_payments.sql")
 	invRO := pgtest.DiagnosticReader(t, e.invAdmin, "inventory_saga.sql", "inbox_diagnostics.sql")
 
@@ -73,7 +73,7 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 		t.Helper()
 		e.seedStock(t, ctx, tenant, sku, 1)
 		res, _, err := e.invStore.Reserve(ctx, buyer, stock.ReserveRequest{
-			OrderID: uuid.Must(uuid.NewV7()), SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+			OrderID: uuid.NewV7(), SKU: sku, Quantity: 1, Key: uuid.NewV7(),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -82,7 +82,7 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 	}
 	start := func(t *testing.T, res stock.Reservation, payBy time.Time) string {
 		t.Helper()
-		payID := uuid.Must(uuid.NewV7()).String()
+		payID := uuid.NewV7().String()
 		if _, err := e.payInsert.Start(ctx, payenqueue.Spec{
 			PaymentID: payID, TenantID: tenant.String(), PrincipalID: buyer.PrincipalID.String(),
 			ReservationID: res.ID.String(), OrderID: res.OrderID.String(), AmountMinor: 2500,
@@ -95,13 +95,13 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 	runWorker := func(t *testing.T, payID, status string) {
 		t.Helper()
 		w := startProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
-		e.waitCond(t, ctx, payRO, "SELECT status = $2 FROM diagnostics.payments_saga WHERE payment_id = $1", payID, status)
+		e.waitCond(t, payRO, "SELECT status = $2 FROM diagnostics.payments_saga WHERE payment_id = $1", payID, status)
 		w.stop(t, false)
 	}
 	inspect := func(t *testing.T, res stock.Reservation, payID string) payrecover.Report {
 		t.Helper()
 		report := e.runPaymentRecover(t, ctx, payrecover.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), PaymentID: payID, Action: payrecover.ActionInspect,
+			ID: uuid.NewV7().String(), PaymentID: payID, Action: payrecover.ActionInspect,
 			Actor: "ops-diag", Reason: "inspect payment holding stock reservation",
 		})
 		assertSignal(t, payRO, `SELECT payment_id = $4 AND status = $5 AND dispatch_count = $6 AND inquiry_count = $7
@@ -144,7 +144,7 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 			  AND status = $5 AND fact_outcome = $5 AND fact_event_id = outcome_event_id
 			  AND outbox_job_state = 'completed' AND outbox_stream = 'PAYMENTS'`,
 			tenant, res.ID, res.OrderID, payID, outcome).Scan(&eventID, &seq)
-		if err != nil || eventID == uuid.Nil || seq <= 0 {
+		if err != nil || eventID == uuid.Nil() || seq <= 0 {
 			t.Fatalf("no confirmed %s publication for payment %s: event=%s seq=%d err=%v", outcome, payID, eventID, seq, err)
 		}
 		assertSignal(t, payRO, "SELECT NOT EXISTS (SELECT FROM diagnostics.outbox_payments WHERE event_id = $1)", eventID)
@@ -169,8 +169,8 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 		beforeDelivered := e.consumerDelivered(t, ctx)
 		relay := startProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
 		sub := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
-		e.waitCond(t, ctx, invRO, "SELECT decision_outcome IS NOT NULL FROM diagnostics.inventory_saga WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3", tenant, res.ID, res.OrderID)
-		e.waitCond(t, ctx, payRO, "SELECT outbox_job_state = 'completed' FROM diagnostics.payments_saga WHERE payment_id = $1", payID)
+		e.waitCond(t, invRO, "SELECT decision_outcome IS NOT NULL FROM diagnostics.inventory_saga WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3", tenant, res.ID, res.OrderID)
+		e.waitCond(t, payRO, "SELECT outbox_job_state = 'completed' FROM diagnostics.payments_saga WHERE payment_id = $1", payID)
 		e.waitConsumerIdle(t, ctx, beforeDelivered+1)
 		relay.stop(t, false)
 		sub.stop(t, false)
@@ -223,7 +223,7 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 		}
 		e.assertSimulatorExact(t, ctx, res.ID, 1, 0, 0)
 		retried := e.runPaymentRecover(t, ctx, payrecover.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), PaymentID: payID, Action: payrecover.ActionRetryPreDispatch,
+			ID: uuid.NewV7().String(), PaymentID: payID, Action: payrecover.ActionRetryPreDispatch,
 			Actor: "ops-diag", Reason: "provider rate limit lifted", Budget: 1,
 			ExpectedStatus: report.Status, ExpectedDispatchCount: report.DispatchCount, ExpectedInquiryCount: report.InquiryCount,
 			ExpectedJobState: report.JobState, ExpectedJobAttempt: report.JobAttempt,
@@ -286,7 +286,7 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 		}
 
 		unsafePath := writeJSONConfig(t, "unsafe-decline.json", payrecover.Approval{
-			ID:                    uuid.Must(uuid.NewV7()).String(),
+			ID:                    uuid.NewV7().String(),
 			PaymentID:             payID,
 			Action:                payrecover.ActionConfirmDeclined,
 			Actor:                 "ops-diag",
@@ -315,7 +315,7 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 		}
 
 		confirmed := e.runPaymentRecover(t, ctx, payrecover.Approval{
-			ID:                    uuid.Must(uuid.NewV7()).String(),
+			ID:                    uuid.NewV7().String(),
 			PaymentID:             payID,
 			Action:                payrecover.ActionConfirmSucceeded,
 			Actor:                 "ops-diag",
@@ -345,7 +345,7 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 		e.sim.QueueCharge(payID, paymenttest.ChargeAction{DeclineCode: "insufficient_funds"})
 		runWorker(t, payID, "declined")
 		relay := startProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
-		e.waitCond(t, ctx, payRO, "SELECT outbox_job_state = 'completed' FROM diagnostics.payments_saga WHERE payment_id = $1", payID)
+		e.waitCond(t, payRO, "SELECT outbox_job_state = 'completed' FROM diagnostics.payments_saga WHERE payment_id = $1", payID)
 		relay.stop(t, false)
 
 		eventID, seq := published(t, res, payID, "declined")
@@ -388,7 +388,7 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 		inspectCfg := writeJSONConfig(t, "redrive-inspect.json", map[string]any{
 			"Postgres": e.cluster.Config("inventory_worker"),
 			"Approval": redrive.Approval{
-				ID: uuid.Must(uuid.NewV7()).String(), Actor: "ops-diag", Consumer: subscriber.LogicalConsumer,
+				ID: uuid.NewV7().String(), Actor: "ops-diag", Consumer: subscriber.LogicalConsumer,
 				CaseID: caseID, Action: redrive.ActionInspect, Reason: "inspect missed payment decline compensation",
 			},
 		})
@@ -407,7 +407,7 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 		redriveCfg := writeJSONConfig(t, "redrive-apply.json", map[string]any{
 			"Postgres": e.cluster.Config("inventory_worker"),
 			"Approval": redrive.Approval{
-				ID: uuid.Must(uuid.NewV7()).String(), Actor: "ops-diag", Consumer: subscriber.LogicalConsumer,
+				ID: uuid.NewV7().String(), Actor: "ops-diag", Consumer: subscriber.LogicalConsumer,
 				CaseID: caseID, Action: redrive.ActionRedrive, Reason: "apply missed payment decline compensation", Budget: 1,
 			},
 		})

@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
@@ -55,7 +55,7 @@ func TestLostPublishConfirmation(t *testing.T) {
 	app, err := postgres.NewPool(ctx, "orders", c.Config("orders_app"))
 	check(t, err)
 	defer app.Close()
-	check(t, rehearsal.Save(ctx, app, uuid.NewString()))
+	check(t, rehearsal.Save(ctx, app, uuid.New().String()))
 	db, err := pgx.Connect(ctx, c.DSN("orders_worker"))
 	check(t, err)
 	defer db.Close(ctx)

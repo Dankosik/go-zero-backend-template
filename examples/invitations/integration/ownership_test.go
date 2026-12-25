@@ -4,14 +4,14 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -98,7 +98,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 
 	seedMember := func(t *testing.T) svc.Actor {
 		t.Helper()
-		a := svc.Actor{TenantID: uuid.NewString(), PrincipalID: uuid.NewString()}
+		a := svc.Actor{TenantID: uuid.New().String(), PrincipalID: uuid.New().String()}
 		_, err := db.Admin.Exec(ctx, `INSERT INTO app.team_members (team_id, account_id, active, can_invite, can_read_invitations)
 			VALUES ($1, $2, true, true, true)`, a.TenantID, a.PrincipalID)
 		check(t, err)
@@ -144,7 +144,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 		check(t, err)
 
 		inv := svc.Invitations{DB: pool}
-		key := uuid.NewString()
+		key := uuid.New().String()
 		_, _, err = inv.Create(ctx, actor, key, "panic-release@example.test")
 		check(t, err)
 
@@ -163,7 +163,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 		if leaked := pool.Stat().AcquiredConns(); leaked != 0 {
 			t.Fatalf("lookup panic leaked %d pool connections", leaked)
 		}
-		follow, out, err := inv.Create(ctx, actor, uuid.NewString(), "after-panic@example.test")
+		follow, out, err := inv.Create(ctx, actor, uuid.New().String(), "after-panic@example.test")
 		if err != nil || follow.ID == "" || out != idempotency.OutcomeCreated {
 			t.Fatalf("follow-up Create after lookup panic failed: (%+v, %q, %v)", follow, out, err)
 		}
@@ -184,7 +184,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 		pool := newSingleSlot(t, db.Cluster.Config("invitations_app"), nil)
 		inv := svc.Invitations{DB: pool}
 		before := pool.Stat().AcquireCount()
-		got, out, err := inv.Create(ctx, actor, uuid.NewString(), "single-acq@example.test")
+		got, out, err := inv.Create(ctx, actor, uuid.New().String(), "single-acq@example.test")
 		check(t, err)
 		if got.ID == "" || out != idempotency.OutcomeCreated {
 			t.Fatalf("unexpected fresh Create result: (%+v, %q)", got, out)
@@ -212,7 +212,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 		}
 		contended = newSingleSlot(t, db.Cluster.Config("invitations_app"), tr)
 		inv2 := svc.Invitations{DB: contended}
-		got2, out2, err2 := inv2.Create(ctx, actor, uuid.NewString(), "handoff-contended@example.test")
+		got2, out2, err2 := inv2.Create(ctx, actor, uuid.New().String(), "handoff-contended@example.test")
 		release()
 		if stealDone == nil {
 			t.Fatalf("Create returned before the lookup miss hook ran: %v", err2)
@@ -266,7 +266,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 
 		held, err := pool.Acquire(ctx)
 		check(t, err)
-		busyKey := uuid.NewString()
+		busyKey := uuid.New().String()
 		busyRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(svc.CreateInvitation), Key: busyKey}.Ref()
 		beforeBusy := logs.String()
 		_, _, busyErr := inv.Create(ctx, actor, busyKey, "busy@example.test")
@@ -280,7 +280,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 			t.Fatalf("unexpected busy pool events: %+v", busyEv)
 		}
 
-		parentKey := uuid.NewString()
+		parentKey := uuid.New().String()
 		parentRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(svc.CreateInvitation), Key: parentKey}.Ref()
 		beforeParent := logs.String()
 		shortCtx, stopShort := context.WithTimeout(ctx, 625*time.Millisecond)
@@ -298,7 +298,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 
 		cancelCtx, stopCancel := context.WithCancel(ctx)
 		time.AfterFunc(15*time.Millisecond, stopCancel)
-		_, _, cancelErr := inv.Create(cancelCtx, actor, uuid.NewString(), "cancel@example.test")
+		_, _, cancelErr := inv.Create(cancelCtx, actor, uuid.New().String(), "cancel@example.test")
 		stopCancel()
 		held.Release()
 		if !errors.Is(cancelErr, context.Canceled) || pool.Stat().AcquiredConns() != 0 {
@@ -326,11 +326,11 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 				DROP FUNCTION IF EXISTS app.b1_inv_fault()`)
 		})
 
-		sqlKey := uuid.NewString()
+		sqlKey := uuid.New().String()
 		if _, _, err := inv.Create(ctx, actor, sqlKey, "sql-fail@example.test"); !errors.Is(err, svc.ErrDependencyUnavailable) {
 			t.Fatalf("SQL 55P03 returned %v, want ErrDependencyUnavailable", err)
 		}
-		abortKey := uuid.NewString()
+		abortKey := uuid.New().String()
 		if _, _, err := inv.Create(ctx, actor, abortKey, "commit-abort@example.test"); !errors.Is(err, postgres.ErrCommitAborted) {
 			t.Fatalf("commit 40001 returned %v, want ErrCommitAborted", err)
 		}
@@ -350,7 +350,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 		defer gate.Drop()
 		gatedPool := newSingleSlot(t, gate.Config, &ownershipTracer{commitHook: gate.Hold})
 		gatedInv := svc.Invitations{DB: gatedPool}
-		lostKey := uuid.NewString()
+		lostKey := uuid.New().String()
 		done := make(chan error, 1)
 		go func() {
 			_, _, err := gatedInv.Create(ctx, actor, lostKey, "lost-commit@example.test")
@@ -384,7 +384,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 		}
 		pool := newSingleSlot(t, db.Cluster.Config("invitations_app"), tr)
 		inv := svc.Invitations{DB: pool}
-		got, _, err := inv.Create(ctx, actor, uuid.NewString(), "revoked-between@example.test")
+		got, _, err := inv.Create(ctx, actor, uuid.New().String(), "revoked-between@example.test")
 		select {
 		case <-revoked:
 		default:
@@ -414,7 +414,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 		defer targetPool.Close()
 
 		invTarget := svc.Invitations{DB: targetPool}
-		_, _, targetErr := invTarget.Create(ctx, actor, uuid.NewString(), "target-fail@example.test")
+		_, _, targetErr := invTarget.Create(ctx, actor, uuid.New().String(), "target-fail@example.test")
 		if !errors.Is(targetErr, svc.ErrDependencyUnavailable) || svc.OperationOutcome(targetErr) != "unavailable" {
 			t.Fatalf("AfterConnect ErrTarget returned (%v, outcome=%q), want ErrDependencyUnavailable/unavailable", targetErr, svc.OperationOutcome(targetErr))
 		}
@@ -422,7 +422,7 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 		closedPool := newSingleSlot(t, db.Cluster.Config("invitations_app"), nil)
 		closedPool.Close()
 		invClosed := svc.Invitations{DB: closedPool}
-		_, _, closedErr := invClosed.Create(ctx, actor, uuid.NewString(), "closed-pool@example.test")
+		_, _, closedErr := invClosed.Create(ctx, actor, uuid.New().String(), "closed-pool@example.test")
 		if !errors.Is(closedErr, svc.ErrDependencyUnavailable) || svc.OperationOutcome(closedErr) != "unavailable" {
 			t.Fatalf("closed pool Create returned (%v, outcome=%q), want ErrDependencyUnavailable/unavailable", closedErr, svc.OperationOutcome(closedErr))
 		}

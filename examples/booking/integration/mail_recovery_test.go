@@ -4,7 +4,7 @@ package booking_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/zeromicro/go-zero/rest"
 
@@ -89,12 +89,14 @@ func TestBookingMailRecovery(t *testing.T) {
 		tb.Helper()
 		r := httptest.NewRequestWithContext(ctx, http.MethodPost, reservations, strings.NewReader(`{"room":"`+room+`"}`))
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+		r.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 		r.Header.Set("Authorization", "Bearer "+p.SignAccess(tb, map[string]any{
 			"sub": "employee", "scope": "booking.read booking.write",
 		}))
 		w := expect(tb, server.Serve, r, http.StatusCreated)
-		var out struct{ ID string }
+		var out struct {
+			ID string `json:"id"`
+		}
 		check(tb, json.Unmarshal(w.Body.Bytes(), &out))
 		var deliveryID string
 		check(tb, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", out.ID).Scan(&deliveryID))
@@ -119,14 +121,7 @@ func TestBookingMailRecovery(t *testing.T) {
 			stop()
 			check(tb, <-done)
 		}()
-		for {
-			var matched bool
-			check(tb, admin.QueryRow(ctx, cond, args...).Scan(&matched))
-			if matched {
-				return
-			}
-			time.Sleep(15 * time.Millisecond)
-		}
+		pgtest.AwaitSQL(tb, admin, 15*time.Second, 15*time.Millisecond, cond, args...)
 	}
 
 	handler := mailrecover.Handler{
@@ -151,7 +146,7 @@ func TestBookingMailRecovery(t *testing.T) {
 		}
 
 		_, err = mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delR1, Action: mailrecover.ActionRetry,
+			ID: uuid.New().String(), DeliveryID: delR1, Action: mailrecover.ActionRetry,
 			Actor: "ops-booking", Reason: "premature retry before contact fix",
 			ExpectedStatus: "retryable", ExpectedAttempt: 0,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
@@ -179,7 +174,7 @@ func TestBookingMailRecovery(t *testing.T) {
 		}
 		approvalPath := filepath.Join(binDir, "approval.json")
 		approvalBytes, err := json.Marshal(mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delR1, Action: mailrecover.ActionRetry,
+			ID: uuid.New().String(), DeliveryID: delR1, Action: mailrecover.ActionRetry,
 			Actor: "ops-booking", Reason: "contact row restored",
 			ExpectedStatus: "retryable", ExpectedAttempt: 0,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
@@ -243,7 +238,7 @@ func TestBookingMailRecovery(t *testing.T) {
 		check(t, err)
 
 		reissueRep, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delR2, Action: mailrecover.ActionReissue,
+			ID: uuid.New().String(), DeliveryID: delR2, Action: mailrecover.ActionReissue,
 			Actor: "ops-booking", Reason: "contact fixed after send_by",
 			DependentOutcome: "single replacement confirmation authorized",
 			ExpectedStatus:   "cancelled", ExpectedAttempt: 0,
@@ -255,7 +250,7 @@ func TestBookingMailRecovery(t *testing.T) {
 			t.Fatalf("unexpected reissue report for R2: %+v", reissueRep)
 		}
 		_, err = mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delR2, Action: mailrecover.ActionReissue,
+			ID: uuid.New().String(), DeliveryID: delR2, Action: mailrecover.ActionReissue,
 			Actor: "ops-booking", Reason: "second reissue blocked",
 			DependentOutcome: "duplicate attempt",
 			ExpectedStatus:   "cancelled", ExpectedAttempt: 0,
@@ -278,7 +273,7 @@ func TestBookingMailRecovery(t *testing.T) {
 		mailSrv.QueueFor(delR3, mailtest.Action{Status: 422, ErrorName: "validation_error"})
 		runUntil(t, `SELECT status='failed_permanent' FROM app.mail_deliveries WHERE delivery_id=$1`, delR3)
 		r3Reissue, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delR3, Action: mailrecover.ActionReissue,
+			ID: uuid.New().String(), DeliveryID: delR3, Action: mailrecover.ActionReissue,
 			Actor: "ops-booking", Reason: "422 fixed",
 			DependentOutcome: "new delivery authorized after permanent rejection",
 			ExpectedStatus:   "failed_permanent", ExpectedAttempt: 1,
@@ -320,7 +315,7 @@ func TestBookingMailRecovery(t *testing.T) {
 			t.Fatalf("expected hash mismatch after email change on uncertain delivery: %+v", inspected)
 		}
 		_, err = mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delR4, Action: mailrecover.ActionRetry,
+			ID: uuid.New().String(), DeliveryID: delR4, Action: mailrecover.ActionRetry,
 			Actor: "ops-booking", Reason: "wrongly treating missing contact as fresh",
 			ExpectedStatus: "uncertain", ExpectedAttempt: 1,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
@@ -329,7 +324,7 @@ func TestBookingMailRecovery(t *testing.T) {
 			t.Fatalf("plain retry on uncertain got %v, want ErrDenied", err)
 		}
 		_, err = mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delR4, Action: mailrecover.ActionRetryIdempotent,
+			ID: uuid.New().String(), DeliveryID: delR4, Action: mailrecover.ActionRetryIdempotent,
 			Actor: "ops-booking", Reason: "attempt replay with changed address",
 			ExpectedStatus: "uncertain", ExpectedAttempt: 1,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
@@ -342,7 +337,7 @@ func TestBookingMailRecovery(t *testing.T) {
 		}
 
 		disposed, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delR4, Action: mailrecover.ActionDispose,
+			ID: uuid.New().String(), DeliveryID: delR4, Action: mailrecover.ActionDispose,
 			Actor: "ops-booking", Reason: "old address may have received original confirmation",
 			DependentOutcome: "owner accepted residual uncertainty and closed old delivery",
 			ExpectedStatus:   "uncertain", ExpectedAttempt: 1,

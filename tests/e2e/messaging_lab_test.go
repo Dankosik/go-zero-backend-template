@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/postgres"
@@ -192,12 +193,17 @@ func (p *process) running(t *testing.T) {
 
 func await(t *testing.T, description string, condition func() bool) {
 	t.Helper()
-	limit := time.Now().Add(30 * time.Second)
-	for !condition() {
-		if time.Now().After(limit) {
-			t.Fatal("timed out waiting for " + description)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	pending := errors.New("condition is still false")
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		if condition() {
+			return struct{}{}, nil
 		}
-		time.Sleep(10 * time.Millisecond)
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatal("timed out waiting for " + description)
 	}
 }
 

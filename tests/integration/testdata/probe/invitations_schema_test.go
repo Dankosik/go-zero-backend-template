@@ -4,8 +4,9 @@ package probe_test
 
 import (
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 )
 
 func denyInvitationLogin(t *testing.T, database string) {
@@ -15,7 +16,7 @@ func denyInvitationLogin(t *testing.T, database string) {
 		conn.Close(t.Context())
 		t.Fatalf("application connected to %s", database)
 	}
-	if code := sqlState(err); code != "42501" {
+	if code := sqlState(err); code != pgerrcode.InsufficientPrivilege {
 		t.Fatalf("expected CONNECT denial on %s, got %s", database, code)
 	}
 }
@@ -36,7 +37,7 @@ func TestInvitationRoles(t *testing.T) {
 
 	const insert = `INSERT INTO app.invitations (id, team_id, created_by, email) VALUES ($1, $2, $3, $4)`
 	const first = "7e3ecffc-b0af-4f4b-8e44-06c5ba683eaa"
-	zero := uuid.Nil.String()
+	zero := uuid.Nil().String()
 	const email = "reader@example.invalid"
 	for _, row := range []struct{ field, id, team, author, email string }{
 		{"id", zero, team, author, email},
@@ -44,13 +45,13 @@ func TestInvitationRoles(t *testing.T) {
 		{"created_by", first, team, zero, email},
 		{"email", first, team, author, ""},
 	} {
-		if _, err := app.Exec(ctx, insert, row.id, row.team, row.author, row.email); sqlState(err) != "23514" {
+		if _, err := app.Exec(ctx, insert, row.id, row.team, row.author, row.email); sqlState(err) != pgerrcode.CheckViolation {
 			t.Fatalf("expected check violation for %s, got %s", row.field, sqlState(err))
 		}
 	}
 	assertSQL(t, app, "SELECT NOT EXISTS (SELECT FROM app.invitations)")
 	execSQL(t, app, insert, first, team, author, email)
-	if _, err := app.Exec(ctx, insert, first, uuid.NewString(), uuid.NewString(), email); sqlState(err) != "23505" {
+	if _, err := app.Exec(ctx, insert, first, uuid.New().String(), uuid.New().String(), email); sqlState(err) != pgerrcode.UniqueViolation {
 		t.Fatalf("expected duplicate ID rejection, got %s", sqlState(err))
 	}
 	assertSQL(t, app, `SELECT email=$1 AND NOT access_revoked FROM app.invitations
@@ -58,15 +59,15 @@ func TestInvitationRoles(t *testing.T) {
 	const save = `INSERT INTO app.request_receipt (tenant_id, principal_id, operation, idempotency_key,
 		comparison_version, intent, response_version, http_status, response)
 		VALUES ($1,$2,$3,$4,1,'"reader@example.invalid"',1,201,'{"id":"7e3ecffc-b0af-4f4b-8e44-06c5ba683eaa"}')`
-	if _, err := app.Exec(ctx, save, team, author, "invitations.create", zero); sqlState(err) != "23514" {
+	if _, err := app.Exec(ctx, save, team, author, "invitations.create", zero); sqlState(err) != pgerrcode.CheckViolation {
 		t.Fatalf("expected zero operation key rejection, got %s", sqlState(err))
 	}
-	key := uuid.NewString()
+	key := uuid.New().String()
 	execSQL(t, app, save, team, author, "invitations.create", key)
-	execSQL(t, app, save, uuid.NewString(), author, "invitations.create", key)
-	execSQL(t, app, save, team, uuid.NewString(), "invitations.create", key)
+	execSQL(t, app, save, uuid.New().String(), author, "invitations.create", key)
+	execSQL(t, app, save, team, uuid.New().String(), "invitations.create", key)
 	execSQL(t, app, save, team, author, "another", key)
-	if _, err := app.Exec(ctx, save, team, author, "invitations.create", key); sqlState(err) != "23505" {
+	if _, err := app.Exec(ctx, save, team, author, "invitations.create", key); sqlState(err) != pgerrcode.UniqueViolation {
 		t.Fatalf("expected duplicate scoped key rejection, got %s", sqlState(err))
 	}
 	assertSQL(t, app, "SELECT count(*) = 4 FROM app.request_receipt")
@@ -89,7 +90,7 @@ func TestInvitationRoles(t *testing.T) {
 		"SELECT version_id FROM migrations.goose_db_version",
 		"SELECT version FROM migrations.release_file",
 	} {
-		if _, err := app.Exec(ctx, stmt); sqlState(err) != "42501" {
+		if _, err := app.Exec(ctx, stmt); sqlState(err) != pgerrcode.InsufficientPrivilege {
 			t.Fatalf("expected permission denial for %s, got %s", stmt, sqlState(err))
 		}
 	}

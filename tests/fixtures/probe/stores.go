@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/google/renameio/v2"
 )
 
@@ -132,13 +133,19 @@ func WaitPostgres(t *testing.T, id string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	for exec.CommandContext(ctx, "docker", "exec", id, "pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-q").Run() != nil {
-
+	pending := errors.New("postgres not ready")
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		if exec.CommandContext(ctx, "docker", "exec", id, "pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-q").Run() == nil {
+			return struct{}{}, nil
+		}
 		state, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Running}}", id).Output()
 		if err != nil || strings.TrimSpace(string(state)) != "true" {
-			t.Fatal("PostgreSQL did not accept TCP connections")
+			return struct{}{}, backoff.Permanent(errors.New("PostgreSQL did not accept TCP connections"))
 		}
-		time.Sleep(100 * time.Millisecond)
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(100*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatal("PostgreSQL did not accept TCP connections")
 	}
 	if PSQL(t, id, "postgres", "SHOW server_version_num;") != "180007" {
 		t.Fatal("expected PostgreSQL 18.7")

@@ -8,8 +8,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
@@ -43,7 +43,7 @@ func TestClosedByDefault(t *testing.T) {
 	defer pool.Close()
 	accounts := func(context.Context, browser.AccountQuery) (uuid.UUID, error) {
 		t.Fatal("account lookup before authentication")
-		return uuid.Nil, nil
+		return uuid.Nil(), nil
 	}
 	cfg := browser.Config{
 		Origin: "https://accounts.example", ClientID: "accounts", Audience: "api",
@@ -86,7 +86,7 @@ func TestClosedByDefault(t *testing.T) {
 	}
 	for endpoint, want := range map[string]int{"/new": 401, "/auth/session": 401, "/auth/callback": 400, "/auth/login?return=https://other.example": 400, "/livez": 200, "/readyz": 200} {
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodGet, endpoint, http.NoBody)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, endpoint, http.NoBody)
 		r.Header.Set("X-User", "admin")
 		h.Serve(w, r)
 		if w.Code != want || w.Header().Get("Location") != "" {
@@ -168,7 +168,7 @@ func TestZeroBrowserServerFailsClosed(t *testing.T) {
 				{http.MethodPost, "/auth/backchannel-logout", 503},
 			} {
 				w := httptest.NewRecorder()
-				r := httptest.NewRequest(req.method, req.path, http.NoBody)
+				r := httptest.NewRequestWithContext(t.Context(), req.method, req.path, http.NoBody)
 				h.Serve(w, r)
 				if w.Code != req.want {
 					t.Errorf("%s %s returned %d, want %d", req.method, req.path, w.Code, req.want)

@@ -25,11 +25,8 @@ func TestWorkerConfigLoadsExampleYAML(t *testing.T) {
 func TestPrepareSagaPaymentRejectsLegacyMissingOrderID(t *testing.T) {
 	if _, err := prepareSagaPayment(t.Context(), nil, payworker.Payment{PaymentToken: "tok_legacy"}); err == nil {
 		t.Fatal("expected missing order_id to cancel job")
-	} else {
-		var cancelErr *rivertype.JobCancelError
-		if !errors.As(err, &cancelErr) || !errors.Is(err, payenqueue.ErrReconciliationRequired) {
-			t.Fatalf("missing order_id err = %v, want JobCancel(ErrReconciliationRequired)", err)
-		}
+	} else if _, ok := errors.AsType[*rivertype.JobCancelError](err); !ok || !errors.Is(err, payenqueue.ErrReconciliationRequired) {
+		t.Fatalf("missing order_id err = %v, want JobCancel(ErrReconciliationRequired)", err)
 	}
 
 	declined, err := prepareSagaPayment(t.Context(), nil, payworker.Payment{OrderID: "01950000-0000-7000-8000-000000000001"})

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"regexp"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 
@@ -67,10 +67,7 @@ func RecordTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec
 	if err := spec.Validate(); err != nil {
 		return "", false, err
 	}
-	deliveryID, err := uuid.NewV7()
-	if err != nil {
-		return "", false, err
-	}
+	deliveryID := uuid.NewV7().String()
 	tag, err := tx.Exec(ctx, `INSERT INTO app.mail_deliveries
 		(delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -84,8 +81,8 @@ func RecordTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec
 		return "", false, nil
 	}
 	opts := &river.InsertOpts{Queue: Queue}
-	if _, err := client.InsertTx(ctx, tx, Args{DeliveryID: deliveryID.String()}, opts); err != nil {
+	if _, err := client.InsertTx(ctx, tx, Args{DeliveryID: deliveryID}, opts); err != nil {
 		return "", false, err
 	}
-	return deliveryID.String(), true, nil
+	return deliveryID, true, nil
 }

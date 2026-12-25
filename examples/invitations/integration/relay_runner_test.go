@@ -7,7 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -24,8 +24,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -47,92 +47,8 @@ import (
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
-
-type relayCountingProxy struct {
-	ln     net.Listener
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	active atomic.Int64
-	total  atomic.Int64
-	mu     sync.Mutex
-	closed bool
-	conns  []net.Conn
-}
-
-func startRelayCountingProxy(t *testing.T, target string) *relayCountingProxy {
-	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	check(t, err)
-	pCtx, pCancel := context.WithCancel(context.Background())
-	p := &relayCountingProxy{ln: ln, cancel: pCancel}
-	p.wg.Go(func() {
-		for {
-			client, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			upstream, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(pCtx, "tcp4", target)
-			if err != nil {
-				_ = client.Close()
-				continue
-			}
-			p.mu.Lock()
-			if p.closed {
-				p.mu.Unlock()
-				_ = client.Close()
-				_ = upstream.Close()
-				return
-			}
-			p.conns = append(p.conns, client, upstream)
-			p.total.Add(1)
-			p.active.Add(1)
-			p.mu.Unlock()
-			p.wg.Go(func() {
-				var done sync.WaitGroup
-				done.Add(2)
-				go func() {
-					defer done.Done()
-					_, _ = io.Copy(upstream, client)
-					_ = upstream.Close()
-					_ = client.Close()
-				}()
-				go func() {
-					defer done.Done()
-					_, _ = io.Copy(client, upstream)
-					_ = client.Close()
-					_ = upstream.Close()
-				}()
-				done.Wait()
-				p.active.Add(-1)
-			})
-		}
-	})
-	t.Cleanup(p.Close)
-	return p
-}
-
-func (p *relayCountingProxy) Addr() string {
-	return p.ln.Addr().String()
-}
-
-func (p *relayCountingProxy) Stats() (int64, int64) {
-	return p.active.Load(), p.total.Load()
-}
-
-func (p *relayCountingProxy) Close() {
-	p.cancel()
-	_ = p.ln.Close()
-	p.mu.Lock()
-	p.closed = true
-	conns := p.conns
-	p.conns = nil
-	p.mu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
-	}
-	p.wg.Wait()
-}
 
 func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
@@ -171,7 +87,7 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 	rawPubCfg := brokerSrv.Config(broker.Publisher)
 	parsedBrokerURL, err := url.Parse(rawPubCfg.URL)
 	check(t, err)
-	natsProxy := startRelayCountingProxy(t, parsedBrokerURL.Host)
+	natsProxy := probe.StartCountingProxy(t, parsedBrokerURL.Host)
 
 	proxiedJS := rawPubCfg
 	proxiedJS.URL = "tls://" + natsProxy.Addr()
@@ -182,7 +98,7 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 
 	enqueueInvitation := func(t *testing.T) (invID, eventID string, jobID int64) {
 		t.Helper()
-		invID = uuid.Must(uuid.NewV7()).String()
+		invID = uuid.NewV7().String()
 		check(t, pgx.BeginFunc(ctx, writer, func(tx pgx.Tx) error {
 			return recordInv(ctx, tx, invID)
 		}))
@@ -265,9 +181,9 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 
 				_, pgBefore := pgSessions(t)
 				_, natsBefore := natsProxy.Stats()
-				probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+				probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				defer cancel()
-				runErr := relayworker.Relay().Run(probe, baseCfg)
+				runErr := relayworker.Relay().Run(probeCtx, baseCfg)
 				info, err := stream.Info(ctx)
 				check(t, err)
 				if info.State.Msgs != 0 {
@@ -701,7 +617,7 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 		freshRawCfg := freshBroker.Config(broker.Publisher)
 		freshURL, err := url.Parse(freshRawCfg.URL)
 		check(t, err)
-		freshProxy := startRelayCountingProxy(t, freshURL.Host)
+		freshProxy := probe.StartCountingProxy(t, freshURL.Host)
 		freshJS := freshRawCfg
 		freshJS.URL = "tls://" + freshProxy.Addr()
 		freshCfg := relay.Config{

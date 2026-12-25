@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -159,19 +161,19 @@ func waitForPeers(t *testing.T, post Post) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	for {
+	pending := errors.New("peers unavailable")
+	r, err := backoff.Retry(ctx, func() (HTTPResult, error) {
 		r := call(ctx, post)
-		if r.Status != 503 {
-			r.check(t, 200, post.Want)
-			return
+		if r.Status != http.StatusServiceUnavailable {
+			return r, nil
 		}
-		r.check(t, 503, post.WaitForPeers)
-		select {
-		case <-ctx.Done():
-			t.Fatal("peers did not recover")
-		case <-time.After(100 * time.Millisecond):
-		}
+		r.check(t, http.StatusServiceUnavailable, post.WaitForPeers)
+		return r, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(100*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatal("peers did not recover")
 	}
+	r.check(t, http.StatusOK, post.Want)
 }
 
 func drain(t *testing.T, post Post, peers map[string]string, deps map[string]Dependency) {

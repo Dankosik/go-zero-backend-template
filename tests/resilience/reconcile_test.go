@@ -5,15 +5,16 @@ package resilience_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
@@ -126,14 +127,18 @@ func (h history) exhaust(t *testing.T, c js.Consumer, seq uint64) js.Stream {
 	}
 	alerts, err := h.admin.JS.Stream(h.ctx, "JS_ADVISORIES")
 	requireHistory(t, err)
-	for {
+	pendingAdvisory := errors.New("waiting for advisory")
+	_, err = backoff.Retry(h.ctx, func() (struct{}, error) {
 		info, err := alerts.Info(h.ctx)
-		requireHistory(t, err)
-		if info.State.Msgs == 1 {
-			break
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		if info.State.Msgs == 1 {
+			return struct{}{}, nil
+		}
+		return struct{}{}, pendingAdvisory
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	requireHistory(t, err)
 	current, err := c.Info(h.ctx)
 	requireHistory(t, err)
 	if current.AckFloor.Stream != 0 || current.NumAckPending != 1 || current.NumPending != 0 {
@@ -197,7 +202,7 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 		WHERE logical_consumer=$1 AND stream_generation=$2 AND stream_sequence=2
 		AND resolution_state='investigating'`, h.sub.LogicalConsumer, h.sub.Generation).Scan(&caseID))
 	approval := redrive.Approval{
-		ID: uuid.NewString(), CaseID: caseID, Consumer: h.sub.LogicalConsumer,
+		ID: uuid.New().String(), CaseID: caseID, Consumer: h.sub.LogicalConsumer,
 		Actor: "audit-owner", Action: redrive.ActionRedrive, Reason: "Recover missing final delivery", Budget: 1,
 	}
 	handler := redrive.Handler{Apply: rehearsal.Apply, Match: rehearsal.Match}
@@ -206,7 +211,7 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	if repaired.State != redrive.StateResolvedRedriven {
 		t.Fatalf("redrive left missing delivery unresolved: %+v", repaired)
 	}
-	approval.ID = uuid.NewString()
+	approval.ID = uuid.New().String()
 	if _, err := redrive.Run(h.ctx, h.pool, approval, handler); !errors.Is(err, redrive.ErrDenied) {
 		t.Fatalf("second redrive: %v", err)
 	}
@@ -259,8 +264,7 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 
 func (h history) publish(t *testing.T, subject string, seq uint64) event.Message {
 	t.Helper()
-	id, err := uuid.NewV7()
-	requireHistory(t, err)
+	id := uuid.NewV7()
 	binding := event.Binding{Subject: subject, Source: "/orders", Type: "orders.test.v1", Schema: "urn:test:v1"}
 	m, err := binding.Encode(id.String(), "orders/1", 1, time.Now(), []byte{8, 1})
 	requireHistory(t, err)
@@ -483,17 +487,21 @@ func TestReconcileUnverifiedHistory(t *testing.T) {
 			if expired || subject != "$JS.API.STREAM.MSG.GET.ORDERS" {
 				return
 			}
-			for {
+			pendingExpiry := errors.New("waiting for stream expiry")
+			_, err := backoff.Retry(h.ctx, func() (struct{}, error) {
 				info, err := stream.Info(h.ctx)
-				requireHistory(t, err)
-				if info.State.FirstSeq == 4 {
-					break
+				if err != nil {
+					return struct{}{}, backoff.Permanent(err)
 				}
-				time.Sleep(10 * time.Millisecond)
-			}
+				if info.State.FirstSeq == 4 {
+					return struct{}{}, nil
+				}
+				return struct{}{}, pendingExpiry
+			}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+			requireHistory(t, err)
 			expired = true
 			cfg.MaxAge = originalAge
-			_, err := h.admin.JS.UpdateStream(h.ctx, cfg)
+			_, err = h.admin.JS.UpdateStream(h.ctx, cfg)
 			requireHistory(t, err)
 			h.publish(t, "orders.amended.v1", 4)
 			h.publish(t, h.sub.Filter, 5)

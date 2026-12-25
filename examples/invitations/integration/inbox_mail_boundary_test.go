@@ -4,14 +4,14 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/invitations/events/contract"
@@ -23,6 +23,7 @@ import (
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
+	"example.com/backend/internal/platform/mail/recover/resendcmd"
 	"example.com/backend/internal/platform/mail/resend"
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
@@ -55,9 +56,8 @@ func TestInboxRedriveDoesNotResumeUncertainMail(t *testing.T) {
 	check(t, err)
 	match := subscriber.Match
 	const logicalConsumer = "mail.invitation_created"
-	eventUUID, err := uuid.NewV7()
-	check(t, err)
-	entityID := uuid.NewString()
+	eventUUID := uuid.NewV7()
+	entityID := uuid.New().String()
 	createdAt := time.Now().UTC().Truncate(time.Second)
 	msg, err := producer.Created(eventUUID.String(), entityID, createdAt)
 	check(t, err)
@@ -81,7 +81,7 @@ func TestInboxRedriveDoesNotResumeUncertainMail(t *testing.T) {
 	}
 
 	report, err := redrive.Run(ctx, pool, redrive.Approval{
-		ID: uuid.NewString(), Actor: "ops-inbox", Consumer: logicalConsumer,
+		ID: uuid.New().String(), Actor: "ops-inbox", Consumer: logicalConsumer,
 		CaseID: quarantineID, Action: redrive.ActionRedrive,
 		Reason: "subscriber recovered before first commit", Budget: 1,
 	}, redrive.Handler{Apply: apply, Match: match})
@@ -122,16 +122,7 @@ func TestInboxRedriveDoesNotResumeUncertainMail(t *testing.T) {
 				t.Fatal(err)
 			}
 		}()
-		for {
-			var matched bool
-			if err := admin.QueryRow(ctx, cond, args...).Scan(&matched); err != nil {
-				t.Fatal(err)
-			}
-			if matched {
-				return
-			}
-			time.Sleep(15 * time.Millisecond)
-		}
+		pgtest.AwaitSQL(t, admin, 15*time.Second, 15*time.Millisecond, cond, args...)
 	}
 
 	runWorkerUntil(`SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, deliveryID)
@@ -152,8 +143,7 @@ func TestInboxRedriveDoesNotResumeUncertainMail(t *testing.T) {
 
 	dupDelivery := delivery
 	dupDelivery.Sequence = 2
-	another, err := uuid.NewV7()
-	check(t, err)
+	another := uuid.NewV7()
 	dupDelivery.Message, err = producer.Created(another.String(), entityID, createdAt.Add(time.Minute))
 	check(t, err)
 	if err := inbox.Transact(ctx, pool, func(tx pgx.Tx) error {
@@ -166,7 +156,7 @@ func TestInboxRedriveDoesNotResumeUncertainMail(t *testing.T) {
 		t.Fatal(err)
 	}
 	approval := redrive.Approval{
-		ID: uuid.NewString(), Actor: "ops-inbox", Consumer: logicalConsumer,
+		ID: uuid.New().String(), Actor: "ops-inbox", Consumer: logicalConsumer,
 		CaseID: dupQuarantineID, Action: redrive.ActionRedrive,
 		Reason: "another event for an existing invitation", Budget: 1,
 	}
@@ -216,26 +206,14 @@ func TestInboxRedriveDoesNotResumeUncertainMail(t *testing.T) {
 		t.Fatal(err)
 	}
 	confirmed, err := mailrecover.Run(ctx, pool, mailrecover.Approval{
-		ID: uuid.NewString(), DeliveryID: deliveryID, Action: mailrecover.ActionConfirmAccepted,
+		ID: uuid.New().String(), DeliveryID: deliveryID, Action: mailrecover.ActionConfirmAccepted,
 		Actor: "ops-mail", Reason: "confirmed after inbox boundary check",
 		ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
 		ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
 		ProviderName: "resend", ProviderMessageID: stored.ID, RequireProviderCheck: true,
 	}, mailrecover.Handler{
 		Prepare: prepareFn,
-		Verify: func(ctx context.Context, delID, msgID string) (mailrecover.VerifiedMessage, error) {
-			st, err := opClient.VerifyDelivery(ctx, delID, msgID)
-			if err != nil {
-				return mailrecover.VerifiedMessage{}, err
-			}
-			return mailrecover.VerifiedMessage{
-				ProviderName:      opClient.ProviderName(),
-				ProviderMessageID: st.ID,
-				DedupeScope:       opClient.DedupeScope(),
-				DeliveryIDTag:     delID,
-				AcceptedAt:        st.AcceptedTime(),
-			}, nil
-		},
+		Verify:  resendcmd.NewVerifier(opClient),
 	})
 	if err != nil || confirmed.Status != "accepted" {
 		t.Fatalf("mail confirm_accepted failed: %+v, %v", confirmed, err)

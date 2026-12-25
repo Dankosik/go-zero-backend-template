@@ -3,7 +3,7 @@ package recovery_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"path/filepath"
@@ -24,9 +24,9 @@ type testApproval struct {
 }
 
 type testConfig struct {
-	Postgres     postgres.Config `yaml:"Postgres"`
-	Operator     string          `yaml:"Operator"`
-	ApprovalFile string          `yaml:"ApprovalFile"`
+	Postgres     postgres.Config `json:"Postgres" yaml:"Postgres"`
+	Operator     string          `json:"Operator" yaml:"Operator"`
+	ApprovalFile string          `json:"ApprovalFile" yaml:"ApprovalFile"`
 }
 
 type failingMarshaler struct {
@@ -393,9 +393,13 @@ func TestExecuteFlagsOutputErrorsAndCancellation(t *testing.T) {
 	t.Run("marshalAndWriteFailuresRedacted", func(t *testing.T) {
 		t.Parallel()
 		var stdout, stderr bytes.Buffer
-		code := recovery.Execute(t.Context(), []string{"-f", "cfg.yaml"}, &stdout, &stderr, recovery.Command[failingMarshaler]{
-			Run: func(context.Context, string) (failingMarshaler, error) {
-				return failingMarshaler{marker: marker}, nil
+		type failingReport struct {
+			Status string           `json:"status"`
+			Detail failingMarshaler `json:"detail"`
+		}
+		code := recovery.Execute(t.Context(), []string{"-f", "cfg.yaml"}, &stdout, &stderr, recovery.Command[failingReport]{
+			Run: func(context.Context, string) (failingReport, error) {
+				return failingReport{Status: "ok", Detail: failingMarshaler{marker: marker}}, nil
 			},
 			PublicError: mapErr,
 		})

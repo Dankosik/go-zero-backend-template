@@ -3,13 +3,13 @@ package svc
 import (
 	"cmp"
 	"context"
-	"encoding/json"
-	jsonv2 "encoding/json/v2"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -195,12 +195,8 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 }
 
 func (s *Service) startPaymentTx(ctx context.Context, db postgres.Observer, tx pgx.Tx, actor Actor, scope idempotency.Scope, req StartRequest) (startResult, bool, error) {
-	paymentUUID, err := uuid.NewV7()
-	if err != nil {
-		return startResult{}, false, ErrDependencyUnavailable
-	}
 	accepted := AcceptedPayment{
-		PaymentID:     paymentUUID.String(),
+		PaymentID:     uuid.NewV7().String(),
 		ReservationID: req.ReservationID,
 		OrderID:       req.OrderID,
 		Status:        "pending",
@@ -298,7 +294,7 @@ func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID stri
 func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, req StartRequest) (AcceptedPayment, error) {
 	var accepted AcceptedPayment
 	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusAccepted ||
-		jsonv2.Unmarshal(saved.Response, &accepted, jsonv2.RejectUnknownMembers(true)) != nil ||
+		json.Unmarshal(saved.Response, &accepted, json.RejectUnknownMembers(true)) != nil ||
 		!strict.ValidUUID(accepted.PaymentID) || !strict.ValidUUID(accepted.ReservationID) {
 		return AcceptedPayment{}, idempotency.ErrUnresolved
 	}
@@ -313,9 +309,9 @@ func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Act
 	if !ownerExists {
 		return AcceptedPayment{}, ErrForbidden
 	}
-	_, err = saved.Match(func(version int, raw json.RawMessage) (bool, error) {
+	_, err = saved.Match(func(version int, raw jsontext.Value) (bool, error) {
 		var orig storedIntent
-		if version != 1 || jsonv2.Unmarshal(raw, &orig, jsonv2.RejectUnknownMembers(true)) != nil {
+		if version != 1 || json.Unmarshal(raw, &orig, json.RejectUnknownMembers(true)) != nil {
 			return false, idempotency.ErrUnresolved
 		}
 		return orig.ReservationID == req.ReservationID &&
@@ -330,7 +326,7 @@ func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Act
 }
 
 func marshalReceipt(req StartRequest, accepted AcceptedPayment) (idempotency.Receipt, error) {
-	intent, err := jsonv2.Marshal(storedIntent{
+	intent, err := json.Marshal(storedIntent{
 		ReservationID: req.ReservationID,
 		OrderID:       req.OrderID,
 		AmountMinor:   req.AmountMinor,
@@ -339,7 +335,7 @@ func marshalReceipt(req StartRequest, accepted AcceptedPayment) (idempotency.Rec
 	if err != nil {
 		return idempotency.Receipt{}, err
 	}
-	resp, err := jsonv2.Marshal(accepted)
+	resp, err := json.Marshal(accepted)
 	if err != nil {
 		return idempotency.Receipt{}, err
 	}

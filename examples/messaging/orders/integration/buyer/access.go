@@ -5,8 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"example.com/backend/examples/messaging/orders/internal/handler"
 )

@@ -3,7 +3,6 @@
 package probe_test
 
 import (
-	"context"
 	"io"
 	"net"
 	"sync"
@@ -12,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 const faultAPI = "http://127.0.0.1:8084"
@@ -125,18 +126,9 @@ func commitBarrier(t *testing.T, operator *pgx.Conn, table string) {
 
 func observeCommit(t *testing.T, observer *pgx.Conn, blocker uint32, role string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	for {
-		var waiting bool
-		if err := observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename=$2 AND state='active' AND lower(query)='commit' AND $1=ANY(pg_blocking_pids(pid)))`, blocker, role).Scan(&waiting); err != nil {
-			t.Fatal("server did not observe a blocked COMMIT")
-		}
-		if waiting {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, observer, time.Second, time.Millisecond,
+		`SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename=$2 AND state='active' AND lower(query)='commit' AND $1=ANY(pg_blocking_pids(pid)))`,
+		blocker, role)
 }
 
 func uncertain(t *testing.T, id int, unfinished bool) {

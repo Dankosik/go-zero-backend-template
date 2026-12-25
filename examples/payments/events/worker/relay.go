@@ -9,7 +9,6 @@ import (
 
 	"example.com/backend/examples/payments/events/jobregistry"
 	"example.com/backend/examples/payments/events/outcome"
-	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox/relay"
 )
 
@@ -20,9 +19,7 @@ func Relay() relay.Runner {
 		Owner:       "payments",
 		ServiceName: "payments-relay",
 		Routes:      outcome.Routes(),
-		Register: func(worker *relay.Worker) *jobs.Registry {
-			return jobregistry.Relay(worker)
-		},
+		Register:    jobregistry.Relay[*relay.Worker],
 	}
 }
 

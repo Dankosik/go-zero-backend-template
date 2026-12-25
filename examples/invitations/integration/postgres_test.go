@@ -4,15 +4,15 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
@@ -95,7 +95,7 @@ func TestInvitationsDatabase(t *testing.T) {
 		defer stop()
 		req := httptest.NewRequestWithContext(parent, "POST", "/v1/invitations", strings.NewReader(`{"email":"guest@example.test"}`))
 		req.Header.Set("Content-Type", "application/json")
-		key := uuid.NewString()
+		key := uuid.New().String()
 		req.Header.Set("Idempotency-Key", fmt.Sprintf("%q", key))
 		out := httptest.NewRecorder()
 		create.ServeHTTP(out, req)
@@ -134,7 +134,7 @@ func TestInvitationsDatabase(t *testing.T) {
 		bounded, finish := context.WithTimeout(ctx, 1200*time.Millisecond)
 		defer finish()
 		end, _ := bounded.Deadline()
-		created, outcome, err := inv.Create(bounded, actor, uuid.NewString(), email)
+		created, outcome, err := inv.Create(bounded, actor, uuid.New().String(), email)
 		if err != nil || created.ID == "" || outcome != "created" || trace.commit.Sub(trace.insert) != 550*time.Millisecond || end.Sub(trace.commit) != 50*time.Millisecond {
 			t.Fatal("lost the commit or response reserve")
 		}
@@ -254,7 +254,7 @@ func TestInvitationsDatabase(t *testing.T) {
 				_, _ = site.Admin.Exec(context.Background(), "DROP TRIGGER IF EXISTS slow_write ON app.invitations; DROP FUNCTION IF EXISTS app.slow_write()")
 			})
 			before := logs.String()
-			key := uuid.NewString()
+			key := uuid.New().String()
 			opRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(svc.CreateInvitation), Key: key}.Ref()
 			bounded, finish := context.WithTimeout(ctx, 1500*time.Millisecond)
 			defer finish()
@@ -294,7 +294,7 @@ func TestInvitationsDatabase(t *testing.T) {
 			})
 			t.Cleanup(func() { <-released })
 			before := logs.String()
-			key := uuid.NewString()
+			key := uuid.New().String()
 			opRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(svc.CreateInvitation), Key: key}.Ref()
 			bounded, finish := context.WithTimeout(ctx, 1500*time.Millisecond)
 			defer finish()
@@ -328,7 +328,7 @@ func TestInvitationsDatabase(t *testing.T) {
 				_, _ = site.Admin.Exec(context.Background(), "DROP TRIGGER IF EXISTS slow_commit ON app.invitations; DROP FUNCTION IF EXISTS app.slow_commit()")
 			})
 			before := logs.String()
-			key := uuid.NewString()
+			key := uuid.New().String()
 			opRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(svc.CreateInvitation), Key: key}.Ref()
 			bounded, finish := context.WithTimeout(ctx, 1500*time.Millisecond)
 			defer finish()
@@ -361,7 +361,7 @@ func TestInvitationsDatabase(t *testing.T) {
 				_, _ = site.Admin.Exec(context.Background(), "DROP TRIGGER IF EXISTS slow_cancel_write ON app.invitations; DROP FUNCTION IF EXISTS app.slow_cancel_write()")
 			})
 			before := logs.String()
-			key := uuid.NewString()
+			key := uuid.New().String()
 			opRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(svc.CreateInvitation), Key: key}.Ref()
 			cancelCtx, stop := context.WithCancel(ctx)
 			time.AfterFunc(60*time.Millisecond, stop)
@@ -393,7 +393,7 @@ func TestInvitationsDatabase(t *testing.T) {
 				_, _ = site.Admin.Exec(context.Background(), "DROP TRIGGER IF EXISTS slow_cancel_commit ON app.invitations; DROP FUNCTION IF EXISTS app.slow_cancel_commit()")
 			})
 			before := logs.String()
-			key := uuid.NewString()
+			key := uuid.New().String()
 			opRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(svc.CreateInvitation), Key: key}.Ref()
 			cancelCtx, stop := context.WithCancel(ctx)
 			defer stop()
@@ -417,7 +417,7 @@ func TestInvitationsDatabase(t *testing.T) {
 				_, _ = site.Admin.Exec(context.Background(), "UPDATE app.team_members SET can_invite=true")
 			})
 			before := logs.String()
-			key := uuid.NewString()
+			key := uuid.New().String()
 			opRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(svc.CreateInvitation), Key: key}.Ref()
 			cancelCtx, stop := context.WithCancel(ctx)
 			defer stop()
@@ -451,8 +451,12 @@ func TestInvitationsDatabase(t *testing.T) {
 		found := false
 		for line := range strings.Lines(logs.String()) {
 			var event struct {
-				Content, Phase, Outcome, Cause string
-				Max, Acquired                  int
+				Content  string `json:"content"`
+				Phase    string `json:"phase"`
+				Outcome  string `json:"outcome"`
+				Cause    string `json:"cause"`
+				Max      int    `json:"max"`
+				Acquired int    `json:"acquired"`
 			}
 			if json.Unmarshal([]byte(line), &event) == nil && event.Content == "invitations postgres" &&
 				event.Phase == want.phase && event.Outcome == want.outcome && event.Cause == want.cause &&

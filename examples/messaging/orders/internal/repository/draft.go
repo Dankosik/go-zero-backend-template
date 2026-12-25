@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -136,10 +136,7 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 	if !permit() {
 		return Response{}, ErrUnavailable
 	}
-	id, err := uuid.NewV7()
-	if err != nil {
-		return Response{}, err
-	}
+	id := uuid.NewV7()
 	result := Response{Intent: req.Intent, DraftID: id.String(), Revision: 1, Status: "draft"}
 	var at time.Time
 	err = tx.QueryRow(ctx, `INSERT INTO app.order_draft
@@ -174,10 +171,7 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 }
 
 func record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Request, result Response, at time.Time) error {
-	id, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
+	id := uuid.NewV7()
 	msg, err := drafted.Encode(id.String(), at.UTC(), &ordersv1.OrderDrafted{
 		DraftId: result.DraftID, ProductId: result.ProductID, Quantity: &result.Quantity,
 		AmountMinor: &result.AmountMinor, Currency: result.Currency, OfferRevision: &result.OfferRevision,

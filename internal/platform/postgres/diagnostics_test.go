@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -217,13 +218,8 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 		"rollback=unavailable/connection",
 		"acquire=unavailable/failed",
 	}
-	if len(phases) != len(want) {
+	if !slices.Equal(phases, want) {
 		t.Fatalf("observed phases = %v, want %v", phases, want)
-	}
-	for i := range want {
-		if phases[i] != want[i] {
-			t.Fatalf("phase[%d] = %q, want %q (all=%v)", i, phases[i], want[i], phases)
-		}
 	}
 }
 

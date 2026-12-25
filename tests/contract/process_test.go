@@ -5,10 +5,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"errors"
 	"fmt"
-	"io"
-	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -18,10 +15,12 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"example.com/backend/tests/fixtures/probe"
 )
 
 const (
-	marker     = "foundation-sensitive-probe"
+	marker     = probe.Marker
 	peerBudget = 1850 * time.Millisecond
 )
 
@@ -218,8 +217,6 @@ func (p *process) span(t *testing.T, trace string) string {
 	return ""
 }
 
-var client = http.Client{Timeout: 3 * time.Second}
-
 func request(t *testing.T, addr, method, path, body string) *http.Request {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, "http://"+addr+path, strings.NewReader(body))
@@ -227,43 +224,28 @@ func request(t *testing.T, addr, method, path, body string) *http.Request {
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+marker)
-	req.Header.Set("Cookie", "session="+marker)
+	probe.Mark(req)
 	req.Header.Set("Idempotency-Key", marker)
 	return req
 }
 
 type response struct {
-	status      int
-	media       string
-	body        jsontext.Value
-	err         error
-	traceparent string
+	probe.HTTPResult
 }
 
 func send(req *http.Request) response {
-	res, err := client.Do(req)
-	if err != nil {
-		return response{err: err}
-	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
-	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	if strings.Contains(fmt.Sprint(res.Header), marker) {
-		err = errors.New("private marker in response headers")
-	}
-	return response{res.StatusCode, media, body, err, res.Header.Get("Traceparent")}
+	return response{probe.Send(req, 65536)}
 }
 
 func (r response) check(t *testing.T, status int, want string) {
 	t.Helper()
-	if r.err != nil || r.status != status {
-		t.Fatalf("want HTTP %d, got %d %s: %v", status, r.status, r.body, r.err)
+	if r.Err != nil || r.Status != status {
+		t.Fatalf("want HTTP %d, got %d %s: %v", status, r.Status, r.Body, r.Err)
 	}
 	if status == http.StatusOK {
 		expected := jsontext.Value(want)
-		if r.media != "application/json" || r.body.Canonicalize() != nil || expected.Canonicalize() != nil || !bytes.Equal(r.body, expected) {
-			t.Fatalf("want JSON %s, got %s %s", want, r.media, r.body)
+		if r.Media != "application/json" || r.Body.Canonicalize() != nil || expected.Canonicalize() != nil || !bytes.Equal(r.Body, expected) {
+			t.Fatalf("want JSON %s, got %s %s", want, r.Media, r.Body)
 		}
 		return
 	}
@@ -272,30 +254,25 @@ func (r response) check(t *testing.T, status int, want string) {
 		Status int    `json:"status"`
 		Title  string `json:"title"`
 	}
-	err := json.Unmarshal(r.body, &problem, json.RejectUnknownMembers(true))
-	if r.media != "application/problem+json" || err != nil || problem.Code != want || problem.Status != status ||
+	err := json.Unmarshal(r.Body, &problem, json.RejectUnknownMembers(true))
+	if r.Media != "application/problem+json" || err != nil || problem.Code != want || problem.Status != status ||
 		problem.Title == "" || strings.Contains(problem.Title, marker) || strings.Contains(problem.Title, "127.0.0.1") {
-		t.Fatalf("want public problem %q, got %s %s: %v", want, r.media, r.body, err)
+		t.Fatalf("want public problem %q, got %s %s: %v", want, r.Media, r.Body, err)
 	}
 }
 
 func awaitReady(t *testing.T, addr string, status int) {
 	t.Helper()
-	until := time.Now().Add(10 * time.Second)
-	for {
-		r := send(request(t, addr, "GET", "/readyz", ""))
-		if r.err == nil && r.status == status {
-			if status == http.StatusServiceUnavailable {
-				r.check(t, status, "unavailable")
-			}
-			if live := send(request(t, addr, "GET", "/livez", "")); live.err != nil || live.status != http.StatusOK {
-				t.Fatalf("%s liveness want 200, got %d: %v", addr, live.status, live.err)
-			}
-			return
-		}
-		if time.Now().After(until) {
-			t.Fatalf("%s readiness want %d, got %d %s: %v", addr, status, r.status, r.body, r.err)
-		}
-		time.Sleep(25 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	r := response{probe.WaitReady(ctx, "http://"+addr, status, 65536)}
+	if r.Err != nil || r.Status != status {
+		t.Fatalf("%s readiness want %d, got %d %s: %v", addr, status, r.Status, r.Body, r.Err)
+	}
+	if status == http.StatusServiceUnavailable {
+		r.check(t, status, "unavailable")
+	}
+	if live := probe.Get(t.Context(), "http://"+addr+"/livez", 65536); live.Err != nil || live.Status != http.StatusOK {
+		t.Fatalf("%s liveness want 200, got %d: %v", addr, live.Status, live.Err)
 	}
 }

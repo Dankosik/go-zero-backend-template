@@ -99,7 +99,9 @@ func TestStartAttemptChildLinkAndNewRoot(t *testing.T) {
 	otel.SetTracerProvider(tp)
 	t.Cleanup(func() {
 		otel.SetTracerProvider(prev)
-		_ = tp.Shutdown(t.Context())
+		if err := tp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Error(err)
+		}
 	})
 
 	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01"

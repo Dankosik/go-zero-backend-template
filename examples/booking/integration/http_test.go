@@ -7,18 +7,16 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json/v2"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
@@ -30,6 +28,7 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/tlsroots"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
@@ -110,7 +109,7 @@ func TestBookingBrowserReadOnlyContract(t *testing.T) {
 	postAttempt := func(cookie *http.Cookie, csrf string) *http.Request {
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reservations, strings.NewReader(`{"room":"R2"}`))
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+		r.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 		if cookie != nil {
 			r.AddCookie(cookie)
 			r.Header.Set("Origin", origin)
@@ -146,7 +145,7 @@ func TestBookingBrowserReadOnlyContract(t *testing.T) {
 		CSRF      string    `json:"csrfToken"`
 	}
 	check(t, json.Unmarshal(sessRec.Body.Bytes(), &sess))
-	if sess.AccountID == uuid.Nil || sess.CSRF == "" {
+	if sess.AccountID == uuid.Nil() || sess.CSRF == "" {
 		t.Fatalf("missing session fields: %+v", sess)
 	}
 
@@ -196,7 +195,7 @@ func TestBookingBrowserReadOnlyContract(t *testing.T) {
 	assertProblem(badQuery, http.StatusBadRequest, "invalid_request", "")
 
 	badKey := get(t, operation, cookie)
-	badKey.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	badKey.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	badKeyRec := httptest.NewRecorder()
 	site.Serve(badKeyRec, badKey)
 	assertProblem(badKeyRec, http.StatusBadRequest, "invalid_request", "")
@@ -218,7 +217,7 @@ func TestBookingBrowserReadOnlyContract(t *testing.T) {
 		}
 	}
 
-	for _, hidden := range []string{hiddenSameOfficeID, hiddenOtherOfficeID, uuid.NewString()} {
+	for _, hidden := range []string{hiddenSameOfficeID, hiddenOtherOfficeID, uuid.New().String()} {
 		rec := httptest.NewRecorder()
 		site.Serve(rec, get(t, reservations+"/"+hidden, cookie))
 		assertProblem(rec, http.StatusNotFound, "not_found", "")
@@ -329,12 +328,8 @@ func TestBookingProtectedHTTPBoundary(t *testing.T) {
 	httpsSrv.StartTLS()
 	defer httpsSrv.Close()
 
-	caBytes, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	roots, err := tlsroots.LoadFile(filepath.Join(dir, "ca.pem"))
 	check(t, err)
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(caBytes) {
-		t.Fatal("invalid test CA")
-	}
 	client := &http.Client{
 		Timeout: 3 * time.Second,
 		Transport: &http.Transport{
@@ -410,7 +405,7 @@ func TestBookingProtectedHTTPBoundary(t *testing.T) {
 	}{
 		{http.MethodGet, operation},
 		{http.MethodPost, reservations},
-		{http.MethodGet, reservations + "/" + uuid.NewString()},
+		{http.MethodGet, reservations + "/" + uuid.New().String()},
 		{http.MethodDelete, reservations},
 		{http.MethodGet, "/v1/unknown"},
 	} {
@@ -422,23 +417,23 @@ func TestBookingProtectedHTTPBoundary(t *testing.T) {
 
 	noWrite := newReq(http.MethodPost, reservations, readTok("employee"), strings.NewReader(`{"room":"R1"}`))
 	noWrite.Header.Set("Content-Type", "application/json")
-	noWrite.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	noWrite.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	doProblem(noWrite, http.StatusForbidden, "forbidden", "")
 
 	inactiveWrite := newReq(http.MethodPost, reservations, writeTok("inactive"), strings.NewReader(`{"room":"R1"}`))
 	inactiveWrite.Header.Set("Content-Type", "application/json")
-	inactiveWrite.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	inactiveWrite.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	doProblem(inactiveWrite, http.StatusForbidden, "forbidden", "")
 
 	deniedRoom := newReq(http.MethodPost, reservations, writeTok("employee"), strings.NewReader(`{"room":"R3"}`))
 	deniedRoom.Header.Set("Content-Type", "application/json")
-	deniedRoom.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	deniedRoom.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	doProblem(deniedRoom, http.StatusForbidden, "forbidden", "")
 	if countRows() != 0 {
 		t.Fatalf("denied requests created %d reservations", countRows())
 	}
 
-	createKey := uuid.NewString()
+	createKey := uuid.New().String()
 	queryPost := newReq(http.MethodPost, reservations+"?room=R2", writeTok("employee"), strings.NewReader(`{"room":"R1"}`))
 	queryPost.Header.Set("Content-Type", "application/json")
 	queryPost.Header.Set("Idempotency-Key", `"`+createKey+`"`)
@@ -500,7 +495,7 @@ func TestBookingProtectedHTTPBoundary(t *testing.T) {
 	} {
 		req := newReq(http.MethodPost, reservations, writeTok("employee"), strings.NewReader(spoof))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+		req.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 		doProblem(req, http.StatusBadRequest, "invalid_request", "")
 	}
 
@@ -510,25 +505,25 @@ func TestBookingProtectedHTTPBoundary(t *testing.T) {
 
 	badType := newReq(http.MethodPost, reservations, writeTok("employee"), strings.NewReader(`{"room":"R2"}`))
 	badType.Header.Set("Content-Type", "text/plain")
-	badType.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	badType.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	doProblem(badType, http.StatusUnsupportedMediaType, "unsupported_media_type", "")
 
 	badEncoding := newReq(http.MethodPost, reservations, writeTok("employee"), strings.NewReader(`{"room":"R2"}`))
 	badEncoding.Header.Set("Content-Type", "application/json")
 	badEncoding.Header.Set("Content-Encoding", "gzip")
-	badEncoding.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	badEncoding.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	doProblem(badEncoding, http.StatusUnsupportedMediaType, "unsupported_media_type", "")
 
 	oversized := `{"room":"` + strings.Repeat("R", maxBytes) + `"}`
 	tooLargeKnown := newReq(http.MethodPost, reservations, writeTok("employee"), strings.NewReader(oversized))
 	tooLargeKnown.Header.Set("Content-Type", "application/json")
-	tooLargeKnown.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	tooLargeKnown.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	doProblem(tooLargeKnown, http.StatusRequestEntityTooLarge, "too_large", "")
 
 	tooLargeStream := newReq(http.MethodPost, reservations, writeTok("employee"), struct{ io.Reader }{bytes.NewBufferString(oversized)})
 	tooLargeStream.ContentLength = -1
 	tooLargeStream.Header.Set("Content-Type", "application/json")
-	tooLargeStream.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	tooLargeStream.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	doProblem(tooLargeStream, http.StatusRequestEntityTooLarge, "too_large", "")
 
 	getWithBody := newReq(http.MethodGet, location, readTok("employee"), strings.NewReader(`{"id":"`+created.ID+`"}`))
@@ -538,7 +533,7 @@ func TestBookingProtectedHTTPBoundary(t *testing.T) {
 	doProblem(newReq(http.MethodGet, operation+"?office=east", readTok("employee"), http.NoBody), http.StatusBadRequest, "invalid_request", "")
 
 	countWithKey := newReq(http.MethodGet, operation, readTok("employee"), http.NoBody)
-	countWithKey.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	countWithKey.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	doProblem(countWithKey, http.StatusBadRequest, "invalid_request", "")
 
 	if countRows() != 1 {

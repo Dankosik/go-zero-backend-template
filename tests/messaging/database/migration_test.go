@@ -4,6 +4,7 @@ package database_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -42,17 +44,23 @@ CREATE EVENT TRIGGER record_ddl ON ddl_command_start EXECUTE FUNCTION public.obs
 
 func waitFor(t *testing.T, c *pgx.Conn, statement string) int {
 	t.Helper()
-	end := time.Now().Add(3 * time.Second)
-	for time.Now().Before(end) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	pending := errors.New("migration barrier not reached")
+	pid, err := backoff.Retry(ctx, func() (int, error) {
 		var pid int
-		check(t, c.QueryRow(t.Context(), statement).Scan(&pid))
-		if pid != 0 {
-			return pid
+		if err := c.QueryRow(ctx, statement).Scan(&pid); err != nil {
+			return 0, backoff.Permanent(err)
 		}
-		time.Sleep(10 * time.Millisecond)
+		if pid == 0 {
+			return 0, pending
+		}
+		return pid, nil
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("migration barrier not reached: %s (%v)", statement, err)
 	}
-	t.Fatalf("migration barrier not reached: %s", statement)
-	return 0
+	return pid
 }
 
 func read(t *testing.T, path string) []byte {
@@ -70,10 +78,9 @@ func write(t *testing.T, path, body string) {
 
 func hash(data []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(data)) }
 
-func ordersRelease(t *testing.T, c *pgtest.Cluster, root, rev string) func() *exec.Cmd {
+func releaseBundle(t *testing.T, c *pgtest.Cluster, source, root, owner, rev, imageTag string) func() *exec.Cmd {
 	t.Helper()
-	const owner = "orders"
-	cmd := c.MigrationFrom(t, fixture+"/orders", root, owner)
+	cmd := c.MigrationFrom(t, source, root, owner)
 	plan := exec.CommandContext(t.Context(), cmd.Path, "--plan")
 	plan.Dir = root
 	raw, err := plan.Output()
@@ -94,17 +101,22 @@ func ordersRelease(t *testing.T, c *pgtest.Cluster, root, rev string) func() *ex
 			"sha256":  hash(read(t, filepath.Join(root, "migrations", entry.Name()))),
 		})
 	}
-	image := hash([]byte("orders-image-" + rev))
+	image := hash([]byte(imageTag))
 	m["owner"], m["target"], m["revision"], m["image"] = owner, owner+"/"+owner, rev, image
 	m["binary"], m["check"], m["files"] = hash(read(t, cmd.Path)), hash(read(t, filepath.Join(root, "verify.sql"))), files
 	data, err := json.Marshal(m)
 	check(t, err)
 	write(t, filepath.Join(root, "manifest.json"), string(data))
 	return func() *exec.Cmd {
-		runCmd := c.MigrationFrom(t, fixture+"/orders", root, owner)
+		runCmd := c.MigrationFrom(t, source, root, owner)
 		runCmd.Args = append(runCmd.Args, "--release", rev, image, hash(data))
 		return runCmd
 	}
+}
+
+func ordersRelease(t *testing.T, c *pgtest.Cluster, root, rev string) func() *exec.Cmd {
+	t.Helper()
+	return releaseBundle(t, c, fixture+"/orders", root, "orders", rev, "orders-image-"+rev)
 }
 
 func TestRiverMigration(t *testing.T) {

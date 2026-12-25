@@ -6,9 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -22,8 +22,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -42,6 +43,7 @@ import (
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/tlsroots"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
@@ -86,12 +88,8 @@ func freeAddress(t *testing.T) string {
 
 func loadTrustFromFile(t *testing.T, issuerURL, caFile string) *identity.Trust {
 	t.Helper()
-	caPEM, err := os.ReadFile(caFile)
+	roots, err := tlsroots.LoadFile(caFile)
 	check(t, err)
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(caPEM) {
-		t.Fatal("invalid OIDC CA")
-	}
 	trust, err := identity.NewTrust(identity.Config{
 		Issuer: issuerURL, Roots: roots,
 		RefreshInterval: 100 * time.Millisecond, MaxAge: 500 * time.Millisecond,
@@ -296,12 +294,8 @@ func TestInvitationsDelegation(t *testing.T) {
 		"TEST_DELEG_ISSUER="+site.issuer.Issuer,
 	)
 
-	caPEM, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	roots, err := tlsroots.LoadFile(filepath.Join(dir, "ca.pem"))
 	check(t, err)
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(caPEM) {
-		t.Fatal("invalid test CA")
-	}
 	httpsClient := &http.Client{
 		Timeout:   5 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "server.test", MinVersion: tls.VersionTLS13}},
@@ -310,18 +304,26 @@ func TestInvitationsDelegation(t *testing.T) {
 
 	waitPortal := func(t *testing.T, addr string, want int) {
 		t.Helper()
-		deadline := time.Now().Add(8 * time.Second)
-		for time.Now().Before(deadline) {
-			resp, err := httpsClient.Get("https://" + addr + "/readyz")
-			if err == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode == want {
-					return
-				}
+		waitCtx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		pending := errors.New("unexpected readiness status")
+		if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
+			req, err := http.NewRequestWithContext(waitCtx, http.MethodGet, "https://"+addr+"/readyz", http.NoBody)
+			if err != nil {
+				return struct{}{}, backoff.Permanent(err)
 			}
-			time.Sleep(50 * time.Millisecond)
+			resp, err := httpsClient.Do(req)
+			if err != nil {
+				return struct{}{}, err
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode == want {
+				return struct{}{}, nil
+			}
+			return struct{}{}, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			t.Fatalf("portal %s did not report readiness status %d: %v", addr, want, err)
 		}
-		t.Fatalf("portal %s did not report readiness status %d", addr, want)
 	}
 	waitPortal(t, portal1Addr, http.StatusOK)
 
@@ -366,8 +368,8 @@ func TestInvitationsDelegation(t *testing.T) {
 	checkProblem := func(t *testing.T, status int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
 		t.Helper()
 		var p struct {
-			Status int
-			Code   string
+			Status int    `json:"status"`
+			Code   string `json:"code"`
 		}
 		if status != wantStatus || json.Unmarshal(body, &p) != nil || p.Status != wantStatus || p.Code != wantCode ||
 			h.Get("Cache-Control") != "no-store" || h.Get("Content-Type") != "application/problem+json" || h.Get("Location") != "" {
@@ -395,7 +397,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		if _, err := health.NewHealthClient(dialRPC(rpc1Addr, "portal.test")).Check(delegCtx, &health.HealthCheckRequest{}); status.Code(err) != codes.Unauthenticated {
 			t.Fatalf("ServiceOnly health accepted delegated token: %v", err)
 		}
-		rpcReq := &invitationsv1.CreateInvitationRequest{IdempotencyKey: new(uuid.NewString()), Email: new(email)}
+		rpcReq := &invitationsv1.CreateInvitationRequest{IdempotencyKey: new(uuid.New().String()), Email: new(email)}
 		if _, err := invitationsv1.NewInvitationsServiceClient(dialRPC(rpc1Addr, "portal.test")).CreateInvitation(t.Context(), rpcReq); status.Code(err) != codes.PermissionDenied {
 			t.Fatalf("RequiresUser without token returned %v, want PermissionDenied", err)
 		}
@@ -407,7 +409,7 @@ func TestInvitationsDelegation(t *testing.T) {
 
 	t.Run("S03b_WrongAudiencePeerMismatchAndForgedClaims", func(t *testing.T) {
 		portalClient := invitationsv1.NewInvitationsServiceClient(dialRPC(rpc1Addr, "portal.test"))
-		rpcReq := &invitationsv1.CreateInvitationRequest{IdempotencyKey: new(uuid.NewString()), Email: new(email)}
+		rpcReq := &invitationsv1.CreateInvitationRequest{IdempotencyKey: new(uuid.New().String()), Email: new(email)}
 		portalExchanged := site.issuer.SignAccess(t, map[string]any{
 			"sub": "admin", "sid": "sess-1", "aud": "invitations-rpc",
 			"client_id": "portal-api", "azp": "portal-api", "scope": "invitations.get invitations.create",
@@ -421,7 +423,7 @@ func TestInvitationsDelegation(t *testing.T) {
 				"sub": "admin", "sid": nil, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
 			})),
 			"forged_headers": metadata.Pairs("authorization", "Bearer "+portalExchanged, "x-user-id", site.account, "x-delegator", "portal.test"),
-			"idempotency_md": metadata.Pairs("authorization", "Bearer "+portalExchanged, "idempotency-key", uuid.NewString()),
+			"idempotency_md": metadata.Pairs("authorization", "Bearer "+portalExchanged, "idempotency-key", uuid.New().String()),
 		} {
 			if _, err := portalClient.CreateInvitation(metadata.NewOutgoingContext(t.Context(), md), rpcReq); status.Code(err) != codes.Unauthenticated {
 				t.Fatalf("%s returned %v, want Unauthenticated", name, err)
@@ -446,7 +448,7 @@ func TestInvitationsDelegation(t *testing.T) {
 	})
 
 	var firstID string
-	k1 := `"` + uuid.NewString() + `"`
+	k1 := `"` + uuid.New().String() + `"`
 	readOnlyToken := site.issuer.SignAccess(t, map[string]any{
 		"sub": "admin", "sid": "sess-ro", "aud": "portal-api", "scope": "invitations.get",
 	})
@@ -474,7 +476,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		}
 
 		site.exec(t, "UPDATE app.team_members SET can_invite=false")
-		st, h, body = portalPost(portal1Addr, userToken, `"`+uuid.NewString()+`"`, payload)
+		st, h, body = portalPost(portal1Addr, userToken, `"`+uuid.New().String()+`"`, payload)
 		checkProblem(t, st, h, body, http.StatusForbidden, "forbidden", firstID, email)
 		st, h, body = portalGet(portal1Addr, userToken, location)
 		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
@@ -542,7 +544,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		END $$;
 		CREATE TRIGGER trg_fail_57014 BEFORE INSERT ON app.invitations
 		FOR EACH ROW EXECUTE FUNCTION app.fail_57014()`)
-		k57014 := `"` + uuid.NewString() + `"`
+		k57014 := `"` + uuid.New().String() + `"`
 		st, h, body := portalPost(portal1Addr, userToken, k57014, payload)
 		checkProblem(t, st, h, body, http.StatusGatewayTimeout, "timeout", firstID, email)
 		site.count(t, 1)
@@ -560,7 +562,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		}
 	})
 
-	k2 := `"` + uuid.NewString() + `"`
+	k2 := `"` + uuid.New().String() + `"`
 	var committedID string
 	t.Run("S03d_LostCommitReplyAndReplicaReplayAfterRevocation", func(t *testing.T) {
 		holdGate.Store(true)
@@ -633,7 +635,7 @@ func TestInvitationsDelegation(t *testing.T) {
 
 		site.exec(t, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", committedID)
 		renewedToken := site.issuer.Access(t, "admin", "sess-2", "portal-api")
-		for _, opKey := range []string{`"` + uuid.NewString() + `"`, k2} {
+		for _, opKey := range []string{`"` + uuid.New().String() + `"`, k2} {
 			st, h, body = portalPost(portal2Addr, renewedToken, opKey, `{"email":"alex@outside.test"}`)
 			checkProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
 		}
@@ -720,7 +722,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		var firstBody []byte
 		go func() {
 			defer close(firstDone)
-			firstSt, firstH, firstBody = portalPost(portalBusyAddr, busyToken, `"`+uuid.NewString()+`"`, payload)
+			firstSt, firstH, firstBody = portalPost(portalBusyAddr, busyToken, `"`+uuid.New().String()+`"`, payload)
 		}()
 		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 			var waiting bool
@@ -734,7 +736,7 @@ func TestInvitationsDelegation(t *testing.T) {
 			}
 		}
 
-		st, h, body := portalPost(portalBusyAddr, busyToken, `"`+uuid.NewString()+`"`, payload)
+		st, h, body := portalPost(portalBusyAddr, busyToken, `"`+uuid.New().String()+`"`, payload)
 		checkProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", email)
 
 		check(t, tx.Commit(t.Context()))
@@ -750,7 +752,7 @@ func TestInvitationsDelegation(t *testing.T) {
 	t.Run("S03g_DrainRefusesWriteAndReplicaAcceptsSameKey", func(t *testing.T) {
 		addr, draining, portal := startSingleSlotPair(t)
 		token := site.issuer.Access(t, "admin", "sess-drain", "portal-api")
-		id := uuid.NewString()
+		id := uuid.New().String()
 		opKey := `"` + id + `"`
 		const request = `{"email":"drain@example.test"}`
 		assertStored := func(want int) {

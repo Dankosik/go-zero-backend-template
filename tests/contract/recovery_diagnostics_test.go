@@ -3,14 +3,7 @@ package contract_test
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/json"
-	"encoding/pem"
-	"math/big"
+	"encoding/json/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -19,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"example.com/backend/tests/fixtures/mtls"
 )
 
 func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
@@ -30,7 +25,10 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 	)
 
 	dir := t.TempDir()
-	caPath := writeRecoveryTestCA(t, dir)
+	if err := mtls.Write(dir); err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(dir, "ca.pem")
 	passPath := filepath.Join(dir, "db.pass")
 	if err := os.WriteFile(passPath, []byte(secretMarker+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -257,33 +255,6 @@ func writeRecoveryJSON(t *testing.T, path string, value any, perm os.FileMode) s
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, raw, perm); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-func writeRecoveryTestCA(t *testing.T, dir string) string {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "recovery-test-ca"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageCertSign,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "ca.pem")
-	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	if err := os.WriteFile(path, pemBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path

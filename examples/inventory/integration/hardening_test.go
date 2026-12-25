@@ -4,16 +4,17 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
@@ -41,7 +42,7 @@ func (*beforeTargetRead) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQuer
 func TestDecisionCommittedBetweenReads(t *testing.T) {
 	w := newWarehouse(t)
 	ctx := t.Context()
-	actor := stock.Actor{TenantID: uuid.Must(uuid.NewV7()), PrincipalID: uuid.Must(uuid.NewV7())}
+	actor := stock.Actor{TenantID: uuid.NewV7(), PrincipalID: uuid.NewV7()}
 	writer := stock.Store{DB: w.app, Authorize: allowAuthorizer}
 	for _, tc := range []struct {
 		name                          string
@@ -57,7 +58,7 @@ func TestDecisionCommittedBetweenReads(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w.seed(t, actor.TenantID, tc.name, 1)
 			hold, _, err := writer.Reserve(ctx, actor, stock.ReserveRequest{
-				OrderID: uuid.Must(uuid.NewV7()), SKU: tc.name, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+				OrderID: uuid.NewV7(), SKU: tc.name, Quantity: 1, Key: uuid.NewV7(),
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -68,7 +69,7 @@ func TestDecisionCommittedBetweenReads(t *testing.T) {
 				decide, decideTx = writer.Confirm, stock.ConfirmTx
 				reason, available = stock.ReasonPaymentSettled, 0
 			}
-			req := stock.DecisionRequest{ReservationID: hold.ID, OrderID: hold.OrderID, Key: uuid.Must(uuid.NewV7()), Reason: reason, EvidenceRef: "payment-1"}
+			req := stock.DecisionRequest{ReservationID: hold.ID, OrderID: hold.OrderID, Key: uuid.NewV7(), Reason: reason, EvidenceRef: "payment-1"}
 			var winner stock.Decision
 			var winErr error
 			cfg := w.app.Config()
@@ -84,7 +85,7 @@ func TestDecisionCommittedBetweenReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			authorize := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, r stock.Reservation) error {
-				if tc.revoke && winner.ReservationID != uuid.Nil && r.ID == uuid.Nil {
+				if tc.revoke && winner.ReservationID != uuid.Nil() && r.ID == uuid.Nil() {
 					return stock.ErrForbidden
 				}
 				if tc.deny && r.DecidedAt != nil {
@@ -138,8 +139,8 @@ func TestDecisionCommittedBetweenReads(t *testing.T) {
 func TestReserveTxCallerManagedTxOnUnavailable(t *testing.T) {
 	w := newWarehouse(t)
 	ctx := t.Context()
-	tenant := uuid.Must(uuid.NewV7())
-	actor := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	tenant := uuid.NewV7()
+	actor := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
 	w.seed(t, tenant, "SKU-KEEP", 1)
 	w.seed(t, tenant, "SKU-ZERO", 0)
 
@@ -149,18 +150,18 @@ func TestReserveTxCallerManagedTxOnUnavailable(t *testing.T) {
 	}
 	defer func() { _ = postgres.Rollback(ctx, tx) }()
 
-	keepReq := stock.ReserveRequest{OrderID: uuid.Must(uuid.NewV7()), SKU: "SKU-KEEP", Quantity: 1, Key: uuid.Must(uuid.NewV7())}
+	keepReq := stock.ReserveRequest{OrderID: uuid.NewV7(), SKU: "SKU-KEEP", Quantity: 1, Key: uuid.NewV7()}
 	kept, changed, err := stock.ReserveTx(ctx, tx, actor, keepReq, allowAuthorizer)
 	if err != nil || !changed {
 		t.Fatalf("keep ReserveTx failed: changed=%v err=%v", changed, err)
 	}
 
-	zeroReq := stock.ReserveRequest{OrderID: uuid.Must(uuid.NewV7()), SKU: "SKU-ZERO", Quantity: 1, Key: uuid.Must(uuid.NewV7())}
+	zeroReq := stock.ReserveRequest{OrderID: uuid.NewV7(), SKU: "SKU-ZERO", Quantity: 1, Key: uuid.NewV7()}
 	if _, ch, err := stock.ReserveTx(ctx, tx, actor, zeroReq, allowAuthorizer); !errors.Is(err, stock.ErrUnavailable) || ch {
 		t.Fatalf("zero ReserveTx = (changed=%v, err=%v), want (false, ErrUnavailable)", ch, err)
 	}
 
-	missingReq := stock.ReserveRequest{OrderID: uuid.Must(uuid.NewV7()), SKU: "SKU-MISSING", Quantity: 1, Key: uuid.Must(uuid.NewV7())}
+	missingReq := stock.ReserveRequest{OrderID: uuid.NewV7(), SKU: "SKU-MISSING", Quantity: 1, Key: uuid.NewV7()}
 	if _, ch, err := stock.ReserveTx(ctx, tx, actor, missingReq, allowAuthorizer); !errors.Is(err, stock.ErrUnavailable) || ch {
 		t.Fatalf("missing ReserveTx = (changed=%v, err=%v), want (false, ErrUnavailable)", ch, err)
 	}
@@ -183,7 +184,7 @@ func TestReserveTxCallerManagedTxOnUnavailable(t *testing.T) {
 	}
 	store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
 	created, outcome, err := store.Reserve(ctx, actor, zeroReq)
-	if err != nil || outcome != idempotency.OutcomeCreated || created.ID == uuid.Nil {
+	if err != nil || outcome != idempotency.OutcomeCreated || created.ID == uuid.Nil() {
 		t.Fatalf("retrying previously unavailable key after restock: res=%+v outcome=%q err=%v", created, outcome, err)
 	}
 	w.assertConservation(t, tenant, "SKU-ZERO", 1, 0)
@@ -192,9 +193,9 @@ func TestReserveTxCallerManagedTxOnUnavailable(t *testing.T) {
 func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 	w := newWarehouse(t)
 	ctx := t.Context()
-	tenant := uuid.Must(uuid.NewV7())
-	actor1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
-	actor2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	tenant := uuid.NewV7()
+	actor1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
+	actor2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
 
 	for _, tc := range []struct {
 		name       string
@@ -230,7 +231,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 				observedClosed []stock.Reservation
 			)
 			policy := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, target stock.Reservation) error {
-				if target.ID != uuid.Nil && target.State != stock.StateReserved {
+				if target.ID != uuid.Nil() && target.State != stock.StateReserved {
 					mu.Lock()
 					observedClosed = append(observedClosed, target)
 					mu.Unlock()
@@ -241,8 +242,8 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 				return nil
 			}
 			store := stock.Store{DB: w.rrApp, Authorize: policy}
-			orderID := uuid.Must(uuid.NewV7())
-			h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: tc.sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+			orderID := uuid.NewV7()
+			h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: tc.sku, Quantity: 1, Key: uuid.NewV7()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -258,7 +259,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 			}
 			defer func() { _ = postgres.Rollback(ctx, tx) }()
 
-			winnerKey := uuid.Must(uuid.NewV7())
+			winnerKey := uuid.NewV7()
 			holderReq := stock.DecisionRequest{
 				ReservationID: h1.ID, OrderID: orderID, Key: winnerKey,
 				Reason: reason, EvidenceRef: "pay-dbl",
@@ -274,7 +275,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 			}
 
 			contenderActor := actor2
-			contenderKey := uuid.Must(uuid.NewV7())
+			contenderKey := uuid.NewV7()
 			if tc.sameKey {
 				contenderActor = actor1
 				contenderKey = winnerKey
@@ -306,14 +307,14 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 			<-done
 
 			mu.Lock()
-			raceSeen := append([]stock.Reservation(nil), observedClosed...)
+			raceSeen := slices.Clone(observedClosed)
 			observedClosed = nil
 			mu.Unlock()
 
 			seqDec, seqErr := invoke()
 
 			mu.Lock()
-			seqSeen := append([]stock.Reservation(nil), observedClosed...)
+			seqSeen := slices.Clone(observedClosed)
 			mu.Unlock()
 
 			if len(raceSeen) == 0 {
@@ -363,14 +364,14 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		policy := func(_ context.Context, _ idempotency.RowQuerier, actor stock.Actor, _ stock.Action, target stock.Reservation) error {
 			mu.Lock()
 			defer mu.Unlock()
-			if revokeActor && actor.PrincipalID == actor2.PrincipalID && target.ID == uuid.Nil {
+			if revokeActor && actor.PrincipalID == actor2.PrincipalID && target.ID == uuid.Nil() {
 				return stock.ErrForbidden
 			}
 			return nil
 		}
 		store := stock.Store{DB: w.rrApp, Authorize: policy}
-		orderID := uuid.Must(uuid.NewV7())
-		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		orderID := uuid.NewV7()
+		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -386,7 +387,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		}
 		defer func() { _ = postgres.Rollback(ctx, tx) }()
 		if _, changed, err := stock.ReleaseTx(ctx, tx, actor1, stock.DecisionRequest{
-			ReservationID: h1.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+			ReservationID: h1.ID, OrderID: orderID, Key: uuid.NewV7(),
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-act-rev",
 		}, allowAuthorizer); err != nil || !changed {
 			t.Fatalf("holder ReleaseTx failed: changed=%v err=%v", changed, err)
@@ -397,7 +398,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		go func() {
 			defer close(done)
 			_, raceErr = store.Release(ctx, actor2, stock.DecisionRequest{
-				ReservationID: h1.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+				ReservationID: h1.ID, OrderID: orderID, Key: uuid.NewV7(),
 				Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-act-rev",
 			})
 		}()
@@ -411,7 +412,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		<-done
 
 		_, seqErr := store.Release(ctx, actor2, stock.DecisionRequest{
-			ReservationID: h1.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+			ReservationID: h1.ID, OrderID: orderID, Key: uuid.NewV7(),
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-act-rev",
 		})
 		if !errors.Is(raceErr, stock.ErrForbidden) || !errors.Is(seqErr, stock.ErrForbidden) {
@@ -428,7 +429,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 			observedClosed []stock.Reservation
 		)
 		denyClosed := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, target stock.Reservation) error {
-			if target.ID != uuid.Nil && target.State != stock.StateReserved {
+			if target.ID != uuid.Nil() && target.State != stock.StateReserved {
 				mu.Lock()
 				observedClosed = append(observedClosed, target)
 				mu.Unlock()
@@ -437,8 +438,8 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 			return nil
 		}
 		store := stock.Store{DB: w.rrApp, Authorize: denyClosed}
-		orderID := uuid.Must(uuid.NewV7())
-		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		orderID := uuid.NewV7()
+		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -454,14 +455,14 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		}
 		defer func() { _ = postgres.Rollback(ctx, tx) }()
 		if _, changed, err := stock.ConfirmTx(ctx, tx, actor1, stock.DecisionRequest{
-			ReservationID: h1.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+			ReservationID: h1.ID, OrderID: orderID, Key: uuid.NewV7(),
 			Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-xdeny",
 		}, allowAuthorizer); err != nil || !changed {
 			t.Fatalf("holder ConfirmTx failed: changed=%v err=%v", changed, err)
 		}
 
 		relReq := stock.DecisionRequest{
-			ReservationID: h1.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+			ReservationID: h1.ID, OrderID: orderID, Key: uuid.NewV7(),
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-xdeny",
 		}
 		done := make(chan struct{})
@@ -477,7 +478,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		<-done
 
 		_, seqErr := store.Release(ctx, actor2, stock.DecisionRequest{
-			ReservationID: h1.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+			ReservationID: h1.ID, OrderID: orderID, Key: uuid.NewV7(),
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-xdeny",
 		})
 		if !errors.Is(raceErr, stock.ErrNotFound) || !errors.Is(seqErr, stock.ErrNotFound) {
@@ -496,8 +497,8 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		sku := "REL-RB-K2"
 		w.seed(t, tenant, sku, 1)
 		store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
-		orderID := uuid.Must(uuid.NewV7())
-		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		orderID := uuid.NewV7()
+		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -513,7 +514,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		}
 		defer func() { _ = postgres.Rollback(ctx, tx) }()
 		if _, changed, err := stock.ReleaseTx(ctx, tx, actor1, stock.DecisionRequest{
-			ReservationID: h1.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+			ReservationID: h1.ID, OrderID: orderID, Key: uuid.NewV7(),
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-rb-1",
 		}, allowAuthorizer); err != nil || !changed {
 			t.Fatalf("holder ReleaseTx failed: changed=%v err=%v", changed, err)
@@ -527,7 +528,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		go func() {
 			defer close(done)
 			dec2, err2 = store.Release(ctx, actor2, stock.DecisionRequest{
-				ReservationID: h1.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+				ReservationID: h1.ID, OrderID: orderID, Key: uuid.NewV7(),
 				Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-rb-2",
 			})
 		}()
@@ -546,20 +547,20 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		sku := "CFM-K1-K2"
 		w.seed(t, tenant, sku, 2)
 		store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
-		order1, order2 := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
-		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		order1, order2 := uuid.NewV7(), uuid.NewV7()
+		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
 		w.assertConservation(t, tenant, sku, 2, 1)
-		h2, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order2, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		h2, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order2, SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
 		w.assertConservation(t, tenant, sku, 2, 0)
 
-		k1 := uuid.Must(uuid.NewV7())
-		k2 := uuid.Must(uuid.NewV7())
+		k1 := uuid.NewV7()
+		k2 := uuid.NewV7()
 		dec1, err := store.Confirm(ctx, actor1, stock.DecisionRequest{
 			ReservationID: h1.ID, OrderID: order1, Key: k1,
 			Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-c1",
@@ -608,12 +609,12 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		w.seed(t, tenant, "XKEY-1", 1)
 		w.seed(t, tenant, "XKEY-2", 1)
 		store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
-		order1, order2 := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
-		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order1, SKU: "XKEY-1", Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		order1, order2 := uuid.NewV7(), uuid.NewV7()
+		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order1, SKU: "XKEY-1", Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
-		h2, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order2, SKU: "XKEY-2", Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		h2, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order2, SKU: "XKEY-2", Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -629,7 +630,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 		}
 		defer func() { _ = postgres.Rollback(ctx, tx) }()
 
-		sharedKey := uuid.Must(uuid.NewV7())
+		sharedKey := uuid.NewV7()
 		if _, changed, err := stock.ReleaseTx(ctx, tx, actor1, stock.DecisionRequest{
 			ReservationID: h1.ID, OrderID: order1, Key: sharedKey,
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-x1",
@@ -680,7 +681,7 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 			auth := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, target stock.Reservation) error {
 				mu.Lock()
 				defer mu.Unlock()
-				if denySaved && target.ID != uuid.Nil {
+				if denySaved && target.ID != uuid.Nil() {
 					return stock.ErrForbidden
 				}
 				return nil
@@ -698,8 +699,8 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 			}
 			defer func() { _ = postgres.Rollback(ctx, tx) }()
 
-			orderID := uuid.Must(uuid.NewV7())
-			sharedKey := uuid.Must(uuid.NewV7())
+			orderID := uuid.NewV7()
+			sharedKey := uuid.NewV7()
 			req1 := stock.ReserveRequest{OrderID: orderID, SKU: tc.sku, Quantity: 1, Key: sharedKey}
 			h1, changed, err := stock.ReserveTx(ctx, tx, actor1, req1, allowAuthorizer)
 			if err != nil || !changed {
@@ -754,10 +755,10 @@ func TestInventoryConcurrentSameKeyAndDoubleRelease(t *testing.T) {
 func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 	w := newWarehouse(t)
 	ctx := t.Context()
-	tenant := uuid.Must(uuid.NewV7())
-	owner := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
-	peerInTenant := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
-	unprivileged := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	tenant := uuid.NewV7()
+	owner := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
+	peerInTenant := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
+	unprivileged := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
 
 	sku := "AUTH-1"
 	w.seed(t, tenant, sku, 1)
@@ -772,7 +773,7 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 		if actor.PrincipalID == unprivileged.PrincipalID {
 			return stock.ErrForbidden
 		}
-		if target.ID == uuid.Nil {
+		if target.ID == uuid.Nil() {
 			return nil
 		}
 		mu.Lock()
@@ -816,8 +817,8 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 		return rec
 	}
 
-	orderID := uuid.Must(uuid.NewV7())
-	resKey := uuid.Must(uuid.NewV7())
+	orderID := uuid.NewV7()
+	resKey := uuid.NewV7()
 	resW := call(http.MethodPost, "/v1/reservations", "owner", resKey.String(),
 		`{"orderId":"`+orderID.String()+`","sku":"`+sku+`","quantity":1}`)
 	if resW.Code != http.StatusCreated {
@@ -831,7 +832,7 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 	ownersByRes[h1.ID] = owner.PrincipalID
 	mu.Unlock()
 
-	missingID := uuid.Must(uuid.NewV7())
+	missingID := uuid.NewV7()
 	for _, targetID := range []uuid.UUID{h1.ID, missingID} {
 		for _, tc := range []struct {
 			method, path, body string
@@ -839,16 +840,16 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 			{http.MethodGet, "/v1/reservations/" + targetID.String(), ""},
 			{
 				http.MethodPost, "/v1/reservations/" + targetID.String() + "/confirm",
-				`{"orderId":"` + uuid.Must(uuid.NewV7()).String() + `","reason":"payment_settled","evidenceRef":"probe"}`,
+				`{"orderId":"` + uuid.NewV7().String() + `","reason":"payment_settled","evidenceRef":"probe"}`,
 			},
 			{
 				http.MethodPost, "/v1/reservations/" + targetID.String() + "/release",
-				`{"orderId":"` + uuid.Must(uuid.NewV7()).String() + `","reason":"payment_declined","evidenceRef":"probe"}`,
+				`{"orderId":"` + uuid.NewV7().String() + `","reason":"payment_declined","evidenceRef":"probe"}`,
 			},
 		} {
 			key := ""
 			if tc.method == http.MethodPost {
-				key = uuid.Must(uuid.NewV7()).String()
+				key = uuid.NewV7().String()
 			}
 			peerW := call(tc.method, tc.path, "peer", key, tc.body)
 			if peerW.Code != http.StatusNotFound {
@@ -856,7 +857,7 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 			}
 			unprivKey := ""
 			if tc.method == http.MethodPost {
-				unprivKey = uuid.Must(uuid.NewV7()).String()
+				unprivKey = uuid.NewV7().String()
 			}
 			unprivW := call(tc.method, tc.path, "unpriv", unprivKey, tc.body)
 			if unprivW.Code != http.StatusForbidden {
@@ -865,21 +866,21 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 		}
 	}
 
-	wrongOrder := uuid.Must(uuid.NewV7())
+	wrongOrder := uuid.NewV7()
 	for _, action := range []struct {
 		path, reason string
 	}{
 		{"/v1/reservations/" + h1.ID.String() + "/confirm", "payment_settled"},
 		{"/v1/reservations/" + h1.ID.String() + "/release", "payment_declined"},
 	} {
-		wWrong := call(http.MethodPost, action.path, "owner", uuid.Must(uuid.NewV7()).String(),
+		wWrong := call(http.MethodPost, action.path, "owner", uuid.NewV7().String(),
 			`{"orderId":"`+wrongOrder.String()+`","reason":"`+action.reason+`","evidenceRef":"wrong-order"}`)
 		if wWrong.Code != http.StatusNotFound {
 			t.Fatalf("wrong orderId on %s = %d, want 404", action.path, wWrong.Code)
 		}
 	}
 
-	confirmKey := uuid.Must(uuid.NewV7())
+	confirmKey := uuid.NewV7()
 	confirmW := call(http.MethodPost, "/v1/reservations/"+h1.ID.String()+"/confirm", "owner", confirmKey.String(),
 		`{"orderId":"`+orderID.String()+`","reason":"payment_settled","evidenceRef":"pay-true"}`)
 	if confirmW.Code != http.StatusOK {
@@ -890,7 +891,7 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 	observedStates = nil
 	mu.Unlock()
 
-	lateW := call(http.MethodPost, "/v1/reservations/"+h1.ID.String()+"/release", "owner", uuid.Must(uuid.NewV7()).String(),
+	lateW := call(http.MethodPost, "/v1/reservations/"+h1.ID.String()+"/release", "owner", uuid.NewV7().String(),
 		`{"orderId":"`+orderID.String()+`","reason":"payment_declined","evidenceRef":"pay-true"}`)
 	if lateW.Code != http.StatusConflict {
 		t.Fatalf("late release = %d, want 409", lateW.Code)
@@ -902,7 +903,7 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 	}
 
 	mu.Lock()
-	seen := append([]stock.Reservation(nil), observedStates...)
+	seen := slices.Clone(observedStates)
 	mu.Unlock()
 	if len(seen) < 2 {
 		t.Fatalf("expected Authorizer to inspect closed target on both calls, saw %d", len(seen))
@@ -942,9 +943,9 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 		}
 		serveBad := mountStore(t, badHookStore, owner)
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reservations",
-			strings.NewReader(`{"orderId":"`+uuid.Must(uuid.NewV7()).String()+`","sku":"HOOK-500","quantity":1}`))
+			strings.NewReader(`{"orderId":"`+uuid.NewV7().String()+`","sku":"HOOK-500","quantity":1}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", `"`+uuid.Must(uuid.NewV7()).String()+`"`)
+		req.Header.Set("Idempotency-Key", `"`+uuid.NewV7().String()+`"`)
 		rec := httptest.NewRecorder()
 		serveBad(rec, req)
 		if rec.Code != http.StatusInternalServerError {
@@ -972,9 +973,9 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 		reqCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
 		defer cancel()
 		req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/v1/reservations",
-			strings.NewReader(`{"orderId":"`+uuid.Must(uuid.NewV7()).String()+`","sku":"HTTP-504","quantity":1}`))
+			strings.NewReader(`{"orderId":"`+uuid.NewV7().String()+`","sku":"HTTP-504","quantity":1}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", `"`+uuid.Must(uuid.NewV7()).String()+`"`)
+		req.Header.Set("Idempotency-Key", `"`+uuid.NewV7().String()+`"`)
 		rec := httptest.NewRecorder()
 		serve(rec, req)
 		if rec.Code != http.StatusGatewayTimeout {
@@ -1011,16 +1012,16 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 				}
 			}()
 			_, _, _ = panicStore.Reserve(ctx, owner, stock.ReserveRequest{
-				OrderID: uuid.Must(uuid.NewV7()), SKU: "PANIC-1", Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+				OrderID: uuid.NewV7(), SKU: "PANIC-1", Quantity: 1, Key: uuid.NewV7(),
 			})
 		}()
 		if oneSlot.Stat().AcquiredConns() != 0 {
 			t.Fatalf("leaked connection after Reserve lookup panic: acquired=%d", oneSlot.Stat().AcquiredConns())
 		}
 		shouldPanic = false
-		orderP := uuid.Must(uuid.NewV7())
+		orderP := uuid.NewV7()
 		resP, _, err := panicStore.Reserve(ctx, owner, stock.ReserveRequest{
-			OrderID: orderP, SKU: "PANIC-1", Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+			OrderID: orderP, SKU: "PANIC-1", Quantity: 1, Key: uuid.NewV7(),
 		})
 		if err != nil {
 			t.Fatalf("pool unusable after Reserve panic: %v", err)
@@ -1033,7 +1034,7 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 				}
 			}()
 			_, _ = panicStore.Release(ctx, owner, stock.DecisionRequest{
-				ReservationID: resP.ID, OrderID: orderP, Key: uuid.Must(uuid.NewV7()),
+				ReservationID: resP.ID, OrderID: orderP, Key: uuid.NewV7(),
 				Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-panic",
 			})
 		}()
@@ -1042,7 +1043,7 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 		}
 		shouldPanic = false
 		if _, err := panicStore.Release(ctx, owner, stock.DecisionRequest{
-			ReservationID: resP.ID, OrderID: orderP, Key: uuid.Must(uuid.NewV7()),
+			ReservationID: resP.ID, OrderID: orderP, Key: uuid.NewV7(),
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-panic",
 		}); err != nil {
 			t.Fatalf("pool unusable after Release panic: %v", err)

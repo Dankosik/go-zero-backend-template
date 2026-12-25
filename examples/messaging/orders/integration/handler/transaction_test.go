@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -72,7 +72,7 @@ func TestOrdersCommitLoss(t *testing.T) {
 		return repository.Store{Pool: pool, Inserter: client}
 	}
 	req := repository.Request{
-		TenantID: uuid.NewString(), PrincipalID: uuid.NewString(), Key: uuid.NewString(),
+		TenantID: uuid.New().String(), PrincipalID: uuid.New().String(), Key: uuid.New().String(),
 		Intent: repository.Intent{ProductID: product, Quantity: 1, AmountMinor: 100, Currency: "USD", OfferRevision: 7},
 	}
 	gate := cluster.Gate(t, "orders_app")

@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
@@ -16,7 +16,7 @@ import (
 )
 
 func TestCreatedContract(t *testing.T) {
-	eventID := uuid.Must(uuid.NewV7()).String()
+	eventID := uuid.NewV7().String()
 	const invID = "019ff8c0-7248-795e-8260-53bec31e66a1"
 	at := time.Date(2026, 12, 22, 4, 15, 30, 123456000, time.UTC)
 
@@ -75,10 +75,10 @@ func TestCreatedContract(t *testing.T) {
 			inv  string
 			at   time.Time
 		}{
-			{"nil_invitation", eventID, uuid.Nil.String(), at},
+			{"nil_invitation", eventID, uuid.Nil().String(), at},
 			{"uppercase_invitation", eventID, "019FF8C0-7248-795E-8260-53BEC31E66A1", at},
 			{"non_uuid_invitation", eventID, "not-a-uuid", at},
-			{"non_v7_event_id", uuid.NewString(), invID, at},
+			{"non_v7_event_id", uuid.New().String(), invID, at},
 			{"zero_time", eventID, invID, time.Time{}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -192,7 +192,7 @@ func TestCreatedContract(t *testing.T) {
 		},
 		{
 			name: "nil_uuid",
-			msg:  mustEncode(contract.Created, uuid.Nil.String(), 1, payload),
+			msg:  mustEncode(contract.Created, uuid.Nil().String(), 1, payload),
 			want: event.ErrInvalid,
 		},
 		{

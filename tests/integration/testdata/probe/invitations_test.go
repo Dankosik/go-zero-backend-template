@@ -15,8 +15,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/tests/fixtures/probe"
@@ -125,7 +126,7 @@ func (c *invitationsClient) send(ctx context.Context, path, key, body string) re
 			return reply{err: errors.New("invalid creation response")}
 		}
 		id, err := uuid.Parse(created.ID)
-		if err != nil || id == uuid.Nil || id.String() != created.ID || created.ID == key {
+		if err != nil || id == uuid.Nil() || id.String() != created.ID || created.ID == key {
 			return reply{err: errors.New("invalid invitation ID")}
 		}
 	} else if res.Header.Get("Location") != "" {
@@ -138,14 +139,19 @@ func (c *invitationsClient) ready(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
-	for {
+	var last reply
+	_, _ = backoff.Retry(ctx, func() (struct{}, error) {
 		r := c.request(ctx, "/readyz", "", "")
-		if r.status == 200 || r.status != 0 && (r.status != 503 || r.err != nil) || ctx.Err() != nil {
-			r.expect(t, 200, "")
-			return
+		last = r
+		if r.status == 200 {
+			return struct{}{}, nil
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		if r.status != 0 && (r.status != 503 || r.err != nil) {
+			return struct{}{}, backoff.Permanent(errors.New("unexpected readyz response"))
+		}
+		return struct{}{}, errors.New("not ready")
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	last.expect(t, 200, "")
 }
 
 func invitationAdmin(t *testing.T) *pgx.Conn {
@@ -300,7 +306,7 @@ func TestInvitationGrants(t *testing.T) {
 		c.request(ctx, "/readyz", "", "").expect(t, 503, "unavailable")
 		if strings.HasPrefix(grant, "INSERT") {
 			c.readOriginal(t)
-			c.request(ctx, invitationsPath, uuid.NewString(), invitationEmail).expect(t, 503, "dependency_unavailable")
+			c.request(ctx, invitationsPath, uuid.New().String(), invitationEmail).expect(t, 503, "dependency_unavailable")
 		} else {
 			c.request(ctx, invitationsPath+"/"+invitationID(t), "", "").expect(t, 503, "dependency_unavailable")
 		}
@@ -314,7 +320,7 @@ func TestInvitationGrants(t *testing.T) {
 
 func (c *invitationsClient) createAnother(t *testing.T, admin *pgx.Conn) {
 	t.Helper()
-	key := uuid.NewString()
+	key := uuid.New().String()
 	r := c.request(t.Context(), invitationsPath, key, invitationEmail)
 	if r.status != 201 || r.err != nil {
 		t.Fatalf("expected new write, got HTTP %d (%T)", r.status, r.err)
@@ -328,7 +334,7 @@ func TestInvitationOffline(t *testing.T) {
 	c.request(ctx, "/livez", "", "").expect(t, 200, "")
 	c.request(ctx, "/readyz", "", "").expect(t, 503, "unavailable")
 	c.request(ctx, invitationsPath+"/"+invitationID(t), "", "").expect(t, 503, "dependency_unavailable")
-	c.request(ctx, invitationsPath, uuid.NewString(), invitationEmail).expect(t, 503, "dependency_unavailable")
+	c.request(ctx, invitationsPath, uuid.New().String(), invitationEmail).expect(t, 503, "dependency_unavailable")
 }
 
 func TestInvitationRestored(t *testing.T) {

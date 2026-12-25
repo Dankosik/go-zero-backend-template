@@ -13,8 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/invitations/internal/handler"
@@ -161,7 +161,7 @@ func create(t *testing.T, s *httptest.Server, r *http.Request) string {
 		t.Fatal(err)
 	}
 	id, err := uuid.Parse(created.ID)
-	if err != nil || id == uuid.Nil || created.ID != id.String() || !slices.Equal(res.header.Values("Location"), []string{collection + "/" + created.ID}) {
+	if err != nil || id == uuid.Nil() || created.ID != id.String() || !slices.Equal(res.header.Values("Location"), []string{collection + "/" + created.ID}) {
 		t.Fatalf("invalid creation: %v %s", res.header, res.body)
 	}
 	return created.ID

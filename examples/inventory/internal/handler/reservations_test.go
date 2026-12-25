@@ -2,13 +2,13 @@ package handler_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/inventory/internal/handler"
@@ -56,7 +56,7 @@ func expectProblem(t *testing.T, w *httptest.ResponseRecorder, wantStatus int, w
 
 func TestHandlersRejectUnauthorizedAndBadKeysBeforeBodyRead(t *testing.T) {
 	deny := mount(t, func(*http.Request) (stock.Actor, bool) { return stock.Actor{}, false })
-	id := uuid.Must(uuid.NewV7()).String()
+	id := uuid.NewV7().String()
 	for _, path := range []string{
 		"/v1/reservations",
 		"/v1/reservations/" + id + "/confirm",
@@ -72,9 +72,9 @@ func TestHandlersRejectUnauthorizedAndBadKeysBeforeBodyRead(t *testing.T) {
 		}
 	}
 
-	actor := stock.Actor{TenantID: uuid.Must(uuid.NewV7()), PrincipalID: uuid.Must(uuid.NewV7())}
+	actor := stock.Actor{TenantID: uuid.NewV7(), PrincipalID: uuid.NewV7()}
 	allow := mount(t, func(*http.Request) (stock.Actor, bool) { return actor, true })
-	for _, badKey := range []string{"", uuid.Must(uuid.NewV7()).String(), `"00000000-0000-0000-0000-000000000000"`} {
+	for _, badKey := range []string{"", uuid.NewV7().String(), `"00000000-0000-0000-0000-000000000000"`} {
 		body := strings.NewReader("{")
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/reservations", body)
 		if badKey != "" {
@@ -90,11 +90,11 @@ func TestHandlersRejectUnauthorizedAndBadKeysBeforeBodyRead(t *testing.T) {
 }
 
 func TestHandlersValidateStrictInputAndRejectTimeoutRelease(t *testing.T) {
-	actor := stock.Actor{TenantID: uuid.Must(uuid.NewV7()), PrincipalID: uuid.Must(uuid.NewV7())}
+	actor := stock.Actor{TenantID: uuid.NewV7(), PrincipalID: uuid.NewV7()}
 	serve := mount(t, func(*http.Request) (stock.Actor, bool) { return actor, true })
-	key := `"` + uuid.Must(uuid.NewV7()).String() + `"`
-	orderID := uuid.Must(uuid.NewV7()).String()
-	resID := uuid.Must(uuid.NewV7()).String()
+	key := `"` + uuid.NewV7().String() + `"`
+	orderID := uuid.NewV7().String()
+	resID := uuid.NewV7().String()
 
 	for _, body := range []string{
 		`{"orderId":"` + orderID + `","sku":"SKU-1"}`,

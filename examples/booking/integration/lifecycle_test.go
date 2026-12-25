@@ -3,11 +3,9 @@
 package booking_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net"
 	"net/http"
@@ -16,39 +14,24 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/booking/internal/app"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres/migrate"
+	"example.com/backend/internal/platform/tlsroots"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
-
-type safeBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *safeBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *safeBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
 
 func TestBookingTrustLifecycle(t *testing.T) {
 	cluster := pgtest.Start(t)
@@ -257,7 +240,7 @@ func TestBookingTrustLifecycle(t *testing.T) {
 		check(t, err)
 		check(t, os.WriteFile(cfgPath, raw, 0o600))
 
-		logs := &safeBuffer{}
+		logs := &probe.SyncBuffer{}
 		cmdCtx, cmdCancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cmdCancel()
 		cmd := exec.CommandContext(cmdCtx, bin, "-f", cfgPath)
@@ -270,12 +253,8 @@ func TestBookingTrustLifecycle(t *testing.T) {
 			}
 		}()
 
-		caBytes, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+		roots, err := tlsroots.LoadFile(filepath.Join(dir, "ca.pem"))
 		check(t, err)
-		roots := x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(caBytes) {
-			t.Fatal("invalid test CA")
-		}
 		client := &http.Client{
 			Timeout: 2 * time.Second,
 			Transport: &http.Transport{
@@ -285,17 +264,25 @@ func TestBookingTrustLifecycle(t *testing.T) {
 		defer client.CloseIdleConnections()
 
 		baseURL := "https://" + listenOn
-		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(25 * time.Millisecond) {
-			resp, reqErr := client.Get(baseURL + "/readyz")
-			if reqErr == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					break
-				}
+		readyCtx, stopReady := context.WithTimeout(t.Context(), 5*time.Second)
+		defer stopReady()
+		pending := errors.New("not ready")
+		if _, err := backoff.Retry(readyCtx, func() (struct{}, error) {
+			req, err := http.NewRequestWithContext(readyCtx, http.MethodGet, baseURL+"/readyz", http.NoBody)
+			if err != nil {
+				return struct{}{}, backoff.Permanent(err)
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("booking API did not become ready: %s", logs.String())
+			resp, err := client.Do(req)
+			if err != nil {
+				return struct{}{}, err
 			}
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return struct{}{}, nil
+			}
+			return struct{}{}, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			t.Fatalf("booking API did not become ready: %s", logs.String())
 		}
 
 		unauth, err := client.Get(baseURL + "/v1/reservations/count")
@@ -314,7 +301,7 @@ func TestBookingTrustLifecycle(t *testing.T) {
 		var out struct {
 			Count int `json:"count"`
 		}
-		check(t, json.NewDecoder(resp.Body).Decode(&out))
+		check(t, json.UnmarshalRead(resp.Body, &out))
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK || out.Count != 0 {
 			t.Fatalf("authorized GET = (%d, %+v), want (200, count=0)", resp.StatusCode, out)

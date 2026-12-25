@@ -3,17 +3,17 @@
 package keycloak_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -22,8 +22,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -42,11 +43,13 @@ import (
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 type kcChild struct {
-	cmd  *exec.Cmd
-	logs bytes.Buffer
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	logs   probe.SyncBuffer
 }
 
 func (p *kcChild) stop(t *testing.T) string {
@@ -54,12 +57,11 @@ func (p *kcChild) stop(t *testing.T) string {
 	if p.cmd == nil || p.cmd.Process == nil {
 		return p.logs.String()
 	}
-	_ = p.cmd.Process.Signal(syscall.SIGTERM)
-	guard := time.AfterFunc(6*time.Second, func() { _ = p.cmd.Process.Kill() })
-	defer guard.Stop()
-	err := p.cmd.Wait()
+	p.cancel()
+	cmd := p.cmd
+	err := cmd.Wait()
 	p.cmd = nil
-	if err != nil {
+	if err != nil && (!errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !cmd.ProcessState.Success()) {
 		t.Fatalf("child process exited with error: %v\n%s", err, p.logs.String())
 	}
 	return p.logs.String()
@@ -290,7 +292,9 @@ func provisionDelegationRealm(t *testing.T, k *realm) delegationRealm {
 		"protocolMappers":     []object{clientIDMapper("svc-caller")},
 	}, nil)
 
-	var users []struct{ ID string }
+	var users []struct {
+		ID string `json:"id"`
+	}
 	k.api(t, "GET", "/p16/users?username=alex&exact=true", nil, &users)
 	if len(users) != 1 || users[0].ID == "" {
 		t.Fatal("missing p16 test user")
@@ -310,7 +314,7 @@ func tokenForm(t *testing.T, k *realm, issuer string, values url.Values) (int, m
 	check(t, err)
 	defer res.Body.Close()
 	var parsed map[string]any
-	check(t, json.NewDecoder(res.Body).Decode(&parsed))
+	check(t, json.UnmarshalRead(res.Body, &parsed))
 	return res.StatusCode, parsed
 }
 
@@ -347,7 +351,11 @@ func TestKeycloakDelegation(t *testing.T) {
 		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: k.TLS.Certificates[0].Certificate[0]}), 0o600))
 
 	startChild := func(env ...string) *kcChild {
-		p := &kcChild{cmd: exec.Command(os.Args[0], "-test.run=^TestKeycloakDelegation$")}
+		childCtx, cancel := context.WithCancel(t.Context())
+		cmd := exec.CommandContext(childCtx, os.Args[0], "-test.run=^TestKeycloakDelegation$")
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 6 * time.Second
+		p := &kcChild{cmd: cmd, cancel: cancel}
 		p.cmd.Env = append(os.Environ(), env...)
 		p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
 		check(t, p.cmd.Start())
@@ -355,6 +363,7 @@ func TestKeycloakDelegation(t *testing.T) {
 			if p.cmd != nil {
 				p.stop(t)
 			}
+			cancel()
 		})
 		return p
 	}
@@ -391,18 +400,25 @@ func TestKeycloakDelegation(t *testing.T) {
 	}
 	defer httpsClient.CloseIdleConnections()
 
-	ready := false
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		resp, err := httpsClient.Get("https://" + portalAddr + "/readyz")
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				ready = true
-				break
-			}
+	readyCtx, readyCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer readyCancel()
+	pending := errors.New("portal not ready")
+	_, err = backoff.Retry(readyCtx, func() (struct{}, error) {
+		req, err := http.NewRequestWithContext(readyCtx, http.MethodGet, "https://"+portalAddr+"/readyz", http.NoBody)
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
 		}
-	}
-	if !ready {
+		resp, err := httpsClient.Do(req)
+		if err != nil {
+			return struct{}{}, err
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return struct{}{}, nil
+		}
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
 		t.Fatal("Keycloak delegation portal did not become ready")
 	}
 
@@ -451,8 +467,8 @@ func TestKeycloakDelegation(t *testing.T) {
 	checkProblem := func(st int, h http.Header, body []byte, wantStatus int, wantCode string) {
 		t.Helper()
 		var p struct {
-			Status int
-			Code   string
+			Status int    `json:"status"`
+			Code   string `json:"code"`
 		}
 		if st != wantStatus || json.Unmarshal(body, &p) != nil || p.Status != wantStatus || p.Code != wantCode ||
 			h.Get("Cache-Control") != "no-store" || h.Get("Content-Type") != "application/problem+json" || h.Get("Location") != "" {
@@ -476,32 +492,37 @@ func TestKeycloakDelegation(t *testing.T) {
 	fullTok := userLogin("booking.read booking.write")
 	readTok := userLogin("booking.read")
 
-	key1 := uuid.NewString()
+	key1 := uuid.New().String()
 	st, h, body := post(fullTok, key1, "R1")
 	if st != http.StatusCreated || h.Get("Cache-Control") != "no-store" {
 		t.Fatalf("Keycloak delegated create HTTP %d: %s", st, string(body))
 	}
-	var created struct{ ID uuid.UUID }
+	var created struct {
+		ID uuid.UUID `json:"id"`
+	}
 	check(t, json.Unmarshal(body, &created))
 	location := h.Get("Location")
-	if created.ID == uuid.Nil || location != "/v1/reservations/"+created.ID.String() {
+	if created.ID == uuid.Nil() || location != "/v1/reservations/"+created.ID.String() {
 		t.Fatalf("unexpected created response: %+v loc=%q", created, location)
 	}
 	resID := created.ID.String()
 
 	for _, tok := range []string{fullTok, readTok} {
 		st, h, body = get(tok, location)
-		var got struct{ ID, Room string }
+		var got struct {
+			ID   string `json:"id"`
+			Room string `json:"room"`
+		}
 		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" ||
 			json.Unmarshal(body, &got) != nil || got.ID != resID || got.Room != "R1" {
 			t.Fatalf("Keycloak GET Location HTTP %d %s", st, string(body))
 		}
 	}
 
-	st, h, body = post(fullTok, uuid.NewString(), "R1")
+	st, h, body = post(fullTok, uuid.New().String(), "R1")
 	checkProblem(st, h, body, http.StatusConflict, "conflict")
 
-	st, h, body = post(readTok, uuid.NewString(), "R2")
+	st, h, body = post(readTok, uuid.New().String(), "R2")
 	checkProblem(st, h, body, http.StatusForbidden, "forbidden")
 
 	trust := loadKCTrust(t, dr.issuer, filepath.Join(dir, "oidc-ca.pem"))
@@ -518,8 +539,9 @@ func TestKeycloakDelegation(t *testing.T) {
 	check(t, err)
 	readCtxCh := make(chan context.Context, 1)
 	{
-		r := httptestRequest(ctx, readTok)
-		w := &noopWriter{h: make(http.Header)}
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://portal.test/v1/reservations", http.NoBody)
+		r.Header.Set("Authorization", "Bearer "+readTok)
+		w := httptest.NewRecorder()
 		readBearer.Middleware(func(_ http.ResponseWriter, r *http.Request) { readCtxCh <- r.Context() })(w, r)
 	}
 	if len(readCtxCh) == 0 {
@@ -544,7 +566,7 @@ func TestKeycloakDelegation(t *testing.T) {
 	if st != http.StatusOK || otherAudTok == "" {
 		t.Fatalf("Keycloak exchange for other-rpc HTTP %d: %v", st, otherBody["error"])
 	}
-	rpcReq := &bookingv1.CreateReservationRequest{RequestKey: new(uuid.NewString()), Room: new("R2")}
+	rpcReq := &bookingv1.CreateReservationRequest{RequestKey: new(uuid.New().String()), Room: new("R2")}
 	if _, err := bookingv1.NewBookingServiceClient(dialRPC("portal.test")).CreateReservation(
 		metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+otherAudTok)), rpcReq); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("wrong audience token returned %v, want Unauthenticated", err)
@@ -622,7 +644,9 @@ func TestKeycloakDelegation(t *testing.T) {
 		t.Fatalf("Keycloak GET after restore HTTP %d: %s", st, string(body))
 	}
 	st, h, body = post(fullTok, key1, "R1")
-	var replayed struct{ ID string }
+	var replayed struct {
+		ID string `json:"id"`
+	}
 	if st != http.StatusCreated || json.Unmarshal(body, &replayed) != nil || replayed.ID != resID || h.Get("Location") != "/v1/reservations/"+resID {
 		t.Fatalf("restored replay HTTP %d %s (loc=%q), want %s", st, string(body), h.Get("Location"), resID)
 	}
@@ -660,21 +684,3 @@ func TestKeycloakDelegation(t *testing.T) {
 		}
 	}
 }
-
-func httptestRequest(ctx context.Context, tok string) *http.Request {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://portal.test/v1/reservations", http.NoBody)
-	if err != nil {
-		panic(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	return req
-}
-
-type noopWriter struct {
-	h    http.Header
-	code int
-}
-
-func (n *noopWriter) Header() http.Header       { return n.h }
-func (*noopWriter) Write(p []byte) (int, error) { return len(p), nil }
-func (n *noopWriter) WriteHeader(code int)      { n.code = code }

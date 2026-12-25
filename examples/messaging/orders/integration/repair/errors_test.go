@@ -4,13 +4,14 @@ package repair_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -34,7 +35,7 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 	app, err := postgres.NewPool(ctx, "orders", c.Config("orders_app"))
 	check(t, err)
 	defer app.Close()
-	check(t, rehearsal.Save(ctx, app, uuid.NewString()))
+	check(t, rehearsal.Save(ctx, app, uuid.New().String()))
 	admin, err := pgx.Connect(ctx, c.AdminDSN("orders"))
 	check(t, err)
 	defer admin.Close(ctx)
@@ -44,7 +45,7 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 	defer worker.Close()
 
 	a := repaircmd.Approval{
-		ID: uuid.NewString(), State: "discarded", Actor: "dispatch",
+		ID: uuid.New().String(), State: "discarded", Actor: "dispatch",
 		Action: "dispose", Reason: "exhausted", DependentOutcome: "owner accepted missing delivery",
 	}
 	var pub outbox.PublishEventV1
@@ -110,7 +111,7 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 					_, err := admin.Exec(ctx, "ALTER TABLE app.unavailable RENAME TO "+table)
 					check(t, err)
 				}()
-				requireSQLState(t, preflight(t, a), "42P01")
+				requireSQLState(t, preflight(t, a), pgerrcode.UndefinedTable)
 			})
 		}
 	})
@@ -123,7 +124,7 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 		tx, err := worker.Begin(ctx)
 		check(t, err)
 		defer func() { check(t, tx.Rollback(ctx)) }()
-		requireSQLState(t, repaircmd.Record(ctx, tx, a, evidence), "55P03")
+		requireSQLState(t, repaircmd.Record(ctx, tx, a, evidence), pgerrcode.LockNotAvailable)
 	})
 	t.Run("disposition query failure", func(t *testing.T) {
 		tx, err := admin.Begin(ctx)
@@ -131,7 +132,7 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 		defer func() { check(t, tx.Rollback(ctx)) }()
 		_, err = tx.Exec(ctx, "ALTER TABLE app.publication_repair RENAME TO unavailable")
 		check(t, err)
-		requireSQLState(t, repaircmd.Record(ctx, tx, a, evidence), "42P01")
+		requireSQLState(t, repaircmd.Record(ctx, tx, a, evidence), pgerrcode.UndefinedTable)
 	})
 	for _, action := range []string{"inspect", "dispose"} {
 		t.Run(action+" requires inspection", func(t *testing.T) {

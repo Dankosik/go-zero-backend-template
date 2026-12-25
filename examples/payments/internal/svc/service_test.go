@@ -4,14 +4,15 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestMapPaymentErrorIdempotent(t *testing.T) {
 	ctx := t.Context()
-	first := mapPaymentError(ctx, &pgconn.PgError{Code: "57014"})
-	if !errors.Is(first.Err, ErrDependencyTimeout) || first.Outcome != "timeout" || first.Cause != "57014" {
+	first := mapPaymentError(ctx, &pgconn.PgError{Code: pgerrcode.QueryCanceled})
+	if !errors.Is(first.Err, ErrDependencyTimeout) || first.Outcome != "timeout" || first.Cause != pgerrcode.QueryCanceled {
 		t.Fatalf("initial 57014 mapping = %+v", first)
 	}
 	second := mapPaymentError(ctx, first.Err)

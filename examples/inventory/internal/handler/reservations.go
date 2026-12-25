@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/inventory/internal/stock"
@@ -189,12 +189,12 @@ func parseOperationKey(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool)
 	raw, err := idempotency.Key(r.Header)
 	if err != nil {
 		web.Problem(w, http.StatusBadRequest)
-		return uuid.Nil, false
+		return uuid.Nil(), false
 	}
 	key, err := uuid.Parse(raw)
-	if err != nil || key == uuid.Nil {
+	if err != nil || key == uuid.Nil() {
 		web.Problem(w, http.StatusBadRequest)
-		return uuid.Nil, false
+		return uuid.Nil(), false
 	}
 	return key, true
 }

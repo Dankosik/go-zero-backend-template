@@ -6,12 +6,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
+	"encoding/pem"
+	"errors"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -22,6 +28,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cenkalti/backoff/v7"
 )
 
 const (
@@ -108,8 +116,27 @@ func start(t *testing.T, app http.Handler) *realm {
 	}
 	dir := t.TempDir()
 	cert, key := dir+"/cert.pem", dir+"/key.pem"
-	command(t, "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=host.docker.internal",
-		"-addext", "subjectAltName=DNS:host.docker.internal,IP:127.0.0.1", "-keyout", key, "-out", cert)
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	check(t, err)
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "host.docker.internal"},
+		DNSNames:              []string{"host.docker.internal"},
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	check(t, err)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	check(t, err)
+	check(t, os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}), 0o644))
+	check(t, os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600))
 	leaf, err := tls.LoadX509KeyPair(cert, key)
 	check(t, err)
 	k := &realm{roots: x509.NewCertPool(), password: rand.Text(), secret: map[string]string{clientA: rand.Text(), clientB: rand.Text()}}
@@ -160,17 +187,26 @@ func start(t *testing.T, app http.Handler) *realm {
 		proxy.ServeHTTP(w, r)
 	})
 	client := http.Client{Timeout: 2 * time.Second}
-	for deadline := time.Now().Add(90 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		res, err := client.Get(backend.String() + "/realms/master")
-		if err == nil {
-			_ = res.Body.Close()
-			if res.StatusCode == http.StatusOK {
-				break
-			}
+	readyCtx, readyCancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer readyCancel()
+	pending := errors.New("Keycloak not ready")
+	_, err = backoff.Retry(readyCtx, func() (struct{}, error) {
+		req, err := http.NewRequestWithContext(readyCtx, http.MethodGet, backend.String()+"/realms/master", http.NoBody)
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("Keycloak did not become ready")
+		res, err := client.Do(req)
+		if err != nil {
+			return struct{}{}, err
 		}
+		_ = res.Body.Close()
+		if res.StatusCode == http.StatusOK {
+			return struct{}{}, nil
+		}
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(250*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatal("Keycloak did not become ready")
 	}
 	k.Client().Timeout = 10 * time.Second
 	res, err := k.Client().PostForm(k.URL+"/realms/master/protocol/openid-connect/token",
@@ -178,7 +214,7 @@ func start(t *testing.T, app http.Handler) *realm {
 	check(t, err)
 	defer res.Body.Close()
 	var token pair
-	check(t, json.NewDecoder(res.Body).Decode(&token))
+	check(t, json.UnmarshalRead(res.Body, &token))
 	if token.Access == "" {
 		t.Fatalf("Keycloak bootstrap HTTP %d", res.StatusCode)
 	}
@@ -201,7 +237,7 @@ func (k *realm) api(t *testing.T, method, path string, body, result any) {
 		t.Fatalf("Keycloak admin %s HTTP %d", method, res.StatusCode)
 	}
 	if result != nil {
-		check(t, json.NewDecoder(res.Body).Decode(result))
+		check(t, json.UnmarshalRead(res.Body, result))
 	}
 }
 
@@ -243,7 +279,9 @@ func (k *realm) provision(t *testing.T) string {
 			},
 		}, nil)
 	}
-	var users []struct{ ID string }
+	var users []struct {
+		ID string `json:"id"`
+	}
 	k.api(t, "GET", "/p15/users?username=alex&exact=true", nil, &users)
 	if len(users) != 1 || users[0].ID == "" {
 		t.Fatal("missing test subject")

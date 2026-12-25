@@ -15,9 +15,56 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
+	"go.yaml.in/yaml/v2"
+
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/probe"
 )
+
+type invitationsPostgresYAML struct {
+	Address      string `yaml:"Address"`
+	Database     string `yaml:"Database"`
+	User         string `yaml:"User"`
+	PasswordFile string `yaml:"PasswordFile"`
+	CAFile       string `yaml:"CAFile,omitempty"`
+	MaxConns     int32  `yaml:"MaxConns"`
+}
+
+type invitationsTelemetryYAML struct {
+	Enabled          bool    `yaml:"Enabled"`
+	Endpoint         string  `yaml:"Endpoint"`
+	CAFile           string  `yaml:"CAFile"`
+	SampleRatio      float64 `yaml:"SampleRatio"`
+	ExportIntervalMs int64   `yaml:"ExportIntervalMs"`
+}
+
+type invitationsYAMLConfig struct {
+	ListenOn           string                    `yaml:"ListenOn"`
+	TimeoutMillis      int64                     `yaml:"TimeoutMillis"`
+	ShutdownWaitMillis int64                     `yaml:"ShutdownWaitMillis"`
+	MaxBytes           int64                     `yaml:"MaxBytes"`
+	MaxConcurrent      int                       `yaml:"MaxConcurrent"`
+	TLS                bookingTLSConfig          `yaml:"TLS"`
+	TeamID             string                    `yaml:"TeamID"`
+	Identity           bookingIdentityConfig     `yaml:"Identity"`
+	Postgres           invitationsPostgresYAML   `yaml:"Postgres"`
+	Telemetry          *invitationsTelemetryYAML `yaml:"Telemetry,omitempty"`
+}
+
+func parseInvitationsConfig(t *testing.T, raw string) invitationsYAMLConfig {
+	t.Helper()
+	var cfg invitationsYAMLConfig
+	check(t, yaml.UnmarshalStrict([]byte(raw), &cfg))
+	return cfg
+}
+
+func marshalInvitationsConfig(t *testing.T, cfg invitationsYAMLConfig) []byte {
+	t.Helper()
+	raw, err := yaml.Marshal(cfg)
+	check(t, err)
+	return raw
+}
 
 type invitations struct {
 	*lab
@@ -91,8 +138,9 @@ func (i *invitations) seedInvitations(t *testing.T) {
 
 func (i *invitations) serveInvitations(t *testing.T, address string) string {
 	t.Helper()
-	config := strings.Replace(i.config, invitationDB, address, 1)
-	write(t, i.scratch+"/invitations_app/service.yaml", []byte(config))
+	cfg := parseInvitationsConfig(t, i.config)
+	cfg.Postgres.Address = address
+	write(t, i.scratch+"/invitations_app/service.yaml", marshalInvitationsConfig(t, cfg))
 	return i.start(t, "65532:65532", "/app", []string{
 		"--pid", "container:" + i.network,
 		"--mount", bind(i.scratch+"/api", "/app"),
@@ -136,7 +184,9 @@ func (i *invitations) startup(t *testing.T) {
 		}
 	}
 	settings := i.config
-	i.config = strings.Replace(settings, "  CAFile: /config/ca.crt", "", 1)
+	noCA := parseInvitationsConfig(t, settings)
+	noCA.Postgres.CAFile = ""
+	i.config = string(marshalInvitationsConfig(t, noCA))
 	fail(invitationDB)
 	i.config = settings
 	fail("wrong.test:5432")
@@ -196,6 +246,6 @@ func (i *invitations) restart(t *testing.T) {
 	}
 	stop(t, id)
 	logs := i.output(t, id)
-	invitationDiagnostic(t, logs, "write", "unavailable", "42501")
-	invitationDiagnostic(t, logs, "read", "unavailable", "42501")
+	invitationDiagnostic(t, logs, "write", "unavailable", pgerrcode.InsufficientPrivilege)
+	invitationDiagnostic(t, logs, "read", "unavailable", pgerrcode.InsufficientPrivilege)
 }

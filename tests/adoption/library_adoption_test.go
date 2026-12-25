@@ -4,7 +4,8 @@ package adoption_test
 
 import (
 	"bytes"
-	"encoding/json"
+	"context"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"io/fs"
@@ -18,9 +19,11 @@ import (
 	"testing"
 	"time"
 
+	"go.yaml.in/yaml/v2"
 	"golang.org/x/mod/modfile"
 
 	"example.com/backend/tests/fixtures/adoptiontest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 const standaloneProductApp = "services/standalone"
@@ -289,7 +292,7 @@ func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone, minValue 
 	addr := freeLoopbackAddr(t)
 	cfgRel := filepath.Join(standaloneProductApp, "etc", "standalone.yaml")
 	cfgPath := filepath.Join(product.dir, cfgRel)
-	write(t, cfgPath, []byte(fmt.Sprintf("Profile: local\nListenOn: %s\nTimeoutMillis: 1000\nMaxConcurrent: 32\nMaxBytes: 4096\n", addr)))
+	write(t, cfgPath, marshalLocalYAML(t, addr))
 
 	proc := startStandaloneProc(t, product.bin, product.dir, cfgRel, "http://"+addr)
 	assertHTTPStatus(t, "http://"+addr+"/livez", http.StatusOK)
@@ -429,7 +432,7 @@ func verifyTripleProcess(t *testing.T, productDir, tripleBin, wantNoSniff string
 	t.Helper()
 	addr := freeLoopbackAddr(t)
 	cfgRel := filepath.Join("services", "triple", "etc", "triple.yaml")
-	write(t, filepath.Join(productDir, cfgRel), []byte(fmt.Sprintf("Profile: local\nListenOn: %s\nTimeoutMillis: 1000\nMaxConcurrent: 32\nMaxBytes: 4096\n", addr)))
+	write(t, filepath.Join(productDir, cfgRel), marshalLocalYAML(t, addr))
 
 	proc := startStandaloneProc(t, tripleBin, productDir, cfgRel, "http://"+addr)
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -538,13 +541,16 @@ func regenerateStandaloneBindings(t *testing.T, dir, module string) {
 	spec := read(t, filepath.Join(dir, standaloneProductApp, "standalone.api"))
 	write(t, filepath.Join(stage, standaloneProductApp, "standalone.api"), spec)
 
-	var header strings.Builder
-	for line := range strings.Lines(string(read(t, filepath.Join(dir, "go.mod")))) {
-		if strings.HasPrefix(line, "module ") || strings.HasPrefix(line, "go ") {
-			header.WriteString(line)
-		}
+	parsed, err := modfile.Parse("go.mod", read(t, filepath.Join(dir, "go.mod")), nil)
+	check(t, err)
+	stageMod := &modfile.File{}
+	check(t, stageMod.AddModuleStmt(parsed.Module.Mod.Path))
+	if parsed.Go != nil {
+		check(t, stageMod.AddGoStmt(parsed.Go.Version))
 	}
-	write(t, filepath.Join(stage, "go.mod"), []byte(header.String()))
+	formatted, err := stageMod.Format()
+	check(t, err)
+	write(t, filepath.Join(stage, "go.mod"), formatted)
 	run(t, stage, "go", "work", "init", ".")
 	run(t, stage, "env", "HOME="+stage, "TMPDIR="+stage, "GOWORK="+stage+"/go.work",
 		"goctl", "api", "go", "--api", standaloneProductApp+"/standalone.api", "--dir", standaloneProductApp)
@@ -598,15 +604,30 @@ func normalizePaths(paths []string, module string) []string {
 }
 
 func normalizeBinaryModules(mods []string, module string) []string {
-	out := make([]string, 0, len(mods))
-	for _, m := range mods {
-		if m == module {
-			continue
-		}
-		out = append(out, m)
-	}
+	out := slices.DeleteFunc(slices.Clone(mods), func(m string) bool {
+		return m == module
+	})
 	slices.Sort(out)
 	return out
+}
+
+func marshalLocalYAML(t *testing.T, listenOn string) []byte {
+	t.Helper()
+	raw, err := yaml.Marshal(struct {
+		Profile       string `yaml:"Profile"`
+		ListenOn      string `yaml:"ListenOn"`
+		TimeoutMillis int64  `yaml:"TimeoutMillis"`
+		MaxConcurrent int    `yaml:"MaxConcurrent"`
+		MaxBytes      int64  `yaml:"MaxBytes"`
+	}{
+		Profile:       "local",
+		ListenOn:      listenOn,
+		TimeoutMillis: 1000,
+		MaxConcurrent: 32,
+		MaxBytes:      4096,
+	})
+	check(t, err)
+	return raw
 }
 
 func strippedStandaloneEnv(t *testing.T) []string {
@@ -621,13 +642,13 @@ func strippedStandaloneEnv(t *testing.T) []string {
 
 type standaloneProc struct {
 	cmd  *exec.Cmd
-	logs *syncBuffer
+	logs *probe.SyncBuffer
 	done bool
 }
 
 func startStandaloneProc(t *testing.T, binary, workdir, cfgFile, baseURL string) *standaloneProc {
 	t.Helper()
-	logs := &syncBuffer{}
+	logs := &probe.SyncBuffer{}
 	cmd := exec.CommandContext(t.Context(), binary, "-f", cfgFile)
 	cmd.Dir = workdir
 	cmd.Env = strippedStandaloneEnv(t)
@@ -641,22 +662,12 @@ func startStandaloneProc(t *testing.T, binary, workdir, cfgFile, baseURL string)
 		}
 	})
 
-	client := &http.Client{Timeout: 500 * time.Millisecond}
-	defer client.CloseIdleConnections()
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(25 * time.Millisecond) {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/readyz", http.NoBody)
-		check(t, err)
-		resp, err := client.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return p
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("standalone binary %s did not become ready:\n%s", binary, logs.String())
-		}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if ready := probe.WaitReady(ctx, baseURL, http.StatusOK, 65536); ready.Err != nil || ready.Status != http.StatusOK {
+		t.Fatalf("standalone binary %s did not become ready: status=%d err=%v\n%s", binary, ready.Status, ready.Err, logs.String())
 	}
+	return p
 }
 
 func stopStandaloneProc(t *testing.T, p *standaloneProc, label string) {

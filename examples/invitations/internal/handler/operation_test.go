@@ -13,8 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
@@ -118,7 +118,7 @@ func (m *model) create(ctx context.Context, who svc.Actor, key, email string) (t
 	if m.commitErr != nil {
 		return types.Created{}, "", m.commitErr
 	}
-	id := uuid.NewString()
+	id := uuid.New().String()
 	m.records[scope] = types.Invitation{ID: id, Email: email}
 	return types.Created{ID: id}, idempotency.OutcomeCreated, nil
 }
@@ -315,7 +315,7 @@ func create(t *testing.T, s *httptest.Server, r *http.Request) string {
 		t.Fatal(err)
 	}
 	id, err := uuid.Parse(created.ID)
-	if err != nil || id == uuid.Nil || created.ID != id.String() || !slices.Equal(res.header.Values("Location"), []string{collection + "/" + created.ID}) {
+	if err != nil || id == uuid.Nil() || created.ID != id.String() || !slices.Equal(res.header.Values("Location"), []string{collection + "/" + created.ID}) {
 		t.Fatalf("invalid creation: %v %s", res.header, res.body)
 	}
 	return created.ID

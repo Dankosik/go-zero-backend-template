@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"os"
@@ -67,7 +67,7 @@ func newConnectionObservers(t *testing.T, ctx context.Context, setup startupProb
 			Active int   `json:"connections"`
 			Total  int64 `json:"total_connections"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&stats); err != nil {
+		if err := json.UnmarshalRead(resp.Body, &stats); err != nil {
 			t.Fatal(err)
 		}
 		return stats.Active, stats.Total

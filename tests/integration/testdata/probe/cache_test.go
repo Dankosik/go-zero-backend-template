@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 
@@ -60,15 +61,10 @@ func operator(t *testing.T) *redis.Client {
 	t.Cleanup(func() { _ = c.Close() })
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	for {
-		err := c.Ping(ctx).Err()
-		if err == nil {
-			break
-		}
-		if ctx.Err() != nil {
-			t.Fatalf("Valkey not accepting authenticated TLS connections (%T)", err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if _, err := backoff.Retry(ctx, func() (struct{}, error) {
+		return struct{}{}, c.Ping(ctx).Err()
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatalf("Valkey not accepting authenticated TLS connections (%T)", err)
 	}
 	return c
 }
@@ -416,22 +412,22 @@ func TestCacheRecovery(t *testing.T) {
 	op := operator(t)
 	ctx := t.Context()
 	observer := session(t, "postgres")
-	start := time.Now()
+	waitCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
 	for i, endpoint := range []string{api, replica} {
 		id := 81 + i
-		for {
+		if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
 			before := reads(t, observer)
 			request(ctx, endpoint, display, item(id)).expect(t, 200, representation(id))
 			if reads(t, observer) != before+1 {
 				t.Fatal("expected one source read per cold request during recovery")
 			}
 			if op.PTTL(ctx, key(id)).Val() > 0 {
-				break
+				return struct{}{}, nil
 			}
-			if time.Since(start) > 4*time.Second {
-				t.Fatal("application connection pool did not recover")
-			}
-			time.Sleep(100 * time.Millisecond)
+			return struct{}{}, errors.New("application connection pool did not recover")
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(100*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			t.Fatal(err)
 		}
 		get(ctx, endpoint, "/readyz").expect(t, 200, "")
 	}

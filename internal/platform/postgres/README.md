@@ -82,7 +82,7 @@ COMMIT;
 
 ## Endpoint and trust
 
-Copy [endpoint](../endpoint/endpoint.go), [secretfile](../secretfile/secret.go), [runtime/otelcache](../runtime/otelcache/cache.go). `Address` (`DATA_ADDRESS` for migrations): one approved lowercase DNS name or canonical IP + nonzero port (`db.example.test:5432`, `[2001:db8::10]:5432`); forbid wildcards, URL options, host lists, ambient `PG*`.
+Copy [endpoint](../endpoint/endpoint.go), [secretfile](../secretfile/secret.go), [tlsroots](../tlsroots/roots.go), [runtime/otelcache](../runtime/otelcache/cache.go). `Address` (`DATA_ADDRESS` for migrations): one approved lowercase DNS name or canonical IP + nonzero port (`db.example.test:5432`, `[2001:db8::10]:5432`); forbid wildcards, URL options, host lists, ambient `PG*`.
 
 Mount explicit CA + process password file only. Require SCRAM-SHA-256 and verified TLS matching DNS/IP SAN (DNS keeps hostname through resolution); each session verifies identity, primary, privileges, `search_path` (changed grants on live sessions need projection checks). Rotation: stage trust, replace processes deliberately, coordinate single-password cutover, verify fresh session per role before retiring old trust, confirm old creds/CA fail; on error halt and restore last authorized files + server settings (never disable verification). Isolated test: `go test -count=1 -tags=integration -run '^TestPostgresDNS$' ./tests/adoption` ([postgres_dns_test.go](../../../tests/adoption/postgres_dns_test.go); test deployment DNS/routing separately).
 

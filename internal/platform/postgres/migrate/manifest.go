@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -96,15 +97,46 @@ func executableDigest() (string, error) {
 }
 
 func regularFile(name string) ([]byte, error) {
-	info, err := os.Lstat(name)
+	if name == "" || strings.HasSuffix(name, string(os.PathSeparator)) {
+		return nil, ErrBundle
+	}
+	dir, base := filepath.Dir(name), filepath.Base(name)
+	if base == "." || base == ".." || base == string(os.PathSeparator) {
+		return nil, ErrBundle
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, ErrBundle
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(base)
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, ErrBundle
 	}
-	data, err := os.ReadFile(name) //nolint:gosec // G304: service-owned verification SQL path
-	if err != nil || len(data) == 0 {
+	f, err := root.Open(base)
+	if err != nil {
+		return nil, ErrBundle
+	}
+	openedInfo, err := f.Stat()
+	if err != nil || !openedInfo.Mode().IsRegular() || !os.SameFile(info, openedInfo) {
+		_ = f.Close()
+		return nil, ErrBundle
+	}
+	data, err := io.ReadAll(f)
+	if errors.Join(err, f.Close()) != nil || len(data) == 0 {
 		return nil, ErrBundle
 	}
 	return data, nil
+}
+
+func manifestAbsent(dir string) bool {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	defer func() { _ = root.Close() }()
+	_, err = root.Lstat("manifest.json")
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 func (o Options) admit(profile Profile, files []Source) (string, []string, error) {
@@ -134,10 +166,10 @@ func (o Options) admit(profile Profile, files []Source) (string, []string, error
 		extensionCheck = digest(data)
 		queries = append(queries, sqlText)
 	}
-	record := filepath.Join(filepath.Dir(o.Dir), "manifest.json")
+	manifestDir := filepath.Dir(o.Dir)
 	r := o.Release
 	if r == nil {
-		if _, err := os.Lstat(record); !errors.Is(err, os.ErrNotExist) {
+		if !manifestAbsent(manifestDir) {
 			return "", nil, ErrBundle
 		}
 		return "local", queries, nil
@@ -145,7 +177,7 @@ func (o Options) admit(profile Profile, files []Source) (string, []string, error
 	if check == "" || !commitName.MatchString(r.Revision) || !digestName.MatchString(r.Image) || !digestName.MatchString(r.Manifest) {
 		return "", nil, ErrBundle
 	}
-	data, err := regularFile(record)
+	data, err := regularFile(filepath.Join(manifestDir, "manifest.json"))
 	if err != nil || digest(data) != r.Manifest {
 		return "", nil, ErrBundle
 	}

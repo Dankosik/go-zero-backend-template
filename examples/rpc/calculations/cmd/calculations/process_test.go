@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -213,21 +214,22 @@ func ready(t *testing.T, base string, status int) {
 		}
 		return send(req)
 	}
-	for {
+	pending := errors.New("service readiness did not converge")
+	r, err := backoff.Retry(ctx, func() (response, error) {
 		r := get("/readyz")
 		if r.err == nil && r.status == status {
-			if status == 503 {
-				r.check(t, status, "unavailable")
-			}
-			if live := get("/livez"); live.err != nil || live.status != 200 {
-				t.Fatalf("liveness: %+v", live)
-			}
-			return
+			return r, nil
 		}
-		if ctx.Err() != nil {
-			t.Fatalf("expected readiness %d, got %+v", status, r)
-		}
-		time.Sleep(10 * time.Millisecond)
+		return r, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("expected readiness %d, got %+v", status, r)
+	}
+	if status == 503 {
+		r.check(t, status, "unavailable")
+	}
+	if live := get("/livez"); live.err != nil || live.status != 200 {
+		t.Fatalf("liveness: %+v", live)
 	}
 }
 
@@ -293,16 +295,18 @@ func TestCalculations(t *testing.T) {
 	recovered := func(t *testing.T) {
 		t.Helper()
 		ready(t, base, 200)
-		until := time.Now().Add(8 * time.Second)
-		for {
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancelWait()
+		pending := errors.New("dependency unavailable")
+		reply, _ := backoff.Retry(waitCtx, func() (response, error) {
 			reply := post(t.Context(), base, "/final")
-			if reply.status != 503 || time.Now().After(until) {
-				reply.check(t, 200, complete)
-				break
+			if reply.status != 503 {
+				return reply, nil
 			}
 			reply.check(t, 503, "dependency_unavailable")
-			time.Sleep(25 * time.Millisecond)
-		}
+			return reply, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+		reply.check(t, 200, complete)
 		for _, path := range []string{"/final", "/preview"} {
 			beforeRate, beforeOffer := r.calls.Load(), c.calls.Load()
 			post(t.Context(), base, path).check(t, 200, complete)
@@ -436,20 +440,26 @@ func TestCalculations(t *testing.T) {
 		}
 		ready(t, base, 503)
 		post(t.Context(), base, "/final").check(t, 503, "unavailable")
-		until := time.Now().Add(1500 * time.Millisecond)
-		for {
-			conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		closeCtx, cancelClose := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+		defer cancelClose()
+		dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+		stillOpen := errors.New("listener still open")
+		_, err := backoff.Retry(closeCtx, func() (struct{}, error) {
+			conn, err := dialer.DialContext(closeCtx, "tcp", addr)
 			if errors.Is(err, syscall.ECONNREFUSED) {
-				break
+				return struct{}{}, nil
 			}
 			if err != nil {
-				t.Fatal(err)
+				return struct{}{}, backoff.Permanent(err)
 			}
 			conn.Close()
-			if time.Now().After(until) {
+			return struct{}{}, stillOpen
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+		if err != nil {
+			if closeCtx.Err() != nil {
 				t.Fatal("listener did not close")
 			}
-			time.Sleep(10 * time.Millisecond)
+			t.Fatal(err)
 		}
 		call.rates.release <- nil
 		call.catalog.release <- nil

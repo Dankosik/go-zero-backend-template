@@ -15,7 +15,7 @@ func Local(worker river.Worker[expiry.DraftExpiryCheck]) *jobs.Registry {
 	return r
 }
 
-func Relay(worker river.Worker[outbox.PublishEventV1]) *jobs.Registry {
+func Relay[W river.Worker[outbox.PublishEventV1]](worker W) *jobs.Registry {
 	r := jobs.NewRegistry()
 	jobs.RegisterMaintenance[expiry.DraftExpiryCheck](r)
 	jobs.Register(r, outbox.Queue, 2, worker)

@@ -5,15 +5,16 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"example.com/backend/internal/platform/postgres"
 )
 
 func TestStatementTimeoutAndLostCommit(t *testing.T) {
-	server := &pgconn.PgError{Code: "57014"}
+	server := &pgconn.PgError{Code: pgerrcode.QueryCanceled}
 	err := commandFailure(t.Context(), server)
-	if kind, cause := postgres.Classify(t.Context(), err); !errors.Is(err, ErrTimeout) || kind != postgres.Timeout || cause != "57014" {
+	if kind, cause := postgres.Classify(t.Context(), err); !errors.Is(err, ErrTimeout) || kind != postgres.Timeout || cause != pgerrcode.QueryCanceled {
 		t.Fatalf("statement timeout lost PostgreSQL cause, got %v/%s", kind, cause)
 	}
 	interrupted, cancel := context.WithCancel(t.Context())

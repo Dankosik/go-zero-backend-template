@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -14,8 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
@@ -196,7 +197,7 @@ func TestDraftCancelTransition(t *testing.T) {
 
 	createDraft := func(t *testing.T, serve http.HandlerFunc) repository.Response {
 		t.Helper()
-		w := post(t.Context(), serve, body, `"`+uuid.NewString()+`"`)
+		w := post(t.Context(), serve, body, `"`+uuid.New().String()+`"`)
 		if w.Code != http.StatusCreated {
 			t.Fatalf("create draft returned %d %s", w.Code, w.Body.String())
 		}
@@ -238,7 +239,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		check(t, err)
 		release := installCommitBarrier(t, observer, 931, "cancelled")
 
-		cancelKey := `"` + uuid.NewString() + `"`
+		cancelKey := `"` + uuid.New().String() + `"`
 		resA := make(chan *httptest.ResponseRecorder, 1)
 		go func() { resA <- cancelDraft(t.Context(), replicaA, draft.DraftID, 1, cancelKey) }()
 
@@ -303,8 +304,8 @@ func TestDraftCancelTransition(t *testing.T) {
 		if replay.Code != http.StatusOK || !bytes.Equal(replay.Body.Bytes(), gotB.Body.Bytes()) {
 			t.Fatalf("subsequent replay got %d %s", replay.Code, replay.Body.String())
 		}
-		problem(t, cancelDraft(t.Context(), replicaB, draft.DraftID, 1, `"`+uuid.NewString()+`"`), http.StatusConflict, "version_conflict")
-		problem(t, cancelDraft(t.Context(), replicaB, draft.DraftID, 2, `"`+uuid.NewString()+`"`), http.StatusConflict, "version_conflict")
+		problem(t, cancelDraft(t.Context(), replicaB, draft.DraftID, 1, `"`+uuid.New().String()+`"`), http.StatusConflict, "version_conflict")
+		problem(t, cancelDraft(t.Context(), replicaB, draft.DraftID, 2, `"`+uuid.New().String()+`"`), http.StatusConflict, "version_conflict")
 		assertSQLTrue(t, observer, `SELECT count(*)=1 FROM app.request_receipt WHERE operation='cancel_draft'`)
 		if got := transitionCount(t, observer); got != 1 {
 			t.Fatalf("expected transitions to stay 1, got %d", got)
@@ -333,7 +334,7 @@ func TestDraftCancelTransition(t *testing.T) {
 			WHERE usename='orders_worker' AND lower(query)='commit'
 			  AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`).Scan(&workerPID))
 
-		cancelKey := `"` + uuid.NewString() + `"`
+		cancelKey := `"` + uuid.New().String() + `"`
 		res := make(chan *httptest.ResponseRecorder, 1)
 		go func() { res <- cancelDraft(t.Context(), replica, draft.DraftID, 1, cancelKey) }()
 
@@ -373,7 +374,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		check(t, tx.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&blockerPID))
 
 		res := make(chan *httptest.ResponseRecorder, 1)
-		go func() { res <- cancelDraft(t.Context(), replica, draft.DraftID, 1, `"`+uuid.NewString()+`"`) }()
+		go func() { res <- cancelDraft(t.Context(), replica, draft.DraftID, 1, `"`+uuid.New().String()+`"`) }()
 
 		awaitSQL(t, observer, `SELECT EXISTS (
 			SELECT FROM pg_stat_activity WHERE usename='orders_app' AND $1=ANY(pg_blocking_pids(pid))
@@ -399,7 +400,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		_, err := observer.Exec(t.Context(), `UPDATE app.order_draft SET expires_at=now()-interval '1 minute' WHERE draft_id=$1`, draft.DraftID)
 		check(t, err)
 
-		problem(t, cancelDraft(t.Context(), replica, draft.DraftID, 1, `"`+uuid.NewString()+`"`), http.StatusConflict, "conflict")
+		problem(t, cancelDraft(t.Context(), replica, draft.DraftID, 1, `"`+uuid.New().String()+`"`), http.StatusConflict, "conflict")
 		assertSQLTrue(t, observer, `SELECT status='draft' AND revision=1 FROM app.order_draft WHERE draft_id=$1`, draft.DraftID)
 		assertSQLTrue(t, observer, `SELECT NOT EXISTS(SELECT FROM app.request_receipt WHERE operation='cancel_draft')`)
 		if got := transitionCount(t, observer); got != 0 {
@@ -422,7 +423,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		_, replica := mountWithConfig(t, cluster.Config("orders_app"), target, buyer.Access(""))
 		draft := createDraft(t, replica)
 
-		got := cancelDraft(t.Context(), replica, draft.DraftID, 1, `"`+uuid.NewString()+`"`)
+		got := cancelDraft(t.Context(), replica, draft.DraftID, 1, `"`+uuid.New().String()+`"`)
 		if got.Code != http.StatusOK {
 			t.Fatalf("cancel returned %d %s", got.Code, got.Body.String())
 		}
@@ -467,21 +468,21 @@ func TestDraftCancelTransition(t *testing.T) {
 
 		draftA := createDraft(t, replica)
 		draftB := createDraft(t, replica)
-		foreignID := uuid.NewString()
-		otherProductDraftID := uuid.NewString()
+		foreignID := uuid.New().String()
+		otherProductDraftID := uuid.New().String()
 		_, err := observer.Exec(t.Context(), `INSERT INTO app.order_draft
 			(tenant_id, draft_id, principal_id, product_id, quantity, amount_minor, currency, offer_revision, expires_at)
 			VALUES
 			('10000000-0000-4000-8000-000000000001', $1, $2, $3, 1, 100, 'USD', 7, now()+interval '30 minutes'),
 			('10000000-0000-4000-8000-000000000001', $4, '20000000-0000-4000-8000-000000000001', $5, 1, 100, 'USD', 7, now()+interval '30 minutes')`,
-			foreignID, uuid.NewString(), product, otherProductDraftID, otherProduct.String())
+			foreignID, uuid.New().String(), product, otherProductDraftID, otherProduct.String())
 		check(t, err)
 
-		cancelKey := `"` + uuid.NewString() + `"`
-		problem(t, cancelDraft(t.Context(), replica, uuid.NewString(), 1, `"`+uuid.NewString()+`"`), http.StatusNotFound, "not_found")
-		problem(t, cancelDraft(t.Context(), replica, foreignID, 1, `"`+uuid.NewString()+`"`), http.StatusNotFound, "not_found")
-		problem(t, cancelDraft(t.Context(), replica, otherProductDraftID, 1, `"`+uuid.NewString()+`"`), http.StatusForbidden, "forbidden")
-		problem(t, cancelDraft(t.Context(), replica, draftB.DraftID, 2, `"`+uuid.NewString()+`"`), http.StatusConflict, "version_conflict")
+		cancelKey := `"` + uuid.New().String() + `"`
+		problem(t, cancelDraft(t.Context(), replica, uuid.New().String(), 1, `"`+uuid.New().String()+`"`), http.StatusNotFound, "not_found")
+		problem(t, cancelDraft(t.Context(), replica, foreignID, 1, `"`+uuid.New().String()+`"`), http.StatusNotFound, "not_found")
+		problem(t, cancelDraft(t.Context(), replica, otherProductDraftID, 1, `"`+uuid.New().String()+`"`), http.StatusForbidden, "forbidden")
+		problem(t, cancelDraft(t.Context(), replica, draftB.DraftID, 2, `"`+uuid.New().String()+`"`), http.StatusConflict, "version_conflict")
 		assertSQLTrue(t, observer, `SELECT bool_and(status='draft' AND revision=1) FROM app.order_draft`)
 		assertSQLTrue(t, observer, `SELECT NOT EXISTS(SELECT FROM app.request_receipt WHERE operation='cancel_draft')`)
 
@@ -504,10 +505,10 @@ func TestDraftCancelTransition(t *testing.T) {
 			tenantID    string
 			principalID string
 		}{
-			{"other_principal", "10000000-0000-4000-8000-000000000001", uuid.NewString()},
-			{"other_tenant", uuid.NewString(), "20000000-0000-4000-8000-000000000001"},
+			{"other_principal", "10000000-0000-4000-8000-000000000001", uuid.New().String()},
+			{"other_tenant", uuid.New().String(), "20000000-0000-4000-8000-000000000001"},
 		} {
-			ownDraftID := uuid.NewString()
+			ownDraftID := uuid.New().String()
 			_, err = observer.Exec(t.Context(), `INSERT INTO app.order_draft
 				(tenant_id, draft_id, principal_id, product_id, quantity, amount_minor, currency, offer_revision, expires_at)
 				VALUES ($1, $2, $3, $4, 1, 100, 'USD', 7, now()+interval '30 minutes')`,
@@ -559,7 +560,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		check(t, err)
 
 		draftDel := createDraft(t, replica)
-		delKey := `"` + uuid.NewString() + `"`
+		delKey := `"` + uuid.New().String() + `"`
 		if w := cancelDraft(t.Context(), replica, draftDel.DraftID, 1, delKey); w.Code != http.StatusOK {
 			t.Fatalf("cancel before delete returned %d %s", w.Code, w.Body.String())
 		}
@@ -569,7 +570,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		check(t, err)
 		problem(t, cancelDraft(t.Context(), replica, draftDel.DraftID, 1, delKey), http.StatusForbidden, "forbidden")
 
-		_, err = observer.Exec(t.Context(), `UPDATE app.order_draft SET principal_id=$1 WHERE draft_id=$2`, uuid.NewString(), draftA.DraftID)
+		_, err = observer.Exec(t.Context(), `UPDATE app.order_draft SET principal_id=$1 WHERE draft_id=$2`, uuid.New().String(), draftA.DraftID)
 		check(t, err)
 		problem(t, cancelDraft(t.Context(), replica, draftA.DraftID, 1, cancelKey), http.StatusForbidden, "forbidden")
 		_, err = observer.Exec(t.Context(), `UPDATE app.order_draft SET principal_id='20000000-0000-4000-8000-000000000001' WHERE draft_id=$1`, draftA.DraftID)
@@ -625,7 +626,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		check(t, err)
 		var locked string
 		check(t, tx.QueryRow(t.Context(), `SELECT draft_id::text FROM app.order_draft WHERE draft_id=$1 FOR UPDATE`, draftB.DraftID).Scan(&locked))
-		keyB := `"` + uuid.NewString() + `"`
+		keyB := `"` + uuid.New().String() + `"`
 		problem(t, cancelDraft(t.Context(), replica, draftB.DraftID, 1, keyB), http.StatusServiceUnavailable, "dependency_unavailable")
 		check(t, tx.Rollback(t.Context()))
 		assertSQLTrue(t, observer, `SELECT status='draft' AND revision=1 FROM app.order_draft WHERE draft_id=$1`, draftB.DraftID)
@@ -658,7 +659,7 @@ func TestDraftCancelTransition(t *testing.T) {
 			held, err := singleSvc.Drafts.Store.Pool.Acquire(t.Context())
 			check(t, err)
 			defer held.Release()
-			problem(t, cancelDraft(t.Context(), singleReplica, draft.DraftID, 1, `"`+uuid.NewString()+`"`), http.StatusServiceUnavailable, "dependency_unavailable")
+			problem(t, cancelDraft(t.Context(), singleReplica, draft.DraftID, 1, `"`+uuid.New().String()+`"`), http.StatusServiceUnavailable, "dependency_unavailable")
 		})
 
 		t.Run("foreign_principal_does_not_wait_on_locked_draft", func(t *testing.T) {
@@ -678,12 +679,12 @@ func TestDraftCancelTransition(t *testing.T) {
 			defer func() { _ = tx.Rollback(t.Context()) }()
 			var locked string
 			check(t, tx.QueryRow(t.Context(), `SELECT draft_id::text FROM app.order_draft WHERE draft_id=$1 FOR UPDATE`, draft.DraftID).Scan(&locked))
-			problem(t, cancelDraft(t.Context(), foreignReplica, draft.DraftID, 1, `"`+uuid.NewString()+`"`), http.StatusNotFound, "not_found")
+			problem(t, cancelDraft(t.Context(), foreignReplica, draft.DraftID, 1, `"`+uuid.New().String()+`"`), http.StatusNotFound, "not_found")
 			check(t, tx.Rollback(t.Context()))
 		})
 
 		t.Run("replay_panic_releases_pool_connection", func(t *testing.T) {
-			cancelKey := `"` + uuid.NewString() + `"`
+			cancelKey := `"` + uuid.New().String() + `"`
 			okResp := cancelDraft(t.Context(), singleReplica, draft.DraftID, 1, cancelKey)
 			if okResp.Code != http.StatusOK {
 				t.Fatalf("initial cancel returned %d %s", okResp.Code, okResp.Body.String())
@@ -716,7 +717,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		draftB := createDraft(t, replicaWinner)
 		release := installCommitBarrier(t, observer, 934, "cancelled")
 
-		cancelKey := `"` + uuid.NewString() + `"`
+		cancelKey := `"` + uuid.New().String() + `"`
 		resWinner := make(chan *httptest.ResponseRecorder, 1)
 		go func() { resWinner <- cancelDraft(t.Context(), replicaWinner, draftA.DraftID, 1, cancelKey) }()
 
@@ -779,7 +780,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		var locked string
 		check(t, tx.QueryRow(t.Context(), `SELECT draft_id::text FROM app.order_draft WHERE draft_id=$1 FOR UPDATE`, draftLock.DraftID).Scan(&locked))
 
-		timeoutKey := `"` + uuid.NewString() + `"`
+		timeoutKey := `"` + uuid.New().String() + `"`
 		tightCtx, tightCancel := context.WithTimeout(t.Context(), 900*time.Millisecond)
 		problem(t, cancelDraft(tightCtx, replicaB, draftLock.DraftID, 1, timeoutKey), http.StatusGatewayTimeout, "timeout")
 		tightCancel()
@@ -801,7 +802,7 @@ func TestDraftCancelTransition(t *testing.T) {
 
 		draftCommit := createDraft(t, replicaB)
 		release := installCommitBarrier(t, observer, 933, "cancelled")
-		commitKey := `"` + uuid.NewString() + `"`
+		commitKey := `"` + uuid.New().String() + `"`
 		res := make(chan *httptest.ResponseRecorder, 1)
 		go func() { res <- cancelDraft(t.Context(), replicaA, draftCommit.DraftID, 1, commitKey) }()
 
@@ -882,11 +883,11 @@ func TestDraftCancelTransition(t *testing.T) {
 			return `"` + raw + `"`
 		}
 
-		problem(t, cancelDraft(t.Context(), replica, uuid.NewString(), 1, record(uuid.NewString(), "failed")), http.StatusNotFound, "not_found")
-		problem(t, cancelDraft(t.Context(), replica, draftOK.DraftID, 2, record(uuid.NewString(), "failed")), http.StatusConflict, "version_conflict")
-		problem(t, cancelDraft(t.Context(), replica, draftExpired.DraftID, 1, record(uuid.NewString(), "failed")), http.StatusConflict, "conflict")
+		problem(t, cancelDraft(t.Context(), replica, uuid.New().String(), 1, record(uuid.New().String(), "failed")), http.StatusNotFound, "not_found")
+		problem(t, cancelDraft(t.Context(), replica, draftOK.DraftID, 2, record(uuid.New().String(), "failed")), http.StatusConflict, "version_conflict")
+		problem(t, cancelDraft(t.Context(), replica, draftExpired.DraftID, 1, record(uuid.New().String(), "failed")), http.StatusConflict, "conflict")
 
-		winRaw := uuid.NewString()
+		winRaw := uuid.New().String()
 		if w := cancelDraft(t.Context(), replica, draftOK.DraftID, 1, record(winRaw, "created")); w.Code != http.StatusOK {
 			t.Fatalf("cancel returned %d %s", w.Code, w.Body.String())
 		}
@@ -915,15 +916,15 @@ func TestDraftCancelTransition(t *testing.T) {
 		var blockerPID int32
 		check(t, tx.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&blockerPID))
 
-		problem(t, cancelDraft(t.Context(), replica, draftContended.DraftID, 1, record(uuid.NewString(), "unavailable")), http.StatusServiceUnavailable, "dependency_unavailable")
+		problem(t, cancelDraft(t.Context(), replica, draftContended.DraftID, 1, record(uuid.New().String(), "unavailable")), http.StatusServiceUnavailable, "dependency_unavailable")
 
 		tightCtx, tightCancel := context.WithTimeout(t.Context(), 900*time.Millisecond)
-		problem(t, cancelDraft(tightCtx, replica, draftContended.DraftID, 1, record(uuid.NewString(), "timeout")), http.StatusGatewayTimeout, "timeout")
+		problem(t, cancelDraft(tightCtx, replica, draftContended.DraftID, 1, record(uuid.New().String(), "timeout")), http.StatusGatewayTimeout, "timeout")
 		tightCancel()
 
 		cancelCtx, cancelReq := context.WithCancel(t.Context())
 		cancelDone := make(chan *httptest.ResponseRecorder, 1)
-		canceledKey := record(uuid.NewString(), "canceled")
+		canceledKey := record(uuid.New().String(), "canceled")
 		go func() { cancelDone <- cancelDraft(cancelCtx, replica, draftContended.DraftID, 1, canceledKey) }()
 		awaitSQL(t, observer, `SELECT EXISTS (
 			SELECT FROM pg_stat_activity WHERE usename='orders_app' AND $1=ANY(pg_blocking_pids(pid))
@@ -950,7 +951,7 @@ func TestDraftCancelTransition(t *testing.T) {
 			}
 		}
 		t.Cleanup(dropAbortTrigger)
-		abortRaw := uuid.NewString()
+		abortRaw := uuid.New().String()
 		problem(t, cancelDraft(t.Context(), replica, draftContended.DraftID, 1, record(abortRaw, "aborted")), http.StatusServiceUnavailable, "dependency_unavailable")
 		dropAbortTrigger()
 		assertSQLTrue(t, observer, `SELECT status='draft' AND revision=1 FROM app.order_draft WHERE draft_id=$1`, draftContended.DraftID)
@@ -1025,13 +1026,8 @@ func TestDraftCancelTransition(t *testing.T) {
 		for _, e := range expected {
 			wantMetrics[e.outcome]++
 		}
-		if len(gotMetrics) != len(wantMetrics) {
+		if !maps.Equal(gotMetrics, wantMetrics) {
 			t.Fatalf("idempotency_outcomes_total = %v, want %v", gotMetrics, wantMetrics)
-		}
-		for k, wantCount := range wantMetrics {
-			if gotMetrics[k] != wantCount {
-				t.Fatalf("idempotency_outcomes_total[%q] = %d, want %d (all=%v)", k, gotMetrics[k], wantCount, gotMetrics)
-			}
 		}
 	})
 
@@ -1040,7 +1036,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		service, replica := mountWithConfig(t, cluster.Config("orders_app"), target, buyer.Access(""))
 		draft := createDraft(t, replica)
 
-		cancelKey := `"` + uuid.NewString() + `"`
+		cancelKey := `"` + uuid.New().String() + `"`
 		problem(t, cancelDraft(t.Context(), replica, draft.DraftID, 2, cancelKey), http.StatusConflict, "version_conflict")
 		assertSQLTrue(t, observer, `SELECT status='draft' AND revision=1 FROM app.order_draft WHERE draft_id=$1`, draft.DraftID)
 		assertSQLTrue(t, observer, `SELECT NOT EXISTS(SELECT FROM app.request_receipt WHERE operation='cancel_draft')`)

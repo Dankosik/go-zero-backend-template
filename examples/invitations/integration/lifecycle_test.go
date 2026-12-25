@@ -6,8 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net"
 	"net/http"
@@ -16,15 +15,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
+
 	"example.com/backend/examples/invitations/internal/app"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/tlsroots"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
@@ -199,7 +200,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			cmdCtx, cmdCancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cmdCancel()
 			cmd := exec.CommandContext(cmdCtx, bin, "-f", cfgFile)
-			out := &syncLogBuffer{}
+			out := &probe.SyncBuffer{}
 			cmd.Stdout, cmd.Stderr = out, out
 			check(t, cmd.Start())
 			defer func() {
@@ -208,30 +209,38 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 					_ = cmd.Wait()
 				}
 			}()
-			caBytes, err := os.ReadFile(dir + "/ca.pem")
+			roots, err := tlsroots.LoadFile(dir + "/ca.pem")
 			check(t, err)
 			apiClient := &http.Client{
 				Timeout: 2 * time.Second,
 				Transport: &http.Transport{
 					TLSClientConfig: &tls.Config{
 						MinVersion: tls.VersionTLS13,
-						RootCAs:    mustCertPool(t, caBytes),
+						RootCAs:    roots,
 					},
 				},
 			}
 			defer apiClient.CloseIdleConnections()
 			baseURL := "https://" + listenOn
-			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(25 * time.Millisecond) {
-				resp, reqErr := apiClient.Get(baseURL + "/readyz")
-				if reqErr == nil {
-					_ = resp.Body.Close()
-					if resp.StatusCode == http.StatusOK {
-						break
-					}
+			readyCtx, stopReady := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stopReady()
+			pending := errors.New("not ready")
+			if _, err := backoff.Retry(readyCtx, func() (struct{}, error) {
+				req, err := http.NewRequestWithContext(readyCtx, http.MethodGet, baseURL+"/readyz", http.NoBody)
+				if err != nil {
+					return struct{}{}, backoff.Permanent(err)
 				}
-				if time.Now().After(deadline) {
-					t.Fatalf("invitations API did not recover after provider came back: %s", out.String())
+				resp, err := apiClient.Do(req)
+				if err != nil {
+					return struct{}{}, err
 				}
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return struct{}{}, nil
+				}
+				return struct{}{}, pending
+			}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+				t.Fatalf("invitations API did not recover after provider came back: %s", out.String())
 			}
 			const (
 				accountID = "20000000-0000-4000-8000-000000000001"
@@ -345,30 +354,4 @@ func refuseStartup(t *testing.T, bin string, cfg app.Config, cause string, gate 
 		(cause != "postgres_config" && !strings.Contains(logs, "postgres_closed")) || strings.Contains(logs, "users_done") {
 		t.Fatalf("expected bounded startup failure %s, got %v: %s", cause, err, logs)
 	}
-}
-
-type syncLogBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncLogBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncLogBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func mustCertPool(t *testing.T, pemBytes []byte) *x509.CertPool {
-	t.Helper()
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemBytes) {
-		t.Fatal("invalid test CA PEM")
-	}
-	return pool
 }

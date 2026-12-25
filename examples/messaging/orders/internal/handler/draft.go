@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/messaging/orders/internal/logic"
@@ -37,7 +37,7 @@ type Buyer struct {
 
 func authorizeBuyer(w http.ResponseWriter, r *http.Request, authorize func(*http.Request) Buyer) (Buyer, string, bool) {
 	buyer := authorize(r)
-	if buyer.TenantID == uuid.Nil || buyer.PrincipalID == uuid.Nil {
+	if buyer.TenantID == uuid.Nil() || buyer.PrincipalID == uuid.Nil() {
 		web.Problem(w, http.StatusUnauthorized)
 		return Buyer{}, "", false
 	}

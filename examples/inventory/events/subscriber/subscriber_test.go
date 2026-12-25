@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/inventory/events/subscriber"
@@ -30,10 +30,10 @@ func encodeTestOutcome(t *testing.T, eventID string, pb *v1.PaymentOutcome) even
 
 func validSucceededProto() *v1.PaymentOutcome {
 	return &v1.PaymentOutcome{
-		TenantId:         uuid.Must(uuid.NewV7()).String(),
-		PaymentId:        uuid.Must(uuid.NewV7()).String(),
-		ReservationId:    uuid.Must(uuid.NewV7()).String(),
-		OrderId:          uuid.Must(uuid.NewV7()).String(),
+		TenantId:         uuid.NewV7().String(),
+		PaymentId:        uuid.NewV7().String(),
+		ReservationId:    uuid.NewV7().String(),
+		OrderId:          uuid.NewV7().String(),
 		Status:           v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_SUCCEEDED,
 		EvidenceSource:   "provider_direct",
 		ProviderName:     "simpay",
@@ -43,10 +43,10 @@ func validSucceededProto() *v1.PaymentOutcome {
 
 func validDeclinedProto() *v1.PaymentOutcome {
 	return &v1.PaymentOutcome{
-		TenantId:         uuid.Must(uuid.NewV7()).String(),
-		PaymentId:        uuid.Must(uuid.NewV7()).String(),
-		ReservationId:    uuid.Must(uuid.NewV7()).String(),
-		OrderId:          uuid.Must(uuid.NewV7()).String(),
+		TenantId:         uuid.NewV7().String(),
+		PaymentId:        uuid.NewV7().String(),
+		ReservationId:    uuid.NewV7().String(),
+		OrderId:          uuid.NewV7().String(),
 		Status:           v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_DECLINED,
 		EvidenceSource:   "provider_inquiry",
 		ProviderName:     "simpay",
@@ -57,7 +57,7 @@ func validDeclinedProto() *v1.PaymentOutcome {
 
 func TestDecodeAcceptsValidOutcomes(t *testing.T) {
 	t.Run("succeeded", func(t *testing.T) {
-		eventID := uuid.Must(uuid.NewV7()).String()
+		eventID := uuid.NewV7().String()
 		pb := validSucceededProto()
 		id, out, err := subscriber.Decode(encodeTestOutcome(t, eventID, pb))
 		if err != nil {
@@ -86,7 +86,7 @@ func TestDecodeAcceptsValidOutcomes(t *testing.T) {
 			{"operator_asserted", "operator_asserted", "", "", stock.ReasonCancelledBeforePayment},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				eventID := uuid.Must(uuid.NewV7()).String()
+				eventID := uuid.NewV7().String()
 				pb := validDeclinedProto()
 				pb.EvidenceSource = tc.evidence
 				pb.ProviderName = tc.provName
@@ -105,7 +105,7 @@ func TestDecodeAcceptsValidOutcomes(t *testing.T) {
 }
 
 func TestDecodeRejectsInvalidPayloadsAndEnvelopes(t *testing.T) {
-	eventID := uuid.Must(uuid.NewV7()).String()
+	eventID := uuid.NewV7().String()
 	pb := validSucceededProto()
 	data, err := proto.Marshal(pb)
 	if err != nil {
@@ -113,7 +113,7 @@ func TestDecodeRejectsInvalidPayloadsAndEnvelopes(t *testing.T) {
 	}
 
 	t.Run("wrong_entity_subject", func(t *testing.T) {
-		msg, err := subscriber.PaymentOutcome.Encode(eventID, uuid.Must(uuid.NewV7()).String(), 1, time.Now().UTC(), data)
+		msg, err := subscriber.PaymentOutcome.Encode(eventID, uuid.NewV7().String(), 1, time.Now().UTC(), data)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,9 +148,9 @@ func TestDecodeRejectsInvalidPayloadsAndEnvelopes(t *testing.T) {
 		mutate func(*v1.PaymentOutcome)
 	}{
 		{"missing_order_id", validSucceededProto, func(p *v1.PaymentOutcome) { p.OrderId = "" }},
-		{"nil_tenant_id", validSucceededProto, func(p *v1.PaymentOutcome) { p.TenantId = uuid.Nil.String() }},
+		{"nil_tenant_id", validSucceededProto, func(p *v1.PaymentOutcome) { p.TenantId = uuid.Nil().String() }},
 		{"invalid_payment_id", validSucceededProto, func(p *v1.PaymentOutcome) { p.PaymentId = "not-a-uuid" }},
-		{"nil_reservation_id", validSucceededProto, func(p *v1.PaymentOutcome) { p.ReservationId = uuid.Nil.String() }},
+		{"nil_reservation_id", validSucceededProto, func(p *v1.PaymentOutcome) { p.ReservationId = uuid.Nil().String() }},
 		{"unspecified_status", validSucceededProto, func(p *v1.PaymentOutcome) { p.Status = v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_UNSPECIFIED }},
 		{"succeeded_pre_send", validSucceededProto, func(p *v1.PaymentOutcome) { p.EvidenceSource = "pre_send_rejected" }},
 		{"succeeded_missing_charge", validSucceededProto, func(p *v1.PaymentOutcome) { p.ProviderChargeId = "" }},
@@ -181,7 +181,7 @@ func TestDecodeRejectsInvalidPayloadsAndEnvelopes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			in := tc.base()
 			tc.mutate(in)
-			msg := encodeTestOutcome(t, uuid.Must(uuid.NewV7()).String(), in)
+			msg := encodeTestOutcome(t, uuid.NewV7().String(), in)
 			if _, _, err := subscriber.Decode(msg); !errors.Is(err, inbox.ErrInvalid) {
 				t.Fatalf("Decode(%s) = %v, want ErrInvalid", tc.name, err)
 			}
@@ -190,24 +190,24 @@ func TestDecodeRejectsInvalidPayloadsAndEnvelopes(t *testing.T) {
 }
 
 func TestConstructorsAndAuthorizerFailClosed(t *testing.T) {
-	if subscriber.ServicePrincipal("") != uuid.Nil || subscriber.ServicePrincipal("   ") != uuid.Nil {
+	if subscriber.ServicePrincipal("") != uuid.Nil() || subscriber.ServicePrincipal("   ") != uuid.Nil() {
 		t.Fatal("blank logical consumer produced non-nil service principal")
 	}
 	p := subscriber.ServicePrincipal(subscriber.LogicalConsumer)
-	if p != uuid.MustParse("73b7ec5f-0dac-574b-a933-c8fcbbf8b990") {
+	if p != uuid.MustParse("5398f6be-e70f-8df7-b275-fa47a31f9364") {
 		t.Fatalf("unexpected service principal: %v", p)
 	}
 	historical := subscriber.ServicePrincipal(subscriber.LogicalConsumer + " ")
-	if historical != uuid.MustParse("470d808b-7781-544a-8a3f-fc22f84dea99") {
+	if historical != uuid.MustParse("119091d4-52e3-8059-ad14-1681a15634e4") {
 		t.Fatalf("unexpected historical service principal: %v", historical)
 	}
-	if _, err := subscriber.NewApply(uuid.Nil, subscriber.AuthorizePrincipal(p)); !errors.Is(err, subscriber.ErrConfig) {
+	if _, err := subscriber.NewApply(uuid.Nil(), subscriber.AuthorizePrincipal(p)); !errors.Is(err, subscriber.ErrConfig) {
 		t.Fatalf("NewApply nil principal = %v, want ErrConfig", err)
 	}
 	if _, err := subscriber.NewApply(p, nil); !errors.Is(err, subscriber.ErrConfig) {
 		t.Fatalf("NewApply nil authorizer = %v, want ErrConfig", err)
 	}
-	if _, err := subscriber.NewMatch(uuid.Nil); !errors.Is(err, subscriber.ErrConfig) {
+	if _, err := subscriber.NewMatch(uuid.Nil()); !errors.Is(err, subscriber.ErrConfig) {
 		t.Fatalf("NewMatch nil principal = %v, want ErrConfig", err)
 	}
 	if _, err := subscriber.NewConsumerApply(""); !errors.Is(err, subscriber.ErrConfig) {
@@ -222,7 +222,7 @@ func TestConstructorsAndAuthorizerFailClosed(t *testing.T) {
 		}
 	}
 	auth := subscriber.AuthorizePrincipal(p)
-	tenant := uuid.Must(uuid.NewV7())
+	tenant := uuid.NewV7()
 	allowed := stock.Actor{TenantID: tenant, PrincipalID: p}
 	other := stock.Actor{TenantID: tenant, PrincipalID: historical}
 	if err := auth(t.Context(), nil, allowed, stock.ActionConfirm, stock.Reservation{}); err != nil {

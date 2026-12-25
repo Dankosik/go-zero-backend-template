@@ -3,16 +3,14 @@
 package probe_test
 
 import (
-	"crypto/sha256"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"testing"
+
+	"example.com/backend/tests/fixtures/mailtest"
 )
 
 func TestInvitationEnqueueFailure(t *testing.T) {
@@ -50,54 +48,8 @@ func TestInvitationMailProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	var (
-		mu    sync.Mutex
-		seen  = make(map[string][32]byte)
-		ids   = make(map[string]string)
-		count = 0
-	)
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /emails", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+expectedKey || r.Header.Get("User-Agent") == "" {
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"statusCode":401,"name":"missing_api_key"}`))
-			return
-		}
-		idemKey := r.Header.Get("Idempotency-Key")
-		raw, err := io.ReadAll(r.Body)
-		if err != nil || idemKey == "" {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		var payload struct {
-			To      []string `json:"to"`
-			Subject string   `json:"subject"`
-			Text    string   `json:"text"`
-			HTML    string   `json:"html"`
-		}
-		if json.Unmarshal(raw, &payload) != nil || len(payload.To) != 1 || payload.Subject == "" || payload.Text == "" || payload.HTML == "" {
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			return
-		}
-		sum := sha256.Sum256(raw)
-		mu.Lock()
-		defer mu.Unlock()
-		if old, ok := seen[idemKey]; ok {
-			if old != sum {
-				w.WriteHeader(http.StatusConflict)
-				_, _ = w.Write([]byte(`{"statusCode":409,"name":"invalid_idempotent_request"}`))
-				return
-			}
-			w.Header().Set("Idempotent-Replayed", "true")
-			_, _ = fmt.Fprintf(w, `{"id":%q}`, ids[idemKey])
-			return
-		}
-		count++
-		id := fmt.Sprintf("adopt-msg-%d", count)
-		seen[idemKey] = sum
-		ids[idemKey] = id
-		_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
-	})
+	srv := mailtest.New(expectedKey, "")
+	srv.SetNextID(func(seq int) string { return fmt.Sprintf("adopt-msg-%d", seq) })
 	t.Log("mail ready")
-	t.Fatal(http.ServeTLS(listener, mux, "/mail/server.crt", "/mail/server.key"))
+	t.Fatal(http.ServeTLS(listener, srv, "/mail/server.crt", "/mail/server.key"))
 }

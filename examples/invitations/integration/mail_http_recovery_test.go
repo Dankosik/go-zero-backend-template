@@ -5,18 +5,11 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,276 +17,26 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
+	"example.com/backend/internal/platform/mail/recover/resendcmd"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/mailtest"
+	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/pgtest"
 )
-
-type crashProviderRecord struct {
-	ID   string
-	Body []byte
-	Tags []resend.Tag
-}
-
-type crashTestProvider struct {
-	srv         *httptest.Server
-	caFile      string
-	apiKey      string
-	apiKeyFile  string
-	opKey       string
-	opKeyFile   string
-	accountID   string
-	abortGET    atomic.Bool
-	getHits     atomic.Int32
-	postHits    atomic.Int32
-	mu          sync.Mutex
-	postsByKey  map[string]int
-	accepted    map[string]*crashProviderRecord
-	byID        map[string]*crashProviderRecord
-	seq         int
-	holdAfterOK map[string]struct {
-		accepted chan struct{}
-		release  chan struct{}
-	}
-	dropAfterOK   map[string]bool
-	replyOverride atomic.Pointer[string]
-}
-
-func startCrashTestProvider(t *testing.T) *crashTestProvider {
-	t.Helper()
-	p := &crashTestProvider{
-		apiKey:     "inv-worker-secret-" + uuid.NewString(),
-		opKey:      "inv-operator-secret-" + uuid.NewString(),
-		accountID:  "acct-crash-test",
-		postsByKey: make(map[string]int),
-		accepted:   make(map[string]*crashProviderRecord),
-		byID:       make(map[string]*crashProviderRecord),
-		holdAfterOK: make(map[string]struct {
-			accepted chan struct{}
-			release  chan struct{}
-		}),
-		dropAfterOK: make(map[string]bool),
-	}
-	srv := httptest.NewTLSServer(http.HandlerFunc(p.handle))
-	p.srv = srv
-	t.Cleanup(srv.Close)
-
-	dir := t.TempDir()
-	p.caFile = filepath.Join(dir, "mail_ca.crt")
-	p.apiKeyFile = filepath.Join(dir, "mail_api_key")
-	p.opKeyFile = filepath.Join(dir, "mail_op_key")
-	check(t, os.WriteFile(p.caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
-	check(t, os.WriteFile(p.apiKeyFile, []byte(p.apiKey+"\n"), 0o600))
-	check(t, os.WriteFile(p.opKeyFile, []byte(p.opKey+"\n"), 0o600))
-	return p
-}
-
-func (p *crashTestProvider) workerConfig(from string) resend.Config {
-	return resend.Config{
-		BaseURL:              p.srv.URL,
-		AccountID:            p.accountID,
-		APIKeyFile:           p.apiKeyFile,
-		CAFile:               p.caFile,
-		From:                 from,
-		RequestTimeoutMillis: 2000,
-		MaxWorkers:           1,
-	}
-}
-
-func (p *crashTestProvider) operatorConfig(from string) resend.Config {
-	return resend.Config{
-		BaseURL:              p.srv.URL,
-		AccountID:            p.accountID,
-		APIKeyFile:           p.opKeyFile,
-		CAFile:               p.caFile,
-		From:                 from,
-		RequestTimeoutMillis: 2000,
-		MaxWorkers:           1,
-	}
-}
-
-func (p *crashTestProvider) holdNextAccept(key string) (accepted <-chan struct{}, release func()) {
-	acc := make(chan struct{})
-	rel := make(chan struct{})
-	var once sync.Once
-	p.mu.Lock()
-	p.holdAfterOK[key] = struct {
-		accepted chan struct{}
-		release  chan struct{}
-	}{accepted: acc, release: rel}
-	p.mu.Unlock()
-	return acc, func() { once.Do(func() { close(rel) }) }
-}
-
-func (p *crashTestProvider) dropNextAccept(key string) {
-	p.mu.Lock()
-	p.dropAfterOK[key] = true
-	p.mu.Unlock()
-}
-
-func (p *crashTestProvider) countsFor(key string) (networkPosts, uniqueAccepted int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	networkPosts = p.postsByKey[key]
-	if _, ok := p.accepted[key]; ok {
-		uniqueAccepted = 1
-	}
-	return networkPosts, uniqueAccepted
-}
-
-func (p *crashTestProvider) stored(key string) (*crashProviderRecord, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	rec, ok := p.accepted[key]
-	if !ok {
-		return nil, false
-	}
-	cp := *rec
-	return &cp, true
-}
-
-func (p *crashTestProvider) handle(w http.ResponseWriter, r *http.Request) {
-	auth := r.Header.Get("Authorization")
-	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/emails/") {
-		if auth != "Bearer "+p.opKey && auth != "Bearer "+p.apiKey {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		p.getHits.Add(1)
-		if p.abortGET.Load() {
-			panic(http.ErrAbortHandler)
-		}
-		id := strings.TrimPrefix(r.URL.Path, "/emails/")
-		p.mu.Lock()
-		rec, ok := p.byID[id]
-		p.mu.Unlock()
-		if !ok {
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"statusCode":404,"name":"not_found"}`))
-			return
-		}
-		if reply := p.replyOverride.Load(); reply != nil {
-			_, _ = io.WriteString(w, *reply)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(resend.EmailStatus{
-			ID:        rec.ID,
-			MessageID: "<" + rec.ID + "@mail.example.test>",
-			LastEvent: "delivered",
-			CreatedAt: "2026-12-22T00:00:00Z",
-			Tags:      rec.Tags,
-		})
-		return
-	}
-	if auth != "Bearer "+p.apiKey {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"statusCode":403,"name":"restricted_api_key"}`))
-		return
-	}
-	if r.Method != http.MethodPost || r.URL.Path != "/emails" {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	var payload struct {
-		Tags []resend.Tag `json:"tags"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		w.WriteHeader(http.StatusUnprocessableEntity)
-		return
-	}
-	key := r.Header.Get("Idempotency-Key")
-	if key == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	p.postHits.Add(1)
-	p.mu.Lock()
-	p.postsByKey[key]++
-	existing, found := p.accepted[key]
-	if found {
-		mismatch := !bytes.Equal(existing.Body, raw)
-		id := existing.ID
-		p.mu.Unlock()
-		if mismatch {
-			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`{"statusCode":409,"name":"invalid_idempotent_request"}`))
-			return
-		}
-		w.Header().Set("Idempotent-Replayed", "true")
-		_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
-		return
-	}
-	p.seq++
-	id := fmt.Sprintf("resend-crash-%04d", p.seq)
-	rec := &crashProviderRecord{ID: id, Body: raw, Tags: payload.Tags}
-	p.accepted[key] = rec
-	p.byID[id] = rec
-	hold, hasHold := p.holdAfterOK[key]
-	if hasHold {
-		delete(p.holdAfterOK, key)
-	}
-	drop := p.dropAfterOK[key]
-	if drop {
-		delete(p.dropAfterOK, key)
-	}
-	p.mu.Unlock()
-
-	if hasHold {
-		close(hold.accepted)
-		select {
-		case <-hold.release:
-		case <-r.Context().Done():
-		}
-		panic(http.ErrAbortHandler)
-	}
-	if drop {
-		panic(http.ErrAbortHandler)
-	}
-	if reply := p.replyOverride.Load(); reply != nil {
-		_, _ = io.WriteString(w, *reply)
-		return
-	}
-	_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
-}
-
-func writeUntrustedCAFile(t *testing.T) string {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	check(t, err)
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(7),
-		Subject:               pkix.Name{CommonName: "untrusted-integration-ca"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	check(t, err)
-	path := filepath.Join(t.TempDir(), "untrusted_ca.crt")
-	check(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
-	return path
-}
 
 func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 	cluster := pgtest.Start(t)
@@ -330,7 +73,7 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 
 	createInvitation := func(tb *testing.T, email string) (string, string) {
 		tb.Helper()
-		invID := uuid.NewString()
+		invID := uuid.New().String()
 		tx, err := appPool.Begin(ctx)
 		check(tb, err)
 		_, err = tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
@@ -400,12 +143,13 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 	}
 
 	t.Run("processKilledBetweenProviderAcceptanceAndDBCommit", func(t *testing.T) {
-		prov := startCrashTestProvider(t)
-		mailCfg := prov.workerConfig(fromAddr)
+		prov := mailtest.Start(t)
+		mailCfg := prov.Config(fromAddr)
+		mailCfg.MaxWorkers = 1
 		workerClient, err := resend.New(mailCfg)
 		check(t, err)
 		t.Cleanup(workerClient.CloseIdleConnections)
-		opClient, err := resend.New(prov.operatorConfig(fromAddr))
+		opClient, err := resend.New(prov.OperatorConfig(fromAddr))
 		check(t, err)
 		t.Cleanup(opClient.CloseIdleConnections)
 
@@ -413,7 +157,7 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 		inspectHandler := mailrecover.Handler{
 			Prepare:            prepare.Prepare,
 			Transport:          workerClient,
-			Verify:             resendVerify(opClient),
+			Verify:             resendcmd.NewVerifier(opClient),
 			CheckAccess:        prepare.CheckSourceAccess,
 			DispatchSettleWait: 10 * time.Millisecond,
 		}
@@ -505,7 +249,7 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				invID, delID := createInvitation(t, tc.email)
-				acceptedCh, releaseResp := prov.holdNextAccept(delID)
+				acceptedCh, releaseResp := prov.HoldNextAccept(delID)
 				defer releaseResp()
 
 				proc1 := startWorkerProc(t, cfgPath)
@@ -522,11 +266,11 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 				<-proc1.done
 				releaseResp()
 
-				storedRec, ok := prov.stored(delID)
+				storedRec, ok := prov.ByKey(delID)
 				if !ok {
 					t.Fatal("provider did not receive the delivery ID as Idempotency-Key")
 				}
-				wantHash := sha256.Sum256(append([]byte(delID+"\x00"), storedRec.Body...))
+				wantHash := sha256.Sum256(append([]byte(delID+"\x00"), storedRec.RawBody...))
 				var sent struct {
 					To      []string          `json:"to"`
 					From    string            `json:"from"`
@@ -535,7 +279,7 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 					HTML    string            `json:"html"`
 					Headers map[string]string `json:"headers"`
 				}
-				check(t, json.Unmarshal(storedRec.Body, &sent))
+				check(t, json.Unmarshal(storedRec.RawBody, &sent))
 				rendered, err := prepare.RenderInvitation(1, invID)
 				check(t, err)
 				if len(sent.To) != 1 || sent.To[0] != tc.email || sent.From != fromAddr ||
@@ -577,9 +321,8 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 						deliveryKey, status, dedupeScope, bytes.Equal(savedHash, wantHash[:]),
 						attemptCnt, firstAt, lastAt, uncertainAt, providerID, jobState, jobAttempt)
 				}
-				posts, accepted := prov.countsFor(delID)
-				if posts != 1 || accepted != 1 {
-					t.Fatalf("after SIGKILL provider counts posts=%d accepted=%d, want 1 and 1", posts, accepted)
+				if prov.CallsFor(delID) != 1 {
+					t.Fatalf("after SIGKILL provider posts=%d, want 1", prov.CallsFor(delID))
 				}
 
 				if tc.mutateAfter != nil {
@@ -626,10 +369,10 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 					WHERE d.delivery_id=$1`, delID, tc.wantStatus, tc.wantJob)
 				stopWorkerGracefully(t, proc2)
 
-				postsAfter, acceptedAfter := prov.countsFor(delID)
-				if postsAfter != tc.wantPosts || acceptedAfter != 1 {
-					t.Fatalf("after restart provider counts posts=%d accepted=%d, want %d and 1",
-						postsAfter, acceptedAfter, tc.wantPosts)
+				_, acceptedAfter := prov.ByKey(delID)
+				if prov.CallsFor(delID) != tc.wantPosts || !acceptedAfter {
+					t.Fatalf("after restart provider counts posts=%d accepted=%v, want %d and true",
+						prov.CallsFor(delID), acceptedAfter, tc.wantPosts)
 				}
 
 				finalInspected, err := mailrecover.Inspect(ctx, workerPool, delID, inspectHandler)
@@ -725,11 +468,13 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":"never"}`))
 		}))
 		t.Cleanup(badTLSSrv.Close)
+		untrustedDir := t.TempDir()
+		check(t, mtls.Write(untrustedDir))
 		untrustedClient, err := resend.New(resend.Config{
 			BaseURL:              badTLSSrv.URL,
 			AccountID:            "acct-tls-fail",
 			APIKeyFile:           closedKey,
-			CAFile:               writeUntrustedCAFile(t),
+			CAFile:               filepath.Join(untrustedDir, "ca.pem"),
 			From:                 fromAddr,
 			RequestTimeoutMillis: 1000,
 		})
@@ -747,36 +492,38 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 			t.Fatalf("TLS failure reached server handler %d times, want 0", tlsHits.Load())
 		}
 
-		flakyProv := startCrashTestProvider(t)
-		flakyClient, err := resend.New(flakyProv.workerConfig(fromAddr))
+		flakyProv := mailtest.Start(t)
+		flakyCfg := flakyProv.Config(fromAddr)
+		flakyCfg.MaxWorkers = 1
+		flakyClient, err := resend.New(flakyCfg)
 		check(t, err)
 		t.Cleanup(flakyClient.CloseIdleConnections)
 
 		_, delZeroUncertain := createInvitation(t, "uncertain-zero-window@example.test")
-		flakyProv.dropNextAccept(delZeroUncertain)
+		flakyProv.QueueFor(delZeroUncertain, mailtest.Action{DropAfterAccept: true})
 		runWorkerUntil(t, zeroWindowTransport{inner: flakyClient},
 			`SELECT d.status='needs_reconciliation' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_reconciliation_required' AND j.state='cancelled'
 			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 			WHERE d.delivery_id=$1`, delZeroUncertain)
-		zeroPosts, zeroAccepted := flakyProv.countsFor(delZeroUncertain)
-		if zeroPosts != 1 || zeroAccepted != 1 {
-			t.Fatalf("zero-window uncertain counts posts=%d accepted=%d, want 1 and 1", zeroPosts, zeroAccepted)
+		_, zeroAccepted := flakyProv.ByKey(delZeroUncertain)
+		if flakyProv.CallsFor(delZeroUncertain) != 1 || !zeroAccepted {
+			t.Fatalf("zero-window uncertain counts posts=%d accepted=%v, want 1 and true", flakyProv.CallsFor(delZeroUncertain), zeroAccepted)
 		}
 
 		_, delLaterNet := createInvitation(t, "uncertain-then-dial@example.test")
 		_, err = admin.Exec(ctx, "UPDATE app.river_job SET max_attempts=2 WHERE args->>'delivery_id'=$1", delLaterNet)
 		check(t, err)
-		flakyProv.dropNextAccept(delLaterNet)
+		flakyProv.QueueFor(delLaterNet, mailtest.Action{DropAfterAccept: true})
 		runWorkerUntil(t, flakyClient, `SELECT status='uncertain' AND uncertain_since IS NOT NULL AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, delLaterNet)
 
 		var firstUncertain time.Time
 		check(t, admin.QueryRow(ctx, "SELECT uncertain_since FROM app.mail_deliveries WHERE delivery_id=$1", delLaterNet).Scan(&firstUncertain))
-		postsBeforeClose, acceptedBeforeClose := flakyProv.countsFor(delLaterNet)
-		if postsBeforeClose != 1 || acceptedBeforeClose != 1 {
-			t.Fatalf("after drop provider counts posts=%d accepted=%d, want 1 and 1", postsBeforeClose, acceptedBeforeClose)
+		_, acceptedBeforeClose := flakyProv.ByKey(delLaterNet)
+		if flakyProv.CallsFor(delLaterNet) != 1 || !acceptedBeforeClose {
+			t.Fatalf("after drop provider counts posts=%d accepted=%v, want 1 and true", flakyProv.CallsFor(delLaterNet), acceptedBeforeClose)
 		}
 
-		flakyProv.srv.Close()
+		flakyProv.Close()
 		_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delLaterNet)
 		check(t, err)
 		runWorkerUntil(t, flakyClient, `SELECT d.attempt_count=2 AND j.state='discarded'
@@ -808,7 +555,7 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 			t.Fatalf("Inspect lost uncertainty after later network failure: %+v", inspectedAfterNet)
 		}
 		if _, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delLaterNet, Action: mailrecover.ActionRetry,
+			ID: uuid.New().String(), DeliveryID: delLaterNet, Action: mailrecover.ActionRetry,
 			Actor: "ops-inv", Reason: "must remain blocked as uncertain",
 			ExpectedStatus: "uncertain", ExpectedAttempt: 2,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
@@ -816,7 +563,7 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 			t.Fatalf("plain retry after later network failure returned %v, want ErrDenied", err)
 		}
 		if _, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delLaterNet, Action: mailrecover.ActionRetry,
+			ID: uuid.New().String(), DeliveryID: delLaterNet, Action: mailrecover.ActionRetry,
 			Actor: "ops-inv", Reason: "misled by later mail_unavailable",
 			ExpectedStatus: "retryable", ExpectedAttempt: 2,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
@@ -826,11 +573,13 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 	})
 
 	t.Run("abortedGETDuringRecoveryKeepsStatusUnknownAndNeverSendsEmail", func(t *testing.T) {
-		prov := startCrashTestProvider(t)
-		workerClient, err := resend.New(prov.workerConfig(fromAddr))
+		prov := mailtest.Start(t)
+		workerMailCfg := prov.Config(fromAddr)
+		workerMailCfg.MaxWorkers = 1
+		workerClient, err := resend.New(workerMailCfg)
 		check(t, err)
 		t.Cleanup(workerClient.CloseIdleConnections)
-		opClient, err := resend.New(prov.operatorConfig(fromAddr))
+		opClient, err := resend.New(prov.OperatorConfig(fromAddr))
 		check(t, err)
 		t.Cleanup(opClient.CloseIdleConnections)
 
@@ -851,16 +600,16 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 		}
 
 		_, delID := createInvitation(t, "aborted-get-recover@example.test")
-		prov.replyOverride.Store(new(`{"id":"a/b"}`))
+		prov.QueueFor(delID, mailtest.Action{RawReply: []byte(`{"id":"a/b"}`)})
 		runWorkerUntil(t, `SELECT attempt=1 AND state<>'running' FROM app.river_job WHERE args->>'delivery_id'=$1`, delID)
 		var uncertain bool
 		check(t, admin.QueryRow(ctx, `SELECT status='uncertain' AND uncertain_since IS NOT NULL
 			AND last_error_code='mail_invalid_reply' AND provider_message_id IS NULL
 			FROM app.mail_deliveries WHERE delivery_id=$1`, delID).Scan(&uncertain))
-		if !uncertain || prov.postHits.Load() != 1 {
-			t.Fatalf("unusable POST ID: uncertain=%v POSTs=%d, want unresolved after one attempt", uncertain, prov.postHits.Load())
+		if !uncertain || prov.Calls() != 1 {
+			t.Fatalf("unusable POST ID: uncertain=%v POSTs=%d, want unresolved after one attempt", uncertain, prov.Calls())
 		}
-		storedRec, ok := prov.stored(delID)
+		storedRec, ok := prov.ByKey(delID)
 		if !ok {
 			t.Fatal("missing stored email")
 		}
@@ -872,11 +621,11 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 			WHERE d.delivery_id=$1`, delID)
 
-		postsBefore := prov.postHits.Load()
-		prov.abortGET.Store(true)
+		postsBefore := prov.Calls()
+		prov.SetAbortGET(true)
 
 		confirmApproval := mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delID, Action: mailrecover.ActionConfirmAccepted,
+			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionConfirmAccepted,
 			Actor: "ops-inv", Reason: "verify after window expiry",
 			ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
 			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
@@ -885,15 +634,15 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 		recovery := mailrecover.Handler{
 			Prepare:            prepare.Prepare,
 			Transport:          workerClient,
-			Verify:             resendVerify(opClient),
+			Verify:             resendcmd.NewVerifier(opClient),
 			CheckAccess:        prepare.CheckSourceAccess,
 			DispatchSettleWait: 10 * time.Millisecond,
 		}
 		invalid := confirmApproval
 		invalid.ProviderMessageID = "a/b"
 		if _, err := mailrecover.Run(ctx, workerPool, invalid, recovery); !errors.Is(err, mailrecover.ErrIneligible) ||
-			prov.getHits.Load() != 0 || prov.postHits.Load() != postsBefore {
-			t.Fatalf("unusable operator ID: err=%v GETs=%d POSTs=%d", err, prov.getHits.Load(), prov.postHits.Load()-postsBefore)
+			prov.RetrieveCalls() != 0 || prov.Calls() != postsBefore {
+			t.Fatalf("unusable operator ID: err=%v GETs=%d POSTs=%d", err, prov.RetrieveCalls(), prov.Calls()-postsBefore)
 		}
 		_, err = mailrecover.Run(ctx, workerPool, confirmApproval, recovery)
 		if !errors.Is(err, mailrecover.ErrUnavailable) {
@@ -909,7 +658,7 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 			"Postgres":     workerCfg,
 			"Operator":     "ops-inv",
 			"ApprovalFile": approvalPath,
-			"OperatorMail": prov.operatorConfig(fromAddr),
+			"OperatorMail": prov.OperatorConfig(fromAddr),
 		})
 		check(t, err)
 		cfgPath := filepath.Join(dir, "recover.json")
@@ -921,21 +670,21 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 		runErr := cmd.Run()
 		if runErr == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 ||
 			stdout.Len() != 0 || strings.TrimSpace(stderr.String()) != mailrecover.ErrUnavailable.Error() ||
-			strings.Contains(stderr.String(), prov.opKey) ||
-			strings.Contains(stderr.String(), prov.apiKey) ||
+			strings.Contains(stderr.String(), prov.OperatorAPIKey) ||
+			strings.Contains(stderr.String(), prov.APIKey) ||
 			strings.Contains(stderr.String(), "aborted-get-recover@example.test") {
 			t.Fatalf("aborted GET binary: err=%v stdout=%q stderr=%q", runErr, stdout.String(), stderr.String())
 		}
-		if prov.getHits.Load() < 2 || prov.postHits.Load() != postsBefore {
-			t.Fatalf("aborted GET traffic: getHits=%d postDelta=%d", prov.getHits.Load(), prov.postHits.Load()-postsBefore)
+		if prov.RetrieveCalls() < 2 || prov.Calls() != postsBefore {
+			t.Fatalf("aborted GET traffic: getHits=%d postDelta=%d", prov.RetrieveCalls(), prov.Calls()-postsBefore)
 		}
-		prov.abortGET.Store(false)
+		prov.SetAbortGET(false)
 		duplicate := fmt.Sprintf(`{"id":%q,"tags":[{"name":"delivery_id","value":"other","value":%q}]}`, storedRec.ID, delID)
-		prov.replyOverride.Store(&duplicate)
-		getsBefore := prov.getHits.Load()
+		prov.SetRawGETReply([]byte(duplicate))
+		getsBefore := prov.RetrieveCalls()
 		if _, err := mailrecover.Run(ctx, workerPool, confirmApproval, recovery); !errors.Is(err, mailrecover.ErrUnavailable) ||
-			prov.getHits.Load() != getsBefore+1 || prov.postHits.Load() != postsBefore {
-			t.Fatalf("ambiguous verification: err=%v GETs=%d POSTs=%d", err, prov.getHits.Load()-getsBefore, prov.postHits.Load()-postsBefore)
+			prov.RetrieveCalls() != getsBefore+1 || prov.Calls() != postsBefore {
+			t.Fatalf("ambiguous verification: err=%v GETs=%d POSTs=%d", err, prov.RetrieveCalls()-getsBefore, prov.Calls()-postsBefore)
 		}
 		var stillUnresolved bool
 		var decisions int
@@ -946,13 +695,13 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 			t.Fatalf("failed GET mutated state: stillUnresolved=%v decisions=%d", stillUnresolved, decisions)
 		}
 
-		prov.replyOverride.Store(nil)
+		prov.SetRawGETReply(nil)
 		stdout.Reset()
 		stderr.Reset()
 		okCmd := exec.CommandContext(ctx, recoverBin, "-f", cfgPath)
 		okCmd.Stdout, okCmd.Stderr = &stdout, &stderr
 		check(t, okCmd.Run())
-		if stderr.Len() != 0 || strings.Contains(stdout.String(), prov.opKey) ||
+		if stderr.Len() != 0 || strings.Contains(stdout.String(), prov.OperatorAPIKey) ||
 			strings.Contains(stdout.String(), "aborted-get-recover@example.test") {
 			t.Fatalf("successful recovery leaked output: stdout=%q stderr=%q", stdout.String(), stderr.String())
 		}
@@ -961,8 +710,8 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 		if rep.Status != "accepted" || rep.ProviderMessageID != storedRec.ID || rep.UncertainSince == nil || !rep.Closed {
 			t.Fatalf("unexpected recovery report after GET restored: %+v", rep)
 		}
-		if prov.postHits.Load() != postsBefore {
-			t.Fatalf("status verification sent %d unexpected POSTs", prov.postHits.Load()-postsBefore)
+		if prov.Calls() != postsBefore {
+			t.Fatalf("status verification sent %d unexpected POSTs", prov.Calls()-postsBefore)
 		}
 	})
 }

@@ -17,7 +17,7 @@ func PaymentWorker(maxWorkers int, worker river.Worker[payenqueue.Args]) *jobs.R
 	return r
 }
 
-func Relay(worker river.Worker[outbox.PublishEventV1]) *jobs.Registry {
+func Relay[W river.Worker[outbox.PublishEventV1]](worker W) *jobs.Registry {
 	r := jobs.NewRegistry()
 	jobs.RegisterMaintenance[payenqueue.Args](r)
 	jobs.Register(r, outbox.Queue, 1, worker)

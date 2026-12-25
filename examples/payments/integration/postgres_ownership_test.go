@@ -5,7 +5,7 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +13,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
@@ -109,7 +110,7 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 		return router.Serve
 	}
 
-	actor := svc.Actor{TenantID: uuid.NewString(), PrincipalID: uuid.NewString()}
+	actor := svc.Actor{TenantID: uuid.New().String(), PrincipalID: uuid.New().String()}
 
 	postJSON := func(t *testing.T, callCtx context.Context, serve http.HandlerFunc, key string, body svc.StartRequest) *httptest.ResponseRecorder {
 		t.Helper()
@@ -147,7 +148,7 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 		held, err := pool.Acquire(ctx)
 		check(t, err)
 
-		busyKey := uuid.NewString()
+		busyKey := uuid.New().String()
 		busyRef := idempotency.Scope{
 			TenantID:    actor.TenantID,
 			PrincipalID: actor.PrincipalID,
@@ -157,8 +158,8 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 		beforeBusy := logs.String()
 		start := time.Now()
 		busyResp := postJSON(t, ctx, serve, busyKey, svc.StartRequest{
-			ReservationID: uuid.NewString(),
-			OrderID:       uuid.NewString(),
+			ReservationID: uuid.New().String(),
+			OrderID:       uuid.New().String(),
 			AmountMinor:   1500,
 			Currency:      "USD",
 			PaymentToken:  "tok_synth_busy",
@@ -182,7 +183,7 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 			t.Fatalf("unexpected busy pool events: %+v", busyEvents)
 		}
 
-		parentKey := uuid.NewString()
+		parentKey := uuid.New().String()
 		parentRef := idempotency.Scope{
 			TenantID:    actor.TenantID,
 			PrincipalID: actor.PrincipalID,
@@ -192,8 +193,8 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 		beforeParent := logs.String()
 		tightCtx, stopTight := context.WithTimeout(ctx, 625*time.Millisecond)
 		parentResp := postJSON(t, tightCtx, serve, parentKey, svc.StartRequest{
-			ReservationID: uuid.NewString(),
-			OrderID:       uuid.NewString(),
+			ReservationID: uuid.New().String(),
+			OrderID:       uuid.New().String(),
 			AmountMinor:   1500,
 			Currency:      "USD",
 			PaymentToken:  "tok_synth_parent",
@@ -211,9 +212,9 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 
 		cancelCtx, stopCancel := context.WithCancel(ctx)
 		time.AfterFunc(15*time.Millisecond, stopCancel)
-		_, _, cancelErr := paySvc.StartPayment(cancelCtx, actor, uuid.NewString(), svc.StartRequest{
-			ReservationID: uuid.NewString(),
-			OrderID:       uuid.NewString(),
+		_, _, cancelErr := paySvc.StartPayment(cancelCtx, actor, uuid.New().String(), svc.StartRequest{
+			ReservationID: uuid.New().String(),
+			OrderID:       uuid.New().String(),
 			AmountMinor:   1500,
 			Currency:      "USD",
 			PaymentToken:  "tok_synth_cancel",
@@ -224,7 +225,7 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 			t.Fatalf("canceled acquire returned %v, want context.Canceled", cancelErr)
 		}
 
-		getReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/payments/"+uuid.NewString(), http.NoBody)
+		getReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/payments/"+uuid.New().String(), http.NoBody)
 		getW := httptest.NewRecorder()
 		getStart := time.Now()
 		serve(getW, getReq)
@@ -238,9 +239,9 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 			t.Fatalf("busy pool left %d acquired connections", got)
 		}
 
-		invalidKey := uuid.NewString()
+		invalidKey := uuid.New().String()
 		invalidResp := postJSON(t, ctx, serve, invalidKey, svc.StartRequest{
-			ReservationID: uuid.NewString(),
+			ReservationID: uuid.New().String(),
 			AmountMinor:   1500,
 			Currency:      "USD",
 			PaymentToken:  "tok_synth_noorder",
@@ -250,10 +251,10 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 		}
 
 		beforeAcq := pool.Stat().AcquireCount()
-		okKey := uuid.NewString()
+		okKey := uuid.New().String()
 		okReq := svc.StartRequest{
-			ReservationID: uuid.NewString(),
-			OrderID:       uuid.NewString(),
+			ReservationID: uuid.New().String(),
+			OrderID:       uuid.New().String(),
 			AmountMinor:   1800,
 			Currency:      "USD",
 			PaymentToken:  "tok_synth_reuse",
@@ -307,12 +308,12 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 				DROP FUNCTION IF EXISTS app.b1_pay_fault()`)
 		})
 
-		sqlKey := uuid.NewString()
+		sqlKey := uuid.New().String()
 		sqlRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: svc.OperationStartPayment, Key: sqlKey}.Ref()
 		beforeSQL := logs.String()
 		sqlResp := postJSON(t, ctx, serve, sqlKey, svc.StartRequest{
-			ReservationID: uuid.NewString(),
-			OrderID:       uuid.NewString(),
+			ReservationID: uuid.New().String(),
+			OrderID:       uuid.New().String(),
 			AmountMinor:   5503,
 			Currency:      "USD",
 			PaymentToken:  "tok_synth_sql",
@@ -325,11 +326,11 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 			t.Fatalf("unexpected SQL failure events: %+v", sqlEvents)
 		}
 
-		abortKey := uuid.NewString()
+		abortKey := uuid.New().String()
 		abortRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: svc.OperationStartPayment, Key: abortKey}.Ref()
 		abortReq := svc.StartRequest{
-			ReservationID: uuid.NewString(),
-			OrderID:       uuid.NewString(),
+			ReservationID: uuid.New().String(),
+			OrderID:       uuid.New().String(),
 			AmountMinor:   40001,
 			Currency:      "USD",
 			PaymentToken:  "tok_synth_abort",
@@ -351,7 +352,7 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 			t.Fatalf("unexpected commit abort events: %+v", abortEvents)
 		}
 		for _, ev := range abortEvents {
-			if ev.Phase == "commit" && (ev.Outcome != "aborted" || ev.Cause != "40001" || ev.Acquired != 0) {
+			if ev.Phase == "commit" && (ev.Outcome != "aborted" || ev.Cause != pgerrcode.SerializationFailure || ev.Acquired != 0) {
 				t.Fatalf("unexpected commit abort diagnostic: %+v", ev)
 			}
 		}
@@ -388,11 +389,11 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 		check(t, err)
 		gatedServe := mountHTTP(t, gatedSvc, actor)
 
-		lostKey := uuid.NewString()
+		lostKey := uuid.New().String()
 		lostRef := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: svc.OperationStartPayment, Key: lostKey}.Ref()
 		lostReq := svc.StartRequest{
-			ReservationID: uuid.NewString(),
-			OrderID:       uuid.NewString(),
+			ReservationID: uuid.New().String(),
+			OrderID:       uuid.New().String(),
 			AmountMinor:   5500,
 			Currency:      "USD",
 			PaymentToken:  "tok_synth_lost",

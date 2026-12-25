@@ -2,8 +2,8 @@ package svc
 
 import (
 	"context"
-	"encoding/json"
-	jsonv2 "encoding/json/v2"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"time"
@@ -18,11 +18,11 @@ import (
 )
 
 func receipt(created types.Created, email string) (idempotency.Receipt, error) {
-	intent, err := jsonv2.Marshal(email)
+	intent, err := json.Marshal(email)
 	if err != nil {
 		return idempotency.Receipt{}, err
 	}
-	response, err := jsonv2.Marshal(created)
+	response, err := json.Marshal(created)
 	if err != nil {
 		return idempotency.Receipt{}, err
 	}
@@ -51,15 +51,15 @@ func (Invitations) lookup(ctx context.Context, db postgres.Observer, conn *pgxpo
 func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, email string) (types.Created, error) {
 	var created types.Created
 	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusCreated ||
-		jsonv2.Unmarshal(saved.Response, &created, jsonv2.RejectUnknownMembers(true)) != nil || !strict.ValidUUID(created.ID) {
+		json.Unmarshal(saved.Response, &created, json.RejectUnknownMembers(true)) != nil || !strict.ValidUUID(created.ID) {
 		return types.Created{}, idempotency.ErrUnresolved
 	}
 	if err := AuthorizeReplay(ctx, db, actor, created.ID); err != nil {
 		return types.Created{}, err
 	}
-	_, err := saved.Match(func(version int, intent json.RawMessage) (bool, error) {
+	_, err := saved.Match(func(version int, intent jsontext.Value) (bool, error) {
 		var original string
-		if version != 1 || jsonv2.Unmarshal(intent, &original) != nil || original == "" {
+		if version != 1 || json.Unmarshal(intent, &original) != nil || original == "" {
 			return false, idempotency.ErrUnresolved
 		}
 		return original == email, nil
