@@ -39,7 +39,9 @@ var (
 	ErrInvalidReply = errors.New("invalid token exchange reply")
 )
 
-// Target defines one downstream delegation target audience and optional audience scope.
+// Target defines one downstream delegation audience. AudienceScope is an
+// optional selector sent to the token endpoint without expanding the scope
+// set required in the returned token.
 type Target struct {
 	Audience      string
 	AudienceScope string
@@ -160,8 +162,10 @@ type exchangeError struct {
 	ErrorDescription string `json:"error_description"`
 }
 
-// Exchange exchanges the verified Bearer subject token in ctx for a delegated access token
-// scoped to targetName and scopes.
+// Exchange exchanges the verified Bearer subject token in ctx for a delegated
+// access token for targetName. At least one scope is required, and the subject
+// token must grant every requested scope. The delegated token must grant
+// exactly that set of scopes.
 func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...string) (Credentials, error) {
 	if e == nil || e.trust == nil || e.client == nil {
 		return Credentials{}, identity.ErrUnavailable
@@ -171,7 +175,7 @@ func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...s
 		recordExchange(ctx, "rejected")
 		return Credentials{}, ErrExchangeDenied
 	}
-	normScopes, ok := normalizeScopes(scopes)
+	delegatedScopes, ok := normalizeScopes(scopes)
 	if !ok {
 		recordExchange(ctx, "rejected")
 		return Credentials{}, ErrExchangeDenied
@@ -189,7 +193,7 @@ func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...s
 		recordExchange(ctx, "expired_subject")
 		return Credentials{}, identity.ErrExpired
 	}
-	for _, s := range normScopes {
+	for _, s := range delegatedScopes {
 		if !subj.Access.HasScope(s) {
 			recordExchange(ctx, "scope_denied")
 			return Credentials{}, ErrScopeDenied
@@ -214,7 +218,7 @@ func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...s
 		return Credentials{}, identity.ErrUnavailable
 	}
 
-	rawToken, err := e.requestExchange(ctx, callCtx, ep.TokenURL, subj.Raw(), target, normScopes)
+	rawToken, err := e.requestExchange(ctx, callCtx, ep.TokenURL, subj.Raw(), target, delegatedScopes)
 	if err != nil {
 		return Credentials{}, err
 	}
@@ -238,7 +242,7 @@ func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...s
 			return Credentials{}, ErrInvalidReply
 		}
 	}
-	if !consistentDelegation(subj.Access, access, normScopes) {
+	if !consistentDelegation(subj.Access, access, delegatedScopes) {
 		recordExchange(ctx, "invalid_reply")
 		return Credentials{}, ErrInvalidReply
 	}
@@ -246,7 +250,7 @@ func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...s
 	return Credentials{Access: access, raw: rawToken}, nil
 }
 
-func (e *Exchanger) requestExchange(ctx, callCtx context.Context, tokenURL, subjectRaw string, target Target, scopes []string) (string, error) {
+func (e *Exchanger) requestExchange(ctx, callCtx context.Context, tokenURL, subjectRaw string, target Target, delegatedScopes []string) (string, error) {
 	form := url.Values{
 		"grant_type":           {tokenExchangeGrant},
 		"subject_token":        {subjectRaw},
@@ -254,11 +258,11 @@ func (e *Exchanger) requestExchange(ctx, callCtx context.Context, tokenURL, subj
 		"requested_token_type": {accessTokenType},
 		"audience":             {target.Audience},
 	}
-	requestedScopes := scopes
-	if target.AudienceScope != "" && !slices.Contains(requestedScopes, target.AudienceScope) {
-		requestedScopes = append(slices.Clone(requestedScopes), target.AudienceScope)
+	tokenRequestScopes := delegatedScopes
+	if target.AudienceScope != "" && !slices.Contains(tokenRequestScopes, target.AudienceScope) {
+		tokenRequestScopes = append(slices.Clone(tokenRequestScopes), target.AudienceScope)
 	}
-	form.Set("scope", strings.Join(requestedScopes, " "))
+	form.Set("scope", strings.Join(tokenRequestScopes, " "))
 
 	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -296,6 +300,15 @@ func (e *Exchanger) requestExchange(ctx, callCtx context.Context, tokenURL, subj
 		recordExchange(ctx, "invalid_reply")
 		return "", ErrInvalidReply
 	}
+	rawToken, ok := parseExchangeReply(body)
+	if !ok {
+		recordExchange(ctx, "invalid_reply")
+		return "", ErrInvalidReply
+	}
+	return rawToken, nil
+}
+
+func parseExchangeReply(body []byte) (string, bool) {
 	var parsed exchangeResponse
 	if err := jsonv2.Unmarshal(body, &parsed); err != nil ||
 		!strings.EqualFold(parsed.TokenType, "Bearer") ||
@@ -303,10 +316,9 @@ func (e *Exchanger) requestExchange(ctx, callCtx context.Context, tokenURL, subj
 		parsed.RefreshToken != "" ||
 		parsed.IDToken != "" ||
 		parsed.IssuedTokenType != accessTokenType {
-		recordExchange(ctx, "invalid_reply")
-		return "", ErrInvalidReply
+		return "", false
 	}
-	return parsed.AccessToken, nil
+	return parsed.AccessToken, true
 }
 
 func validDelegationScope(s string) bool {
@@ -329,19 +341,19 @@ func normalizeScopes(in []string) ([]string, bool) {
 	return scopes, true
 }
 
-func consistentDelegation(subject, delegated identity.Access, requiredScopes []string) bool {
+func consistentDelegation(subject, delegated identity.Access, delegatedScopes []string) bool {
 	if delegated.Subject != subject.Subject ||
 		delegated.SID != subject.SID ||
 		delegated.ExpiresAt.After(subject.ExpiresAt) {
 		return false
 	}
-	for _, s := range requiredScopes {
+	for _, s := range delegatedScopes {
 		if !delegated.HasScope(s) {
 			return false
 		}
 	}
 	for s := range strings.SplitSeq(delegated.Scope, " ") {
-		if !slices.Contains(requiredScopes, s) {
+		if !slices.Contains(delegatedScopes, s) {
 			return false
 		}
 	}

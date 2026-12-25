@@ -7,6 +7,18 @@ import (
 	"time"
 )
 
+func decodeBoundClaims(payload []byte, issuer, audience string) (map[string]jsontext.Value, bool) {
+	var claims map[string]jsontext.Value
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, false
+	}
+	iss, ok := stringClaim(claims, "iss")
+	if !ok || iss != issuer || !exactAudience(claims, audience) {
+		return nil, false
+	}
+	return claims, true
+}
+
 func stringClaim(claims map[string]jsontext.Value, key string) (string, bool) {
 	raw, present := claims[key]
 	if !present || raw.Kind() != '"' {

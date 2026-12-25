@@ -20,6 +20,7 @@ type Principal struct {
 }
 
 // IDBinding binds a login ID token to the client, nonce, and access token from the callback.
+// AccessToken is required when the ID token contains an at_hash claim.
 type IDBinding struct {
 	ClientID    string
 	Nonce       string
@@ -88,6 +89,8 @@ func (t *Trust) VerifyLoginID(ctx context.Context, raw string, want IDBinding) (
 
 // VerifyLogout verifies an OIDC Back-Channel Logout token (typ == "logout+jwt"),
 // enforcing jti, sid, backchannel-logout event, and absence of nonce.
+// Subject is empty when the sub claim is absent. Session revocation can then
+// match the issuer, client, and SID without a subject check.
 func (t *Trust) VerifyLogout(ctx context.Context, raw, clientID string) (Principal, error) {
 	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
 		return Principal{}, ErrUnavailable
@@ -140,12 +143,8 @@ func (t *Trust) VerifyLogout(ctx context.Context, raw, clientID string) (Princip
 }
 
 func (t *Trust) parseOIDCClaims(payload []byte, clientID string) (map[string]jsontext.Value, bool) {
-	var claims map[string]jsontext.Value
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return nil, false
-	}
-	iss, ok := stringClaim(claims, "iss")
-	if !ok || iss != t.cfg.Issuer || !exactAudience(claims, clientID) {
+	claims, ok := decodeBoundClaims(payload, t.cfg.Issuer, clientID)
+	if !ok {
 		return nil, false
 	}
 	if _, hasAZP := claims["azp"]; hasAZP {

@@ -668,7 +668,6 @@ func TestOpenTrustDistinguishesConfigFromProviderOutageAndSupportsSystemCA(t *te
 		"blank_ca":         {Issuer: iss.URL, CAFile: "   "},
 		"padded_system_ca": {Issuer: iss.URL, CAFile: " system "},
 		"bad_clock_skew":   {Issuer: iss.URL, CAFile: caFile, ClockSkewMillis: (3 * time.Minute).Milliseconds()},
-		"bad_allowed_alg":  {Issuer: iss.URL, CAFile: caFile, AllowedAlgs: []string{"HS256"}},
 	} {
 		t.Run("validate_"+name, func(t *testing.T) {
 			if err := src.Validate(); !errors.Is(err, identity.ErrConfig) || errors.Is(err, identity.ErrUnavailable) {
@@ -724,6 +723,39 @@ func TestOpenTrustDistinguishesConfigFromProviderOutageAndSupportsSystemCA(t *te
 	access, err := healthy.Access(t.Context(), key.Sign(t, "at+jwt", iss.Claims("at+jwt")), identity.Profile{ClientID: "web", Audience: "api"})
 	if err != nil || access.Subject != "user" || !access.HasScope("read") {
 		t.Fatalf("Access = (%+v, %v)", access, err)
+	}
+}
+
+func TestTrustSourceReportsSigningAlgorithmConfigErrors(t *testing.T) {
+	const canary = "unexpected-algorithm-config-secret"
+	src := identity.TrustSource{
+		Issuer:      "https://auth.example.com",
+		CAFile:      "system",
+		AllowedAlgs: []string{"RS256", "ES256"},
+	}
+	if err := src.Validate(); err != nil {
+		t.Fatalf("valid signing algorithm configuration rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name        string
+		allowedAlgs []string
+		wantMessage string
+	}{
+		{"duplicate", []string{"RS256", "RS256"}, "duplicate identity signing algorithm"},
+		{"forbidden", []string{canary}, "not an allowed asymmetric algorithm"},
+		{"first_error", []string{"RS256", "RS256", canary}, "duplicate identity signing algorithm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := src
+			cfg.AllowedAlgs = tc.allowedAlgs
+			err := cfg.Validate()
+			if !errors.Is(err, identity.ErrConfig) || !strings.Contains(err.Error(), tc.wantMessage) {
+				t.Fatalf("Validate() = %v, want ErrConfig with %q", err, tc.wantMessage)
+			}
+			if strings.Contains(err.Error(), canary) {
+				t.Fatalf("Validate() disclosed the invalid algorithm value: %v", err)
+			}
+		})
 	}
 }
 

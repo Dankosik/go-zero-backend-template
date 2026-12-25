@@ -33,8 +33,11 @@ func parseAllowedAlgs(in []string) ([]jose.SignatureAlgorithm, error) {
 	seen := make(map[jose.SignatureAlgorithm]bool, len(in))
 	for _, raw := range in {
 		alg := jose.SignatureAlgorithm(raw)
-		if !slices.Contains(allSafeAlgs, alg) || seen[alg] {
-			return nil, fmt.Errorf("identity signing algorithm %q is not an allowed asymmetric algorithm: %w", raw, ErrConfig)
+		if !slices.Contains(allSafeAlgs, alg) {
+			return nil, fmt.Errorf("identity signing algorithm is not an allowed asymmetric algorithm: %w", ErrConfig)
+		}
+		if seen[alg] {
+			return nil, fmt.Errorf("duplicate identity signing algorithm %q: %w", alg, ErrConfig)
 		}
 		seen[alg] = true
 		out = append(out, alg)

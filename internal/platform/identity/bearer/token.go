@@ -43,12 +43,8 @@ func (t *Trust) access(ctx context.Context, raw, clientID, audience string, dele
 	if err != nil {
 		return Access{}, err
 	}
-	var claims map[string]jsontext.Value
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return Access{}, ErrInvalid
-	}
-	iss, ok := stringClaim(claims, "iss")
-	if !ok || iss != t.cfg.Issuer || !exactAudience(claims, audience) {
+	claims, ok := decodeBoundClaims(payload, t.cfg.Issuer, audience)
+	if !ok {
 		return Access{}, ErrInvalid
 	}
 	now := t.cfg.Now()

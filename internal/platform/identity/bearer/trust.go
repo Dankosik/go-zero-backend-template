@@ -48,6 +48,8 @@ var (
 
 // TrustSource configures an OIDC/OAuth2 trust anchor from external service configuration.
 //
+// CAFile names a regular file containing a PEM certificate bundle or is "system"
+// to use the host certificate pool.
 // When JWKSURL is set, OIDC discovery is skipped and only JWKSURL is populated in Endpoints
 // (so browser login/logout and token exchange require discovery via an empty JWKSURL).
 // A zero ClockSkewMillis defaults to 30s; an empty AllowedAlgs enables all safe asymmetric
@@ -91,6 +93,9 @@ func OpenTrust(src TrustSource) (*Trust, error) {
 	}
 	roots, err := tlsroots.Load(src.CAFile)
 	if err != nil {
+		if src.CAFile == "system" {
+			return nil, fmt.Errorf("load identity system trust store: %w", ErrConfig)
+		}
 		return nil, fmt.Errorf("load identity CA file: %s: %w", err.Error(), ErrConfig)
 	}
 	return NewTrust(Config{
@@ -106,7 +111,9 @@ func OpenTrust(src TrustSource) (*Trust, error) {
 	})
 }
 
-// Endpoints holds the HTTPS OIDC/OAuth2 endpoints discovered from the issuer metadata.
+// Endpoints holds the HTTPS OIDC/OAuth2 endpoints. A successful Trust.Endpoints
+// call always provides JWKSURL. The other URLs depend on discovery mode and
+// issuer metadata. Callers must check that the URLs they need are present.
 type Endpoints struct {
 	AuthURL         string
 	TokenURL        string
@@ -297,14 +304,12 @@ func (t trustTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		return nil, err
 	}
+	body := io.ReadCloser(&cancelBody{ReadCloser: resp.Body, stop: stop, cancel: cancel})
 	if t.ctx.Err() != nil {
-		stop()
-		_ = resp.Body.Close()
-		cancel()
+		_ = body.Close()
 		t.base.CloseIdleConnections()
 		return nil, ErrUnavailable
 	}
-	body := io.ReadCloser(&cancelBody{ReadCloser: resp.Body, stop: stop, cancel: cancel})
 	if t.maxBytes > 0 {
 		if resp.ContentLength > t.maxBytes {
 			_, _ = io.Copy(io.Discard, io.LimitReader(body, 4<<10))
@@ -411,7 +416,10 @@ func (t *Trust) Close() {
 	t.client.CloseIdleConnections()
 }
 
-// Endpoints returns the discovered OIDC/OAuth2 endpoints, running OIDC discovery lazily on first call.
+// Endpoints returns configured or discovered OIDC/OAuth2 endpoints. When
+// discovery is enabled, callers share the in-flight lookup. Canceling a caller's
+// wait leaves the lookup running. A success is cached and a later call can
+// retry a failure.
 func (t *Trust) Endpoints(ctx context.Context) (Endpoints, error) {
 	if t == nil || t.ctx == nil {
 		return Endpoints{}, ErrUnavailable
@@ -497,7 +505,9 @@ func (t *Trust) fetchDiscovery(ctx context.Context) (Endpoints, error) {
 	return endpoints, nil
 }
 
-// Ready ensures OIDC discovery and JWKS keys are warm and within MaxAge.
+// Ready checks that Trust has usable JWKS keys within MaxAge. It can succeed
+// after a failed refresh while cached keys remain valid. Callers must check
+// Endpoints for the URLs required by their own operations.
 func (t *Trust) Ready(ctx context.Context) error {
 	snap := t.snapshot(ctx)
 	if len(snap.keys) > 0 {

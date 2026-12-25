@@ -39,12 +39,17 @@ func WriteExchangeProblem(w http.ResponseWriter, r *http.Request, err error) {
 // RPCFailure carries the inputs needed to translate a downstream delegated gRPC error
 // into an HTTP problem response.
 //
-// Callers must pass the Credentials used for the RPC so codes.Unauthenticated distinguishes
-// an expired token (HTTP 401) from a downstream trust failure (HTTP 503); a zero Creds
-// causes codes.Unauthenticated to be treated as expired (HTTP 401).
-// Callers must also pass the gRPC response Trailer metadata collected via grpc.Trailer(&trailer);
-// a nil Trailer prevents detecting uncommitted failures, causing write RPCs to fail closed
-// with OutcomeUnknown. A nil Now defaults to time.Now.
+// Pass the Credentials and response Trailer metadata from the same RPC, using
+// grpc.Trailer(&trailer) to collect the metadata. For codes.Unauthenticated,
+// ExpiresAt at or before Now yields HTTP 401, and a later ExpiresAt yields
+// HTTP 503. The comparison uses no clock skew. Zero Creds yields HTTP 401
+// and a nil Now defaults to time.Now.
+//
+// For write RPCs the uncommitted trailer marker maps codes.Unavailable and
+// codes.ResourceExhausted to HTTP 503 and codes.DeadlineExceeded to HTTP 504.
+// With no marker, including a nil Trailer, these write failures yield
+// OutcomeUnknown. For read RPCs the marker maps codes.ResourceExhausted to
+// HTTP 503. Without it, that read failure yields HTTP 502.
 type RPCFailure struct {
 	Err     error
 	Creds   Credentials
