@@ -243,6 +243,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 
 func TestTermBeforeServing(t *testing.T) {
 	if os.Getenv("TEST_TERM_BEFORE_SERVING") == "" {
+		t.Parallel()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$")
@@ -645,6 +646,7 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 		runProtectedDrainChild(t)
 		return
 	}
+	t.Parallel()
 	env := startProtectedDrainEnv(t)
 	env.verifyAuthAndStatusMatrix(t)
 	env.verifyClientCancelReleasesSlot(t)
