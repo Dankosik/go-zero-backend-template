@@ -54,9 +54,10 @@ type Accounts func(ctx context.Context, q AccountQuery) (uuid.UUID, error)
 //
 // Audience and Scope are coupled: leave both empty for OIDC-only login, or set both
 // to require and verify a product-scoped access token during login callback.
-// At least one 32-byte encryption key must be provided across CookieKey and CookieKeys;
-// when CookieKey is set, it seals new cookies and CookieKeys are accepted for decryption
-// during key rotation. Zero TokenTimeout defaults to 5s; nil Now defaults to time.Now.
+// At least one 32-byte encryption key is required.
+// CookieKey seals new cookies when set. Otherwise the first CookieKeys entry seals
+// new cookies. All configured keys can open existing cookies.
+// Zero TokenTimeout defaults to 5s. Nil Now defaults to time.Now.
 type Config struct {
 	Origin       string
 	ClientID     string
@@ -94,22 +95,37 @@ func (*Server) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // New validates cfg and constructs a browser BFF Server bound to trust and pool.
 func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Accounts) (*Server, error) {
-	if trust == nil || trust.Issuer() == "" || pool == nil || accounts == nil {
-		return nil, fmt.Errorf("browser auth requires trust, pool, and account resolver: %w", identity.ErrConfig)
-	}
-	if !identity.ValidStrictName(cfg.ClientID) || !validOrigin(cfg.Origin) || strings.TrimSpace(cfg.ClientSecret) == "" {
-		return nil, fmt.Errorf("browser auth requires valid client ID, canonical HTTPS origin, and client secret: %w", identity.ErrConfig)
+	switch {
+	case trust == nil || trust.Issuer() == "":
+		return nil, fmt.Errorf("browser auth requires trust with an issuer: %w", identity.ErrConfig)
+	case pool == nil:
+		return nil, fmt.Errorf("browser auth requires a PostgreSQL pool: %w", identity.ErrConfig)
+	case accounts == nil:
+		return nil, fmt.Errorf("browser auth requires an account resolver: %w", identity.ErrConfig)
+	case !identity.ValidStrictName(cfg.ClientID):
+		return nil, fmt.Errorf("browser auth requires a non-empty ClientID without whitespace or control characters: %w", identity.ErrConfig)
+	case !validOrigin(cfg.Origin):
+		return nil, fmt.Errorf("browser auth requires a canonical HTTPS Origin: %w", identity.ErrConfig)
+	case strings.TrimSpace(cfg.ClientSecret) == "":
+		return nil, fmt.Errorf("browser auth requires a non-blank ClientSecret: %w", identity.ErrConfig)
 	}
 	if cfg.Audience != "" || cfg.Scope != "" {
 		if err := (identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience}).Validate(); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("browser auth requires a canonical product Audience: %w", identity.ErrConfig)
 		}
 		if !identity.ValidScope(cfg.Scope) || cfg.Scope == "offline_access" || cfg.Scope == "openid" {
 			return nil, fmt.Errorf("browser auth requires one product scope other than openid or offline_access: %w", identity.ErrConfig)
 		}
 	}
-	if cfg.AttemptTTL <= 0 || cfg.IdleTTL <= 0 || cfg.AbsoluteTTL < cfg.IdleTTL || cfg.TokenTimeout < 0 {
-		return nil, fmt.Errorf("browser auth requires valid positive TTLs and non-negative token timeout: %w", identity.ErrConfig)
+	switch {
+	case cfg.AttemptTTL <= 0:
+		return nil, fmt.Errorf("browser auth requires positive AttemptTTL: %w", identity.ErrConfig)
+	case cfg.IdleTTL <= 0:
+		return nil, fmt.Errorf("browser auth requires positive IdleTTL: %w", identity.ErrConfig)
+	case cfg.AbsoluteTTL < cfg.IdleTTL:
+		return nil, fmt.Errorf("browser auth requires AbsoluteTTL >= IdleTTL: %w", identity.ErrConfig)
+	case cfg.TokenTimeout < 0:
+		return nil, fmt.Errorf("browser auth requires non-negative TokenTimeout: %w", identity.ErrConfig)
 	}
 	if cfg.TokenTimeout == 0 {
 		cfg.TokenTimeout = defaultTokenTimeout
@@ -158,16 +174,18 @@ func buildAEADs(primary []byte, extras [][]byte) ([]cipher.AEAD, error) {
 }
 
 type authState struct {
-	State        string `json:"s"`
-	Verifier     string `json:"v,omitempty"`
-	Nonce        string `json:"n,omitempty"`
-	Origin       string `json:"o"`
-	SigningOut   bool   `json:"out,omitempty"`
-	ExpiresAt    int64  `json:"exp"`
-	PreviousHash []byte `json:"prev,omitempty"`
+	State                     string `json:"s"`
+	Verifier                  string `json:"v,omitempty"`
+	Nonce                     string `json:"n,omitempty"`
+	Origin                    string `json:"o"`
+	SigningOut                bool   `json:"out,omitempty"`
+	ExpiresAtUnixNano         int64  `json:"exp"`
+	PreviousSessionCookieHash []byte `json:"prev,omitempty"`
 }
 
 func (s *Server) sealState(w http.ResponseWriter, st authState) error {
+	st.Origin = s.cfg.Origin
+	st.ExpiresAtUnixNano = s.cfg.Now().Add(s.cfg.AttemptTTL).UnixNano()
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -198,7 +216,7 @@ func (s *Server) openState(r *http.Request, state string, signingOut bool) (auth
 		return authState{}, false
 	}
 	if st.SigningOut != signingOut || st.Origin != s.cfg.Origin ||
-		!s.cfg.Now().Before(time.Unix(0, st.ExpiresAt)) ||
+		!s.cfg.Now().Before(time.Unix(0, st.ExpiresAtUnixNano)) ||
 		subtle.ConstantTimeCompare([]byte(state), []byte(st.State)) != 1 {
 		return authState{}, false
 	}

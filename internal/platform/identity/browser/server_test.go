@@ -47,13 +47,9 @@ func TestClosedByDefault(t *testing.T) {
 		AttemptTTL: time.Minute, IdleTTL: time.Hour, AbsoluteTTL: time.Hour, TokenTimeout: time.Second,
 	}
 	for _, invalid := range []func(*browser.Config){
-		func(c *browser.Config) { c.ClientSecret = "" },
-		func(c *browser.Config) { c.ClientID = "" },
-		func(c *browser.Config) { c.Audience = "" },
 		func(c *browser.Config) { c.Scope = "" },
 		func(c *browser.Config) { c.Scope = "offline_access" },
 		func(c *browser.Config) { c.Scope = "openid" },
-		func(c *browser.Config) { c.Origin = "https://accounts.example/callback" },
 		func(c *browser.Config) { c.Origin = "http://accounts.example" },
 		func(c *browser.Config) { c.Origin = "https://APP.EXAMPLE.TEST" },
 		func(c *browser.Config) { c.Origin = "https://app.example.test:0443" },
@@ -69,10 +65,6 @@ func TestClosedByDefault(t *testing.T) {
 		func(c *browser.Config) { c.CookieKey = nil; c.CookieKeys = nil },
 		func(c *browser.Config) { c.CookieKey = []byte{1} },
 		func(c *browser.Config) { c.CookieKeys = [][]byte{{1}} },
-		func(c *browser.Config) { c.IdleTTL = 0 },
-		func(c *browser.Config) { c.AbsoluteTTL = time.Second },
-		func(c *browser.Config) { c.AttemptTTL = 0 },
-		func(c *browser.Config) { c.TokenTimeout = -time.Second },
 	} {
 		bad := cfg
 		invalid(&bad)
@@ -81,19 +73,46 @@ func TestClosedByDefault(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		name     string
-		trust    *identity.Trust
-		pool     *pgxpool.Pool
-		accounts browser.Accounts
+		field string
+		edit  func(*browser.Config)
 	}{
-		{"nil_trust", nil, pool, accounts},
-		{"zero_trust", &identity.Trust{}, pool, accounts},
-		{"nil_pool", trust, nil, accounts},
-		{"nil_accounts", trust, pool, nil},
+		{"ClientID", func(c *browser.Config) { c.ClientID = "" }},
+		{"Origin", func(c *browser.Config) { c.Origin = "https://accounts.example/callback" }},
+		{"ClientSecret", func(c *browser.Config) { c.ClientSecret = "" }},
+		{"Audience", func(c *browser.Config) { c.Audience = "" }},
+		{"AttemptTTL", func(c *browser.Config) { c.AttemptTTL = 0 }},
+		{"IdleTTL", func(c *browser.Config) { c.IdleTTL = 0 }},
+		{"AbsoluteTTL >= IdleTTL", func(c *browser.Config) { c.AbsoluteTTL = time.Second }},
+		{"TokenTimeout", func(c *browser.Config) { c.TokenTimeout = -time.Second }},
 	} {
-		if _, err := browser.New(cfg, tc.trust, tc.pool, tc.accounts); !errors.Is(err, identity.ErrConfig) {
-			t.Errorf("New(%s) = %v, want identity.ErrConfig", tc.name, err)
-		}
+		t.Run("config/"+tc.field, func(t *testing.T) {
+			bad := cfg
+			tc.edit(&bad)
+			if _, err := browser.New(bad, trust, pool, accounts); !errors.Is(err, identity.ErrConfig) ||
+				!strings.Contains(err.Error(), tc.field) || strings.Contains(err.Error(), cfg.ClientSecret) {
+				t.Fatalf("New error = %v, want identity.ErrConfig naming %s with redacted values", err, tc.field)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name        string
+		trust       *identity.Trust
+		pool        *pgxpool.Pool
+		accounts    browser.Accounts
+		requirement string
+	}{
+		{"nil_trust", nil, pool, accounts, "requires trust"},
+		{"missing_dependencies", nil, nil, nil, "requires trust"},
+		{"zero_trust", &identity.Trust{}, pool, accounts, "requires trust"},
+		{"nil_pool", trust, nil, accounts, "requires a PostgreSQL pool"},
+		{"nil_accounts", trust, pool, nil, "requires an account resolver"},
+	} {
+		t.Run("dependencies/"+tc.name, func(t *testing.T) {
+			_, err := browser.New(cfg, tc.trust, tc.pool, tc.accounts)
+			if !errors.Is(err, identity.ErrConfig) || !strings.Contains(err.Error(), tc.requirement) {
+				t.Fatalf("New = %v, want identity.ErrConfig naming requirement %q", err, tc.requirement)
+			}
+		})
 	}
 	for _, validOrigin := range []string{
 		"https://app.example.test",

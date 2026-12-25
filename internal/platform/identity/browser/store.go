@@ -28,6 +28,13 @@ const (
 		AND NOT EXISTS (SELECT cookie_hash, account_id, issuer, client_id, subject, sid, idle_until, absolute_until FROM identity_sessions WHERE false)`
 )
 
+type idleDeadlineMode bool
+
+const (
+	leaveIdleDeadline  idleDeadlineMode = false
+	extendIdleDeadline idleDeadlineMode = true
+)
+
 // Ready reports whether pool can read and mutate the identity_sessions schema on a primary node.
 func Ready(ctx context.Context, pool *pgxpool.Pool) bool {
 	if pool == nil {
@@ -48,6 +55,8 @@ func cookieHash(cookie string) []byte {
 	return sum[:]
 }
 
+// sidLock returns the transaction lock key shared by session creation and revocation
+// for the same issuer, client, and SID.
 func sidLock(issuer, clientID, sid string) int64 {
 	sum := sha256.Sum256([]byte(issuer + "\x00" + clientID + "\x00" + sid))
 	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // G115: bit-preserving advisory lock key
@@ -80,20 +89,22 @@ func (s *Server) createSession(ctx context.Context, previousHash []byte, account
 	return cookie, nil
 }
 
-func (s *Server) loadSession(ctx context.Context, cookie string, touch bool) (sessionRow, error) {
-	var row sessionRow
-	var err error
-	if touch {
-		err = s.pool.QueryRow(ctx, `UPDATE identity_sessions
+func (s *Server) loadSession(ctx context.Context, cookie string, mode idleDeadlineMode) (sessionRow, error) {
+	const columns = `account_id, subject`
+	var result pgx.Row
+	if mode == extendIdleDeadline {
+		result = s.pool.QueryRow(ctx, `UPDATE identity_sessions
 			SET idle_until=LEAST(absolute_until, clock_timestamp()+$4::interval)
 			WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3 AND `+activeSession+`
-			RETURNING account_id, subject`,
-			cookieHash(cookie), s.trust.Issuer(), s.cfg.ClientID, s.cfg.IdleTTL).Scan(&row.account, &row.subject)
+			RETURNING `+columns,
+			cookieHash(cookie), s.trust.Issuer(), s.cfg.ClientID, s.cfg.IdleTTL)
 	} else {
-		err = s.pool.QueryRow(ctx, `SELECT account_id, subject FROM identity_sessions
+		result = s.pool.QueryRow(ctx, `SELECT `+columns+` FROM identity_sessions
 			WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3 AND `+activeSession,
-			cookieHash(cookie), s.trust.Issuer(), s.cfg.ClientID).Scan(&row.account, &row.subject)
+			cookieHash(cookie), s.trust.Issuer(), s.cfg.ClientID)
 	}
+	var row sessionRow
+	err := result.Scan(&row.account, &row.subject)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sessionRow{}, identity.ErrInvalid
 	}
