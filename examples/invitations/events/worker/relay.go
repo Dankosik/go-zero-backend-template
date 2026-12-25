@@ -7,7 +7,6 @@ import (
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
 
-	"example.com/backend/examples/invitations/events/producer"
 	"example.com/backend/internal/platform/outbox/relay"
 )
 
@@ -17,7 +16,6 @@ func Relay() relay.Runner {
 	return relay.Runner{
 		Owner:       "invitations",
 		ServiceName: "invitations-relay",
-		Routes:      producer.Routes(),
 		Register:    relay.SingleQueue(1),
 	}
 }

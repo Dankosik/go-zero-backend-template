@@ -131,10 +131,10 @@ func TestRiverMigration(t *testing.T) {
 			return
 		}
 	}
-	migration(t, run(), "applied=4")
+	migration(t, run(), "applied=3")
 	migration(t, run(), "applied=0")
 	assert(t, admin, "SELECT count(*)=8 AND bool_and(line='main') FROM app.river_migration")
-	assert(t, admin, "SELECT array_agg(version ORDER BY version)=ARRAY[1,2,3,4]::bigint[] FROM migrations.applied_checksums")
+	assert(t, admin, "SELECT array_agg(version ORDER BY version)=ARRAY[1,2,3]::bigint[] FROM migrations.applied_checksums")
 	sql(t, admin, "REVOKE SELECT ON app.request_receipt FROM orders_app")
 	migration(t, run(), "migration_postconditions")
 	sql(t, admin, "GRANT SELECT ON app.request_receipt TO orders_app")

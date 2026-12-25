@@ -115,7 +115,7 @@ func newLab(t *testing.T) *lab {
 	t.Helper()
 	bin := buildCommands(t, "../../examples/standalone/cmd/standalone", shopRoot+"/integration/cmd/catalog",
 		shopRoot+"/orders/integration/cmd/orders", shopRoot+"/orders/integration/cmd/orders-worker",
-		shopRoot+"/audit/cmd/audit", shopRoot+"/audit/cmd/audit-reconcile")
+		shopRoot+"/audit/cmd/audit")
 	l := &lab{bin: bin, calls: t.TempDir() + "/calls"}
 	l.pg = pgtest.Start(t)
 	l.pg.Provision(t, shopRoot+"/orders", "orders", "app,worker")

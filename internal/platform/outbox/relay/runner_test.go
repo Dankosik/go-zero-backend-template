@@ -22,7 +22,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric/noop"
 
-	"example.com/backend/internal/platform/event"
 	broker "example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox/record"
@@ -31,15 +30,6 @@ import (
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
 )
-
-func testBinding() event.Binding {
-	return event.Binding{
-		Subject: "orders.drafted.v1",
-		Source:  "urn:orders",
-		Type:    "example.orders.drafted.v1",
-		Schema:  "urn:orders:drafted:v1",
-	}
-}
 
 func noopCheckAccess(context.Context, *pgxpool.Pool) error { return nil }
 
@@ -86,32 +76,23 @@ JetStream:
 	return path
 }
 
-func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
+func TestRunnerValidation(t *testing.T) {
 	checkCalls, registerCalls := 0, 0
 	countingCheck := func(context.Context, *pgxpool.Pool) error { checkCalls++; return nil }
 	countingRegister := func(w *Worker) *jobs.Registry { registerCalls++; return SingleQueue(1)(w) }
-	validRoutes := outbox.Routes{testBinding(): "ORDERS"}
 
 	base := Runner{
 		Owner:       "orders",
 		ServiceName: "orders-worker",
-		Routes:      validRoutes,
+		CheckAccess: countingCheck,
 		Register:    countingRegister,
 	}
 	for name, mutate := range map[string]func(*Runner){
-		"missing_owner":           func(r *Runner) { r.Owner = "" },
-		"padded_owner":            func(r *Runner) { r.Owner = " orders " },
-		"invalid_service_name":    func(r *Runner) { r.ServiceName = "Bad Name" },
-		"missing_register":        func(r *Runner) { r.Register = nil },
-		"single_queue_zero":       func(r *Runner) { r.Register = SingleQueue(0) },
-		"neither_routes_nor_auth": func(r *Runner) { r.Routes = nil },
-		"both_routes_and_check":   func(r *Runner) { r.CheckAccess = countingCheck },
-		"both_routes_and_auth":    func(r *Runner) { r.Authorize = noopAuthorize },
-		"empty_routes":            func(r *Runner) { r.Routes = outbox.Routes{} },
-		"invalid_route_binding":   func(r *Runner) { r.Routes = outbox.Routes{{}: "ORDERS"} },
-		"invalid_route_dest":      func(r *Runner) { r.Routes = outbox.Routes{testBinding(): "ORDERS.BAD"} },
-		"missing_check_access":    func(r *Runner) { r.Routes = nil; r.Authorize = noopAuthorize },
-		"missing_authorize":       func(r *Runner) { r.Routes = nil; r.CheckAccess = countingCheck },
+		"missing_owner":        func(r *Runner) { r.Owner = "" },
+		"padded_owner":         func(r *Runner) { r.Owner = " orders " },
+		"invalid_service_name": func(r *Runner) { r.ServiceName = "Bad Name" },
+		"missing_register":     func(r *Runner) { r.Register = nil },
+		"single_queue_zero":    func(r *Runner) { r.Register = SingleQueue(0) },
 	} {
 		t.Run("process/"+name, func(t *testing.T) {
 			r := base
@@ -124,39 +105,6 @@ func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
 	if checkCalls != 0 || registerCalls != 0 {
 		t.Fatalf("callbacks invoked on invalid specs: check=%d register=%d", checkCalls, registerCalls)
 	}
-
-	t.Run("routes_map_is_cloned_on_resolve", func(t *testing.T) {
-		pool := postgrestest.UnreachablePool(t)
-
-		routes := outbox.Routes{testBinding(): "ORDERS"}
-		r := Runner{Owner: "orders", ServiceName: "orders-worker", Routes: routes, Register: SingleQueue(1)}
-		worker, err := r.resolveProcess()
-		if err != nil || worker.CheckAccess == nil || worker.Authorize == nil {
-			t.Fatalf("resolveProcess valid routes = %v", err)
-		}
-		delete(routes, testBinding())
-		routes[testBinding()] = "TAMPERED"
-		msg, err := testBinding().Encode("019b9523-d718-7871-9e50-8abedb47bcb7", "1", 1, time.Now(), []byte{10, 1, 65})
-		if err != nil {
-			t.Fatal(err)
-		}
-		tamperedPub, err := outbox.New("TAMPERED", msg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := worker.Authorize(t.Context(), pool, 1, tamperedPub); !errors.Is(err, outbox.ErrInvalid) {
-			t.Fatalf("mutated caller route map accepted TAMPERED destination: %v", err)
-		}
-		origPub, err := outbox.New("ORDERS", msg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		origCtx, origCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		defer origCancel()
-		if err := worker.Authorize(origCtx, pool, 1, origPub); err == nil || errors.Is(err, outbox.ErrInvalid) {
-			t.Fatalf("cloned ORDERS route was lost after caller map mutation: %v", err)
-		}
-	})
 }
 
 func TestRunWithPublisherFailClosedAndErrorClassification(t *testing.T) {

@@ -909,6 +909,68 @@ func awaitCollectorMetric(t *testing.T, captured *otlpCollector, proc *probe.Pro
 	}
 }
 
+type attemptRecord struct {
+	Msg     string `json:"msg"`
+	JobID   int64  `json:"job_id"`
+	Attempt int    `json:"attempt"`
+	Level   string `json:"level"`
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason"`
+	OpRef   string `json:"op_ref"`
+}
+
+type storedJob struct {
+	state      string
+	attempt    int
+	finalized  bool
+	errorCount int
+	firstError string
+	firstTrace string
+	rawErrors  string
+}
+
+func loggedAttempts(t *testing.T, raw string) []attemptRecord {
+	t.Helper()
+	if strings.Contains(raw, probe.Marker) {
+		t.Fatalf("private marker leaked into attempt logs: %s", raw)
+	}
+	var out []attemptRecord
+	for line := range strings.Lines(raw) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var entry attemptRecord
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			continue
+		}
+		if entry.Msg != "river attempt" {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func inspectJob(t *testing.T, db *pgx.Conn, id int64) storedJob {
+	t.Helper()
+	var sj storedJob
+	check(t, db.QueryRow(t.Context(), `SELECT state::text, attempt, finalized_at IS NOT NULL,
+		coalesce(cardinality(errors), 0),
+		coalesce(errors[1]->>'error', ''),
+		coalesce(errors[1]->>'trace', ''),
+		coalesce(errors::text, '')
+		FROM app.river_job WHERE id=$1`, id).Scan(
+		&sj.state, &sj.attempt, &sj.finalized, &sj.errorCount, &sj.firstError, &sj.firstTrace, &sj.rawErrors))
+	if strings.Contains(sj.rawErrors, probe.Marker) {
+		t.Fatalf("private marker leaked into app.river_job.errors: %s", sj.rawErrors)
+	}
+	if sj.firstTrace != "" {
+		t.Fatalf("raw stack trace leaked into app.river_job.errors: %q", sj.firstTrace)
+	}
+	return sj
+}
+
 func checkAttemptLog(t *testing.T, stdout string, jobID int64, outcome, reason string) {
 	t.Helper()
 	count := 0

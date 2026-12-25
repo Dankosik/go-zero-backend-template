@@ -16,23 +16,20 @@ func TestStoreSaveAndCheckReplayNilGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	nonNilPool := &pgxpool.Pool{}
-	allow := func() bool { return true }
 
 	if err := (repository.Store{}).CheckReplay(t.Context()); !errors.Is(err, repository.ErrUnavailable) {
 		t.Fatalf("CheckReplay(nil pool) = %v, want ErrUnavailable", err)
 	}
 
 	for _, tc := range []struct {
-		name   string
-		store  repository.Store
-		permit func() bool
+		name  string
+		store repository.Store
 	}{
-		{"nil_pool", repository.Store{Inserter: inserter}, allow},
-		{"nil_inserter", repository.Store{Pool: nonNilPool}, allow},
-		{"nil_permit", repository.Store{Pool: nonNilPool, Inserter: inserter}, nil},
+		{"nil_pool", repository.Store{Inserter: inserter}},
+		{"nil_inserter", repository.Store{Pool: nonNilPool}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := tc.store.Save(t.Context(), repository.Request{}, tc.permit); !errors.Is(err, repository.ErrUnavailable) {
+			if _, err := tc.store.Save(t.Context(), repository.Request{}); !errors.Is(err, repository.ErrUnavailable) {
 				t.Fatalf("Save(%s) = %v, want ErrUnavailable", tc.name, err)
 			}
 		})

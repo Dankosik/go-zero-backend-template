@@ -9,7 +9,6 @@ require (
 	github.com/chromedp/chromedp v0.24.9
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/go-jose/go-jose/v4 v4.1.9
-	github.com/google/renameio/v2 v2.0.2
 	github.com/jackc/pgerrcode v0.0.0-20240316143900-6e2875d9b438
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/nats-io/nats.go v1.56.0

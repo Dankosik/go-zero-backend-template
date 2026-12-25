@@ -132,7 +132,7 @@ tests:
               tuning_required: "no"
             exp_annotations:
               summary: "River job exhausted attempts in invitations-jobs (mail/mail_send_v1)"
-              description: "One or more River jobs in queue mail (mail_send_v1) exhausted max_attempts. Check sanitized River attempt logs and the owner's backlog view. Use the owner's recovery command in inspect mode where available. This alert never authorizes retrying a side effect or releasing stock."
+              description: "One or more River jobs in queue mail (mail_send_v1) exhausted max_attempts. Check sanitized River attempt logs, the owner's backlog view, and broker stream history before authorizing retries or transactional redrive. This alert never authorizes retrying a side effect or releasing stock."
               runbook_section: "docs/operations/README.md#jobs-and-delivery-recovery"
       - eval_time: 2m
         alertname: BackendRiverJobPanic

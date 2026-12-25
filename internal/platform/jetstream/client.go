@@ -1,3 +1,5 @@
+// Package jetstream configures TLS-verified NATS JetStream clients, bounded
+// publishing, and validated durable pull consumer bindings.
 package jetstream
 
 import (

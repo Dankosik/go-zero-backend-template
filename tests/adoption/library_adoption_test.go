@@ -123,10 +123,10 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/mail/worker", Test: "TestWorkerValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/outbox/record", Test: "TestPublicationMessage"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/postgres", Test: "TestCommitOutcome"},
-			adoptiontest.RequiredTest{Package: module + "/internal/platform/recovery", Test: "TestLoadOneConfiguration"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/regfile", Test: "TestReadAcceptsRegularFilesAndSymlinks"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/redis", Test: "TestNewClientRejectsInvalidConfig"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/telemetry", Test: "TestConfigValidation"},
+			adoptiontest.RequiredTest{Package: module + "/internal/platform/worker", Test: "TestRunLifecycleAndDrainTimeoutLeakGuard"},
 		)
 	}
 
@@ -251,10 +251,10 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 		"internal/platform/outbox",
 		"internal/platform/peer",
 		"internal/platform/postgres",
-		"internal/platform/recovery",
 		"internal/platform/redis",
 		"internal/platform/regfile",
 		"internal/platform/telemetry",
+		"internal/platform/worker",
 	}
 
 	for _, product := range []*adoptedStandalone{full, selected} {

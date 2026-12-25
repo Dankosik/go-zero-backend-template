@@ -289,16 +289,14 @@ func (l *lab) finalDelivery(t *testing.T, addr string, sub jetstream.Consumer, s
 	replacement := l.start(t, "audit", nil, "-f", cfg)
 	replacement.await(t, "inbox_acknowledged")
 	replacement.stop(t)
-	assertSQL(t, db, "SELECT count(*)=1 FROM app.inbox i JOIN app.audit_entry USING(event_id,logical_consumer) WHERE i.stream_sequence=4")
-	reconcile := l.start(t, "audit-reconcile", nil, "-f", l.auditConfig(t, l.pg.Config("audit_worker"), broker.Recovery), "-init", "-start", "1", "-window", "1ms")
-	if err := reconcile.wait(t); err != nil {
-		t.Fatalf("reconcile final attempt: %v\n%s", err, reconcile.output(t))
-	}
+	assertSQL(t, db, `SELECT (SELECT count(*)=1 FROM app.inbox i JOIN app.audit_entry USING(event_id,logical_consumer) WHERE i.stream_sequence=4)
+		AND NOT EXISTS(SELECT FROM app.inbox WHERE stream_sequence=3)
+		AND (SELECT count(*)=3 FROM app.audit_entry)`)
 	original, err := stream.GetMsg(ctx, 3)
 	check(t, err)
-	assertSQL(t, l.admin(t, "audit"), `SELECT count(*)=1 AND (SELECT count(*)=3 FROM app.audit_entry)
-  FROM app.inbox_quarantine WHERE stream_sequence=3 AND original_payload=$1 AND event_id=$2 AND logical_consumer=$3`,
-		original.Data, original.Header.Get("ce-id"), auditName)
+	if original.Header.Get("ce-id") == "" || len(original.Data) == 0 {
+		t.Fatalf("stream sequence 3 missing recoverable event envelope: %+v", original.Header)
+	}
 }
 
 func TestMessagingShutdown(t *testing.T) {

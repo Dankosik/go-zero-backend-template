@@ -3,12 +3,8 @@
 package integration_test
 
 import (
-	"bytes"
 	"context"
-	"encoding/json/v2"
 	"errors"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,7 +14,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	js "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/examples/invitations/events/contract"
 	mailsub "example.com/backend/examples/invitations/events/mail/subscriber"
@@ -29,8 +24,6 @@ import (
 	"example.com/backend/examples/invitations/rpc/mailserver"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
-	"example.com/backend/internal/platform/inbox/reconcile"
-	"example.com/backend/internal/platform/inbox/redrive"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
@@ -174,7 +167,7 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 		}
 	})
 
-	t.Run("conflicting_delivery_refused_before_spending_redrive_budget", func(t *testing.T) {
+	t.Run("conflicting_delivery_rolls_back_redrive", func(t *testing.T) {
 		invID := uuid.NewV7().String()
 		_, err := admin.Exec(ctx, `INSERT INTO app.mail_deliveries
 			(delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
@@ -191,18 +184,21 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 		check(t, inbox.Transact(ctx, pool, func(tx pgx.Tx) error {
 			return inbox.CaptureTx(ctx, tx, d, inbox.Missing)
 		}))
-		var caseID string
-		check(t, admin.QueryRow(ctx, "SELECT quarantine_id::text FROM app.inbox_quarantine WHERE stream_sequence=3").Scan(&caseID))
+		var caseID uuid.UUID
+		check(t, admin.QueryRow(ctx, "SELECT quarantine_id FROM app.inbox_quarantine WHERE stream_sequence=3").Scan(&caseID))
 
-		_, err = redrive.Run(ctx, pool, redrive.Approval{
-			ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
-			CaseID: caseID, Action: redrive.ActionRedrive, Reason: "attempt redrive against conflicting delivery", Budget: 1,
-		}, redrive.Handler{Apply: apply, Match: mailsub.Match})
-		if !errors.Is(err, redrive.ErrDenied) {
-			t.Fatalf("redrive with conflicting existing delivery = %v, want redrive.ErrDenied", err)
+		err = inbox.Transact(ctx, pool, func(tx pgx.Tx) error {
+			return inbox.RedriveTx(ctx, tx, caseID, func(workCtx context.Context, workTx pgx.Tx, del inbox.Delivery) error {
+				if _, matchErr := mailsub.Match(workCtx, workTx, del); matchErr != nil {
+					return matchErr
+				}
+				return apply(workCtx, workTx, del)
+			})
+		})
+		if !errors.Is(err, inbox.ErrConflict) {
+			t.Fatalf("RedriveTx with conflicting delivery = %v, want inbox.ErrConflict", err)
 		}
-		expect(t, admin, `SELECT count(*)=1 AND bool_and(result='refused')
-			FROM app.inbox_recovery WHERE quarantine_id=$1`, caseID)
+		expect(t, admin, `SELECT resolution_state='investigating' FROM app.inbox_quarantine WHERE quarantine_id=$1`, caseID)
 	})
 }
 
@@ -216,11 +212,7 @@ type eventMailRecoverySuite struct {
 	invWorkerPool  *pgxpool.Pool
 	mailWorkerPool *pgxpool.Pool
 	publisher      *jetstream.Client
-	provisioner    *jetstream.Client
 	certDir        string
-	reconcileBin   string
-	redriveBin     string
-	reconcileCfg   string
 	sourceClient   invmailv1.InvitationsMailServiceClient
 	resendClient   *resend.Client
 	enqueueEvent   func(context.Context, pgx.Tx, string) error
@@ -245,8 +237,6 @@ func newEventMailRecoverySuite(t *testing.T) *eventMailRecoverySuite {
 	check(t, mtls.WriteServer(certDir, "invitations-mail.test", time.Now(), "mail-worker.test"))
 	rpcAddr := freeAddress(t)
 	sourceBin := buildBinary(t, certDir, "mail-source", "../events/cmd/mail-source")
-	reconcileBin := buildBinary(t, certDir, "inbox-reconcile", "../events/mail/cmd/inbox-reconcile")
-	redriveBin := buildBinary(t, certDir, "inbox-redrive", "../events/mail/cmd/inbox-redrive")
 
 	sourceCfgPath := writeJSONFile(t, certDir, "mail-source.yaml", mailserver.Config{
 		Postgres: cluster.Config("invitations_app"),
@@ -284,7 +274,7 @@ func newEventMailRecoverySuite(t *testing.T) *eventMailRecoverySuite {
 	enqueueEvent, err := producer.New()
 	check(t, err)
 
-	s := &eventMailRecoverySuite{
+	return &eventMailRecoverySuite{
 		cluster:        cluster,
 		brokerSrv:      brokerSrv,
 		mailSrv:        mailSrv,
@@ -294,78 +284,13 @@ func newEventMailRecoverySuite(t *testing.T) *eventMailRecoverySuite {
 		invWorkerPool:  invWorkerPool,
 		mailWorkerPool: mailWorkerPool,
 		publisher:      connect(t, brokerSrv, broker.Publisher),
-		provisioner:    connect(t, brokerSrv, broker.Provisioner),
 		certDir:        certDir,
-		reconcileBin:   reconcileBin,
-		redriveBin:     redriveBin,
 		sourceClient:   invmailv1.NewInvitationsMailServiceClient(workerConn),
 		resendClient:   resendClient,
 		enqueueEvent:   enqueueEvent,
 		teamID:         uuid.NewV7().String(),
 		creatorID:      uuid.NewV7().String(),
 	}
-	s.reconcileCfg = s.writeReconcileCfg(t, "reconcile-g1.json", broker.Recovery, "g1")
-	return s
-}
-
-func (s *eventMailRecoverySuite) writeReconcileCfg(t *testing.T, name, role, gen string) string {
-	t.Helper()
-	return writeJSONFile(t, s.certDir, name, map[string]any{
-		"Postgres":        s.cluster.Config("mail_worker"),
-		"JetStream":       s.brokerSrv.Config(role),
-		"LogicalConsumer": mailsub.LogicalConsumer,
-		"Durable":         mailsub.DefaultDurable,
-		"Generation":      gen,
-	})
-}
-
-func (s *eventMailRecoverySuite) runReconcile(t *testing.T, cfgPath string, args ...string) reconcile.Report {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), s.reconcileBin, append([]string{"-f", cfgPath}, args...)...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("inbox-reconcile %v: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
-	}
-	var rep reconcile.Report
-	check(t, json.Unmarshal(stdout.Bytes(), &rep))
-	return rep
-}
-
-func (s *eventMailRecoverySuite) runReconcileFail(t *testing.T, cfgPath string, args ...string) string {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), s.reconcileBin, append([]string{"-f", cfgPath}, args...)...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err == nil {
-		t.Fatalf("expected inbox-reconcile %v to fail, got stdout=%s stderr=%s", args, stdout.String(), stderr.String())
-	}
-	if stdout.Len() != 0 {
-		t.Fatalf("failed inbox-reconcile wrote to stdout: %q", stdout.String())
-	}
-	return stderr.String()
-}
-
-func (s *eventMailRecoverySuite) runRedrive(ctx context.Context, a redrive.Approval) (redrive.Report, []byte, error) {
-	raw, err := json.Marshal(map[string]any{"Postgres": s.cluster.Config("mail_worker"), "Approval": a})
-	if err != nil {
-		return redrive.Report{}, nil, err
-	}
-	cfgPath := filepath.Join(s.certDir, "redrive-"+a.ID+".json")
-	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
-		return redrive.Report{}, nil, err
-	}
-	cmd := exec.CommandContext(ctx, s.redriveBin, "-f", cfgPath)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		return redrive.Report{}, stderr.Bytes(), err
-	}
-	var rep redrive.Report
-	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
-		return redrive.Report{}, stderr.Bytes(), err
-	}
-	return rep, stdout.Bytes(), nil
 }
 
 func (s *eventMailRecoverySuite) createAndPublish(t *testing.T, recipient string) (string, string, uint64) {
@@ -394,48 +319,6 @@ func (s *eventMailRecoverySuite) createAndPublish(t *testing.T, recipient string
 	return invID, eventID, seq
 }
 
-func (s *eventMailRecoverySuite) exhaustMailConsumer(t *testing.T, seq uint64) js.Stream {
-	t.Helper()
-	ctx := t.Context()
-	subClient := connect(t, s.brokerSrv, broker.MailSubscriber)
-	cons, err := subClient.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: mailsub.DefaultDurable, Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
-	check(t, err)
-	alerts, err := s.provisioner.JS.Stream(ctx, "JS_ADVISORIES")
-	check(t, err)
-	beforeAlerts, err := alerts.Info(ctx)
-	check(t, err)
-	limit := uint64(cons.CachedInfo().Config.MaxDeliver)
-	for attempt := uint64(1); attempt <= limit; attempt++ {
-		batch, err := cons.Fetch(1, js.FetchMaxWait(2*time.Second), js.FetchMaxBytes(cons.CachedInfo().Config.MaxRequestMaxBytes))
-		check(t, err)
-		msg := <-batch.Messages()
-		if msg == nil {
-			t.Fatalf("missing delivery seq=%d attempt=%d: %v", seq, attempt, batch.Error())
-		}
-		md, err := msg.Metadata()
-		check(t, err)
-		if md.Sequence.Stream != seq || md.NumDelivered != attempt {
-			t.Fatalf("unexpected delivery metadata: %+v (want seq=%d attempt=%d)", md, seq, attempt)
-		}
-		if attempt < limit {
-			check(t, msg.Nak())
-		}
-	}
-	subClient.Conn.Close()
-	awaitCond(t, ctx, "max deliveries advisory", func() bool {
-		info, err := alerts.Info(ctx)
-		return err == nil && info.State.LastSeq > beforeAlerts.State.LastSeq
-	})
-	checkClient := connect(t, s.brokerSrv, broker.MailSubscriber)
-	checkCons, err := checkClient.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: mailsub.DefaultDurable, Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
-	check(t, err)
-	awaitCond(t, ctx, "consumer exhausted", func() bool {
-		info, err := checkCons.Info(ctx)
-		return err == nil && info.NumPending == 0 && info.NumAckPending == 0
-	})
-	return alerts
-}
-
 func (s *eventMailRecoverySuite) runMailWorkerUntil(t *testing.T, cond string, args ...any) {
 	t.Helper()
 	done, errFn, stopRun := startBackground(t, t.Context(), func(runCtx context.Context) error {
@@ -445,205 +328,143 @@ func (s *eventMailRecoverySuite) runMailWorkerUntil(t *testing.T, cond string, a
 	check(t, stopRun())
 }
 
-func TestEventMailReconcileAndRedrive(t *testing.T) {
+func TestEventMailQuarantineRedrive(t *testing.T) {
 	s := newEventMailRecoverySuite(t)
-	t.Run("reconcileAccessAndRoleGuards", s.testReconcileAccessAndRoleGuards)
-	t.Run("lostFinalDeliveryCaptureAndRedrive", s.testLostFinalDeliveryCaptureAndRedrive)
-	t.Run("advisoryRaceAndUncertainDuplicateGuard", s.testAdvisoryRaceAndUncertainDuplicateGuard)
-}
-
-func (s *eventMailRecoverySuite) testReconcileAccessAndRoleGuards(t *testing.T) {
 	ctx := t.Context()
-	const reconcileAccessErr = "mail_reconcile_access_failed"
-	_, err := s.mailAdmin.Exec(ctx, "REVOKE INSERT (reason) ON app.inbox_reconcile_gaps FROM mail_worker")
+	applyFn, err := mailsub.NewApply()
 	check(t, err)
-	defer func() {
-		cleanCtx, cancel := cleanupCtx(t)
-		defer cancel()
-		_, _ = s.mailAdmin.Exec(cleanCtx, "GRANT INSERT (reason) ON app.inbox_reconcile_gaps TO mail_worker")
-	}()
-	out := s.runReconcileFail(t, s.reconcileCfg, "-init", "-start", "1", "-window", "5m")
-	_, err = s.mailAdmin.Exec(ctx, "GRANT INSERT (reason) ON app.inbox_reconcile_gaps TO mail_worker")
-	check(t, err)
-	if !strings.Contains(out, reconcileAccessErr) {
-		t.Fatalf("revoked gap_insert_reason output = %q, want %q", out, reconcileAccessErr)
-	}
-
-	mailSubRecCfg := s.writeReconcileCfg(t, "reconcile-mail-sub.json", broker.MailSubscriber, "g1")
-	s.runReconcileFail(t, mailSubRecCfg, "-init", "-start", "1", "-window", "5m")
-}
-
-func (s *eventMailRecoverySuite) testLostFinalDeliveryCaptureAndRedrive(t *testing.T) {
-	ctx := t.Context()
-	const firstEmail = "lost-final@example.test"
-	inv1, evt1, seq1 := s.createAndPublish(t, firstEmail)
-
-	initial := s.runReconcile(t, s.reconcileCfg, "-init", "-start", "1", "-window", "5m")
-	if initial.Pending != 1 || initial.Captured != 0 || initial.EarliestDeadline == nil || initial.OpenRanges != 0 {
-		t.Fatalf("unexpected initial grace scan: %+v", initial)
-	}
-
-	alerts := s.exhaustMailConsumer(t, seq1)
-	check(t, alerts.Purge(ctx))
-	expect(t, s.mailAdmin, `SELECT NOT EXISTS(TABLE app.inbox) AND NOT EXISTS(TABLE app.mail_deliveries) AND NOT EXISTS(TABLE app.inbox_quarantine)`)
-
-	callsBefore := s.mailSrv.callsTotal()
-	detected := s.runReconcile(t, s.reconcileCfg, "-window", "1ms")
-	if detected.Captured != 1 || detected.Pending != 0 || detected.Advisories != 0 || !detected.AdvisoriesAvailable || detected.OpenRanges != 0 {
-		t.Fatalf("unexpected lost-final capture report: %+v", detected)
-	}
-	repRaw, err := json.Marshal(detected)
-	check(t, err)
-	if bytes.Contains(repRaw, []byte(firstEmail)) {
-		t.Fatal("reconcile report leaked recipient email")
-	}
-	var case1 string
-	check(t, s.mailAdmin.QueryRow(ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
-		WHERE logical_consumer=$1 AND stream_generation='g1' AND stream_sequence=$2 AND failure_code='missing'`,
-		mailsub.LogicalConsumer, seq1).Scan(&case1))
-	if s.mailSrv.callsTotal() != callsBefore {
-		t.Fatalf("reconcile scan contacted mail provider (%d calls)", s.mailSrv.callsTotal()-callsBefore)
-	}
-
-	rep1, _, err := s.runRedrive(ctx, redrive.Approval{
-		ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
-		CaseID: case1, Action: redrive.ActionRedrive, Reason: "recover lost final delivery", Budget: 1,
-	})
-	check(t, err)
-	if rep1.State != redrive.StateResolvedRedriven || rep1.EventID != evt1 {
-		t.Fatalf("unexpected redrive report for lost final delivery: %+v", rep1)
-	}
-	expect(t, s.mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
-		AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$2 AND status='pending' AND attempt_count=0)
-		AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND state='available')`, evt1, inv1)
-
-	s.runMailWorkerUntil(t, `SELECT status='sent' AND attempt_count=1 FROM app.mail_deliveries WHERE source_id=$1`, inv1)
-	var del1 string
-	check(t, s.mailAdmin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", inv1).Scan(&del1))
-	if sent, ok := s.mailSrv.byKey(del1); !ok || len(sent.To) != 1 || sent.To[0] != firstEmail || s.mailSrv.callsTotal() != callsBefore+1 {
-		t.Fatalf("unexpected delivered email after redrive: ok=%v msg=%+v calls=%d", ok, sent, s.mailSrv.callsTotal())
-	}
-
-	repeatScan := s.runReconcile(t, s.reconcileCfg, "-window", "1ms")
-	if repeatScan.Captured != 0 || repeatScan.Pending != 0 || repeatScan.ThroughSequence != seq1 || repeatScan.OpenRanges != 0 {
-		t.Fatalf("unexpected repeat scan after recovery: %+v", repeatScan)
-	}
-	if _, _, err := s.runRedrive(ctx, redrive.Approval{
-		ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
-		CaseID: case1, Action: redrive.ActionRedrive, Reason: "repeat redrive must fail", Budget: 1,
-	}); err == nil {
-		t.Fatal("second redrive on already resolved case succeeded")
-	}
-	if s.mailSrv.callsTotal() != callsBefore+1 {
-		t.Fatalf("repeat scan/redrive caused extra email sends: %d", s.mailSrv.callsTotal()-callsBefore)
-	}
-}
-
-func (s *eventMailRecoverySuite) testAdvisoryRaceAndUncertainDuplicateGuard(t *testing.T) {
-	ctx := t.Context()
-	const secondEmail = "race-advisory@example.test"
-	inv2, evt2, seq2 := s.createAndPublish(t, secondEmail)
-	_ = s.exhaustMailConsumer(t, seq2)
-
-	var hasCursor bool
-	check(t, s.mailAdmin.QueryRow(ctx, "SELECT EXISTS (SELECT FROM app.inbox_subscription WHERE logical_consumer=$1)", mailsub.LogicalConsumer).Scan(&hasCursor))
-	var advisoryScan reconcile.Report
-	if hasCursor {
-		advisoryScan = s.runReconcile(t, s.reconcileCfg, "-window", "5m")
-	} else {
-		advisoryScan = s.runReconcile(t, s.reconcileCfg, "-init", "-start", "1", "-window", "5m")
-	}
-	if advisoryScan.Advisories != 1 || advisoryScan.Captured != 1 || advisoryScan.Pending != 0 {
-		t.Fatalf("expected immediate advisory capture inside grace window: %+v", advisoryScan)
-	}
-	var case2 string
-	check(t, s.mailAdmin.QueryRow(ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
-		WHERE logical_consumer=$1 AND stream_generation='g1' AND stream_sequence=$2 AND failure_code='exhausted'`,
-		mailsub.LogicalConsumer, seq2).Scan(&case2))
 
 	recClient := connect(t, s.brokerSrv, broker.Recovery)
 	invStream, err := recClient.JS.Stream(ctx, contract.Stream)
 	check(t, err)
-	raw2, err := invStream.GetMsg(ctx, seq2)
-	check(t, err)
-	deliv2 := inbox.Delivery{
-		LogicalConsumer: mailsub.LogicalConsumer, Stream: contract.Stream, Generation: "g1", Sequence: seq2,
-		Message: event.Message{Subject: raw2.Subject, Header: raw2.Header, Data: raw2.Data},
-	}
-	applyFn, err := mailsub.NewApply()
-	check(t, err)
 
-	startRace := make(chan struct{})
-	var wg sync.WaitGroup
-	var ordinaryErr, redriveErr error
-	var raceReport redrive.Report
-	wg.Go(func() {
-		<-startRace
-		ordinaryErr = inbox.Process(ctx, s.mailWorkerPool, deliv2, applyFn)
-	})
-	wg.Go(func() {
-		<-startRace
-		raceReport, _, redriveErr = s.runRedrive(ctx, redrive.Approval{
-			ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
-			CaseID: case2, Action: redrive.ActionRedrive, Reason: "concurrent redrive vs ordinary delivery", Budget: 1,
+	t.Run("quarantine_redrive_delivers_once_and_refuses_repeat", func(t *testing.T) {
+		const firstEmail = "lost-final@example.test"
+		inv1, evt1, seq1 := s.createAndPublish(t, firstEmail)
+		raw1, err := invStream.GetMsg(ctx, seq1)
+		check(t, err)
+		d1 := inbox.Delivery{
+			LogicalConsumer: mailsub.LogicalConsumer, Stream: contract.Stream, Generation: "g1", Sequence: seq1,
+			Message: event.Message{Subject: raw1.Subject, Header: raw1.Header, Data: raw1.Data}, Final: true,
+		}
+		check(t, inbox.Transact(ctx, s.mailWorkerPool, func(tx pgx.Tx) error {
+			return inbox.CaptureTx(ctx, tx, d1, inbox.Missing)
+		}))
+		var case1 uuid.UUID
+		check(t, s.mailAdmin.QueryRow(ctx, `SELECT quarantine_id FROM app.inbox_quarantine
+			WHERE logical_consumer=$1 AND stream_generation='g1' AND stream_sequence=$2`,
+			mailsub.LogicalConsumer, seq1).Scan(&case1))
+
+		callsBefore := s.mailSrv.callsTotal()
+		check(t, inbox.Transact(ctx, s.mailWorkerPool, func(tx pgx.Tx) error {
+			return inbox.RedriveTx(ctx, tx, case1, applyFn)
+		}))
+		expect(t, s.mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
+			AND (SELECT resolution_state='resolved_redriven' FROM app.inbox_quarantine WHERE quarantine_id=$2)
+			AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$3 AND status='pending' AND attempt_count=0)
+			AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND state='available')`, evt1, case1, inv1)
+
+		s.runMailWorkerUntil(t, `SELECT status='sent' AND attempt_count=1 FROM app.mail_deliveries WHERE source_id=$1`, inv1)
+		var del1 string
+		check(t, s.mailAdmin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", inv1).Scan(&del1))
+		if sent, ok := s.mailSrv.byKey(del1); !ok || len(sent.To) != 1 || sent.To[0] != firstEmail || s.mailSrv.callsTotal() != callsBefore+1 {
+			t.Fatalf("unexpected delivered email after redrive: ok=%v msg=%+v calls=%d", ok, sent, s.mailSrv.callsTotal())
+		}
+
+		err = inbox.Transact(ctx, s.mailWorkerPool, func(tx pgx.Tx) error {
+			return inbox.RedriveTx(ctx, tx, case1, applyFn)
 		})
+		if !errors.Is(err, inbox.ErrQuarantineClosed) {
+			t.Fatalf("second RedriveTx = %v, want ErrQuarantineClosed", err)
+		}
+		if s.mailSrv.callsTotal() != callsBefore+1 {
+			t.Fatalf("repeat redrive caused extra email sends: %d", s.mailSrv.callsTotal()-callsBefore)
+		}
 	})
-	close(startRace)
-	wg.Wait()
-	if ordinaryErr != nil || redriveErr != nil || raceReport.State != redrive.StateResolvedRedriven {
-		t.Fatalf("concurrent delivery vs redrive failed: ordinaryErr=%v redriveErr=%v report=%+v", ordinaryErr, redriveErr, raceReport)
-	}
-	expect(t, s.mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
-		AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$2 AND status='pending' AND attempt_count=0)
-		AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND args @> jsonb_build_object('delivery_id', (SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$2)))`,
-		evt2, inv2)
 
-	var del2 string
-	check(t, s.mailAdmin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", inv2).Scan(&del2))
-	_, err = s.mailAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=1
-		WHERE queue='mail' AND args @> jsonb_build_object('delivery_id', $1::text)`, del2)
-	check(t, err)
-	callsBeforeDrop := s.mailSrv.callsTotal()
-	s.mailSrv.queue(del2, stubMailAction{dropAfterAccept: true})
-	s.runMailWorkerUntil(t, `SELECT d.status='pending' AND d.attempt_count=1 AND d.last_error_code='mail_retryable'
-		AND j.state='discarded' AND j.attempt=1 FROM app.mail_deliveries d
-		JOIN app.river_job j ON j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
-		WHERE d.delivery_id=$1`, del2)
-	callsAfterDrop := s.mailSrv.callsTotal()
-	if sent, ok := s.mailSrv.byKey(del2); !ok || len(sent.To) != 1 || sent.To[0] != secondEmail || callsAfterDrop != callsBeforeDrop+1 {
-		t.Fatalf("lost response should leave one accepted mail for invitation, calls=%d", callsAfterDrop)
-	}
+	t.Run("concurrent_delivery_vs_redrive_and_duplicate_guard", func(t *testing.T) {
+		const secondEmail = "race-advisory@example.test"
+		inv2, evt2, seq2 := s.createAndPublish(t, secondEmail)
+		raw2, err := invStream.GetMsg(ctx, seq2)
+		check(t, err)
+		deliv2 := inbox.Delivery{
+			LogicalConsumer: mailsub.LogicalConsumer, Stream: contract.Stream, Generation: "g1", Sequence: seq2,
+			Message: event.Message{Subject: raw2.Subject, Header: raw2.Header, Data: raw2.Data}, Final: true,
+		}
+		check(t, inbox.Transact(ctx, s.mailWorkerPool, func(tx pgx.Tx) error {
+			return inbox.CaptureTx(ctx, tx, deliv2, inbox.Exhausted)
+		}))
+		var case2 uuid.UUID
+		check(t, s.mailAdmin.QueryRow(ctx, `SELECT quarantine_id FROM app.inbox_quarantine
+			WHERE logical_consumer=$1 AND stream_generation='g1' AND stream_sequence=$2`,
+			mailsub.LogicalConsumer, seq2).Scan(&case2))
 
-	var origSendBy time.Time
-	check(t, s.mailAdmin.QueryRow(ctx, "SELECT send_by FROM app.mail_deliveries WHERE delivery_id=$1", del2).Scan(&origSendBy))
+		startRace := make(chan struct{})
+		var wg sync.WaitGroup
+		var ordinaryErr, redriveErr error
+		wg.Go(func() {
+			<-startRace
+			ordinaryErr = inbox.Process(ctx, s.mailWorkerPool, deliv2, applyFn)
+		})
+		wg.Go(func() {
+			<-startRace
+			redriveErr = inbox.Transact(ctx, s.mailWorkerPool, func(tx pgx.Tx) error {
+				return inbox.RedriveTx(ctx, tx, case2, applyFn)
+			})
+		})
+		close(startRace)
+		wg.Wait()
+		if ordinaryErr != nil || redriveErr != nil {
+			t.Fatalf("concurrent delivery vs redrive failed: ordinaryErr=%v redriveErr=%v", ordinaryErr, redriveErr)
+		}
+		expect(t, s.mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
+			AND (SELECT resolution_state='resolved_redriven' FROM app.inbox_quarantine WHERE quarantine_id=$2)
+			AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$3 AND status='pending' AND attempt_count=0)
+			AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND args @> jsonb_build_object('delivery_id', (SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$3)))`,
+			evt2, case2, inv2)
 
-	check(t, inbox.Process(ctx, s.mailWorkerPool, deliv2, applyFn))
-	dupEvt2 := uuid.NewV7()
-	dupMsg2, err := contract.EncodeCreated(dupEvt2.String(), inv2, time.Now().UTC().Add(time.Minute))
-	check(t, err)
-	check(t, inbox.Transact(ctx, s.mailWorkerPool, func(tx pgx.Tx) error {
-		return inbox.CaptureTx(ctx, tx, inbox.Delivery{
-			LogicalConsumer: mailsub.LogicalConsumer, Stream: contract.Stream, Generation: "g1", Sequence: 99, Message: dupMsg2, Final: true,
-		}, inbox.Exhausted)
-	}))
-	var dupCase string
-	check(t, s.mailAdmin.QueryRow(ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
-		WHERE logical_consumer=$1 AND stream_generation='g1' AND stream_sequence=99`, mailsub.LogicalConsumer).Scan(&dupCase))
-	dupRep, _, err := s.runRedrive(ctx, redrive.Approval{
-		ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
-		CaseID: dupCase, Action: redrive.ActionRedrive, Reason: "redrive duplicate event while mail is pending", Budget: 1,
+		var del2 string
+		check(t, s.mailAdmin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", inv2).Scan(&del2))
+		_, err = s.mailAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=1
+			WHERE queue='mail' AND args @> jsonb_build_object('delivery_id', $1::text)`, del2)
+		check(t, err)
+		callsBeforeDrop := s.mailSrv.callsTotal()
+		s.mailSrv.queue(del2, stubMailAction{dropAfterAccept: true})
+		s.runMailWorkerUntil(t, `SELECT d.status='pending' AND d.attempt_count=1 AND d.last_error_code='mail_retryable'
+			AND j.state='discarded' AND j.attempt=1 FROM app.mail_deliveries d
+			JOIN app.river_job j ON j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
+			WHERE d.delivery_id=$1`, del2)
+		callsAfterDrop := s.mailSrv.callsTotal()
+		if sent, ok := s.mailSrv.byKey(del2); !ok || len(sent.To) != 1 || sent.To[0] != secondEmail || callsAfterDrop != callsBeforeDrop+1 {
+			t.Fatalf("lost response should leave one accepted mail for invitation, calls=%d", callsAfterDrop)
+		}
+
+		var origSendBy time.Time
+		check(t, s.mailAdmin.QueryRow(ctx, "SELECT send_by FROM app.mail_deliveries WHERE delivery_id=$1", del2).Scan(&origSendBy))
+
+		check(t, inbox.Process(ctx, s.mailWorkerPool, deliv2, applyFn))
+		dupEvt2 := uuid.NewV7()
+		dupMsg2, err := contract.EncodeCreated(dupEvt2.String(), inv2, time.Now().UTC().Add(time.Minute))
+		check(t, err)
+		check(t, inbox.Transact(ctx, s.mailWorkerPool, func(tx pgx.Tx) error {
+			return inbox.CaptureTx(ctx, tx, inbox.Delivery{
+				LogicalConsumer: mailsub.LogicalConsumer, Stream: contract.Stream, Generation: "g1", Sequence: 99, Message: dupMsg2, Final: true,
+			}, inbox.Exhausted)
+		}))
+		var dupCase uuid.UUID
+		check(t, s.mailAdmin.QueryRow(ctx, `SELECT quarantine_id FROM app.inbox_quarantine
+			WHERE logical_consumer=$1 AND stream_generation='g1' AND stream_sequence=99`, mailsub.LogicalConsumer).Scan(&dupCase))
+		check(t, inbox.Transact(ctx, s.mailWorkerPool, func(tx pgx.Tx) error {
+			return inbox.RedriveTx(ctx, tx, dupCase, applyFn)
+		}))
+		expect(t, s.mailAdmin, `SELECT count(*)=1 FROM app.inbox WHERE event_id=$1`, dupEvt2.String())
+		expect(t, s.mailAdmin, `SELECT count(*)=1 AND bool_and(delivery_id=$1 AND send_by=$2 AND status='pending'
+			AND attempt_count=1 AND last_error_code='mail_retryable') FROM app.mail_deliveries WHERE source_id=$3`,
+			del2, origSendBy, inv2)
+		expect(t, s.mailAdmin, `SELECT count(*)=1 AND bool_and(state='discarded' AND attempt=1) FROM app.river_job WHERE queue='mail'
+			AND args @> jsonb_build_object('delivery_id', $1::text)`, del2)
+		if s.mailSrv.callsTotal() != callsAfterDrop {
+			t.Fatalf("replay or redrive resumed mail: calls=%d want %d", s.mailSrv.callsTotal(), callsAfterDrop)
+		}
 	})
-	check(t, err)
-	if dupRep.State != redrive.StateResolvedRedriven || dupRep.EventID != dupEvt2.String() {
-		t.Fatalf("unexpected duplicate redrive report: %+v", dupRep)
-	}
-	expect(t, s.mailAdmin, `SELECT count(*)=1 FROM app.inbox WHERE event_id=$1`, dupEvt2.String())
-	expect(t, s.mailAdmin, `SELECT count(*)=1 AND bool_and(delivery_id=$1 AND send_by=$2 AND status='pending'
-		AND attempt_count=1 AND last_error_code='mail_retryable') FROM app.mail_deliveries WHERE source_id=$3`,
-		del2, origSendBy, inv2)
-	expect(t, s.mailAdmin, `SELECT count(*)=1 AND bool_and(state='discarded' AND attempt=1) FROM app.river_job WHERE queue='mail'
-		AND args @> jsonb_build_object('delivery_id', $1::text)`, del2)
-	if s.mailSrv.callsTotal() != callsAfterDrop {
-		t.Fatalf("replay or redrive resumed mail: calls=%d want %d", s.mailSrv.callsTotal(), callsAfterDrop)
-	}
 }

@@ -56,6 +56,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		"internal/platform/telemetry",
 		"internal/platform/tlsroots",
 		"internal/platform/web",
+		"internal/platform/worker",
 	}
 	for _, rel := range platformDirs {
 		adoptiontest.CopyTreeSkip(t, filepath.Join(root, rel), filepath.Join(dir, rel), nil)
@@ -101,6 +102,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/runtime/correlation", Test: "TestParseTraceparentMatchesOTelExtractor"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/telemetry", Test: "TestConfigValidation"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/worker", Test: "TestRunLifecycleAndDrainTimeoutLeakGuard"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/enqueue", Test: "TestSpecValidation"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/enqueue", Test: "TestReasonErrorsImplementJobReason"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/worker", Test: "TestWorkerValidation"},
@@ -217,12 +219,6 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 		if migErr != nil || strings.TrimSpace(out) != want {
 			t.Fatalf("adopted payments-migrate got %q (err=%v), want %q", strings.TrimSpace(out), migErr, want)
 		}
-	}
-
-	var hasOutbox bool
-	check(t, payAdmin.QueryRow(ctx, "SELECT to_regclass('app.outbox_publication') IS NOT NULL").Scan(&hasOutbox))
-	if hasOutbox {
-		t.Fatal("standalone payments migration unexpectedly created app.outbox_publication")
 	}
 
 	tenantID := uuid.NewV7().String()

@@ -27,7 +27,6 @@ import (
 	"example.com/backend/examples/inventory/events/subscriber"
 	"example.com/backend/examples/payments"
 	payenqueue "example.com/backend/examples/payments/enqueue"
-	paymentsevents "example.com/backend/examples/payments/events"
 	"example.com/backend/examples/payments/events/outcome"
 	payrelay "example.com/backend/examples/payments/events/worker"
 	payworker "example.com/backend/examples/payments/worker"
@@ -51,14 +50,12 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	cluster.Prepare(t, "inventory", "app,worker")
 
 	_, err := migrate.Run(ctx, migrate.Options{
-		Owner:           "payments",
-		Roles:           []string{"app", "worker"},
-		River:           jobsmigrate.River{},
-		Migrations:      payments.MigrationsFS,
-		VerifySQL:       payments.VerifySQL,
-		ExtraMigrations: []fs.FS{paymentsevents.MigrationsFS},
-		ExtraVerifySQL:  []string{paymentsevents.VerifySQL},
-		Config:          cluster.Config("payments_migrator"),
+		Owner:      "payments",
+		Roles:      []string{"app", "worker"},
+		River:      jobsmigrate.River{},
+		Migrations: payments.MigrationsFS,
+		VerifySQL:  payments.VerifySQL,
+		Config:     cluster.Config("payments_migrator"),
 	})
 	check(t, err)
 	_, err = migrate.Run(ctx, migrate.Options{

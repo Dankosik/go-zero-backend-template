@@ -7,7 +7,6 @@ import (
 	"google.golang.org/grpc"
 
 	"example.com/backend/examples/messaging/orders/internal/logic"
-	"example.com/backend/examples/messaging/orders/internal/pressure"
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/rpc/gen/catalogv1"
 	"example.com/backend/internal/platform/jobs/enqueue"
@@ -45,15 +44,6 @@ func New(parent context.Context, config local.Config, remote local.Peer, db post
 	if err := store.CheckReplay(ctx); err != nil {
 		return nil, err
 	}
-	gate, err := pressure.Start(ctx, db, config.MaxConcurrent)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if !ok {
-			gate.Close()
-		}
-	}()
 	conn, err := rpcclient.ConnectLocal("catalog",
 		rpcclient.Caller{ListenOn: config.ListenOn, TimeoutMillis: config.TimeoutMillis, MaxBytes: config.MaxBytes},
 		remote,
@@ -63,8 +53,8 @@ func New(parent context.Context, config local.Config, remote local.Peer, db post
 	}
 	ok = true
 	return &ServiceContext{conn: conn, Drafts: &logic.Drafts{
-		Store: store,
-		Gate:  gate, Catalog: catalogv1.NewCatalogServiceClient(conn),
+		Store:   store,
+		Catalog: catalogv1.NewCatalogServiceClient(conn),
 	}}, nil
 }
 
@@ -75,7 +65,6 @@ func (s *ServiceContext) Ready(ctx context.Context) bool {
 }
 
 func (s *ServiceContext) Close() error {
-	s.Drafts.Gate.Close()
 	s.Drafts.Store.Pool.Close()
 	return s.conn.Close()
 }

@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/google/renameio/v2"
 )
 
 const (
@@ -49,7 +48,12 @@ func IssueTLS(t *testing.T, root string, servers ...string) []byte {
 		check(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		version := path + "." + rand.Text()
 		check(t, os.WriteFile(version, b, 0o644))
-		check(t, renameio.Symlink(filepath.Base(version), path))
+		link := path + ".link." + rand.Text()
+		check(t, os.Symlink(filepath.Base(version), link))
+		if err := os.Rename(link, path); err != nil {
+			_ = os.Remove(link)
+			t.Fatal(err)
+		}
 	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	check(t, err)

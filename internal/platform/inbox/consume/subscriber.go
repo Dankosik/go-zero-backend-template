@@ -1,3 +1,5 @@
+// Package inbox implements transactional event consumption, deduplication,
+// durable quarantine, and atomic single-transaction redrive over PostgreSQL and NATS JetStream.
 package inbox
 
 import (
@@ -15,14 +17,18 @@ import (
 )
 
 const (
+	// HandlerBudget bounds total processing and acknowledgement time for one delivery.
 	HandlerBudget = 2 * time.Second
 	ackReserve    = 500 * time.Millisecond
 )
 
+// ValidSubscriptionName reports whether name is non-empty and free of surrounding whitespace.
 func ValidSubscriptionName(name string) bool {
 	return name != "" && strings.TrimSpace(name) == name
 }
 
+// Run consumes deliveries sequentially from consumer using native Consumer.Messages
+// until ctx is canceled or an unrecoverable subscription error occurs.
 func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, apply Apply) error {
 	if s == nil || s.pool == nil || consumer == nil || apply == nil ||
 		!ValidSubscriptionName(logicalConsumer) || !ValidSubscriptionName(generation) {
@@ -30,57 +36,49 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 	}
 	info := consumer.CachedInfo()
 	if info == nil || info.Config.MaxDeliver < 1 ||
-		info.Config.MaxRequestMaxBytes <= 0 || info.Config.MaxRequestExpires <= 0 {
+		info.Config.MaxRequestMaxBytes <= 0 || info.Config.MaxRequestExpires < time.Second {
 		return ErrConfig
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	iter, err := consumer.Messages(
+		js.PullMaxMessagesWithBytesLimit(1, info.Config.MaxRequestMaxBytes),
+		js.PullExpiry(time.Second),
+		js.WithMessagesErrOnMissingHeartbeat(false),
+	)
+	if err != nil {
+		return errors.New("inbox pull failed")
+	}
+	defer iter.Stop()
+	stopOnCancel := context.AfterFunc(ctx, iter.Stop)
+	defer stopOnCancel()
+
 	for ctx.Err() == nil {
-		msg, err := pullOne(ctx, consumer, &info.Config)
-		if err == nil && msg == nil {
-			continue
-		}
-		var d Delivery
-		var delivered uint64
-		if err == nil {
-			md, mdErr := msg.Metadata()
-			if mdErr != nil || md.Stream != info.Stream || md.Consumer != info.Name || md.Sequence.Stream == 0 || md.NumDelivered == 0 {
-				return errors.New("inbox metadata mismatch")
-			}
-			d = Delivery{
-				LogicalConsumer: logicalConsumer, Stream: md.Stream, Generation: generation, Sequence: md.Sequence.Stream,
-				Message: event.Message{Subject: msg.Subject(), Header: msg.Headers(), Data: msg.Data()},
-				Final:   md.NumDelivered >= uint64(info.Config.MaxDeliver),
-			}
-			delivered = md.NumDelivered
-			err = ctx.Err()
-		}
+		msg, err := iter.Next(js.NextContext(ctx))
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil //nolint:nilerr // clean subscriber shutdown on parent context cancellation
+				return nil
 			}
-			return err
+			return errors.New("inbox fetch failed")
 		}
-		if err := s.consume(ctx, msg, d, &info.Config, delivered, apply); err != nil {
+		md, mdErr := msg.Metadata()
+		if mdErr != nil || md.Stream != info.Stream || md.Consumer != info.Name || md.Sequence.Stream == 0 || md.NumDelivered == 0 {
+			return errors.New("inbox metadata mismatch")
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		d := Delivery{
+			LogicalConsumer: logicalConsumer, Stream: md.Stream, Generation: generation, Sequence: md.Sequence.Stream,
+			Message: event.Message{Subject: msg.Subject(), Header: msg.Headers(), Data: msg.Data()},
+			Final:   md.NumDelivered >= uint64(info.Config.MaxDeliver),
+		}
+		if err := s.consume(ctx, msg, d, &info.Config, md.NumDelivered, apply); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func pullOne(ctx context.Context, consumer js.Consumer, cfg *js.ConsumerConfig) (js.Msg, error) {
-	fetch, cancel := context.WithTimeout(ctx, min(time.Second, cfg.MaxRequestExpires))
-	defer cancel()
-	batch, err := consumer.Fetch(1, js.FetchMaxBytes(cfg.MaxRequestMaxBytes), js.FetchContext(fetch))
-	if err != nil {
-		return nil, errors.New("inbox pull failed")
-	}
-	msg := <-batch.Messages()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := batch.Error(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return nil, errors.New("inbox fetch failed")
-	}
-	return msg, nil
 }
 
 func retryDelay(cfg *js.ConsumerConfig, attempt uint64) time.Duration {

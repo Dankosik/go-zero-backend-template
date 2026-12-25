@@ -18,14 +18,6 @@ AND has_column_privilege('orders_worker', 'app.draft_request', 'publication_bind
 AND NOT has_column_privilege('orders_worker', 'app.draft_request', 'response', 'SELECT')
 AND NOT has_any_column_privilege('orders_worker', 'app.draft_request', 'INSERT,UPDATE')
 AND NOT has_table_privilege('orders_worker', 'app.draft_request', 'DELETE,TRUNCATE')
-AND has_table_privilege('orders_worker', 'app.publication_repair', 'INSERT')
-AND has_table_privilege('orders_worker', 'app.publication_repair', 'SELECT')
-AND NOT has_any_column_privilege('orders_worker', 'app.publication_repair', 'UPDATE')
-AND NOT has_table_privilege('orders_worker', 'app.publication_repair', 'DELETE,TRUNCATE')
-AND has_column_privilege('orders_app', 'app.publication_repair', 'action', 'SELECT')
-AND NOT has_column_privilege('orders_app', 'app.publication_repair', 'actor', 'SELECT')
-AND NOT has_any_column_privilege('orders_app', 'app.publication_repair', 'INSERT,UPDATE')
-AND NOT has_table_privilege('orders_app', 'app.publication_repair', 'DELETE,TRUNCATE')
 AND EXISTS (SELECT FROM pg_catalog.pg_constraint
             WHERE conrelid='app.order_draft'::regclass AND contype='u'
               AND convalidated AND NOT condeferrable

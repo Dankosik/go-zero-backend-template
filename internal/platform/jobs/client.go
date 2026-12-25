@@ -1,7 +1,8 @@
+// Package jobs runs River background workers with startup safety checks,
+// bounded shutdown, panic/error redaction, and OpenTelemetry instrumentation.
 package jobs
 
 import (
-	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -9,7 +10,6 @@ import (
 	"maps"
 	"reflect"
 	"regexp"
-	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -24,14 +24,21 @@ import (
 	jobtelemetry "example.com/backend/internal/platform/jobs/internal/telemetry"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/worker"
 )
 
 var (
-	ErrConfig         = enqueue.ErrConfig
-	ErrRegistry       = enqueue.ErrRegistry
-	ErrUnknownKind    = errors.New("job_kind_unregistered")
-	ErrDrainTimeout   = errors.New("job_drain_timeout")
-	ErrAccess         = enqueue.ErrAccess
+	// ErrConfig reports invalid worker CLI flags or YAML configuration.
+	ErrConfig = enqueue.ErrConfig
+	// ErrRegistry reports invalid worker or queue registration.
+	ErrRegistry = enqueue.ErrRegistry
+	// ErrUnknownKind reports retained app.river_job rows whose kind is unregistered.
+	ErrUnknownKind = errors.New("job_kind_unregistered")
+	// ErrDrainTimeout reports that in-flight River jobs exceeded the shutdown drain budget.
+	ErrDrainTimeout = worker.ErrDrainTimeout
+	// ErrAccess reports missing database privileges required by a River worker.
+	ErrAccess = enqueue.ErrAccess
+
 	errStartup        = errors.New("job_startup_failed")
 	errFailed         = errors.New("job_failed")
 	errPanic          = errors.New("job_panic")
@@ -41,6 +48,7 @@ var (
 	errDBTimeout      = errors.New("job_db_timeout")
 )
 
+// StartupReason maps worker startup and shutdown errors to a safe low-cardinality reason token.
 func StartupReason(err error) string {
 	switch {
 	case errors.Is(err, ErrConfig):
@@ -63,10 +71,9 @@ func StartupReason(err error) string {
 }
 
 const (
-	retainIndefinitely   time.Duration = -1
-	inheritClientTimeout time.Duration = 0
-	softStopTimeout                    = time.Second
-	drainTimeout                       = 3 * time.Second
+	retainIndefinitely time.Duration = -1
+	softStopTimeout                  = time.Second
+	drainTimeout                     = 3 * time.Second
 )
 
 type attemptOutcome string
@@ -80,24 +87,21 @@ const (
 	outcomeInterrupted attemptOutcome = "interrupted"
 )
 
-func config() *river.Config {
-	return &river.Config{
-		Schema:                      "app",
-		Logger:                      slog.New(slog.DiscardHandler),
-		MaxAttempts:                 enqueue.MaxAttempts,
-		JobTimeout:                  10 * time.Second,
-		RescueStuckJobsAfter:        time.Minute,
-		SoftStopTimeout:             softStopTimeout,
-		CancelledJobRetentionPeriod: retainIndefinitely,
-		DiscardedJobRetentionPeriod: retainIndefinitely,
-		CompletedJobRetentionPeriod: 7 * 24 * time.Hour,
-		ReindexerIndexNames:         []string{},
-		Plugins:                     []rivertype.Plugin{enqueue.TracePlugin()},
-	}
+// ReasonError provides a low-cardinality token safe for River errors, logs, and telemetry.
+type ReasonError interface {
+	error
+	JobReason() string
 }
 
+type safeTokenError string
+
+func (e safeTokenError) Error() string { return string(e) }
+
+var reasonPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+// Registry collects River workers, queues, and maintenance-only job kinds before Run.
 type Registry struct {
-	add      []func(*river.Workers, *admission) error
+	add      []func(*river.Workers) error
 	queues   map[string]river.QueueConfig
 	kinds    []string
 	checks   []func() error
@@ -106,12 +110,12 @@ type Registry struct {
 	drain    time.Duration
 }
 
+// NewRegistry returns an empty job Registry.
 func NewRegistry() *Registry {
-	return &Registry{
-		queues: make(map[string]river.QueueConfig),
-	}
+	return &Registry{queues: make(map[string]river.QueueConfig)}
 }
 
+// SetStopBudget overrides the default soft-stop and drain timeouts for Run.
 func (r *Registry) SetStopBudget(softStop, drain time.Duration) {
 	if r == nil {
 		return
@@ -120,78 +124,8 @@ func (r *Registry) SetStopBudget(softStop, drain time.Duration) {
 	r.drain = drain
 }
 
-type attemptStateKey struct{}
-
-type attemptState struct {
-	workCalls     int
-	workCompleted bool
-	workPanicked  bool
-	workErr       error
-	nextCompleted bool
-	nextPanicked  bool
-	nextErr       error
-	mwPanicked    bool
-	mwErr         error
-	duplicateNext bool
-}
-
-func (s *attemptState) guardNext(next func(context.Context) error) func(context.Context) error {
-	called := false
-	return func(ctx context.Context) error {
-		if called {
-			s.duplicateNext = true
-			return errFailed
-		}
-		called = true
-		return next(ctx)
-	}
-}
-
-type boundedWorker[T river.JobArgs] struct {
-	river.Worker[T]
-	admission *admission
-}
-
-func (boundedWorker[T]) Timeout(*river.Job[T]) time.Duration { return inheritClientTimeout }
-
-func (boundedWorker[T]) NextRetry(*river.Job[T]) time.Time { return time.Time{} }
-
-func (w boundedWorker[T]) Middleware(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-	return []rivertype.WorkerMiddleware{
-		river.WorkerMiddlewareFunc(func(ctx context.Context, job *rivertype.JobRow, next func(context.Context) error) error {
-			return w.admission.work(ctx, job, w.Worker.Middleware, next)
-		}),
-	}
-}
-
-func (w boundedWorker[T]) Work(ctx context.Context, job *river.Job[T]) (err error) {
-	state, _ := ctx.Value(attemptStateKey{}).(*attemptState)
-	if state == nil {
-		return w.Worker.Work(ctx, job)
-	}
-	if state.workCalls > 0 {
-		state.duplicateNext = true
-		return errFailed
-	}
-	state.workCalls++
-	panicked := true
-	defer func() {
-		if panicked {
-			state.workPanicked = true
-			return
-		}
-		if err == nil {
-			state.workCompleted = true
-		} else {
-			state.workErr = err
-		}
-	}()
-	err = w.Worker.Work(ctx, job)
-	panicked = false
-	return err
-}
-
-func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, worker river.Worker[T]) {
+// Register binds worker to queue with maxWorkers concurrency.
+func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, w river.Worker[T]) {
 	if r == nil {
 		return
 	}
@@ -202,15 +136,17 @@ func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, worker
 		r.invalid = true
 		return
 	}
-	registerKind(r, worker)
-	if isNilValue(worker) {
+	registerKind(r, w)
+	if isNilValue(w) {
 		r.invalid = true
-	} else if v, ok := worker.(interface{ ValidateWorker() error }); ok {
+	} else if v, ok := w.(interface{ ValidateWorker() error }); ok {
 		r.checks = append(r.checks, v.ValidateWorker)
 	}
 	r.queues[queue] = river.QueueConfig{MaxWorkers: maxWorkers}
 }
 
+// RegisterMaintenance registers job kind T for startup recognition and leader
+// maintenance without polling a queue to execute it.
 func RegisterMaintenance[T river.JobArgs](r *Registry) {
 	if r == nil {
 		return
@@ -220,7 +156,7 @@ func RegisterMaintenance[T river.JobArgs](r *Registry) {
 	}))
 }
 
-func registerKind[T river.JobArgs](r *Registry, worker river.Worker[T]) {
+func registerKind[T river.JobArgs](r *Registry, w river.Worker[T]) {
 	var args T
 	r.kinds = append(r.kinds, args.Kind())
 	if aliases, ok := any(args).(river.JobArgsWithKindAliases); ok {
@@ -232,8 +168,8 @@ func registerKind[T river.JobArgs](r *Registry, worker river.Worker[T]) {
 	if _, ok := any(args).(river.JobArgsWithPlugins); ok {
 		r.invalid = true
 	}
-	r.add = append(r.add, func(workers *river.Workers, adm *admission) error {
-		return river.AddWorkerSafely(workers, boundedWorker[T]{Worker: worker, admission: adm})
+	r.add = append(r.add, func(workers *river.Workers) error {
+		return river.AddWorkerSafely(workers, w)
 	})
 }
 
@@ -250,6 +186,7 @@ func isNilValue(val any) bool {
 	}
 }
 
+// CheckWorkerAccess verifies that pool holds all privileges required by a River worker.
 func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	var allowed bool
 	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.river_job', 'SELECT')
@@ -274,6 +211,8 @@ func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
+// Run validates r, verifies no retained job kinds are unregistered, starts a River
+// client on pool, and waits for cancellation and bounded drain.
 func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -288,10 +227,9 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 		}
 		softStop, drain = r.softStop, r.drain
 	}
-	adm := &admission{done: ctx.Done(), stopWait: softStop + (drain-softStop)/2}
 	workers := river.NewWorkers()
 	for _, add := range r.add {
-		if err := add(workers, adm); err != nil {
+		if err := add(workers); err != nil {
 			return ErrRegistry
 		}
 	}
@@ -300,11 +238,22 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 			return ErrRegistry
 		}
 	}
-	cfg := config()
-	cfg.SoftStopTimeout = softStop
-	cfg.Workers, cfg.Queues = workers, maps.Clone(r.queues)
-	cfg.FetchOnlyKnownKinds = true
-	client, err := river.NewClient(riverpgxv5.New(pool), cfg)
+	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
+		Schema:                      "app",
+		Logger:                      slog.New(slog.DiscardHandler),
+		MaxAttempts:                 enqueue.MaxAttempts,
+		JobTimeout:                  10 * time.Second,
+		RescueStuckJobsAfter:        time.Minute,
+		SoftStopTimeout:             softStop,
+		CancelledJobRetentionPeriod: retainIndefinitely,
+		DiscardedJobRetentionPeriod: retainIndefinitely,
+		CompletedJobRetentionPeriod: 7 * 24 * time.Hour,
+		ReindexerIndexNames:         []string{},
+		FetchOnlyKnownKinds:         true,
+		Workers:                     workers,
+		Queues:                      maps.Clone(r.queues),
+		Plugins:                     []rivertype.Plugin{enqueue.TracePlugin(), attemptMiddleware()},
+	})
 	if err != nil {
 		return ErrRegistry
 	}
@@ -349,204 +298,47 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	}
 }
 
-type admission struct {
-	done     <-chan struct{}
-	stopWait time.Duration
-}
-
-func (a admission) stopping() bool {
-	select {
-	case <-a.done:
-		return true
-	default:
-		return false
-	}
-}
-
-func (a admission) waitForStop(ctx context.Context) error {
-	wait := a.stopWait
-	if wait <= 0 {
-		wait = softStopTimeout + (drainTimeout-softStopTimeout)/2
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return errFailed
-	}
-}
-
-func (a admission) work(
-	ctx context.Context,
-	job *rivertype.JobRow,
-	workerMW func(*rivertype.JobRow) []rivertype.WorkerMiddleware,
-	next func(context.Context) error,
-) (err error) {
-	if a.stopping() {
-		return a.waitForStop(ctx)
-	}
-	start := time.Now()
-	var meta struct {
-		Traceparent string `json:"traceparent"`
-		OpRef       string `json:"op_ref"`
-	}
-	if len(job.Metadata) > 0 {
-		_ = json.Unmarshal(job.Metadata, &meta)
-	}
-	if correlation.ValidOperationRef(meta.OpRef) {
-		ctx = correlation.WithOperationRef(ctx, meta.OpRef)
-	}
-	spanCtx, span := startJobSpan(ctx, job, meta.Traceparent, correlation.OperationRef(ctx))
-	state := &attemptState{}
-	attemptCtx := context.WithValue(spanCtx, attemptStateKey{}, state)
-	defer func() {
-		panicked := recover() != nil
-		var outcome attemptOutcome
-		outcome, err = reconcileAttempt(spanCtx, state, panicked, err)
-		reason := attemptReason(err)
-		elapsed := time.Since(start)
-		exhausted := job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts && (outcome == outcomeFailed || outcome == outcomePanic)
-		span.SetAttributes(
-			attribute.String("job.outcome", string(outcome)),
-			attribute.String("job.reason", reason),
-			attribute.Bool("job.exhausted", exhausted),
-		)
-		if err != nil {
-			span.SetStatus(otelcodes.Error, reason)
+func attemptMiddleware() rivertype.Plugin {
+	return river.WorkerMiddlewareFunc(func(ctx context.Context, job *rivertype.JobRow, next func(context.Context) error) (err error) {
+		start := time.Now()
+		var meta struct {
+			Traceparent string `json:"traceparent"`
+			OpRef       string `json:"op_ref"`
 		}
-		span.End()
-		jobtelemetry.RecordAttempt(spanCtx, job, start, elapsed, string(outcome), reason, exhausted)
-	}()
-	run, ok := buildAttemptChain(attemptCtx, job, state, workerMW, next)
-	if !ok {
-		return errFailed
-	}
-	return run(attemptCtx)
-}
-
-func wrapAttemptNext(attemptCtx context.Context, state *attemptState, next func(context.Context) error) func(context.Context) error {
-	return func(innerCtx context.Context) (innerErr error) {
-		if innerCtx == nil {
-			innerCtx = attemptCtx
-		} else if innerCtx.Value(attemptStateKey{}) == nil {
-			innerCtx = context.WithValue(innerCtx, attemptStateKey{}, state)
+		if len(job.Metadata) > 0 {
+			_ = json.Unmarshal(job.Metadata, &meta)
 		}
-		panicked := true
+		if correlation.ValidOperationRef(meta.OpRef) {
+			ctx = correlation.WithOperationRef(ctx, meta.OpRef)
+		}
+		spanCtx, span := startJobSpan(ctx, job, meta.Traceparent, correlation.OperationRef(ctx))
 		defer func() {
-			if panicked {
-				state.nextPanicked = true
-				return
+			outcome := outcomeSuccess
+			if recover() != nil {
+				slog.ErrorContext(spanCtx, "river job panic",
+					slog.Int64("job_id", job.ID),
+					slog.String("queue", job.Queue),
+					slog.String("kind", job.Kind),
+				)
+				outcome, err = outcomePanic, errPanic
+			} else if err != nil {
+				outcome, err = classifyFailure(spanCtx, err)
 			}
-			if innerErr == nil {
-				state.nextCompleted = true
-			} else {
-				state.nextErr = innerErr
+			reason := attemptReason(err)
+			exhausted := job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts && (outcome == outcomeFailed || outcome == outcomePanic)
+			span.SetAttributes(
+				attribute.String("job.outcome", string(outcome)),
+				attribute.String("job.reason", reason),
+				attribute.Bool("job.exhausted", exhausted),
+			)
+			if err != nil {
+				span.SetStatus(otelcodes.Error, reason)
 			}
+			span.End()
+			jobtelemetry.RecordAttempt(spanCtx, job, start, time.Since(start), string(outcome), reason, exhausted)
 		}()
-		innerErr = next(innerCtx)
-		panicked = false
-		return innerErr
-	}
-}
-
-func wrapAttemptMiddleware(job *rivertype.JobRow, state *attemptState, mw rivertype.WorkerMiddleware, next func(context.Context) error) func(context.Context) error {
-	prev := state.guardNext(next)
-	return func(innerCtx context.Context) (mwErr error) {
-		panicked := true
-		defer func() {
-			if panicked {
-				state.mwPanicked = true
-				return
-			}
-			if mwErr != nil && state.mwErr == nil {
-				state.mwErr = mwErr
-			}
-		}()
-		mwErr = mw.Work(innerCtx, job, prev)
-		panicked = false
-		return mwErr
-	}
-}
-
-func buildAttemptChain(
-	attemptCtx context.Context,
-	job *rivertype.JobRow,
-	state *attemptState,
-	workerMW func(*rivertype.JobRow) []rivertype.WorkerMiddleware,
-	next func(context.Context) error,
-) (func(context.Context) error, bool) {
-	run := wrapAttemptNext(attemptCtx, state, next)
-	if workerMW == nil {
-		return run, true
-	}
-	for _, mw := range slices.Backward(workerMW(job)) {
-		if mw == nil {
-			return nil, false
-		}
-		run = wrapAttemptMiddleware(job, state, mw, run)
-	}
-	return run, true
-}
-
-func reconcileAttempt(ctx context.Context, state *attemptState, panicked bool, err error) (attemptOutcome, error) {
-	completedWork := state.workCompleted || state.nextCompleted
-	if completedWork {
-		if panicked || state.nextPanicked || state.mwPanicked {
-			return outcomeCancelled, river.JobCancel(errPanic)
-		}
-		if err != nil || state.nextErr != nil || state.mwErr != nil || state.duplicateNext {
-			return outcomeCancelled, cancelAfterWork(ctx, cmp.Or(err, state.nextErr, state.mwErr, errFailed))
-		}
-		return outcomeSuccess, nil
-	}
-	var workOutcome attemptOutcome
-	var workClassified error
-	if state.workErr != nil {
-		workOutcome, workClassified = classifyFailure(ctx, state.workErr)
-		if workOutcome == outcomeCancelled {
-			return workOutcome, workClassified
-		}
-	}
-	if panicked || state.workPanicked || state.nextPanicked || state.mwPanicked {
-		return outcomePanic, errPanic
-	}
-	if err == nil {
-		if state.workErr != nil {
-			return workOutcome, workClassified
-		}
-		err = cmp.Or(state.nextErr, state.mwErr, errFailed)
-	}
-	outcome, classified := classifyFailure(ctx, err)
-	if outcome == outcomeInterrupted && state.workErr != nil && workOutcome != outcomeInterrupted {
-		return workOutcome, workClassified
-	}
-	return outcome, classified
-}
-
-func cancelAfterWork(ctx context.Context, err error) error {
-	outcome, classified := classifyFailure(ctx, err)
-	if cancelled, ok := errors.AsType[*river.JobCancelError](classified); ok {
-		return cancelled
-	}
-	if outcome == outcomeInterrupted || outcome == outcomeSnoozed || classified == nil {
-		return river.JobCancel(errFailed)
-	}
-	return river.JobCancel(classified)
-}
-
-func attemptReason(err error) string {
-	if cancelled, ok := errors.AsType[*river.JobCancelError](err); ok {
-		return cancelled.Unwrap().Error()
-	}
-	if _, ok := errors.AsType[*river.JobSnoozeError](err); ok {
-		return "job_snoozed"
-	}
-	if err != nil {
-		return err.Error()
-	}
-	return ""
+		return next(spanCtx)
+	})
 }
 
 func startJobSpan(ctx context.Context, job *rivertype.JobRow, parent, opRef string) (context.Context, trace.Span) {
@@ -561,121 +353,26 @@ func startJobSpan(ctx context.Context, job *rivertype.JobRow, parent, opRef stri
 		attrs = append(attrs, attribute.String("operation.ref", opRef))
 	}
 	delayed := !job.CreatedAt.IsZero() && job.ScheduledAt.After(job.CreatedAt.Add(time.Second))
-	retry := job.Attempt > 1 || delayed
 	return correlation.StartAttempt(ctx, correlation.Attempt{
 		Scope:  jobtelemetry.ScopeName,
 		Name:   "river.attempt",
 		Parent: parent,
-		Retry:  retry,
-	},
-		trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...))
-}
-
-type ReasonError interface {
-	error
-	JobReason() string
-}
-
-type safeTokenError string
-
-func (e safeTokenError) Error() string { return string(e) }
-
-var reasonPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
-
-func validReasonToken(s string) bool { return reasonPattern.MatchString(s) }
-
-func directSafeReason(err error) error {
-	if isNilValue(err) {
-		return nil
-	}
-	re, ok := err.(ReasonError) //nolint:errorlint // rejects wrapped ReasonError values that may carry private details
-	if !ok {
-		return nil
-	}
-	if _, wraps := err.(interface{ Unwrap() error }); wraps {
-		return nil
-	}
-	if _, wraps := err.(interface{ Unwrap() []error }); wraps {
-		return nil
-	}
-	code := re.JobReason()
-	if validReasonToken(code) && re.Error() == code {
-		return safeTokenError(code)
-	}
-	return nil
+		Retry:  job.Attempt > 1 || delayed,
+	}, trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...))
 }
 
 func safeReason(err error) error {
-	for ; !isNilValue(err); err = errors.Unwrap(err) {
-		if reason := directSafeReason(err); reason != nil {
-			return reason
+	if re, ok := errors.AsType[ReasonError](err); ok && !isNilValue(re) {
+		if code := re.JobReason(); reasonPattern.MatchString(code) {
+			return safeTokenError(code)
 		}
 	}
 	return nil
 }
 
-func pruneNilErrors(err error) (bool, error) {
-	if err == nil {
-		return false, nil
-	}
-	if isNilValue(err) {
-		return true, nil
-	}
-	switch u := err.(type) { //nolint:errorlint // explicit tree walk removes typed-nil nodes before stdlib unwrap
-	case interface{ Unwrap() error }:
-		changed, pruned := pruneNilErrors(u.Unwrap())
-		if !changed {
-			return false, err
-		}
-		return true, pruned
-	case interface{ Unwrap() []error }:
-		errs := u.Unwrap()
-		var kept []error
-		changed := false
-		for i, sub := range errs {
-			subChanged, pruned := pruneNilErrors(sub)
-			if !changed && subChanged {
-				changed = true
-				kept = append(kept, errs[:i]...)
-			}
-			if changed && pruned != nil {
-				kept = append(kept, pruned)
-			}
-		}
-		if !changed {
-			return false, err
-		}
-		if len(kept) == 1 {
-			return true, kept[0]
-		}
-		return true, errors.Join(kept...)
-	default:
-		return false, err
-	}
-}
-
-func classifyFailure(ctx context.Context, err error) (outcome attemptOutcome, classified error) {
-	orig := err
-	var remoteCancel, cancelled bool
-	defer func() {
-		if recover() != nil {
-			if remoteCancel || cancelled {
-				outcome, classified = outcomeCancelled, river.JobCancel(errFailed)
-				return
-			}
-			outcome, classified = outcomeFailed, errFailed
-		}
-	}()
-	cause := context.Cause(ctx)
-	_, cleanCause := pruneNilErrors(cause)
-	remoteCancel = errors.Is(cleanCause, rivertype.ErrJobCancelledRemotely)
-	if isNilValue(orig) {
-		if remoteCancel {
-			return outcomeCancelled, river.JobCancel(errFailed)
-		}
-		return outcomeFailed, errFailed
-	}
-	if snooze, ok := orig.(*river.JobSnoozeError); ok { //nolint:errorlint // only direct top-level JobSnooze is permitted; wrapped/smuggled snooze stays rejected
+func classifyFailure(ctx context.Context, err error) (attemptOutcome, error) {
+	remoteCancel := errors.Is(context.Cause(ctx), rivertype.ErrJobCancelledRemotely)
+	if snooze, ok := errors.AsType[*river.JobSnoozeError](err); ok && snooze != nil {
 		if remoteCancel {
 			return outcomeCancelled, river.JobCancel(errFailed)
 		}
@@ -684,53 +381,31 @@ func classifyFailure(ctx context.Context, err error) (outcome attemptOutcome, cl
 		}
 		return outcomeFailed, errFailed
 	}
-	if outcome, classified := classifyErrorChain(ctx, err, cause, remoteCancel, &cancelled); classified != nil {
-		return outcome, classified
+	if cancel, ok := errors.AsType[*river.JobCancelError](err); ok && cancel != nil {
+		if reason := safeReason(cancel.Unwrap()); reason != nil {
+			return outcomeCancelled, river.JobCancel(reason)
+		}
+		return outcomeCancelled, river.JobCancel(errFailed)
+	}
+	if reason := safeReason(err); reason != nil {
+		if remoteCancel {
+			return outcomeCancelled, river.JobCancel(reason)
+		}
+		return outcomeFailed, reason
 	}
 	if remoteCancel {
 		return outcomeCancelled, river.JobCancel(errFailed)
 	}
-	return classifyPostgresFailure(ctx, orig)
-}
-
-func classifyErrorChain(ctx context.Context, err, cause error, remoteCancel bool, cancelled *bool) (attemptOutcome, error) {
-	causeComparable := cause != nil && reflect.ValueOf(cause).Comparable()
-	for ; !isNilValue(err); err = errors.Unwrap(err) {
-		if cancel, ok := err.(*river.JobCancelError); ok { //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
-			*cancelled = true
-			if reason := safeReason(cancel.Unwrap()); reason != nil {
-				return outcomeCancelled, river.JobCancel(reason)
-			}
-			return outcomeCancelled, river.JobCancel(errFailed)
-		}
-		if reason := directSafeReason(err); reason != nil {
-			if remoteCancel {
-				return outcomeCancelled, river.JobCancel(reason)
-			}
-			return outcomeFailed, reason
-		}
-		if remoteCancel {
-			continue
-		}
-		switch err {
-		case postgres.ErrCommitUnknown: //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
-			return outcomeFailed, errCommitUnknown
-		case postgres.ErrTarget:
-			return outcomeFailed, errTargetRejected
-		}
-		if ctx.Err() == context.Canceled && (err == context.Canceled || (causeComparable && err == cause)) { //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
-			return outcomeInterrupted, context.Canceled
-		}
-	}
-	return "", nil
-}
-
-func classifyPostgresFailure(ctx context.Context, orig error) (attemptOutcome, error) {
-	_, clean := pruneNilErrors(orig)
-	if errors.Is(clean, postgres.ErrCommitUnknown) {
+	if errors.Is(err, postgres.ErrCommitUnknown) {
 		return outcomeFailed, errCommitUnknown
 	}
-	switch kind, _ := postgres.Classify(context.WithoutCancel(ctx), clean); kind {
+	if errors.Is(err, postgres.ErrTarget) {
+		return outcomeFailed, errTargetRejected
+	}
+	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+		return outcomeInterrupted, context.Canceled
+	}
+	switch kind, _ := postgres.Classify(context.WithoutCancel(ctx), err); kind {
 	case postgres.Target:
 		return outcomeFailed, errTargetRejected
 	case postgres.Unavailable:
@@ -740,4 +415,17 @@ func classifyPostgresFailure(ctx context.Context, orig error) (attemptOutcome, e
 	default:
 		return outcomeFailed, errFailed
 	}
+}
+
+func attemptReason(err error) string {
+	if cancelled, ok := errors.AsType[*river.JobCancelError](err); ok {
+		return cancelled.Unwrap().Error()
+	}
+	if _, ok := errors.AsType[*river.JobSnoozeError](err); ok {
+		return "job_snoozed"
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return ""
 }

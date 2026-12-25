@@ -8,7 +8,6 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,7 +35,6 @@ func (followUp) Kind() string { return "follow_up_v1" }
 
 func TestPublicationDecisions(t *testing.T) {
 	pg := pgtest.Start(t)
-	schema := platformSchema(t, "outbox", "record", "schema.sql")
 	pg.Provision(t, fixture+"/orders", "orders", "app,worker")
 	pg.Provision(t, fixture+"/projection", "projection", "worker")
 
@@ -51,31 +49,26 @@ func TestPublicationDecisions(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			admin := connect(t, pg.AdminDSN(tc.owner))
-			sql(t, admin, strings.NewReplacer("__APP__", tc.writer, "__OWNER__", tc.owner).Replace(schema))
 			sql(t, admin, "CREATE TABLE app.accepted (id int PRIMARY KEY); GRANT SELECT, INSERT ON app.accepted TO "+tc.writer)
 			writer := connect(t, pg.DSN(tc.writer))
 			pool := openPool(t, pg, tc.owner+"_worker")
 			inserter, err := jobenqueue.NewInserter()
 			check(t, err)
-			routes := outbox.Routes{}
-			if routes.CheckAccess(ctx, pool) == nil {
-				t.Fatal("empty routes admitted")
-			}
+			bindings := make([]event.Binding, 0, len(tc.subjects))
 			for _, subject := range tc.subjects {
-				routes[event.Binding{Subject: subject, Source: "urn:" + tc.owner, Type: subject, Schema: "urn:test:v1"}] = tc.stream
+				bindings = append(bindings, event.Binding{Subject: subject, Source: "urn:" + tc.owner, Type: subject, Schema: "urn:test:v1"})
 			}
-			check(t, routes.CheckAccess(ctx, pool))
 			save := func(ctx context.Context, tx pgx.Tx) error {
 				tag, err := tx.Exec(ctx, "INSERT INTO app.accepted VALUES (1) ON CONFLICT DO NOTHING")
 				if err != nil || tag.RowsAffected() == 0 {
 					return err
 				}
-				for binding := range routes {
+				for _, binding := range bindings {
 					msg, err := binding.Encode(uuid.NewV7().String(), "1", 1, time.Now(), []byte{10, 1, 65})
 					if err != nil {
 						return err
 					}
-					if _, err := routes.Record(ctx, tx, inserter, msg); err != nil {
+					if _, err := outbox.Record(ctx, tx, inserter, tc.stream, msg); err != nil {
 						return err
 					}
 				}
@@ -104,12 +97,12 @@ func TestPublicationDecisions(t *testing.T) {
 				}
 			}
 			func() {
-				sql(t, admin, "REVOKE INSERT (binding) ON app.outbox_publication FROM "+tc.writer)
-				defer sqlCleanup(t, admin, "GRANT INSERT (binding) ON app.outbox_publication TO "+tc.writer)
+				sql(t, admin, "REVOKE INSERT (args) ON app.river_job FROM "+tc.writer)
+				defer sqlCleanup(t, admin, "GRANT INSERT (args) ON app.river_job TO "+tc.writer)
 				if record() == nil {
 					t.Fatal("publication without permission committed")
 				}
-				assertSQL(t, ctx, admin, "SELECT NOT EXISTS(TABLE app.accepted) AND NOT EXISTS(TABLE app.river_job) AND NOT EXISTS(TABLE app.outbox_publication)")
+				assertSQL(t, ctx, admin, "SELECT NOT EXISTS(TABLE app.accepted) AND NOT EXISTS(TABLE app.river_job)")
 			}()
 			check(t, record())
 			check(t, record())
@@ -117,17 +110,7 @@ func TestPublicationDecisions(t *testing.T) {
 				assertSQL(t, ctx, admin, "SELECT (SELECT count(*)=1 FROM app.inbox) AND (SELECT count(*)=1 FROM app.river_job WHERE kind='follow_up_v1')")
 			}
 			assertSQL(t, ctx, admin, `SELECT (SELECT count(*)=1 FROM app.accepted) AND
-				(SELECT count(*)=$1 FROM app.outbox_publication) AND
-				(SELECT count(*)=$1 FROM app.river_job WHERE queue='publish')`, len(routes))
-			verifyPublicationAuthorization(t, ctx, admin, pool, routes)
-			func() {
-				sql(t, admin, "REVOKE SELECT (binding) ON app.outbox_publication FROM "+tc.owner+"_worker")
-				defer sqlCleanup(t, admin, "GRANT SELECT (binding) ON app.outbox_publication TO "+tc.owner+"_worker")
-				if routes.CheckAccess(ctx, pool) == nil {
-					t.Fatal("missing authorization grant accepted")
-				}
-			}()
-			check(t, routes.CheckAccess(ctx, pool))
+				(SELECT count(*)=$1 FROM app.river_job WHERE queue='publish')`, len(bindings))
 
 			type published struct {
 				stream, subject string
@@ -142,9 +125,6 @@ func TestPublicationDecisions(t *testing.T) {
 				jobs.RegisterMaintenance[followUp](registry)
 			}
 			jobs.Register(registry, outbox.Queue, 1, &relay.Worker{
-				Authorize: func(ctx context.Context, id int64, pub outbox.PublishEventV1) error {
-					return routes.Authorize(ctx, pool, id, pub)
-				},
 				Publish: func(_ context.Context, stream string, msg *nats.Msg) (*js.PubAck, error) {
 					mu.Lock()
 					defer mu.Unlock()
@@ -162,7 +142,7 @@ func TestPublicationDecisions(t *testing.T) {
 			})
 			defer stopWorker()
 			pgtest.AwaitSQL(t, admin, 15*time.Second, 25*time.Millisecond,
-				"SELECT count(*)=$1 FROM app.river_job WHERE queue='publish' AND state='completed'", len(routes))
+				"SELECT count(*)=$1 FROM app.river_job WHERE queue='publish' AND state='completed'", len(bindings))
 			stopWorker()
 
 			rows, err := admin.Query(ctx, `SELECT args,(metadata->'publication'->>'sequence')::bigint FROM app.river_job WHERE queue='publish'`)
@@ -173,8 +153,8 @@ func TestPublicationDecisions(t *testing.T) {
 			}
 			confirmations, err := pgx.CollectRows(rows, pgx.RowToStructByPos[confirmation])
 			check(t, err)
-			if len(confirmations) != len(routes) {
-				t.Fatalf("got %d publication confirmations for %d routes", len(confirmations), len(routes))
+			if len(confirmations) != len(bindings) {
+				t.Fatalf("got %d publication confirmations for %d bindings", len(confirmations), len(bindings))
 			}
 			for _, c := range confirmations {
 				msg, err := c.Publication.Message()
@@ -187,45 +167,6 @@ func TestPublicationDecisions(t *testing.T) {
 			}
 		})
 	}
-}
-
-func verifyPublicationAuthorization(t *testing.T, ctx context.Context, db *pgx.Conn, pool *pgxpool.Pool, routes outbox.Routes) {
-	t.Helper()
-	var id int64
-	var pub outbox.PublishEventV1
-	check(t, db.QueryRow(ctx, "SELECT id,args FROM app.river_job WHERE queue='publish' ORDER BY id LIMIT 1").Scan(&id, &pub))
-	check(t, routes.Authorize(ctx, pool, id, pub))
-	denyAuth := func(job int64) {
-		t.Helper()
-		if !errors.Is(routes.Authorize(ctx, pool, job, pub), outbox.ErrInvalid) {
-			t.Fatal("unbound publication accepted")
-		}
-	}
-	denyAuth(id + 100)
-	msg, err := pub.Message()
-	check(t, err)
-	identity, err := event.Parse(msg)
-	check(t, err)
-	key := event.Binding{Subject: identity.Subject, Source: identity.Source, Type: identity.Type, Schema: identity.Schema}
-	routes[key] = "OTHER"
-	denyAuth(id)
-	routes[key] = pub.Destination
-	tag, err := db.Exec(ctx, "DELETE FROM app.outbox_publication WHERE job_id=$1", id)
-	check(t, err)
-	if tag.RowsAffected() != 1 {
-		t.Fatal("missing publication")
-	}
-	denyAuth(id)
-	hash := pub.Binding()
-	_, err = db.Exec(ctx, "INSERT INTO app.outbox_publication VALUES ($1,gen_random_uuid(),$2)", id, hash[:])
-	check(t, err)
-	denyAuth(id)
-	_, err = db.Exec(ctx, "UPDATE app.outbox_publication SET event_id=$2,binding=$3 WHERE job_id=$1", id, pub.EventID, make([]byte, 32))
-	check(t, err)
-	denyAuth(id)
-	_, err = db.Exec(ctx, "UPDATE app.outbox_publication SET binding=$2 WHERE job_id=$1", id, hash[:])
-	check(t, err)
-	check(t, routes.Authorize(ctx, pool, id, pub))
 }
 
 func TestReceiptReplay(t *testing.T) {

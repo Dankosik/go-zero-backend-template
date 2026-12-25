@@ -24,10 +24,8 @@ flowchart LR
     end
     Relay -->|Immutable event + PubAck| Stream[(JetStream limits stream)]
     Stream --> Sub["Subscriber durable pull"]
-    Stream --> Reconcile["Independent reconciliation"]
     subgraph Consumer["Subscriber boundary"]
         Sub --> CDB[(Subscriber PostgreSQL: inbox + effects + quarantine)]
-        Reconcile --> CDB
     end
 ```
 
@@ -61,20 +59,19 @@ Independent event delivery provides **no global ordering** and **no automatic pe
 * **Append-only consumers** record each verified occurrence once.
 * **Latest-state views** ignore older revisions when intermediate transitions are dispensable.
 * **Sequential state machines** enforce legal transitions and expected revisions inside the effect transaction, durably parking out-of-order successors separately from applied inbox receipts until missing predecessors are recovered.
-* **Expand-first rollouts:** Apply additive database migrations first, deploy compatible subscribers, recovery commands, and all eligible maintenance leaders next, enable writers of new formats only after readers can handle both old and new shapes, and retire old decoders only after backlog, rollback, quarantine, and backup-restore horizons close.
+* **Expand-first rollouts:** Apply additive database migrations first, deploy compatible subscribers and all eligible maintenance leaders next, enable writers of new formats only after readers can handle both old and new shapes, and retire old decoders only after backlog, rollback, quarantine, and backup-restore horizons close.
 
-## Quarantine, lost final delivery, and independent reconciliation
+## Quarantine, lost final delivery, and transactional redrive
 
 * **Retain complete originals:** Commit permanently invalid, unsupported, or conflicting deliveries to durable quarantine (keyed by logical consumer, stream generation, and sequence, preserving raw headers and bytes) **before** sending a terminal broker acknowledgement.
-* **Advisories and broker counters are insufficient:** When a consumer exhausts finite delivery attempts and crashes before committing, a one-time broker max-delivery advisory can be lost, leaving pending counts at zero while the event was never applied. Likewise, a broker acknowledgement floor cannot bound recovery scans because one delayed message pins the floor while later messages exhaust behind it.
-* **Independent reconciliation:** Run scheduled reconciliation outside the consumer restart loop, scanning retained stream history for each subscription up to a fixed upper sequence captured at pass start. Compare against inbox receipts, parked gaps, and quarantine; record unverified gaps explicitly whenever stream retention expires mid-scan or stream generation changes.
-* **Controlled redrive:** Never auto-replay malformed or conflicting records and never republish publicly into shared streams (which wakes unrelated consumers or hits broker deduplication). Admit each operator-approved recovery attempt durably before execution, replay selectively through the affected subscriber's normal validation and inbox path, and verify closure against primary state on uncertain commits.
+* **Advisories and broker counters are insufficient:** When a consumer exhausts finite delivery attempts and crashes before committing, a one-time broker max-delivery advisory can be lost, leaving pending counts at zero while the event was never applied. Operators inspect retained JetStream stream history (with standard NATS tooling) alongside read-only inbox and quarantine views to verify delivery gaps before taking recovery action.
+* **Transactional redrive:** Never auto-replay malformed or conflicting records and never republish publicly into shared streams (which wakes unrelated consumers or hits broker deduplication). After fixing the root cause, replay a quarantined case inside a single database transaction that locks the open quarantine row, validates it has not already been closed, applies the affected subscriber's normal effect and inbox deduplication write, and marks the quarantine row resolved atomically.
 
 ## Capacity, retention, and lifecycle
 
-* **Backlog catch-up requires spare throughput:** If new obligations arrive at rate `λ` and distinct useful completions run at rate `μ`, backlog drains only when `μ > λ`. Size database connection pools across all overlapping replicas, workers, surge capacity, and migrations; reject new obligations under storage or WAL pressure while keeping idempotent replay and recovery paths available.
-* **Retention is end-to-end additive:** Sequential delays add together—producer outage plus broker backlog plus quarantine investigation plus manual replay. Keep inbox receipts longer than every delayed, redriven, or restored duplicate, and keep broker stream retention longer than processing grace plus reconciliation interval, scan time, and capture margin.
-* **Ordered shutdown and safe retirement:** On termination, withdraw readiness, stop admitting work and pulling deliveries through a single synchronization point, join in-flight work within budget (escalating to cooperative cancellation if exceeded), drain broker connections, flush telemetry, and close database pools last. Before retiring a worker or consumer permanently, fence writers first and verify zero unresolved jobs, unverified reconciliation gaps, or open quarantine cases across active retention windows.
+* **Backlog catch-up requires spare throughput:** If new obligations arrive at rate `λ` and distinct useful completions run at rate `μ`, backlog drains only when `μ > λ`. Size database connection pools across all overlapping replicas, workers, surge capacity, and migrations; reject new obligations under saturation while keeping idempotent replay and recovery paths available.
+* **Retention is end-to-end additive:** Sequential delays add together—producer outage plus broker backlog plus quarantine investigation plus manual replay. Keep inbox receipts longer than every delayed, redriven, or restored duplicate, and keep broker stream retention longer than processing grace plus operator investigation and replay margin.
+* **Ordered shutdown and safe retirement:** On termination, withdraw readiness, stop admitting work and pulling deliveries through a single synchronization point, join in-flight work within budget (escalating to cooperative cancellation if exceeded), drain broker connections, flush telemetry, and close database pools last. Before retiring a worker or consumer permanently, fence writers first and verify zero unresolved jobs or open quarantine cases across active retention windows.
 
 ## Non-promises
 

@@ -1,3 +1,5 @@
+// Package outbox encodes immutable transactional outbox publication jobs for
+// River.
 package outbox
 
 import (

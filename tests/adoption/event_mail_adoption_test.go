@@ -18,12 +18,12 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	binDir := t.TempDir()
 	platform := []string{
 		"endpoint", "regfile", "runtime", "secretfile", "strictyaml", "tlsroots", "telemetry", "web", "postgres", "idempotency",
-		"identity/bearer", "event", "outbox/record", "outbox/relay", "outbox/repair",
-		"inbox/consume", "inbox/runner", "inbox/reconcile", "inbox/redrive", "jetstream", "jobs", "mail", "recovery", "peer",
+		"identity/bearer", "event", "outbox/record", "outbox/relay",
+		"inbox/consume", "inbox/runner", "jetstream", "jobs", "mail", "peer", "worker",
 	}
 	product := []string{
 		"api", "cmd", "internal", "migrations",
-		"events/cmd", "events/api", "events/contract", "events/producer", "events/repair",
+		"events/cmd", "events/api", "events/contract", "events/producer",
 		"events/worker", "events/migrations", "events/mail", "jobs/prepare",
 		"rpc/api", "rpc/mailserver",
 	}
@@ -56,8 +56,8 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	run(t, dir, "go", "mod", "verify")
 	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-count=1", "./..."},
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/inbox/runner", Test: "TestExecuteReleasesStopAndClassifiesReasons"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/worker", Test: "TestRunLifecycleAndDrainTimeoutLeakGuard"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/contract", Test: "TestCreatedContract"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/repair", Test: "TestRepairConfigAndApproval"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/worker", Test: "TestPrepareRemoteOutcomes"},
 	)
 
@@ -104,17 +104,6 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			},
 		},
 		{
-			name:       "publication-repair",
-			pkg:        "./" + productService + "/events/cmd/publication-repair",
-			reqMods:    []string{"github.com/riverqueue/river", "github.com/nats-io/nats.go"},
-			forbidMods: []string{"github.com/pressly/goose/v3"},
-			forbidPkgs: []string{
-				"example.org/acme/internal/platform/mail/",
-				"example.org/acme/internal/platform/inbox/",
-				"example.org/acme/internal/platform/peer",
-			},
-		},
-		{
 			name:       "mail-migrate",
 			pkg:        "./" + productService + "/events/mail/cmd/migrate",
 			reqMods:    []string{"github.com/pressly/goose/v3", "github.com/riverqueue/river"},
@@ -126,36 +115,12 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/nats-io/nats.go", "github.com/riverqueue/river"},
 			forbidMods: []string{"github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
-				"example.org/acme/internal/platform/recovery",
 				"example.org/acme/internal/platform/mail/worker",
 				"example.org/acme/internal/platform/mail/resend",
 				"example.org/acme/internal/platform/mail/smtp",
 				"example.org/acme/internal/platform/mail/template",
 				"example.org/acme/internal/platform/peer",
 				"example.org/acme/internal/platform/delegation",
-			},
-		},
-		{
-			name:       "inbox-reconcile",
-			pkg:        "./" + productService + "/events/mail/cmd/inbox-reconcile",
-			reqMods:    []string{"github.com/nats-io/nats.go", "github.com/jackc/pgx/v5"},
-			forbidMods: []string{"github.com/pressly/goose/v3", "github.com/riverqueue/"},
-			forbidPkgs: []string{
-				"example.org/acme/internal/platform/inbox/runner",
-				"example.org/acme/internal/platform/mail/",
-				"example.org/acme/internal/platform/peer",
-				"example.org/acme/internal/platform/delegation",
-			},
-		},
-		{
-			name:    "inbox-redrive",
-			pkg:     "./" + productService + "/events/mail/cmd/inbox-redrive",
-			reqMods: []string{"github.com/riverqueue/river"},
-			forbidPkgs: []string{
-				"example.org/acme/internal/platform/inbox/runner",
-				"example.org/acme/internal/platform/mail/resend",
-				"example.org/acme/internal/platform/mail/smtp",
-				"example.org/acme/internal/platform/mail/worker",
 			},
 		},
 		{

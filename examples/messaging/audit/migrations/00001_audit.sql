@@ -36,12 +36,12 @@ CREATE TABLE app.inbox_quarantine (
     attempt_count bigint NOT NULL DEFAULT 1,
     recovery_deadline timestamptz,
     resolution_state text NOT NULL DEFAULT 'investigating' CHECK (resolution_state IN
-        ('investigating', 'redrive_requested', 'outcome_unknown', 'resolved_redriven', 'resolved_discarded')),
+        ('investigating', 'resolved_redriven', 'resolved_discarded')),
     UNIQUE (logical_consumer, stream, stream_generation, stream_sequence)
 );
 
 GRANT SELECT, INSERT ON app.inbox TO audit_worker;
-GRANT SELECT, INSERT, UPDATE (last_seen_at, attempt_count) ON app.inbox_quarantine TO audit_worker;
+GRANT SELECT, INSERT, UPDATE (last_seen_at, attempt_count, resolution_state) ON app.inbox_quarantine TO audit_worker;
 
 CREATE TABLE app.audit_entry (
     logical_consumer text NOT NULL,

@@ -5,27 +5,89 @@ package resilience_test
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
 
 	"example.com/backend/examples/messaging/audit/integration"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/fixtures/broker"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
+func requireSubscriber(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pollUntil(t *testing.T, ctx context.Context, interval time.Duration, desc string, check func() (bool, error)) {
+	t.Helper()
+	pending := errors.New(desc)
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		ok, err := check()
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		if ok {
+			return struct{}{}, nil
+		}
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(interval)), backoff.WithMaxElapsedTime(0))
+	requireSubscriber(t, err)
+}
+
 func TestInboxCommitSignals(t *testing.T) {
-	h := newHistory(t)
-	ctx := h.ctx
-	admin, err := pgx.Connect(ctx, h.owner.AdminDSN("audit"))
-	requireHistory(t, err)
+	const (
+		logicalConsumer = "audit.order_drafted"
+		streamName      = "ORDERS"
+		generation      = "g1"
+		durable         = "AUDIT_ORDER_DRAFTED"
+	)
+
+	owner := pgtest.Start(t)
+	owner.Provision(t, "../../examples/messaging/audit", "audit", "worker")
+	pool, err := pgxpool.New(t.Context(), owner.DSN("audit_worker"))
+	requireSubscriber(t, err)
+	t.Cleanup(pool.Close)
+
+	server := broker.StartProjection(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	t.Cleanup(cancel)
+
+	connect := func(role string) *jetstream.Client {
+		c, err := jetstream.Open(ctx, server.Config(role))
+		requireSubscriber(t, err)
+		t.Cleanup(c.Conn.Close)
+		return c
+	}
+	publisher := connect(broker.Publisher)
+	subscriber := connect(broker.Subscriber)
+	observer := connect(broker.AuditObserver)
+
+	send := func(m event.Message, seq uint64) {
+		t.Helper()
+		ack, err := publisher.JS.PublishMsg(ctx, &nats.Msg{Subject: m.Subject, Header: m.Header, Data: m.Data})
+		requireSubscriber(t, err)
+		if ack.Duplicate || ack.Sequence != seq {
+			t.Fatalf("publication at %d: %+v", seq, ack)
+		}
+	}
+
+	admin, err := pgx.Connect(ctx, owner.AdminDSN("audit"))
+	requireSubscriber(t, err)
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -38,27 +100,24 @@ func TestInboxCommitSignals(t *testing.T) {
 		CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON app.audit_entry
 		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
 		WHEN (current_setting('test.sqlstate', true) <> '') EXECUTE FUNCTION app.reject_commit()`)
-	requireHistory(t, err)
-	runner, err := inbox.NewSubscriber(ctx, h.pool)
-	requireHistory(t, err)
-	sub, err := h.subscriber.JS.Consumer(ctx, h.sub.Stream, h.sub.Durable)
-	requireHistory(t, err)
-	observer, err := jetstream.Open(ctx, h.server.Config(broker.AuditObserver))
-	requireHistory(t, err)
-	defer observer.Conn.Close()
-	signals, err := observer.Conn.SubscribeSync("$JS.ACK." + h.sub.Stream + "." + h.sub.Durable + ".>")
-	requireHistory(t, err)
-	requireHistory(t, observer.Conn.FlushWithContext(ctx))
+	requireSubscriber(t, err)
+	runner, err := inbox.NewSubscriber(ctx, pool)
+	requireSubscriber(t, err)
+	sub, err := subscriber.JS.Consumer(ctx, streamName, durable)
+	requireSubscriber(t, err)
+	signals, err := observer.Conn.SubscribeSync("$JS.ACK." + streamName + "." + durable + ".>")
+	requireSubscriber(t, err)
+	requireSubscriber(t, observer.Conn.FlushWithContext(ctx))
 	var samples map[string]event.Message
 	raw, err := os.ReadFile("../compatibility/events/drafted.json")
-	requireHistory(t, err)
-	requireHistory(t, json.Unmarshal(raw, &samples))
+	requireSubscriber(t, err)
+	requireSubscriber(t, json.Unmarshal(raw, &samples))
 	receive := func(code, want string, attempts uint64, pending int) {
 		t.Helper()
 		run, stop := context.WithTimeout(ctx, 7*time.Second)
 		defer stop()
 		handled := false
-		err := runner.Run(run, sub, h.sub.LogicalConsumer, h.sub.Generation, func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
+		err := runner.Run(run, sub, logicalConsumer, generation, func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
 			handled = true
 			stop()
 			if code == "uncommitted quarantine" {
@@ -71,13 +130,13 @@ func TestInboxCommitSignals(t *testing.T) {
 			}
 			return rehearsal.Apply(work, tx, d)
 		})
-		requireHistory(t, err)
+		requireSubscriber(t, err)
 		if !handled {
 			t.Fatalf("commit %q: subscriber exited without handling a delivery", code)
 		}
 		if want != "" {
 			got, err := signals.NextMsg(time.Second)
-			requireHistory(t, err)
+			requireSubscriber(t, err)
 			if !strings.HasPrefix(string(got.Data), want) {
 				t.Fatalf("commit %q: got %q, want %q", code, got.Data, want)
 			}
@@ -92,27 +151,27 @@ func TestInboxCommitSignals(t *testing.T) {
 			}
 			return info.NumAckPending == pending, nil
 		})
-		requireHistory(t, observer.Conn.FlushWithContext(ctx))
+		requireSubscriber(t, observer.Conn.FlushWithContext(ctx))
 		n, _, err := signals.Pending()
-		requireHistory(t, err)
+		requireSubscriber(t, err)
 		if n != 0 {
 			t.Fatalf("commit %q: %d unexpected broker signals", code, n)
 		}
 	}
-	h.send(t, samples["legacy"], 1)
+	send(samples["legacy"], 1)
 	receive(pgerrcode.SerializationFailure, "-NAK {", 1, 1)
 	receive(pgerrcode.StatementCompletionUnknown, "", 2, 1)
 	var ok bool
-	requireHistory(t, admin.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM app.inbox)
+	requireSubscriber(t, admin.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM app.inbox)
 		AND NOT EXISTS(SELECT FROM app.audit_entry) AND NOT EXISTS(SELECT FROM app.inbox_quarantine)`).Scan(&ok))
 	if !ok {
 		t.Fatal("failed commit left a local effect")
 	}
 	receive("", "+ACK", 3, 0)
-	h.send(t, samples["conflict"], 2)
+	send(samples["conflict"], 2)
 	receive("uncommitted quarantine", "-NAK {", 4, 1)
 	receive("", "+TERM", 5, 0)
-	requireHistory(t, admin.QueryRow(ctx, `SELECT (SELECT count(*)=1 FROM app.inbox)
+	requireSubscriber(t, admin.QueryRow(ctx, `SELECT (SELECT count(*)=1 FROM app.inbox)
 		AND (SELECT count(*)=1 FROM app.audit_entry)
 		AND (SELECT count(*)=1 FROM app.inbox_quarantine WHERE stream_sequence=2 AND failure_code='conflict')`).Scan(&ok))
 	if !ok {

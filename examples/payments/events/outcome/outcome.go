@@ -17,16 +17,9 @@ import (
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
-const AccessSQL = "SELECT " + enqueue.InsertAccess + `
-	AND has_column_privilege('app.outbox_publication', 'job_id', 'INSERT')
-	AND has_column_privilege('app.outbox_publication', 'event_id', 'INSERT')
-	AND has_column_privilege('app.outbox_publication', 'binding', 'INSERT')`
+const AccessSQL = "SELECT " + enqueue.InsertAccess
 
 var ErrInvalid = errors.New("payment_outcome_invalid")
-
-func Routes() outbox.Routes {
-	return outbox.Routes{contract.Outcome: contract.Stream}
-}
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := payworker.CheckFactAccess(ctx, pool); err != nil {
@@ -99,7 +92,6 @@ func NewOnSettledTx() (payworker.OnSettledTx, error) {
 	if err != nil {
 		return nil, err
 	}
-	routes := Routes()
 	return func(ctx context.Context, tx pgx.Tx, o payworker.Outcome) error {
 		msg, err := Encode(o)
 		if err != nil {
@@ -108,7 +100,7 @@ func NewOnSettledTx() (payworker.OnSettledTx, error) {
 		if err := payworker.RecordFactTx(ctx, tx, o); err != nil {
 			return err
 		}
-		_, err = routes.Record(ctx, tx, inserter, msg)
+		_, err = outbox.Record(ctx, tx, inserter, contract.Stream, msg)
 		return err
 	}, nil
 }

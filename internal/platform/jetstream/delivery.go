@@ -9,12 +9,23 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 )
 
-var (
-	ErrUnconfirmed = errors.New("jetstream_unconfirmed")
-	ErrRejected    = errors.New("jetstream_rejected")
-	ErrConsumer    = errors.New("jetstream_consumer")
+const (
+	// DefaultMaxRequestBytes is the default upper bound on MaxRequestMaxBytes validated by Bind.
+	DefaultMaxRequestBytes = 128 << 10
+	// DefaultMaxAckPending is the default upper bound on MaxAckPending validated by Bind.
+	DefaultMaxAckPending = 2
 )
 
+var (
+	// ErrUnconfirmed reports a publish whose broker acknowledgement was not verified.
+	ErrUnconfirmed = errors.New("jetstream_unconfirmed")
+	// ErrRejected reports a 4xx JetStream API rejection for a publish attempt.
+	ErrRejected = errors.New("jetstream_rejected")
+	// ErrConsumer reports a durable consumer whose broker settings violate ConsumerSpec.
+	ErrConsumer = errors.New("jetstream_consumer")
+)
+
+// Publish sends msg to stream with expected-stream verification and matching ce-id/Nats-Msg-Id headers.
 func (c *Client) Publish(ctx context.Context, stream string, msg *nats.Msg) (*js.PubAck, error) {
 	if stream == "" || msg == nil {
 		return nil, ErrConfig
@@ -47,13 +58,19 @@ func (c *Client) Publish(ctx context.Context, stream string, msg *nats.Msg) (*js
 	return ack, nil
 }
 
+// ConsumerSpec describes the durable pull consumer invariants checked by Client.Bind.
+// Zero MaxAckPending defaults to DefaultMaxAckPending; zero MaxRequestBytes defaults
+// to DefaultMaxRequestBytes.
 type ConsumerSpec struct {
-	Stream        string
-	Durable       string
-	Subject       string
-	HandlerBudget time.Duration
+	Stream          string
+	Durable         string
+	Subject         string
+	HandlerBudget   time.Duration
+	MaxAckPending   int
+	MaxRequestBytes int
 }
 
+// Bind resolves a pre-provisioned durable pull consumer and verifies its delivery limits.
 func (c *Client) Bind(ctx context.Context, spec ConsumerSpec) (js.Consumer, error) {
 	if c == nil || c.JS == nil {
 		return nil, ErrUnavailable
@@ -69,30 +86,36 @@ func (c *Client) Bind(ctx context.Context, spec ConsumerSpec) (js.Consumer, erro
 	cfg := info.Config
 	if cfg.Durable != spec.Durable || cfg.MemoryStorage || spec.Subject == "" || cfg.FilterSubject != spec.Subject || len(cfg.FilterSubjects) > 0 ||
 		cfg.AckPolicy != js.AckExplicitPolicy || cfg.DeliverPolicy != js.DeliverAllPolicy ||
-		cfg.HeadersOnly || cfg.InactiveThreshold != 0 || !validLimits(cfg, spec.HandlerBudget) {
+		cfg.HeadersOnly || cfg.InactiveThreshold != 0 || !validLimits(cfg, spec) {
 		return nil, ErrConsumer
 	}
 	return consumer, nil
 }
 
-const (
-	maxRequestBytes = 128 << 10
-	maxAckPending   = 2
-)
-
-func validLimits(cfg js.ConsumerConfig, budget time.Duration) bool {
-	if budget <= 0 || cfg.MaxDeliver < 1 || len(cfg.BackOff) > cfg.MaxDeliver ||
-		cfg.MaxRequestBatch < 1 || cfg.MaxRequestMaxBytes != maxRequestBytes || cfg.MaxRequestExpires <= 0 ||
-		cfg.MaxAckPending < 1 || cfg.MaxAckPending > maxAckPending {
+func validLimits(cfg js.ConsumerConfig, spec ConsumerSpec) bool {
+	if spec.HandlerBudget <= 0 || spec.MaxAckPending < 0 || spec.MaxRequestBytes < 0 {
+		return false
+	}
+	maxAckPending := spec.MaxAckPending
+	if maxAckPending == 0 {
+		maxAckPending = DefaultMaxAckPending
+	}
+	maxRequestBytes := spec.MaxRequestBytes
+	if maxRequestBytes == 0 {
+		maxRequestBytes = DefaultMaxRequestBytes
+	}
+	if cfg.MaxDeliver < 1 || len(cfg.BackOff) > cfg.MaxDeliver ||
+		cfg.MaxRequestBatch < 1 || cfg.MaxRequestMaxBytes < 1 || cfg.MaxRequestMaxBytes > maxRequestBytes ||
+		cfg.MaxRequestExpires < time.Second || cfg.MaxAckPending < 1 || cfg.MaxAckPending > maxAckPending {
 		return false
 	}
 	if len(cfg.BackOff) != 0 && cfg.AckWait != cfg.BackOff[0] {
 		return false
 	}
 	for _, interval := range cfg.BackOff {
-		if interval < budget {
+		if interval < spec.HandlerBudget {
 			return false
 		}
 	}
-	return cfg.AckWait >= budget
+	return cfg.AckWait >= spec.HandlerBudget
 }

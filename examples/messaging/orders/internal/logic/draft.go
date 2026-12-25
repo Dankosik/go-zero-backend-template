@@ -10,7 +10,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"example.com/backend/examples/messaging/orders/internal/pressure"
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/rpc/gen/catalogv1"
 	"example.com/backend/internal/platform/idempotency"
@@ -25,7 +24,6 @@ var (
 
 type Drafts struct {
 	Store   repository.Store
-	Gate    *pressure.Gate
 	Catalog catalogv1.CatalogServiceClient
 	active  sync.Map
 }
@@ -39,10 +37,6 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 		return repository.Response{}, ErrInProgress
 	}
 	defer d.active.Delete(req)
-	if !d.Gate.Allow() {
-		return repository.Response{}, repository.ErrUnavailable
-	}
-	defer d.Gate.Release()
 	if err := d.offer(ctx, req.Intent); err != nil {
 		if ctx.Err() != nil {
 			return repository.Response{}, ctx.Err()
@@ -52,7 +46,7 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 		}
 		return repository.Response{}, err
 	}
-	return d.Store.Save(ctx, req, d.Gate.PermitCommit)
+	return d.Store.Save(ctx, req)
 }
 
 func (d *Drafts) offer(ctx context.Context, intent repository.Intent) error {

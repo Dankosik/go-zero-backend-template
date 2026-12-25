@@ -146,8 +146,8 @@ type draftWriteOutcome struct {
 	outcome idempotency.Outcome
 }
 
-func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Response, error) {
-	if s.Pool == nil || s.Inserter == nil || permit == nil {
+func (s Store) Save(ctx context.Context, req Request) (Response, error) {
+	if s.Pool == nil || s.Inserter == nil {
 		return Response{}, ErrUnavailable
 	}
 	work, stop := postgres.WorkContext(ctx, draftCommitReserve)
@@ -158,7 +158,7 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 		return Response{}, err
 	}
 	got, err := postgres.Write(ctx, conn, draftCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (draftWriteOutcome, bool, error) {
-		return saveDraftTx(ctx, tx, s.Inserter, req, permit)
+		return saveDraftTx(ctx, tx, s.Inserter, req)
 	})
 	if err != nil {
 		recordCreateDraftOutcome(ctx, err)
@@ -181,10 +181,7 @@ func recordCreateDraftOutcome(ctx context.Context, err error) {
 	}
 }
 
-func saveDraftTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Request, permit func() bool) (draftWriteOutcome, bool, error) {
-	if !permit() {
-		return draftWriteOutcome{}, false, ErrUnavailable
-	}
+func saveDraftTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Request) (draftWriteOutcome, bool, error) {
 	id := uuid.NewV7()
 	result := Response{Intent: req.Intent, DraftID: id.String(), Revision: 1, Status: "draft"}
 	var at time.Time

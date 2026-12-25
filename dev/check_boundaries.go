@@ -136,7 +136,6 @@ func isForbiddenServingDep(dep string) bool {
 	return matchesModulePrefix(dep,
 		"github.com/pressly/goose",
 		"github.com/nats-io/nats.go",
-		module+"internal/platform/jobs/repair",
 		module+"internal/platform/mail/template",
 		module+"internal/platform/mail/worker",
 		module+"internal/platform/mail/resend",
@@ -249,10 +248,6 @@ func isBackgroundCommand(from string) bool {
 		"/cmd/subscriber",
 		"-worker",
 		"-jobs",
-		"-recover",
-		"-redrive",
-		"-reconcile",
-		"-repair",
 	} {
 		if strings.HasSuffix(from, suffix) {
 			return true

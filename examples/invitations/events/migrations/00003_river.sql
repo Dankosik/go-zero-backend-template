@@ -7,11 +7,3 @@ GRANT DELETE, UPDATE (attempt, attempted_at, attempted_by, errors, finalized_at,
     ON app.river_job TO invitations_worker;
 GRANT SELECT, INSERT, UPDATE (updated_at), DELETE ON app.river_queue TO invitations_worker;
 GRANT SELECT, INSERT (leader_id, elected_at, expires_at), UPDATE (expires_at), DELETE ON app.river_leader TO invitations_worker;
-CREATE TABLE app.outbox_publication (
-    job_id bigint PRIMARY KEY,
-    event_id uuid NOT NULL UNIQUE,
-    binding bytea NOT NULL CHECK (octet_length(binding) = 32)
-);
-
-GRANT INSERT (job_id, event_id, binding) ON app.outbox_publication TO invitations_app;
-GRANT SELECT (job_id, event_id, binding) ON app.outbox_publication TO invitations_worker;

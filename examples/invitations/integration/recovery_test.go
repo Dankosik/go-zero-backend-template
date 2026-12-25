@@ -185,21 +185,6 @@ func (s *dispatchSuite) testSchemaAndAccessGuards(t *testing.T) {
 	jobsVerify, err := os.ReadFile("../jobs/verify.sql")
 	check(t, err)
 	expect(t, s.admin, string(jobsVerify))
-	mutTx, err := s.admin.Begin(ctx)
-	check(t, err)
-	defer func() {
-		cleanCtx, cancel := cleanupCtx(t)
-		defer cancel()
-		_ = postgres.Rollback(cleanCtx, mutTx)
-	}()
-	_, err = mutTx.Exec(ctx, "CREATE TABLE app.outbox_publication (job_id bigint)")
-	check(t, err)
-	var jobsVerifyWithOutbox bool
-	check(t, mutTx.QueryRow(ctx, string(jobsVerify)).Scan(&jobsVerifyWithOutbox))
-	check(t, mutTx.Rollback(ctx))
-	if jobsVerifyWithOutbox {
-		t.Fatal("jobs/verify.sql passed while app.outbox_publication existed")
-	}
 
 	const rollbackID = "3e5cd30f-cea4-4c33-9bbc-247cd68a0533"
 	s.exec(t, "REVOKE INSERT (send_by) ON app.mail_deliveries FROM invitations_app")

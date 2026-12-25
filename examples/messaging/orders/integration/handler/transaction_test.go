@@ -93,10 +93,9 @@ func TestOrdersCommitLoss(t *testing.T) {
 	}()
 	done := make(chan error, 1)
 	var provisional repository.Response
-	permit := func() bool { return true }
 	wg.Go(func() {
 		var failure error
-		provisional, failure = writer.Save(writeCtx, req, permit)
+		provisional, failure = writer.Save(writeCtx, req)
 		done <- failure
 	})
 	gate.Wait(t)
@@ -117,7 +116,7 @@ func TestOrdersCommitLoss(t *testing.T) {
 	defer cancel()
 	second := &draftTrace{cancelReceipt: cancel}
 	reader := store(cluster.Config("orders_app"), second)
-	got, err := reader.Save(call, req, permit)
+	got, err := reader.Save(call, req)
 	check(t, err)
 	if got != saved || call.Err() != context.Canceled || second.commits != 0 || !second.bounded || reader.Pool.Stat().AcquiredConns() != 0 {
 		t.Fatal("canceled receipt replay did not return the original decision and roll back the read transaction")

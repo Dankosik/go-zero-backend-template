@@ -22,7 +22,6 @@ import (
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox/record"
-	"example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
@@ -316,16 +315,21 @@ func TestWorkerRecovery(t *testing.T) {
 	observer, err := jetstream.Open(ctx, b.Config(broker.Recovery))
 	checkWorker(t, err)
 	t.Cleanup(observer.Conn.Close)
-	evidence, err := repair.Inspect(ctx, observer.JS, pub)
+	stream, err := observer.JS.Stream(ctx, pub.Destination)
 	checkWorker(t, err)
-	if evidence.Accepted != 1 || evidence.Last != 1 {
-		t.Fatalf("expected one original publication, accepted %d, last %d", evidence.Accepted, evidence.Last)
+	streamInfo, err := stream.Info(ctx)
+	checkWorker(t, err)
+	rawMsg, err := stream.GetMsg(ctx, 1)
+	checkWorker(t, err)
+	if streamInfo.State.Msgs != 1 || streamInfo.State.LastSeq != 1 || rawMsg.Header.Get("ce-id") != pub.EventID {
+		t.Fatalf("expected one original publication for %s, msgs=%d last=%d ce-id=%q",
+			pub.EventID, streamInfo.State.Msgs, streamInfo.State.LastSeq, rawMsg.Header.Get("ce-id"))
 	}
 	await(`SELECT count(*)=7 AND count(*) FILTER (WHERE state='completed')=6
 		AND count(*) FILTER (WHERE kind='order_draft_expiry_v1' AND state='scheduled' AND attempt=0)=1
 		AND (SELECT count(*)=5 FROM app.order_draft WHERE status='expired' AND revision=2)
-		AND EXISTS (SELECT FROM app.river_job WHERE id=$1 AND (metadata->'publication'->>'sequence')::bigint=$2)
-		FROM app.river_job`, publication, evidence.Accepted)
+		AND EXISTS (SELECT FROM app.river_job WHERE id=$1 AND (metadata->'publication'->>'sequence')::bigint=1)
+		FROM app.river_job`, publication)
 	record("JetStream confirmed original event")
 
 	_, err = db.Exec(ctx, `INSERT INTO app.river_job(kind,queue,args,state,attempt,max_attempts,attempted_at)

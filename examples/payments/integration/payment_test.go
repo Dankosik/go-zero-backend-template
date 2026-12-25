@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"sync"
@@ -22,7 +21,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/payments"
-	paymentsevents "example.com/backend/examples/payments/events"
 	"example.com/backend/examples/payments/events/jobregistry"
 	"example.com/backend/examples/payments/events/outcome"
 	"example.com/backend/examples/payments/internal/app"
@@ -80,14 +78,12 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	cluster.Prepare(t, "payments", "app,worker")
 
 	_, err := migrate.Run(ctx, migrate.Options{
-		Owner:           "payments",
-		Roles:           []string{"app", "worker"},
-		River:           jobsmigrate.River{},
-		Migrations:      payments.MigrationsFS,
-		VerifySQL:       payments.VerifySQL,
-		ExtraMigrations: []fs.FS{paymentsevents.MigrationsFS},
-		ExtraVerifySQL:  []string{paymentsevents.VerifySQL},
-		Config:          cluster.Config("payments_migrator"),
+		Owner:      "payments",
+		Roles:      []string{"app", "worker"},
+		River:      jobsmigrate.River{},
+		Migrations: payments.MigrationsFS,
+		VerifySQL:  payments.VerifySQL,
+		Config:     cluster.Config("payments_migrator"),
 	})
 	check(t, err)
 
@@ -208,7 +204,7 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		`SELECT status='succeeded' AND evidence_source='provider_inquiry' AND inquiry_count=1 AND dispatch_count=1
 			AND payment_token IS NULL
 			AND EXISTS (SELECT 1 FROM app.payment_facts f WHERE f.payment_id=app.payments.payment_id AND f.outcome='succeeded')
-			AND EXISTS (SELECT 1 FROM app.outbox_publication o WHERE o.event_id=app.payments.outcome_event_id)
+			AND EXISTS (SELECT 1 FROM app.river_job j WHERE j.queue='publish' AND j.kind='publish_event_v1' AND j.args->>'event_id'=app.payments.outcome_event_id::text)
 		 FROM app.payments WHERE payment_id=$1`, accepted.PaymentID)
 	charges, statuses := gw.counts(accepted.PaymentID)
 	if charges != 1 || statuses != 1 {

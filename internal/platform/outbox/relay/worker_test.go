@@ -126,14 +126,39 @@ var (
 
 func TestIncompleteRelayRefusedBeforeStartup(t *testing.T) {
 	pool := postgrestest.ClosedPool(t)
-	for _, worker := range []*relay.Worker{
-		{Authorize: func(context.Context, int64, outbox.PublishEventV1) error { return nil }},
-		{Publish: func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error) { return nil, nil }},
-	} {
-		registry := jobs.NewRegistry()
-		jobs.Register(registry, outbox.Queue, 1, worker)
-		if err := jobs.Run(t.Context(), pool, registry); !errors.Is(err, jobs.ErrRegistry) || jobs.StartupReason(err) != "job_registry_invalid" {
-			t.Errorf("incomplete relay accepted at startup: %v", err)
-		}
+	registry := jobs.NewRegistry()
+	jobs.Register(registry, outbox.Queue, 1, &relay.Worker{
+		Authorize: func(context.Context, int64, outbox.PublishEventV1) error { return nil },
+	})
+	if err := jobs.Run(t.Context(), pool, registry); !errors.Is(err, jobs.ErrRegistry) || jobs.StartupReason(err) != "job_registry_invalid" {
+		t.Errorf("incomplete relay accepted at startup: %v", err)
+	}
+}
+
+func TestRelayWorksWithoutOptionalAuthorize(t *testing.T) {
+	binding := event.Binding{Subject: "meters.reading.v1", Source: "urn:meters", Type: "reading.v1", Schema: "urn:reading:v1"}
+	m, err := binding.Encode("019b9523-d718-7871-9e50-8abedb47bcb7", "meter", 1, time.Now(), []byte{8, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := outbox.New("METERS", m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &river.Job[outbox.PublishEventV1]{JobRow: &rivertype.JobRow{ID: 3, Queue: outbox.Queue}, Args: pub}
+	called := 0
+	w := relay.Worker{
+		Publish: func(_ context.Context, dst string, _ *nats.Msg) (*jetstream.PubAck, error) {
+			called++
+			return &jetstream.PubAck{Stream: dst, Sequence: 1}, nil
+		},
+	}
+	if err := w.ValidateWorker(); err != nil {
+		t.Fatalf("ValidateWorker without Authorize = %v, want nil", err)
+	}
+	// river.MetadataSet requires River's execution context; verify Publish ran before MetadataSet.
+	_ = w.Work(t.Context(), job)
+	if called != 1 {
+		t.Fatalf("Publish called %d times without Authorize, want 1", called)
 	}
 }

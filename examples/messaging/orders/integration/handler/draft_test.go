@@ -356,12 +356,12 @@ func TestOrdersReplay(t *testing.T) {
 		TenantID: uuid.New().String(), PrincipalID: uuid.New().String(), Key: uuid.New().String(),
 		Intent: repository.Intent{ProductID: uuid.Nil().String(), Quantity: 1, AmountMinor: 100, Currency: "USD", OfferRevision: 7},
 	}
-	if _, err := service.Drafts.Store.Save(ctx, bad, func() bool { return true }); err == nil {
+	if _, err := service.Drafts.Store.Save(ctx, bad); err == nil {
 		t.Fatal("event encoding with zero product ID unexpectedly succeeded")
 	}
 	bad.Intent.ProductID = product
 	bad.Intent.Quantity = -1
-	if _, err := service.Drafts.Store.Save(ctx, bad, func() bool { return true }); err == nil {
+	if _, err := service.Drafts.Store.Save(ctx, bad); err == nil {
 		t.Fatal("invalid draft persisted")
 	}
 
@@ -512,7 +512,7 @@ func TestOrdersReplay(t *testing.T) {
 		if _, err := service.Drafts.Store.Lookup(ctx, scope); !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("expected a replay miss for a different buyer scope, got %v", err)
 		}
-		other, err := service.Drafts.Store.Save(ctx, scope, func() bool { return true })
+		other, err := service.Drafts.Store.Save(ctx, scope)
 		check(t, err)
 		if other.DraftID == draft.DraftID {
 			t.Fatal("receipt leaked across buyer scopes")

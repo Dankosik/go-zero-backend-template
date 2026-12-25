@@ -7,11 +7,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgerrcode"
-	"github.com/jackc/pgx/v5/pgconn"
 	js "github.com/nats-io/nats.go/jetstream"
 	"golang.org/x/sync/errgroup"
 
 	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/postgres"
 )
 
 func validConsumer(consumer js.Consumer) bool {
@@ -57,7 +57,7 @@ func repairLoopWith(ctx context.Context, repair func(context.Context) (bool, err
 			if shutdownRepairError(ctx, err) {
 				return nil
 			}
-			reason, ok := retryRepair(err)
+			reason, ok := retryableRepairError(ctx, err)
 			if !ok {
 				return err
 			}
@@ -78,27 +78,30 @@ func shutdownRepairError(ctx context.Context, err error) bool {
 	if ctx.Err() == nil {
 		return false
 	}
-	if errors.Is(err, ctx.Err()) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, inbox.ErrUncertain) || errors.Is(err, pgconn.ErrConnClosed) {
+	if errors.Is(err, ctx.Err()) || errors.Is(err, inbox.ErrUncertain) {
 		return true
 	}
-	pg, ok := errors.AsType[*pgconn.PgError](err)
-	return ok && pg.Code == pgerrcode.QueryCanceled
+	kind, cause := postgres.Classify(context.WithoutCancel(ctx), err)
+	return kind == postgres.Timeout || (kind == postgres.Unavailable && cause == "connection")
 }
 
-func retryRepair(err error) (string, bool) {
-	switch {
-	case errors.Is(err, inbox.ErrUncertain):
+func retryableRepairError(ctx context.Context, err error) (string, bool) {
+	if errors.Is(err, inbox.ErrUncertain) {
 		return "uncertain", true
-	case errors.Is(err, context.DeadlineExceeded):
-		return "timeout", true
-	case errors.Is(err, pgconn.ErrConnClosed):
-		return "conn_closed", true
 	}
-	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
-		switch pg.Code {
-		case pgerrcode.SerializationFailure, pgerrcode.DeadlockDetected, pgerrcode.LockNotAvailable, pgerrcode.QueryCanceled, pgerrcode.TooManyConnections:
-			return pg.Code, true
+	kind, cause := postgres.Classify(context.WithoutCancel(ctx), err)
+	switch kind {
+	case postgres.Timeout:
+		return cause, true
+	case postgres.Unavailable:
+		switch cause {
+		case pgerrcode.InsufficientPrivilege, pgerrcode.UndefinedTable, pgerrcode.UndefinedColumn,
+			pgerrcode.InvalidPassword, pgerrcode.InvalidAuthorizationSpecification, pgerrcode.InvalidCatalogName, "trust":
+			return "", false
+		default:
+			return cause, true
 		}
+	default:
+		return "", false
 	}
-	return "", false
 }

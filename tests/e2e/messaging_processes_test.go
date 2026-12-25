@@ -105,12 +105,6 @@ func TestMessagingProcesses(t *testing.T) {
 			WHERE i.logical_consumer=$1 AND i.event_id=$2 AND i.stream_sequence=$3 AND e.draft_id=$4
 			  AND e.amount_minor=100 AND e.currency='USD' AND e.offer_revision=7`, auditName, job.EventID, seq, draft)
 	}
-	reconcile := l.start(t, "audit-reconcile", nil, "-f", l.auditConfig(t, l.pg.Config("audit_worker"), broker.Recovery),
-		"-init", "-start", "1", "-window", "0")
-	if err := reconcile.wait(t); err != nil {
-		t.Fatalf("reconcile accepted drafts: %v\n%s", err, reconcile.output(t))
-	}
-	assertSQL(t, db, `SELECT pass_count=1 AND through_sequence=3 AND completed_at IS NOT NULL
-		AND cardinality(pending_sequences)=0 AND NOT EXISTS(TABLE app.inbox_quarantine)
-		FROM app.inbox_subscription WHERE logical_consumer=$1 AND stream_generation='g1'`, auditName)
+	assertSQL(t, db, `SELECT (SELECT count(*)=3 FROM app.inbox WHERE logical_consumer=$1 AND stream_generation='g1')
+		AND NOT EXISTS(TABLE app.inbox_quarantine)`, auditName)
 }

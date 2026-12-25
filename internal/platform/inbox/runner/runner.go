@@ -1,9 +1,9 @@
+// Package runner runs transactional inbox subscribers over the shared worker lifecycle.
 package runner
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -17,22 +17,26 @@ import (
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
+	local "example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
+	"example.com/backend/internal/platform/worker"
 )
 
 const (
-	drainTimeout             = time.Second
-	telemetryShutdownTimeout = 500 * time.Millisecond
-	defaultStartupTimeout    = 5 * time.Second
+	drainTimeout          = time.Second
+	defaultStartupTimeout = worker.StartupTimeout
 )
 
 var (
-	ErrConfig  = inbox.ErrConfig
-	ErrAccess  = inbox.ErrAccess
+	// ErrConfig reports invalid subscriber CLI flags, YAML, or specification fields.
+	ErrConfig = inbox.ErrConfig
+	// ErrAccess reports missing database privileges required by the subscriber.
+	ErrAccess = inbox.ErrAccess
+
 	errStartup = errors.New("subscriber_startup_failed")
 )
 
+// Config is the YAML configuration shape for a transactional inbox subscriber process.
 type Config struct {
 	Postgres        postgres.Config   `yaml:"Postgres"`
 	JetStream       jetstream.Config  `yaml:"JetStream"`
@@ -42,6 +46,7 @@ type Config struct {
 	Telemetry       *telemetry.Config `yaml:"Telemetry"`
 }
 
+// Validate checks that logical consumer, durable name, and stream generation are non-empty and trimmed.
 func (c Config) Validate() error {
 	if !inbox.ValidSubscriptionName(c.LogicalConsumer) || !inbox.ValidSubscriptionName(c.Durable) ||
 		!inbox.ValidSubscriptionName(c.Generation) {
@@ -50,6 +55,7 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// Subscriber wires a JetStream durable pull consumer to a transactional inbox handler.
 type Subscriber struct {
 	Owner       string
 	ServiceName string
@@ -59,6 +65,7 @@ type Subscriber struct {
 	Apply       func(logicalConsumer string) (inbox.Apply, error)
 }
 
+// Main runs the subscriber CLI process until signaled or failed.
 func (s Subscriber) Main(defaultConfig string) {
 	slog.SetDefault(local.NewLogger(os.Stdout))
 	var args []string
@@ -68,11 +75,12 @@ func (s Subscriber) Main(defaultConfig string) {
 	os.Exit(s.runMain(defaultConfig, args, os.Stderr))
 }
 
+// Run validates s and cfg, connects PostgreSQL and JetStream, and consumes until ctx ends.
 func (s Subscriber) Run(ctx context.Context, cfg Config) error {
 	return s.run(ctx, cfg, defaultStartupTimeout)
 }
 
-func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Duration) (err error) {
+func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Duration) error {
 	if err := s.validate(); err != nil {
 		return err
 	}
@@ -86,77 +94,57 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 	if apply == nil {
 		return ErrConfig
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var telCfg telemetry.Config
-	if cfg.Telemetry != nil {
-		telCfg = *cfg.Telemetry
-	}
-	tel, err := telemetry.Start(ctx, s.ServiceName, telCfg)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+	var subRunner *inbox.Subscriber
+	err = worker.Run(ctx, worker.Options{
+		Owner:          s.Owner,
+		ServiceName:    s.ServiceName,
+		Postgres:       cfg.Postgres,
+		Telemetry:      cfg.Telemetry,
+		StartupTimeout: startupTimeout,
+		CheckAccess: func(startup context.Context, pool *pgxpool.Pool) error {
+			var subErr error
+			subRunner, subErr = inbox.NewSubscriber(startup, pool)
+			if subErr != nil {
+				return subErr
+			}
+			return s.CheckAccess(startup, pool)
+		},
+	}, func(runCtx context.Context, _ *pgxpool.Pool) (runErr error) {
+		startup, cancel := context.WithTimeout(runCtx, startupTimeout)
+		defer cancel()
+		client, err := jetstream.Open(startup, cfg.JetStream)
+		if err != nil {
+			return classifyStartupError(runCtx, startup, err)
 		}
-		if errors.Is(err, telemetry.ErrConfig) {
+		defer func() {
+			if !errors.Is(runErr, worker.ErrDrainTimeout) {
+				drain, done := context.WithTimeout(context.WithoutCancel(runCtx), drainTimeout)
+				defer done()
+				if client.Drain(drain) != nil {
+					runErr = errors.Join(runErr, jetstream.ErrDrain)
+				}
+			}
+		}()
+		consumer, err := client.Bind(startup, jetstream.ConsumerSpec{
+			Stream:        s.Stream,
+			Durable:       cfg.Durable,
+			Subject:       s.Subject,
+			HandlerBudget: inbox.HandlerBudget,
+		})
+		if err != nil {
+			return classifyStartupError(runCtx, startup, err)
+		}
+		cancel()
+		if err := runCtx.Err(); err != nil {
 			return err
 		}
+		slog.InfoContext(runCtx, s.readyEvent())
+		return subRunner.Run(runCtx, consumer, cfg.LogicalConsumer, cfg.Generation, apply)
+	})
+	if errors.Is(err, worker.ErrStartup) {
 		return errStartup
 	}
-	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
-		_ = tel.Shutdown(telemetryShutdownTimeout)
-	}()
-
-	startup, cancel := context.WithTimeout(ctx, startupTimeout)
-	defer cancel()
-
-	pool, err := postgres.NewWorkerPool(startup, s.Owner, cfg.Postgres)
-	if err != nil {
-		return classifyStartupError(ctx, startup, err)
-	}
-	defer func() {
-		closeCtx, done := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
-		defer done()
-		_ = postgres.ClosePool(closeCtx, pool)
-	}()
-	stopPoolMetrics := postgres.ObservePool(pool, "worker")
-	defer stopPoolMetrics()
-
-	subRunner, err := inbox.NewSubscriber(startup, pool)
-	if err != nil {
-		return classifyStartupError(ctx, startup, err)
-	}
-	if err := s.CheckAccess(startup, pool); err != nil {
-		return classifyStartupError(ctx, startup, err)
-	}
-
-	client, err := jetstream.Open(startup, cfg.JetStream)
-	if err != nil {
-		return classifyStartupError(ctx, startup, err)
-	}
-	defer func() {
-		drain, done := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
-		defer done()
-		if client.Drain(drain) != nil {
-			err = errors.Join(err, jetstream.ErrDrain)
-		}
-	}()
-
-	consumer, err := client.Bind(startup, jetstream.ConsumerSpec{
-		Stream:        s.Stream,
-		Durable:       cfg.Durable,
-		Subject:       s.Subject,
-		HandlerBudget: inbox.HandlerBudget,
-	})
-	if err != nil {
-		return classifyStartupError(ctx, startup, err)
-	}
-	cancel()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	slog.InfoContext(ctx, s.readyEvent())
-	return subRunner.Run(ctx, consumer, cfg.LogicalConsumer, cfg.Generation, apply)
+	return err
 }
 
 func classifyStartupError(ctx, startup context.Context, err error) error {
@@ -190,7 +178,7 @@ func (s Subscriber) reason(err error) string {
 		return "startup_canceled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "startup_timeout"
-	case errors.Is(err, errStartup):
+	case errors.Is(err, errStartup), errors.Is(err, worker.ErrStartup):
 		return s.logPrefix() + "_failed"
 	case errors.Is(err, jetstream.ErrDrain):
 		return jetstream.ErrDrain.Error()
@@ -231,35 +219,30 @@ func (s Subscriber) runMain(defaultConfig string, args []string, stderr io.Write
 }
 
 func (s Subscriber) fail(stderr io.Writer, err error) int {
-	_, _ = fmt.Fprintln(stderr, s.commandLabel(), "failed", s.reason(err))
-	return 1
+	return worker.ReportFailure(stderr, s.commandLabel(), err, s.reason)
 }
 
 func (s Subscriber) execute(ctx context.Context, env execEnv) int {
-	stderr := env.stderr
-	if stderr == nil {
-		stderr = os.Stderr
-	}
 	if s.validate() != nil {
-		return s.fail(stderr, ErrConfig)
+		return s.fail(env.stderr, ErrConfig)
 	}
 	if ctx.Err() != nil {
 		return 0
 	}
 	file, err := local.ParseConfigFlag(s.ServiceName, env.defaultConfig, env.args)
 	if err != nil {
-		return s.fail(stderr, ErrConfig)
+		return s.fail(env.stderr, ErrConfig)
 	}
 	var cfg Config
 	if local.Load(file, &cfg) != nil {
-		return s.fail(stderr, ErrConfig)
+		return s.fail(env.stderr, ErrConfig)
 	}
 	err = env.run(ctx, cfg)
 	if ctx.Err() != nil && env.waitStopNotice != nil {
 		env.waitStopNotice()
 	}
 	if err != nil {
-		return s.fail(stderr, err)
+		return s.fail(env.stderr, err)
 	}
 	slog.InfoContext(ctx, s.drainedEvent())
 	return 0
@@ -290,14 +273,6 @@ func (s Subscriber) commandLabel() string {
 	return strings.ReplaceAll(s.ServiceName, "-", " ")
 }
 
-func (s Subscriber) readyEvent() string {
-	return s.logPrefix() + "_ready"
-}
-
-func (s Subscriber) stoppingEvent() string {
-	return s.logPrefix() + "_stopping"
-}
-
-func (s Subscriber) drainedEvent() string {
-	return s.logPrefix() + "_drained"
-}
+func (s Subscriber) readyEvent() string    { return s.logPrefix() + "_ready" }
+func (s Subscriber) stoppingEvent() string { return s.logPrefix() + "_stopping" }
+func (s Subscriber) drainedEvent() string  { return s.logPrefix() + "_drained" }
