@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
@@ -211,9 +212,19 @@ func TestAuditDelivery(t *testing.T) {
 	}
 	check(t, once(ctx, sub, runner))
 	expectSQL(t, admin, `SELECT count(*)=1 AND max(attempt_count)=2 FROM app.inbox_quarantine`)
-	info, err = sub.Info(ctx)
-	check(t, err)
-	if info.NumAckPending != 0 || info.Delivered.Consumer != 3 {
+	termCtx, stopTerm := context.WithTimeout(ctx, 3*time.Second)
+	defer stopTerm()
+	notTerminated := errors.New("final delivery still ack-pending")
+	if _, err := backoff.Retry(termCtx, func() (struct{}, error) {
+		info, err := sub.Info(termCtx)
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		if info.NumAckPending == 0 && info.Delivered.Consumer == 3 {
+			return struct{}{}, nil
+		}
+		return struct{}{}, notTerminated
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
 		t.Fatal("durable quarantine did not terminate final delivery")
 	}
 	check(t, client.Drain(ctx))

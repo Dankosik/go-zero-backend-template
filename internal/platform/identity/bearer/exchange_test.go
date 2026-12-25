@@ -360,7 +360,9 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 		defer unblock()
 		p.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "64")
 			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("{"))
 			_ = http.NewResponseController(w).Flush()
 			select {
 			case <-r.Context().Done():
@@ -377,14 +379,17 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 		var wg sync.WaitGroup
 		defer wg.Wait()
 		headersSent := make(chan struct{})
+		signalHeaders := sync.OnceFunc(func() { close(headersSent) })
 		release := make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
 		defer unblock()
 		p.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "64")
 			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("{"))
 			_ = http.NewResponseController(w).Flush()
-			close(headersSent)
+			signalHeaders()
 			select {
 			case <-r.Context().Done():
 			case <-release:

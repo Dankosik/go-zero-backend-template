@@ -245,7 +245,7 @@ func (e *Exchanger) requestExchange(ctx, callCtx context.Context, subjectRaw str
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, min(e.maxBytes, 4<<10)))
-		if readErr != nil {
+		if readErr != nil || ctx.Err() != nil || callCtx.Err() != nil {
 			return "", classifyExchangeTransportError(ctx, callCtx)
 		}
 		return "", classifyExchangeStatus(ctx, resp.StatusCode, body)
@@ -256,7 +256,7 @@ func (e *Exchanger) requestExchange(ctx, callCtx context.Context, subjectRaw str
 		return "", ErrInvalidReply
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, e.maxBytes+1))
-	if err != nil {
+	if err != nil || ctx.Err() != nil || callCtx.Err() != nil {
 		return "", classifyExchangeTransportError(ctx, callCtx)
 	}
 	if int64(len(body)) > e.maxBytes {

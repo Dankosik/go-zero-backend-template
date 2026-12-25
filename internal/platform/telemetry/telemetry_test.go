@@ -733,14 +733,14 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				w.Header().Set("Content-Type", "application/x-protobuf")
 				w.WriteHeader(http.StatusOK)
+				if tc.bigPath == "" || r.URL.Path == tc.bigPath {
+					_, _ = w.Write(tc.payload)
+				}
 				switch r.URL.Path {
 				case "/v1/traces":
 					traceHits.Add(1)
 				case "/v1/metrics":
 					metricHits.Add(1)
-				}
-				if tc.bigPath == "" || r.URL.Path == tc.bigPath {
-					_, _ = w.Write(tc.payload)
 				}
 			})
 
@@ -749,7 +749,7 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 				Endpoint:         strings.TrimPrefix(srv.URL, "https://"),
 				CAFile:           caFile,
 				SampleRatio:      1,
-				ExportIntervalMs: 100,
+				ExportIntervalMs: 5000,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -764,11 +764,10 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 			counter.Add(ctx, 1)
 			span.End()
 
-			waitUntil(t, 2*time.Second, func() bool {
-				return traceHits.Load() > 0 && metricHits.Load() > 0
-			}, "collector did not receive both trace and metric exports")
-
 			shutdownErr := rt.Shutdown(2 * time.Second)
+			if traceHits.Load() == 0 || metricHits.Load() == 0 {
+				t.Fatalf("%s: collector did not receive both trace (%d) and metric (%d) exports", tc.name, traceHits.Load(), metricHits.Load())
+			}
 			failed := shutdownErr != nil || strings.Contains(logs.String(), "telemetry delivery failed")
 			if failed != tc.wantReject {
 				t.Fatalf("%s: rejected=%v (shutdownErr=%v, logs=%q), want %v", tc.name, failed, shutdownErr, logs.String(), tc.wantReject)
