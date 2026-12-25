@@ -169,6 +169,45 @@ func TestWorkerRoles(t *testing.T) {
 	assert(t, projection, "SELECT to_regrole('projection_app') IS NULL AND has_column_privilege('app.river_job','kind','UPDATE')")
 }
 
+func TestWorkerTransactionRetryAfterRollback(t *testing.T) {
+	c := pgtest.Start(t)
+	c.Prepare(t, "orders", "worker")
+	admin := connect(t, c.AdminDSN("orders"))
+	sql(t, admin, "CREATE TABLE app.effects (id int PRIMARY KEY); GRANT INSERT ON app.effects TO orders_worker")
+	cfg := c.Config("orders_worker")
+	cfg.MaxConns = 1
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pool, err := postgres.NewWorkerPool(ctx, "orders", cfg)
+	check(t, err)
+	defer pool.Close()
+
+	insert := func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "INSERT INTO app.effects VALUES (1)")
+		return err
+	}
+	rejected := errors.New("worker rejected effect")
+	err = postgres.Transact(ctx, pool, func(tx pgx.Tx) error {
+		check(t, insert(tx))
+		return rejected
+	})
+	if !errors.Is(err, rejected) {
+		t.Fatalf("worker failure returned %v, want callback error", err)
+	}
+	attempt, stop := context.WithCancel(ctx)
+	defer stop()
+	err = postgres.Transact(attempt, pool, func(tx pgx.Tx) error {
+		check(t, insert(tx))
+		stop()
+		return nil
+	})
+	if !errors.Is(err, postgres.ErrCommitAborted) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled commit returned %v, want aborted and canceled", err)
+	}
+	check(t, postgres.Transact(ctx, pool, insert))
+	assert(t, admin, "SELECT count(*) = 1 FROM app.effects WHERE id = 1")
+}
+
 func TestPoolCheckTargetOnceAndTimeouts(t *testing.T) {
 	c := pgtest.Start(t)
 	c.Provision(t, fixture+"/orders", "orders", "app,worker")
