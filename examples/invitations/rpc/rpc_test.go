@@ -47,34 +47,36 @@ func (s stubClient) GetInvitation(ctx context.Context, req *invitationsv1.GetInv
 }
 
 func TestHandlerAndPortalValidation(t *testing.T) {
-	if _, err := invitationsrpc.NewHandler("", svc.Invitations{}); err == nil {
-		t.Fatal("accepted empty team ID")
-	}
-	if _, err := invitationsrpc.NewHandler(uuid.New().String(), svc.Invitations{}); err == nil {
-		t.Fatal("accepted nil database pool")
-	}
-	for _, timeout := range []int64{500, svc.WriteReserve.Milliseconds()} {
-		if _, err := invitationsrpc.NewServer(t.Context(), invitationsrpc.ServerConfig{
-			Server: local.Server{ListenOn: "127.0.0.1:8443", TimeoutMillis: timeout, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
-			TeamID: uuid.New().String(),
-		}, nil, svc.Invitations{}); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
-			t.Fatalf("timeout=%d: got %v, want TimeoutMillis rejection", timeout, err)
+	t.Run("handler_and_server_guards", func(t *testing.T) {
+		if _, err := invitationsrpc.NewHandler("", svc.Invitations{}); err == nil {
+			t.Fatal("accepted empty team ID")
 		}
-	}
-	var nilHandler *invitationsrpc.Handler
-	if _, err := nilHandler.CreateInvitation(t.Context(), &invitationsv1.CreateInvitationRequest{}); status.Code(err) != codes.Unavailable {
-		t.Fatalf("nil handler create = %v, want Unavailable", err)
-	}
-	if _, err := nilHandler.GetInvitation(t.Context(), &invitationsv1.GetInvitationRequest{}); status.Code(err) != codes.Unavailable {
-		t.Fatalf("nil handler get = %v, want Unavailable", err)
-	}
-	var zeroHandler invitationsrpc.Handler
-	if _, err := zeroHandler.CreateInvitation(t.Context(), &invitationsv1.CreateInvitationRequest{}); status.Code(err) != codes.Unavailable {
-		t.Fatalf("zero handler create = %v, want Unavailable", err)
-	}
-	if _, err := zeroHandler.GetInvitation(t.Context(), &invitationsv1.GetInvitationRequest{}); status.Code(err) != codes.Unavailable {
-		t.Fatalf("zero handler get = %v, want Unavailable", err)
-	}
+		if _, err := invitationsrpc.NewHandler(uuid.New().String(), svc.Invitations{}); err == nil {
+			t.Fatal("accepted nil database pool")
+		}
+		for _, timeout := range []int64{500, svc.WriteReserve.Milliseconds()} {
+			if _, err := invitationsrpc.NewServer(t.Context(), invitationsrpc.ServerConfig{
+				Server: local.Server{ListenOn: "127.0.0.1:8443", TimeoutMillis: timeout, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
+				TeamID: uuid.New().String(),
+			}, nil, svc.Invitations{}); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
+				t.Fatalf("timeout=%d: got %v, want TimeoutMillis rejection", timeout, err)
+			}
+		}
+		var nilHandler *invitationsrpc.Handler
+		if _, err := nilHandler.CreateInvitation(t.Context(), &invitationsv1.CreateInvitationRequest{}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("nil handler create = %v, want Unavailable", err)
+		}
+		if _, err := nilHandler.GetInvitation(t.Context(), &invitationsv1.GetInvitationRequest{}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("nil handler get = %v, want Unavailable", err)
+		}
+		var zeroHandler invitationsrpc.Handler
+		if _, err := zeroHandler.CreateInvitation(t.Context(), &invitationsv1.CreateInvitationRequest{}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("zero handler create = %v, want Unavailable", err)
+		}
+		if _, err := zeroHandler.GetInvitation(t.Context(), &invitationsv1.GetInvitationRequest{}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("zero handler get = %v, want Unavailable", err)
+		}
+	})
 
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -88,6 +90,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 	}
 	var issuerURL string
 	sign := func(claims jwt.MapClaims) string {
+		t.Helper()
 		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 		tok.Header["typ"] = "at+jwt"
 		tok.Header["kid"] = "k1"
@@ -191,14 +194,18 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 			return getReply, getErr
 		},
 	}
-	if _, err := invitationsrpc.MountPortal(t.Context(), invitationsrpc.PortalConfig{
-		Server:     local.Server{ListenOn: "127.0.0.1:8443", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
-		TLS:        web.TLS{CertFile: certFile, KeyFile: keyFile},
-		Profile:    identity.Profile{ClientID: "frontend-web", Audience: "portal-api"},
-		TargetName: "missing-target",
-	}, trust, ex, client); err == nil {
-		t.Fatal("accepted unknown target name in MountPortal")
-	}
+
+	t.Run("portal_unknown_target", func(t *testing.T) {
+		if _, err := invitationsrpc.MountPortal(t.Context(), invitationsrpc.PortalConfig{
+			Server:     local.Server{ListenOn: "127.0.0.1:8443", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
+			TLS:        web.TLS{CertFile: certFile, KeyFile: keyFile},
+			Profile:    identity.Profile{ClientID: "frontend-web", Audience: "portal-api"},
+			TargetName: "missing-target",
+		}, trust, ex, client); err == nil {
+			t.Fatal("accepted unknown target name in MountPortal")
+		}
+	})
+
 	srv, err := invitationsrpc.MountPortal(t.Context(), invitationsrpc.PortalConfig{
 		Server:     local.Server{ListenOn: "127.0.0.1:8443", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
 		TLS:        web.TLS{CertFile: certFile, KeyFile: keyFile},
@@ -226,7 +233,8 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		"scope": "invitations.get", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
 
-	call := func(tok, key, body string) *httptest.ResponseRecorder {
+	call := func(t *testing.T, tok, key, body string) *httptest.ResponseRecorder {
+		t.Helper()
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/invitations", strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+tok)
 		r.Header.Set("Content-Type", "application/json")
@@ -236,64 +244,6 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		w := httptest.NewRecorder()
 		router.Serve(w, r)
 		return w
-	}
-
-	key := `"` + uuid.New().String() + `"`
-	badBody := strings.NewReader("{")
-	badReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/invitations", badBody)
-	badReq.Header.Set("Authorization", "Bearer "+readTok)
-	badReq.Header.Set("Content-Type", "application/json")
-	badReq.Header.Set("Idempotency-Key", "bad")
-	badW := httptest.NewRecorder()
-	router.Serve(badW, badReq)
-	if badW.Code != http.StatusForbidden || badBody.Len() != 1 || badW.Header().Get("Connection") != "close" {
-		t.Fatalf("read-only scope with bad key/body: HTTP %d unread=%d conn=%q", badW.Code, badBody.Len(), badW.Header().Get("Connection"))
-	}
-	if w := call(fullTok, "bad", `{"email":"alex@example.test"}`); w.Code != http.StatusBadRequest {
-		t.Fatalf("bad key HTTP %d, want 400", w.Code)
-	}
-	beforeBadEmailCalls := rpcCalls
-	for _, badBody := range []string{`{}`, `{"email":null}`, `{"email":""}`, `{"email":"not-an-email"}`, `{"email":"Alice <alex@example.test>"}`} {
-		if w := call(fullTok, key, badBody); w.Code != http.StatusBadRequest {
-			t.Fatalf("body %s HTTP %d, want 400", badBody, w.Code)
-		}
-	}
-	if rpcCalls != beforeBadEmailCalls {
-		t.Fatalf("invalid create payloads invoked RPC %d times", rpcCalls-beforeBadEmailCalls)
-	}
-
-	createdID := uuid.New().String()
-	rpcReply, rpcErr = &invitationsv1.CreateInvitationResponse{Id: new(createdID)}, nil
-	w := call(fullTok, key, `{"email":"alex@example.test"}`)
-	if w.Code != http.StatusCreated || w.Header().Get("Location") != "/v1/invitations/"+createdID {
-		t.Fatalf("created HTTP %d loc=%q", w.Code, w.Header().Get("Location"))
-	}
-	getReply, getErr = &invitationsv1.GetInvitationResponse{Id: new(createdID), Email: new("alex@example.test")}, nil
-	for _, tok := range []string{fullTok, readTok} {
-		getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, w.Header().Get("Location"), http.NoBody)
-		getReq.Header.Set("Authorization", "Bearer "+tok)
-		getW := httptest.NewRecorder()
-		router.Serve(getW, getReq)
-		var got struct {
-			ID    string `json:"id"`
-			Email string `json:"email"`
-		}
-		if getW.Code != http.StatusOK || getW.Header().Get("Cache-Control") != "no-store" ||
-			json.Unmarshal(getW.Body.Bytes(), &got) != nil || got.ID != createdID || got.Email != "alex@example.test" {
-			t.Fatalf("GET Location HTTP %d body=%s", getW.Code, getW.Body.String())
-		}
-	}
-	for name, path := range map[string]string{
-		"bad_id": "/v1/invitations/not-a-uuid",
-		"query":  "/v1/invitations/" + createdID + "?x=1",
-	} {
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody)
-		r.Header.Set("Authorization", "Bearer "+readTok)
-		gw := httptest.NewRecorder()
-		router.Serve(gw, r)
-		if gw.Code != http.StatusBadRequest {
-			t.Fatalf("GET %s HTTP %d, want 400", name, gw.Code)
-		}
 	}
 	assertProblem := func(t *testing.T, w *httptest.ResponseRecorder, wantHTTP int, wantCode string) {
 		t.Helper()
@@ -306,26 +256,91 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		}
 	}
 
-	getReply, getErr, rpcTrailer = &invitationsv1.GetInvitationResponse{Id: new(uuid.New().String()), Email: new("alex@example.test")}, nil, nil
-	badGetReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/invitations/"+createdID, http.NoBody)
-	badGetReq.Header.Set("Authorization", "Bearer "+readTok)
-	badGetW := httptest.NewRecorder()
-	router.Serve(badGetW, badGetReq)
-	assertProblem(t, badGetW, http.StatusBadGateway, "invalid_reply")
+	key := `"` + uuid.New().String() + `"`
+	createdID := uuid.New().String()
 
-	getReply, getErr, rpcTrailer = nil, status.Error(codes.NotFound, "NotFound"), nil
-	notFoundReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/invitations/"+createdID, http.NoBody)
-	notFoundReq.Header.Set("Authorization", "Bearer "+readTok)
-	notFoundW := httptest.NewRecorder()
-	router.Serve(notFoundW, notFoundReq)
-	assertProblem(t, notFoundW, http.StatusNotFound, "not_found")
+	t.Run("portal_request_validation", func(t *testing.T) {
+		badBody := strings.NewReader("{")
+		badReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/invitations", badBody)
+		badReq.Header.Set("Authorization", "Bearer "+readTok)
+		badReq.Header.Set("Content-Type", "application/json")
+		badReq.Header.Set("Idempotency-Key", "bad")
+		badW := httptest.NewRecorder()
+		router.Serve(badW, badReq)
+		if badW.Code != http.StatusForbidden || badBody.Len() != 1 || badW.Header().Get("Connection") != "close" {
+			t.Fatalf("read-only scope with bad key/body: HTTP %d unread=%d conn=%q", badW.Code, badBody.Len(), badW.Header().Get("Connection"))
+		}
+		if w := call(t, fullTok, "bad", `{"email":"alex@example.test"}`); w.Code != http.StatusBadRequest {
+			t.Fatalf("bad key HTTP %d, want 400", w.Code)
+		}
+		beforeBadEmailCalls := rpcCalls
+		for _, body := range []string{`{}`, `{"email":null}`, `{"email":""}`, `{"email":"not-an-email"}`, `{"email":"Alice <alex@example.test>"}`} {
+			if w := call(t, fullTok, key, body); w.Code != http.StatusBadRequest {
+				t.Fatalf("body %s HTTP %d, want 400", body, w.Code)
+			}
+		}
+		if rpcCalls != beforeBadEmailCalls {
+			t.Fatalf("invalid create payloads invoked RPC %d times", rpcCalls-beforeBadEmailCalls)
+		}
+		for name, path := range map[string]string{
+			"bad_id": "/v1/invitations/not-a-uuid",
+			"query":  "/v1/invitations/" + createdID + "?x=1",
+		} {
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody)
+			r.Header.Set("Authorization", "Bearer "+readTok)
+			gw := httptest.NewRecorder()
+			router.Serve(gw, r)
+			if gw.Code != http.StatusBadRequest {
+				t.Fatalf("GET %s HTTP %d, want 400", name, gw.Code)
+			}
+		}
+	})
 
-	rpcReply, rpcErr, rpcTrailer = &invitationsv1.CreateInvitationResponse{Id: new("not-a-uuid")}, nil, nil
-	assertProblem(t, call(fullTok, key, `{"email":"alex@example.test"}`), http.StatusBadGateway, "invalid_reply")
+	t.Run("portal_create_and_get_roundtrip", func(t *testing.T) {
+		rpcReply, rpcErr, rpcTrailer = &invitationsv1.CreateInvitationResponse{Id: new(createdID)}, nil, nil
+		w := call(t, fullTok, key, `{"email":"alex@example.test"}`)
+		if w.Code != http.StatusCreated || w.Header().Get("Location") != "/v1/invitations/"+createdID {
+			t.Fatalf("created HTTP %d loc=%q", w.Code, w.Header().Get("Location"))
+		}
+		getReply, getErr, rpcTrailer = &invitationsv1.GetInvitationResponse{Id: new(createdID), Email: new("alex@example.test")}, nil, nil
+		for _, tok := range []string{fullTok, readTok} {
+			getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, w.Header().Get("Location"), http.NoBody)
+			getReq.Header.Set("Authorization", "Bearer "+tok)
+			getW := httptest.NewRecorder()
+			router.Serve(getW, getReq)
+			var got struct {
+				ID    string `json:"id"`
+				Email string `json:"email"`
+			}
+			if getW.Code != http.StatusOK || getW.Header().Get("Cache-Control") != "no-store" ||
+				json.Unmarshal(getW.Body.Bytes(), &got) != nil || got.ID != createdID || got.Email != "alex@example.test" {
+				t.Fatalf("GET Location HTTP %d body=%s", getW.Code, getW.Body.String())
+			}
+		}
+	})
 
-	rpcReply, rpcErr, rpcTrailer = nil, status.Error(codes.Unavailable, "Unavailable"), metadata.Pairs("write-outcome", "uncommitted")
-	assertProblem(t, call(fullTok, key, `{"email":"alex@example.test"}`), http.StatusServiceUnavailable, "dependency_unavailable")
+	t.Run("portal_downstream_problems", func(t *testing.T) {
+		getReply, getErr, rpcTrailer = &invitationsv1.GetInvitationResponse{Id: new(uuid.New().String()), Email: new("alex@example.test")}, nil, nil
+		badGetReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/invitations/"+createdID, http.NoBody)
+		badGetReq.Header.Set("Authorization", "Bearer "+readTok)
+		badGetW := httptest.NewRecorder()
+		router.Serve(badGetW, badGetReq)
+		assertProblem(t, badGetW, http.StatusBadGateway, "invalid_reply")
 
-	rpcReply, rpcErr, rpcTrailer = nil, status.Error(codes.Unavailable, "Unavailable"), nil
-	assertProblem(t, call(fullTok, key, `{"email":"alex@example.test"}`), http.StatusInternalServerError, "outcome_unknown")
+		getReply, getErr, rpcTrailer = nil, status.Error(codes.NotFound, "NotFound"), nil
+		notFoundReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/invitations/"+createdID, http.NoBody)
+		notFoundReq.Header.Set("Authorization", "Bearer "+readTok)
+		notFoundW := httptest.NewRecorder()
+		router.Serve(notFoundW, notFoundReq)
+		assertProblem(t, notFoundW, http.StatusNotFound, "not_found")
+
+		rpcReply, rpcErr, rpcTrailer = &invitationsv1.CreateInvitationResponse{Id: new("not-a-uuid")}, nil, nil
+		assertProblem(t, call(t, fullTok, key, `{"email":"alex@example.test"}`), http.StatusBadGateway, "invalid_reply")
+
+		rpcReply, rpcErr, rpcTrailer = nil, status.Error(codes.Unavailable, "Unavailable"), metadata.Pairs("write-outcome", "uncommitted")
+		assertProblem(t, call(t, fullTok, key, `{"email":"alex@example.test"}`), http.StatusServiceUnavailable, "dependency_unavailable")
+
+		rpcReply, rpcErr, rpcTrailer = nil, status.Error(codes.Unavailable, "Unavailable"), nil
+		assertProblem(t, call(t, fullTok, key, `{"email":"alex@example.test"}`), http.StatusInternalServerError, "outcome_unknown")
+	})
 }

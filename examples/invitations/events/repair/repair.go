@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/examples/invitations/events/contract"
@@ -150,6 +151,9 @@ func Authorize(ctx context.Context, db RowQuerier, jobID int64, pub outbox.Publi
 }
 
 func HistoryComplete(evidence outboxrepair.Evidence, attempt int, hadAttempt bool, earliest *time.Time) bool {
+	if evidence.Created.IsZero() {
+		return false
+	}
 	if evidence.First != 0 || evidence.Last != 0 {
 		if evidence.First != 1 || evidence.Last < evidence.First {
 			return false
@@ -238,33 +242,40 @@ func Run(ctx context.Context, file string) (Report, error) {
 	return report, nil
 }
 
-func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Evidence) (Report, error) {
+type repairContext struct {
+	target           outboxrepair.Case
+	client           *river.Client[pgx.Tx]
+	complete         bool
+	alreadyPublished bool
+}
+
+func loadRepairContext(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Evidence) (repairContext, error) {
 	if err := a.Validate(); err != nil {
-		return Report{}, err
+		return repairContext{}, err
 	}
 	c, err := outboxrepair.Lock(ctx, tx, a.JobID)
 	if errors.Is(err, outbox.ErrInvalid) {
-		return Report{}, outboxrepair.ErrIneligible
+		return repairContext{}, outboxrepair.ErrIneligible
 	}
 	if err != nil {
-		return Report{}, err
+		return repairContext{}, err
 	}
 	if a.State != c.State || a.Attempt != c.Attempt || a.EventID != c.Publication.EventID || !c.Matches(evidence) {
-		return Report{}, outboxrepair.ErrIneligible
+		return repairContext{}, outboxrepair.ErrIneligible
 	}
 	if err := Authorize(ctx, tx, a.JobID, c.Publication); err != nil {
 		if errors.Is(err, outbox.ErrInvalid) {
-			return Report{}, outboxrepair.ErrIneligible
+			return repairContext{}, outboxrepair.ErrIneligible
 		}
-		return Report{}, err
+		return repairContext{}, err
 	}
 	client, err := enqueue.NewInserter()
 	if err != nil {
-		return Report{}, err
+		return repairContext{}, err
 	}
 	job, err := client.JobGetTx(ctx, tx, a.JobID)
 	if err != nil {
-		return Report{}, err
+		return repairContext{}, err
 	}
 	complete := HistoryComplete(evidence, c.Attempt, job.AttemptedAt != nil, earliestJobTime(job))
 
@@ -274,32 +285,62 @@ func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Ev
 		EXISTS (SELECT FROM app.publication_repair WHERE job_id=$1 AND (accepted_seq>0 OR confirmed_metadata))`,
 		a.JobID).Scan(&priorDisposed, &priorAccepted)
 	if err != nil {
-		return Report{}, err
+		return repairContext{}, err
 	}
 	if priorDisposed {
-		return Report{}, outboxrepair.ErrIneligible
+		return repairContext{}, outboxrepair.ErrIneligible
 	}
-	alreadyPublished := priorAccepted || c.Confirmed || evidence.Accepted > 0
+	return repairContext{
+		target:           c,
+		client:           client,
+		complete:         complete,
+		alreadyPublished: priorAccepted || c.Confirmed || evidence.Accepted > 0,
+	}, nil
+}
+
+func nextRepairAction(action string, alreadyPublished, complete bool) string {
+	switch action {
+	case ActionRetry:
+		return NextMonitorRelay
+	case ActionDispose:
+		return NextDisposed
+	default:
+		switch {
+		case alreadyPublished:
+			return NextDisposeAndReconcile
+		case !complete:
+			return NextEscalateIncompleteHistory
+		default:
+			return NextRetryOrDispose
+		}
+	}
+}
+
+func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Evidence) (Report, error) {
+	rc, err := loadRepairContext(ctx, tx, a, evidence)
+	if err != nil {
+		return Report{}, err
+	}
 	if a.Action == ActionRetry {
-		if alreadyPublished {
+		if rc.alreadyPublished {
 			return Report{}, outboxrepair.ErrIneligible
 		}
-		if !complete {
+		if !rc.complete {
 			return Report{}, outboxrepair.ErrHistory
 		}
-		if err := c.Retry(ctx, client, evidence); err != nil {
+		if err := rc.target.Retry(ctx, rc.client, evidence); err != nil {
 			return Report{}, err
 		}
 	}
 
-	binding := c.Publication.Binding()
+	binding := rc.target.Publication.Binding()
 	tag, err := tx.Exec(ctx, `INSERT INTO app.publication_repair
 		(approval_id, job_id, event_id, binding, prior_state, attempt, actor, action, reason,
 		 dependent_outcome, stream_created_at, first_seq, last_seq, accepted_seq, confirmed_metadata, history_complete)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 		ON CONFLICT (approval_id) DO NOTHING`,
-		a.ID, a.JobID, a.EventID, binding[:], c.State, c.Attempt, a.Actor, a.Action, a.Reason,
-		a.DependentOutcome, evidence.Created, evidence.First, evidence.Last, evidence.Accepted, c.Confirmed, complete)
+		a.ID, a.JobID, a.EventID, binding[:], rc.target.State, rc.target.Attempt, a.Actor, a.Action, a.Reason,
+		a.DependentOutcome, evidence.Created, evidence.First, evidence.Last, evidence.Accepted, rc.target.Confirmed, rc.complete)
 	if err != nil {
 		return Report{}, err
 	}
@@ -307,22 +348,7 @@ func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Ev
 		return Report{}, outboxrepair.ErrIneligible
 	}
 
-	var nextAction string
-	switch a.Action {
-	case ActionRetry:
-		nextAction = NextMonitorRelay
-	case ActionDispose:
-		nextAction = NextDisposed
-	default:
-		switch {
-		case alreadyPublished:
-			nextAction = NextDisposeAndReconcile
-		case !complete:
-			nextAction = NextEscalateIncompleteHistory
-		default:
-			nextAction = NextRetryOrDispose
-		}
-	}
+	nextAction := nextRepairAction(a.Action, rc.alreadyPublished, rc.complete)
 	return Report{
 		JobID:             a.JobID,
 		Action:            a.Action,
@@ -330,8 +356,8 @@ func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Ev
 		FirstSeq:          evidence.First,
 		LastSeq:           evidence.Last,
 		AcceptedSeq:       evidence.Accepted,
-		ConfirmedMetadata: c.Confirmed,
-		HistoryComplete:   complete,
+		ConfirmedMetadata: rc.target.Confirmed,
+		HistoryComplete:   rc.complete,
 		EligibleForRetry:  nextAction == NextRetryOrDispose,
 		NextAction:        nextAction,
 	}, nil

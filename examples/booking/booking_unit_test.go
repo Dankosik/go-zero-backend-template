@@ -2,29 +2,27 @@ package booking_test
 
 import (
 	"context"
-	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/internal/handler"
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/identity/bearer/bearertest"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -65,6 +63,18 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 		h(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/reservations/count", nil))
 		if w.Flushed || w.Body.Len() != 0 {
 			t.Fatalf("canceled request wrote status=%d body=%q", w.Code, w.Body.String())
+		}
+	})
+	t.Run("canceled-driver-error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		h := handler.CountHandler(&svc.ServiceContext{
+			Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil(), pgconn.ErrConnClosed },
+		})
+		w := httptest.NewRecorder()
+		h(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/reservations/count", http.NoBody))
+		if w.Flushed || w.Body.Len() != 0 {
+			t.Fatalf("canceled driver error wrote status=%d body=%q", w.Code, w.Body.String())
 		}
 	})
 	t.Run("canceled-query", func(t *testing.T) {
@@ -146,18 +156,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 }
 
 func TestNewProtectedAPIFailsClosedOnInvalidInputs(t *testing.T) {
-	oidcSrv := httptest.NewTestServer(t, http.NotFoundHandler())
-	oidcSrv.StartTLS()
-	roots := x509.NewCertPool()
-	roots.AddCert(oidcSrv.Certificate())
-	trust, err := identity.NewTrust(identity.Config{
-		Issuer: oidcSrv.URL + "/realms/test", Roots: roots,
-		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 16 << 10,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer trust.Close()
+	trust := bearertest.NewTrustServer(t, http.NotFound)
 
 	cfg, err := pgxpool.ParseConfig("postgres://127.0.0.1:1/test?sslmode=disable")
 	if err != nil {
@@ -208,14 +207,7 @@ func TestNewProtectedAPIFailsClosedOnInvalidInputs(t *testing.T) {
 }
 
 func TestCreateReservationHandlerFailsClosedWithoutCaller(t *testing.T) {
-	recorder := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
-	t.Cleanup(func() {
-		otel.SetTracerProvider(prev)
-		_ = tp.Shutdown(context.Background())
-	})
+	recorder := oteltest.RecordSpans(t)
 
 	server, err := web.NewNoStore("booking", local.Config{
 		Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 4, TimeoutMillis: 1000, MaxBytes: 4096,

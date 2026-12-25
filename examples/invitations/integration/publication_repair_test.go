@@ -345,7 +345,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 					return
 				}
 				grew = true
-				extraMsg, err := producer.Created(uuid.NewV7().String(), uuid.NewV7().String(), time.Now().UTC())
+				extraMsg, err := contract.EncodeCreated(uuid.NewV7().String(), uuid.NewV7().String(), time.Now().UTC())
 				check(t, err)
 				_, err = publisher.Publish(ctx, contract.Stream, &nats.Msg{
 					Subject: extraMsg.Subject, Header: extraMsg.Header, Data: extraMsg.Data,
@@ -557,7 +557,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		dispose.ID, dispose.Action = uuid.NewV7().String(), eventsrepair.ActionRetry
 		invokeRepair(t, cfgPath, dispose, outboxrepair.ErrIneligible.Error())
 
-		conflictMsg, err := producer.Created(recreatedOb.eventID, uuid.NewV7().String(), time.Now().UTC())
+		conflictMsg, err := contract.EncodeCreated(recreatedOb.eventID, uuid.NewV7().String(), time.Now().UTC())
 		check(t, err)
 		_, err = publisher.Publish(ctx, contract.Stream, &nats.Msg{
 			Subject: conflictMsg.Subject, Header: conflictMsg.Header, Data: conflictMsg.Data,

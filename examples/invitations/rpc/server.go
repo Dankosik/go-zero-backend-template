@@ -162,11 +162,15 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, context.Canceled) && (ctx.Err() != nil || !aborted):
 		return status.Error(codes.Canceled, "canceled")
 	case errors.Is(err, svc.ErrDependencyTimeout), aborted && errors.Is(err, context.DeadlineExceeded):
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceTimeout)
+		if errors.Is(err, svc.ErrSourceTimeout) {
+			peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceTimeout)
+		}
 		delegation.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case errors.Is(err, svc.ErrDependencyUnavailable), aborted:
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceUnavailable)
+		if errors.Is(err, svc.ErrSourceUnavailable) {
+			peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceUnavailable)
+		}
 		delegation.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	default:

@@ -133,7 +133,7 @@ func problem(w http.ResponseWriter, r *http.Request, err error) {
 		web.PayloadMismatch(w)
 	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
 		web.Problem(w, http.StatusGatewayTimeout)
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled) || kind == postgres.Canceled:
 		if r.Context().Err() == nil {
 			web.Problem(w, http.StatusInternalServerError)
 		}

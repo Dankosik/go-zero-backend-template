@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"time"
 
@@ -52,22 +53,11 @@ func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 func Run(ctx context.Context, pool *pgxpool.Pool, transport mailworker.Transport,
 	source invmailv1.InvitationsMailServiceClient, maxWorkers int, prepareTimeout, sendTimeout time.Duration,
 ) error {
-	if source == nil {
+	if pool == nil || source == nil || maxWorkers < 0 {
 		return jobs.ErrRegistry
 	}
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err := mailworker.CheckAccess(startup, pool)
-	cancel()
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil //nolint:nilerr // clean exit when parent context cancels startup
-		}
-		return err
-	}
-	maxWorkers = max(maxWorkers, 1)
-	r := jobs.NewRegistry()
-	r.SetStopBudget(mailworker.DefaultSoftStop, mailworker.DefaultDrain)
-	jobs.Register(r, mailenqueue.Queue, maxWorkers, &mailworker.Worker{
+	maxWorkers = cmp.Or(maxWorkers, 1)
+	w := &mailworker.Worker{
 		Pool:      pool,
 		Transport: transport,
 		Prepare: func(ctx context.Context, d mailworker.Delivery) (mailworker.Prepared, error) {
@@ -75,6 +65,24 @@ func Run(ctx context.Context, pool *pgxpool.Pool, transport mailworker.Transport
 		},
 		PrepareTimeout: prepareTimeout,
 		SendTimeout:    sendTimeout,
-	})
+	}
+	if err := w.ValidateWorker(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	err := mailworker.CheckAccess(startup, pool)
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	r := jobs.NewRegistry()
+	r.SetStopBudget(mailworker.DefaultSoftStop, mailworker.DefaultDrain)
+	jobs.Register(r, mailenqueue.Queue, maxWorkers, w)
 	return jobs.Run(ctx, pool, r)
 }

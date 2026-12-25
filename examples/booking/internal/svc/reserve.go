@@ -69,63 +69,41 @@ func mapBookingError(ctx context.Context, err error) postgres.Result {
 	return postgres.Result{Outcome: outcome, Cause: cause, Err: err}
 }
 
-func OfficeStaff(parent context.Context, pool *pgxpool.Pool, customerID uuid.UUID) (Staff, error) {
+func queryRow[T any](parent context.Context, pool *pgxpool.Pool, sql string, args ...any) (T, error) {
+	var zero, value T
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
 	db := bookingDB(pool)
 	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
-		return Staff{}, err
+		return zero, err
 	}
 	defer conn.Release()
 	start := time.Now()
-	member := Staff{ID: customerID}
-	err = conn.QueryRow(ctx, "SELECT office FROM office_staff WHERE customer_id = $1", customerID).Scan(&member.Office)
+	err = conn.QueryRow(ctx, sql, args...).Scan(&value)
 	conn.Release()
 	if err := db.Observe(ctx, "read", start, err); err != nil {
+		return zero, err
+	}
+	return value, nil
+}
+
+func OfficeStaff(parent context.Context, pool *pgxpool.Pool, customerID uuid.UUID) (Staff, error) {
+	office, err := queryRow[string](parent, pool, "SELECT office FROM office_staff WHERE customer_id = $1", customerID)
+	if err != nil {
 		return Staff{}, err
 	}
-	return member, nil
+	return Staff{ID: customerID, Office: office}, nil
 }
 
 func GetReservation(parent context.Context, pool *pgxpool.Pool, member Staff, reservationID uuid.UUID) (string, error) {
-	ctx, cancel := correlation.OperationContext(parent, readTimeout)
-	defer cancel()
-	db := bookingDB(pool)
-	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return "", err
-	}
-	defer conn.Release()
-	start := time.Now()
-	var room string
-	err = conn.QueryRow(ctx, "SELECT r.room "+visibleReservationSQL+" AND r.reservation_id = $3",
-		member.ID, member.Office, reservationID).Scan(&room)
-	conn.Release()
-	if err := db.Observe(ctx, "read", start, err); err != nil {
-		return "", err
-	}
-	return room, nil
+	return queryRow[string](parent, pool, "SELECT r.room "+visibleReservationSQL+" AND r.reservation_id = $3",
+		member.ID, member.Office, reservationID)
 }
 
 func CountReservations(parent context.Context, pool *pgxpool.Pool, member Staff) (int64, error) {
-	ctx, cancel := correlation.OperationContext(parent, readTimeout)
-	defer cancel()
-	db := bookingDB(pool)
-	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Release()
-	start := time.Now()
-	var count int64
-	err = conn.QueryRow(ctx, "SELECT count(*) "+visibleReservationSQL+" AND r.customer_id = $1",
-		member.ID, member.Office).Scan(&count)
-	conn.Release()
-	if err := db.Observe(ctx, "read", start, err); err != nil {
-		return 0, err
-	}
-	return count, nil
+	return queryRow[int64](parent, pool, "SELECT count(*) "+visibleReservationSQL+" AND r.customer_id = $1",
+		member.ID, member.Office)
 }
 
 func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room string, afterReserve func(context.Context, pgx.Tx, string) error) (string, error) {

@@ -59,6 +59,10 @@ func main() {
 
 func failureCause(err error) string {
 	switch {
+	case errors.Is(err, context.Canceled):
+		return "startup_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "startup_timeout"
 	case errors.Is(err, errConfig):
 		return errConfig.Error()
 	case errors.Is(err, errPostgres):
@@ -69,30 +73,36 @@ func failureCause(err error) string {
 		return peer.ErrListen.Error()
 	case errors.Is(err, peer.ErrServe):
 		return peer.ErrServe.Error()
-	case errors.Is(err, context.Canceled):
-		return "startup_canceled"
-	case errors.Is(err, context.DeadlineExceeded):
-		return "startup_timeout"
 	default:
 		return "unexpected_error"
 	}
 }
 
-func run(file string) (err error) {
+func run(file string) error {
+	ctx, cancel := local.Startup(5 * time.Second)
+	defer cancel()
+	return runWithContext(ctx, file)
+}
+
+func runWithContext(ctx context.Context, file string) (err error) {
 	var c mailserver.Config
 	if err := local.Load(file, &c); err != nil {
 		return errConfig
 	}
 	defer func() { err = errors.Join(err, logx.Close()) }()
-	ctx, cancel := local.Startup(5 * time.Second)
-	defer cancel()
 	pool, err := postgres.NewPool(ctx, "invitations", c.Postgres)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(errPostgres, ctxErr)
+		}
 		return errPostgres
 	}
 	defer pool.Close()
 	server, err := mailserver.NewServer(ctx, c.RPC, svc.Invitations{DB: pool})
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(errStartup, ctxErr)
+		}
 		return errStartup
 	}
 	defer server.Stop()
