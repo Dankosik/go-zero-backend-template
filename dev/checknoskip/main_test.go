@@ -178,6 +178,9 @@ func Test_Beta(*testing.T) {}
 func Test(t *testing.T) {}
 func Testlower(t *testing.T) {}
 func TestWithReturn(t *testing.T) error { return nil }
+func TestNoParams() {}
+func TestGroupedParams(first, second *testing.T) {}
+func TestMultipleParams(first *testing.T, other bool) {}
 func TestWrongParam(t *testing.B) {}
 type holder struct{}
 func (holder) TestMethod(t *testing.T) {}
@@ -213,12 +216,14 @@ func TestResolveShard(t *testing.T) {
 		"tests/integration/jetstream",
 		"tests/resilience",
 	}
-	adoptionTests := []string{"TestA", "TestB", "TestC", "TestD", "TestE"}
+	adoptionTests := []string{"TestA", "TestB", "TestC", "TestD", "TestInvitationObligations"}
+	var listed []string
 	listTests := func(pkg string) ([]string, error) {
+		listed = append(listed, pkg)
 		if pkg == "tests/adoption" {
 			return adoptionTests, nil
 		}
-		return []string{"TestInv1", "TestInv2"}, nil
+		return []string{"TestA", "TestInvitationEventMailDelivery"}, nil
 	}
 
 	var covered []string
@@ -230,8 +235,11 @@ func TestResolveShard(t *testing.T) {
 		if !slices.Equal(plan.requiredPackages, []string{"tests/adoption"}) {
 			t.Fatalf("shard %q requiredPackages = %v", name, plan.requiredPackages)
 		}
-		if len(plan.extraArgs) == 0 || plan.extraArgs[0] != "-parallel=1" {
-			t.Fatalf("shard %q extraArgs = %v, want -parallel=1", name, plan.extraArgs)
+		if len(plan.testArgs) == 0 || plan.testArgs[0] != "-parallel=1" {
+			t.Fatalf("shard %q testArgs = %v, want -parallel=1", name, plan.testArgs)
+		}
+		if name == "adoption-0/4" && !slices.Equal(plan.testArgs, []string{"-parallel=1", "-run", "^(TestInvitationObligations)$", "./tests/adoption"}) {
+			t.Fatalf("shard %q testArgs = %v, want the heaviest test alone", name, plan.testArgs)
 		}
 		for _, req := range plan.requiredTests {
 			covered = append(covered, req.Test)
@@ -243,17 +251,18 @@ func TestResolveShard(t *testing.T) {
 	}
 
 	inv0, err := resolveShard("examples-invitations-0/2", mod, integPkgs, listTests)
-	if err != nil || !slices.Equal(inv0.extraArgs, []string{"-parallel=2", "-run", "^(TestInv1)$", "./examples/invitations/integration"}) {
+	if err != nil || !slices.Equal(inv0.testArgs, []string{"-parallel=2", "-run", "^(TestInvitationEventMailDelivery)$", "./examples/invitations/integration"}) {
 		t.Fatalf("examples-invitations-0/2 = (%+v, %v)", inv0, err)
 	}
 
+	listed = nil
 	invitations, err := resolveShard("examples-invitations", mod, integPkgs, listTests)
-	if err != nil || !slices.Equal(invitations.extraArgs, []string{"-parallel=2", "./examples/invitations/integration"}) {
+	if err != nil || !slices.Equal(invitations.testArgs, []string{"-parallel=2", "./examples/invitations/integration"}) {
 		t.Fatalf("examples-invitations = (%+v, %v)", invitations, err)
 	}
 
 	other, err := resolveShard("examples-other", mod, integPkgs, listTests)
-	if err != nil || !slices.Equal(other.extraArgs, []string{"-p=1", "-parallel=1", "./examples/booking/integration", "./examples/inventory/integration"}) {
+	if err != nil || !slices.Equal(other.testArgs, []string{"-p=1", "-parallel=1", "./examples/booking/integration", "./examples/inventory/integration"}) {
 		t.Fatalf("examples-other = (%+v, %v)", other, err)
 	}
 
@@ -265,6 +274,9 @@ func TestResolveShard(t *testing.T) {
 	platform, err := resolveShard("tests-and-platform", mod, integPkgs, listTests)
 	if err != nil || !slices.Equal(platform.requiredPackages, []string{"tests/authentication", "tests/integration/jetstream"}) {
 		t.Fatalf("tests-and-platform = (%+v, %v)", platform, err)
+	}
+	if len(listed) != 0 {
+		t.Fatalf("package shards listed individual tests in %v", listed)
 	}
 
 	for _, bad := range []string{"adoption-4/4", "adoption--1/2", "adoption-0/0", "adoption-5/6", "unknown-shard"} {

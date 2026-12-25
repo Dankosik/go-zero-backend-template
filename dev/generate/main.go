@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	examplesDir   = "examples"
-	openapiOutput = "internal/api/api.gen.go"
+	examplesDir    = "examples"
+	openapiOutput  = "internal/api/api.gen.go"
+	protoOutputDir = "gen"
 )
 
 func main() {
@@ -33,7 +34,7 @@ func main() {
 }
 
 type genRequest struct {
-	action       string
+	write        bool
 	includeHTTP  bool
 	includeProto bool
 }
@@ -75,21 +76,22 @@ func run(ctx context.Context, rootDir string, argv []string) error {
 	if err := checkUnexpectedBindings(resolvedRoot, files, req.includeHTTP, req.includeProto); err != nil {
 		return err
 	}
-	return applyOrCheck(resolvedRoot, req.action, files)
+	return applyOrCheck(resolvedRoot, req.write, files)
 }
 
 func parseArgs(argv []string) (genRequest, error) {
 	if len(argv) < 1 || len(argv) > 2 || (argv[0] != "generate" && argv[0] != "check") {
 		return genRequest{}, errors.New("usage: generate <generate|check> [http|proto]")
 	}
+	write := argv[0] == "generate"
 	if len(argv) == 1 {
-		return genRequest{action: argv[0], includeHTTP: true, includeProto: true}, nil
+		return genRequest{write: write, includeHTTP: true, includeProto: true}, nil
 	}
 	switch argv[1] {
 	case "http":
-		return genRequest{action: argv[0], includeHTTP: true}, nil
+		return genRequest{write: write, includeHTTP: true}, nil
 	case "proto":
-		return genRequest{action: argv[0], includeProto: true}, nil
+		return genRequest{write: write, includeProto: true}, nil
 	default:
 		return genRequest{}, fmt.Errorf("unknown surface %q: want http or proto", argv[1])
 	}
@@ -277,7 +279,7 @@ func generateProtoRoot(ctx context.Context, rootDir, stage, tmplRel string, out 
 		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".pb.go") {
 			return err
 		}
-		if !strings.HasPrefix(rel, "gen/") && !strings.HasPrefix(rel, "internal/gen/") {
+		if !strings.HasPrefix(rel, protoOutputDir+"/") && !strings.HasPrefix(rel, "internal/"+protoOutputDir+"/") {
 			return fmt.Errorf("unexpected binding %s from %s", rel, tmplRel)
 		}
 		data, err := stageRoot.ReadFile(rel)
@@ -323,6 +325,7 @@ func checkUnexpectedBindings(rootDir string, files map[string][]byte, includeHTT
 	if _, err := os.Stat(base); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
+	openapiDir := path.Dir(openapiOutput)
 	return filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".go") {
 			return err
@@ -332,50 +335,30 @@ func checkUnexpectedBindings(rootDir string, files map[string][]byte, includeHTT
 			return err
 		}
 		relSlash := filepath.ToSlash(rel)
-		isHTTP := includeHTTP && strings.Contains(relSlash, "/internal/api/")
-		isProto := includeProto && strings.Contains(relSlash, "/gen/")
+		isHTTP := includeHTTP && strings.Contains(relSlash, "/"+openapiDir+"/")
+		isProto := includeProto && strings.Contains(relSlash, "/"+protoOutputDir+"/")
 		if _, ok := files[relSlash]; (isHTTP || isProto) && !ok {
-			return fmt.Errorf("review unexpected binding %s", relSlash)
+			return fmt.Errorf("review unexpected binding %s: no matching generated output", relSlash)
 		}
 		return nil
 	})
 }
 
-func applyOrCheck(rootDir, action string, files map[string][]byte) error {
+func applyOrCheck(rootDir string, write bool, files map[string][]byte) error {
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
 
-	paths := make([]string, 0, len(files))
-	for p := range files {
-		paths = append(paths, p)
-	}
-	slices.Sort(paths)
-
-	var changed []string
-	for _, rel := range paths {
-		if err := ensureNoSymlink(rootDir, rel); err != nil {
-			return err
-		}
-		current, err := root.ReadFile(rel)
-		exists := err == nil
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if exists && bytes.Equal(current, files[rel]) {
-			continue
-		}
-		if exists && !isGenerated(current) {
-			return fmt.Errorf("review local file %s", rel)
-		}
-		changed = append(changed, rel)
+	changed, err := changedBindings(root, files)
+	if err != nil {
+		return err
 	}
 	if len(changed) == 0 {
 		return nil
 	}
-	if action == "check" {
+	if !write {
 		return fmt.Errorf("stale bindings, run just generate:\n%s", strings.Join(changed, "\n"))
 	}
 	for _, rel := range changed {
@@ -389,11 +372,39 @@ func applyOrCheck(rootDir, action string, files map[string][]byte) error {
 	return nil
 }
 
+func changedBindings(root *os.Root, files map[string][]byte) ([]string, error) {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+
+	var changed []string
+	for _, rel := range paths {
+		if err := ensureNoSymlink(root.Name(), rel); err != nil {
+			return nil, err
+		}
+		current, err := root.ReadFile(rel)
+		exists := err == nil
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		if exists && bytes.Equal(current, files[rel]) {
+			continue
+		}
+		if exists && !isGenerated(current) {
+			return nil, fmt.Errorf("review local file %s: missing generated code marker", rel)
+		}
+		changed = append(changed, rel)
+	}
+	return changed, nil
+}
+
 func ensureNoSymlink(rootDir, relSlash string) error {
-	cur := rootDir
+	var component string
 	for part := range strings.SplitSeq(relSlash, "/") {
-		cur = filepath.Join(cur, part)
-		info, err := os.Lstat(cur)
+		component = path.Join(component, part)
+		info, err := os.Lstat(filepath.Join(rootDir, filepath.FromSlash(component)))
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
@@ -401,7 +412,7 @@ func ensureNoSymlink(rootDir, relSlash string) error {
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink at %s", relSlash)
+			return fmt.Errorf("refusing symlink at %s: symbolic link component %s", relSlash, component)
 		}
 	}
 	return nil

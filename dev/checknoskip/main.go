@@ -49,7 +49,7 @@ func (p listedPkg) hasTests() bool {
 }
 
 type shardPlan struct {
-	extraArgs        []string
+	testArgs         []string
 	requiredPackages []string
 	requiredTests    []adoptiontest.RequiredTest
 }
@@ -75,7 +75,7 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	cmdArgs := append([]string{"test", "-json"}, plan.extraArgs...)
+	cmdArgs := append([]string{"test", "-json"}, plan.testArgs...)
 	cmd := exec.CommandContext(ctx, "go", cmdArgs...) //nolint:gosec // G204: fixed go binary executing test flags from CLI
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -110,7 +110,7 @@ func planRun(ctx context.Context, shard string, args []string, module string) (s
 			}
 		}
 		return shardPlan{
-			extraArgs:        args,
+			testArgs:         args,
 			requiredPackages: requiredPackagesForArgs(args, module, base),
 		}, nil
 	}
@@ -135,10 +135,12 @@ func planRun(ctx context.Context, shard string, args []string, module string) (s
 	if err != nil {
 		return shardPlan{}, err
 	}
-	plan.extraArgs = append(args, plan.extraArgs...)
+	plan.testArgs = append(args, plan.testArgs...)
 	return plan, nil
 }
 
+// With --shard adoption-0/5 -- go test -tags=integration, planRun adds the
+// adoption package and the flags that select the shard's tests.
 func parseCLI(argv []string) (shard string, testArgs []string, err error) {
 	if len(argv) >= 2 && argv[0] == "--shard" {
 		shard = argv[1]
@@ -181,7 +183,7 @@ func listPackages(ctx context.Context, extra ...string) (map[string]listedPkg, e
 			return pkgs, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("decode go list output: %w", err)
+			return nil, fmt.Errorf("decode go list output: go %s: %w", strings.Join(cmdArgs, " "), err)
 		}
 		pkgs[p.ImportPath] = p
 	}
@@ -217,7 +219,7 @@ func extractTestFuncs(dir string, filenames []string) ([]string, error) {
 }
 
 func isTestFunc(fn *ast.FuncDecl) bool {
-	if fn.Recv != nil || fn.Type.Results != nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
+	if fn.Recv != nil || fn.Type.Results != nil || fn.Type.Params.NumFields() != 1 {
 		return false
 	}
 	name := fn.Name.Name
@@ -231,9 +233,6 @@ func isTestFunc(fn *ast.FuncDecl) bool {
 		}
 	}
 	param := fn.Type.Params.List[0]
-	if len(param.Names) > 1 {
-		return false
-	}
 	star, ok := param.Type.(*ast.StarExpr)
 	if !ok {
 		return false
@@ -267,21 +266,55 @@ type indexedShard struct {
 	total int
 }
 
+type indexedShardSpec struct {
+	prefix   string
+	pkg      string
+	parallel int
+	weights  map[string]int
+}
+
+var indexedShardSpecs = []indexedShardSpec{
+	{
+		prefix:   "adoption-",
+		pkg:      "tests/adoption",
+		parallel: 1,
+		weights: map[string]int{
+			"TestInvitationObligations":          4,
+			"TestStandaloneLibraryAdoptionModes": 4,
+			"TestBookingAdoption":                3,
+			"TestData":                           3,
+			"TestInvitationsRollout":             3,
+			"TestCache":                          2,
+			"TestInvitationEventMailAdoption":    2,
+			"TestInvitations":                    2,
+			"TestInventoryPaymentsSagaAdoption":  2,
+		},
+	},
+	{
+		prefix:   "examples-invitations-",
+		pkg:      "examples/invitations/integration",
+		parallel: 2,
+		weights: map[string]int{
+			"TestEventMailQuarantineRedrive":                 3,
+			"TestInvitationEventMailDelivery":                3,
+			"TestInvitationMailDiagnosticSignalsAndRecovery": 3,
+			"TestInvitationRelayRunnerLifecycle":             3,
+		},
+	},
+}
+
 func resolveShard(shard, module string, integPkgs []string, listTests func(pkg string) ([]string, error)) (shardPlan, error) {
-	for _, spec := range []struct {
-		prefix   string
-		pkg      string
-		parallel int
-	}{
-		{"adoption-", "tests/adoption", 1},
-		{"examples-invitations-", "examples/invitations/integration", 2},
-	} {
+	for _, spec := range indexedShardSpecs {
 		s, ok, err := parseIndexedShard(shard, spec.prefix)
 		if err != nil {
 			return shardPlan{}, err
 		}
 		if ok {
-			return selectTestShard(shard, module, spec.pkg, s, spec.parallel, listTests)
+			tests, err := listTests(spec.pkg)
+			if err != nil {
+				return shardPlan{}, err
+			}
+			return selectTestShard(shard, module, spec, s, tests)
 		}
 	}
 
@@ -298,13 +331,13 @@ func resolveShard(shard, module string, integPkgs []string, listTests func(pkg s
 	if len(chosen) == 0 {
 		return shardPlan{}, fmt.Errorf("shard %s matched no packages", shard)
 	}
-	extraArgs := make([]string, 0, len(flags)+len(chosen))
-	extraArgs = append(extraArgs, flags...)
+	testArgs := make([]string, 0, len(flags)+len(chosen))
+	testArgs = append(testArgs, flags...)
 	for _, p := range chosen {
-		extraArgs = append(extraArgs, "./"+p)
+		testArgs = append(testArgs, "./"+p)
 	}
 	return shardPlan{
-		extraArgs:        extraArgs,
+		testArgs:         testArgs,
 		requiredPackages: chosen,
 	}, nil
 }
@@ -324,26 +357,6 @@ func parseIndexedShard(shard, prefix string) (indexedShard, bool, error) {
 		return indexedShard{}, true, fmt.Errorf("invalid test shard: %s", shard)
 	}
 	return indexedShard{index: idx, total: total}, true, nil
-}
-
-var testWeights = map[string]map[string]int{
-	"tests/adoption": {
-		"TestInvitationObligations":          4,
-		"TestStandaloneLibraryAdoptionModes": 4,
-		"TestBookingAdoption":                3,
-		"TestData":                           3,
-		"TestInvitationsRollout":             3,
-		"TestCache":                          2,
-		"TestInvitationEventMailAdoption":    2,
-		"TestInvitations":                    2,
-		"TestInventoryPaymentsSagaAdoption":  2,
-	},
-	"examples/invitations/integration": {
-		"TestEventMailQuarantineRedrive":                 3,
-		"TestInvitationEventMailDelivery":                3,
-		"TestInvitationMailDiagnosticSignalsAndRecovery": 3,
-		"TestInvitationRelayRunnerLifecycle":             3,
-	},
 }
 
 func balanceTestShards(tests []string, weights map[string]int, total int) [][]string {
@@ -378,26 +391,22 @@ func balanceTestShards(tests []string, weights map[string]int, total int) [][]st
 	return buckets
 }
 
-func selectTestShard(shard, module, pkg string, s indexedShard, parallel int, listTests func(string) ([]string, error)) (shardPlan, error) {
-	tests, err := listTests(pkg)
-	if err != nil {
-		return shardPlan{}, err
-	}
-	selected := balanceTestShards(tests, testWeights[pkg], s.total)[s.index]
+func selectTestShard(shard, module string, spec indexedShardSpec, s indexedShard, tests []string) (shardPlan, error) {
+	selected := balanceTestShards(tests, spec.weights, s.total)[s.index]
 	if len(selected) == 0 {
-		return shardPlan{}, fmt.Errorf("shard %s matched no tests in %s", shard, pkg)
+		return shardPlan{}, fmt.Errorf("shard %s matched no tests in %s", shard, spec.pkg)
 	}
 	quoted := make([]string, len(selected))
 	reqTests := make([]adoptiontest.RequiredTest, len(selected))
-	fullPkg := module + "/" + pkg
+	fullPkg := module + "/" + spec.pkg
 	for i, name := range selected {
 		quoted[i] = regexp.QuoteMeta(name)
 		reqTests[i] = adoptiontest.RequiredTest{Package: fullPkg, Test: name}
 	}
 	pattern := "^(" + strings.Join(quoted, "|") + ")$"
 	return shardPlan{
-		extraArgs:        []string{fmt.Sprintf("-parallel=%d", parallel), "-run", pattern, "./" + pkg},
-		requiredPackages: []string{pkg},
+		testArgs:         []string{fmt.Sprintf("-parallel=%d", spec.parallel), "-run", pattern, "./" + spec.pkg},
+		requiredPackages: []string{spec.pkg},
 		requiredTests:    reqTests,
 	}, nil
 }

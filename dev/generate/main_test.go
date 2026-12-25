@@ -224,7 +224,8 @@ func TestRejectsUnexpectedOrphanBindings(t *testing.T) {
 		before := snapshotDir(t, root)
 
 		err := run(t.Context(), root, []string{"check", "http"})
-		if err == nil || !strings.Contains(err.Error(), "review unexpected binding") || !strings.Contains(err.Error(), "examples/orphan/internal/api/api.gen.go") {
+		const want = "review unexpected binding examples/orphan/internal/api/api.gen.go: no matching generated output"
+		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("check http error = %v, want unexpected binding error", err)
 		}
 		assertSnapshotEqual(t, snapshotDir(t, root), before)
@@ -299,7 +300,8 @@ func TestRefusesSymlinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		err := run(t.Context(), root, []string{"generate", "http"})
-		if err == nil || !strings.Contains(err.Error(), "refusing symlink at") {
+		const want = "refusing symlink at examples/svc/internal/api/api.gen.go: symbolic link component examples/svc/internal/api"
+		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("generate http with symlink dir = %v, want refusing symlink", err)
 		}
 	})
@@ -339,15 +341,16 @@ func TestRefusesLocalUnmarkedFile(t *testing.T) {
 			if err := os.WriteFile(bindingPath, []byte(tc.content), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			writeWorkspaceFile(t, root, "examples/first/api/oapi-codegen.yaml", "package: api\noutput: ../internal/api/api.gen.go\n")
+			writeWorkspaceFile(t, root, "examples/first/api/openapi.yaml", "openapi: 3.0.3\n")
+			before := snapshotDir(t, root)
 			for _, action := range []string{"check", "generate"} {
 				err := run(t.Context(), root, []string{action, "http"})
-				if err == nil || !strings.Contains(err.Error(), "review local file") || !strings.Contains(err.Error(), "api.gen.go") {
+				const want = "review local file examples/svc/internal/api/api.gen.go: missing generated code marker"
+				if err == nil || !strings.Contains(err.Error(), want) {
 					t.Fatalf("%s http error = %v, want review local file", action, err)
 				}
-				got, readErr := os.ReadFile(bindingPath)
-				if readErr != nil || string(got) != tc.content {
-					t.Fatalf("local file mutated: got=%q err=%v", got, readErr)
-				}
+				assertSnapshotEqual(t, snapshotDir(t, root), before)
 			}
 		})
 	}

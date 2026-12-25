@@ -1,9 +1,48 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+const testModulePrefix = "example.com/product/"
+
+func TestRunUsesDeclaredModule(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	t.Setenv("GOWORK", "off")
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/product\n\ngo 1.27.5\n")
+	write("internal/platform/web/web.go", "package web\n")
+	write("examples/notes/integration/probe.go", "package integration\n")
+	write("examples/notes/notes.go", "package notes\n")
+	if err := run(t.Context()); err != nil {
+		t.Fatalf("check renamed module without prohibited import: %v", err)
+	}
+
+	write("examples/notes/notes.go", "package notes\nimport _ \"example.com/product/examples/notes/integration\"\n")
+	err := run(t.Context())
+	const want = "example.com/product/examples/notes imports example.com/product/examples/notes/integration: example packages outside integration cannot import integration packages"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("check renamed module = %v, want %q", err, want)
+	}
+
+	write("go.mod", "go 1.27.5\n")
+	err = run(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "go list (host): exit status 1") {
+		t.Fatalf("check without module directive = %v, want go list failure", err)
+	}
+}
 
 func TestCheckGoMod(t *testing.T) {
 	valid := `module example.com/backend
@@ -21,8 +60,12 @@ require (
 	github.com/prometheus/client_golang v1.25.0 // indirect
 )
 `
-	if err := checkGoMod("go.mod", []byte(valid)); err != nil {
+	prefix, err := checkGoMod("go.mod", []byte(valid))
+	if err != nil {
 		t.Fatalf("valid go.mod rejected: %v", err)
+	}
+	if prefix != "example.com/backend/" {
+		t.Fatalf("checkGoMod() prefix = %q, want example.com/backend/", prefix)
 	}
 
 	for _, tc := range []struct {
@@ -62,7 +105,7 @@ require (
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkGoMod("go.mod", []byte(tc.body))
+			_, err := checkGoMod("go.mod", []byte(tc.body))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("checkGoMod() = %v, want substring %q", err, tc.want)
 			}
@@ -71,7 +114,7 @@ require (
 }
 
 func TestCheckRuntimeDepsBansJsonIterator(t *testing.T) {
-	err := checkRuntimeDeps(module+"internal/platform/runtime", "internal/platform/runtime", []string{"github.com/json-iterator/go"})
+	err := checkRuntimeDeps(testModulePrefix, testModulePrefix+"internal/platform/runtime", "internal/platform/runtime", []string{"github.com/json-iterator/go"})
 	if err == nil || !strings.Contains(err.Error(), "json-iterator") {
 		t.Fatalf("expected banned module error, got %v", err)
 	}
@@ -86,57 +129,57 @@ func TestCheckPackageEnforcesPlatformTestHelperBoundary(t *testing.T) {
 		{
 			name: "platform_test_may_import_helper",
 			pkg: listedPackage{
-				ImportPath: module + "internal/platform/web_test [" + module + "internal/platform/web.test]",
-				ForTest:    module + "internal/platform/web",
-				Imports:    []string{module + "internal/platform/runtime/oteltest"},
+				ImportPath: testModulePrefix + "internal/platform/web_test [" + testModulePrefix + "internal/platform/web.test]",
+				ForTest:    testModulePrefix + "internal/platform/web",
+				Imports:    []string{testModulePrefix + "internal/platform/runtime/oteltest"},
 				Deps:       []string{"testing"},
 			},
 		},
 		{
 			name: "example_test_may_import_helper",
 			pkg: listedPackage{
-				ImportPath: module + "examples/notes/internal/svc [" + module + "examples/notes/internal/svc.test]",
-				ForTest:    module + "examples/notes/internal/svc",
-				Imports:    []string{module + "internal/platform/postgres/postgrestest"},
+				ImportPath: testModulePrefix + "examples/notes/internal/svc [" + testModulePrefix + "examples/notes/internal/svc.test]",
+				ForTest:    testModulePrefix + "examples/notes/internal/svc",
+				Imports:    []string{testModulePrefix + "internal/platform/postgres/postgrestest"},
 				Deps:       []string{"testing"},
 			},
 		},
 		{
 			name: "platform_helper_may_link_testing",
 			pkg: listedPackage{
-				ImportPath: module + "internal/platform/peer/peertest",
-				Imports:    []string{module + "internal/platform/runtime/oteltest"},
+				ImportPath: testModulePrefix + "internal/platform/peer/peertest",
+				Imports:    []string{testModulePrefix + "internal/platform/runtime/oteltest"},
 				Deps:       []string{"testing"},
 			},
 		},
 		{
 			name: "tests_fixture_may_link_testing",
 			pkg: listedPackage{
-				ImportPath: module + "tests/fixtures/probe",
-				Imports:    []string{module + "internal/platform/runtime/oteltest"},
+				ImportPath: testModulePrefix + "tests/fixtures/probe",
+				Imports:    []string{testModulePrefix + "internal/platform/runtime/oteltest"},
 				Deps:       []string{"testing"},
 			},
 		},
 		{
 			name: "platform_prod_cannot_link_helper",
 			pkg: listedPackage{
-				ImportPath: module + "internal/platform/web",
-				Deps:       []string{module + "internal/platform/runtime/oteltest"},
+				ImportPath: testModulePrefix + "internal/platform/web",
+				Deps:       []string{testModulePrefix + "internal/platform/runtime/oteltest"},
 			},
 			wantErr: "oteltest",
 		},
 		{
 			name: "example_prod_cannot_link_helper",
 			pkg: listedPackage{
-				ImportPath: module + "examples/notes/internal/svc",
-				Deps:       []string{module + "internal/platform/postgres/postgrestest"},
+				ImportPath: testModulePrefix + "examples/notes/internal/svc",
+				Deps:       []string{testModulePrefix + "internal/platform/postgres/postgrestest"},
 			},
 			wantErr: "postgrestest",
 		},
 		{
 			name: "prod_cannot_link_testing",
 			pkg: listedPackage{
-				ImportPath: module + "internal/platform/web",
+				ImportPath: testModulePrefix + "internal/platform/web",
 				Deps:       []string{"testing"},
 			},
 			wantErr: "links testing",
@@ -144,29 +187,29 @@ func TestCheckPackageEnforcesPlatformTestHelperBoundary(t *testing.T) {
 		{
 			name: "example_cannot_cross_import_other_example",
 			pkg: listedPackage{
-				ImportPath: module + "examples/notes/internal/svc",
-				Imports:    []string{module + "examples/invitations"},
+				ImportPath: testModulePrefix + "examples/notes/internal/svc",
+				Imports:    []string{testModulePrefix + "examples/invitations"},
 			},
 			wantErr: "examples/invitations",
 		},
 		{
 			name: "example_may_import_shared_proto_gen",
 			pkg: listedPackage{
-				ImportPath: module + "examples/inventory/events/subscriber",
-				Imports:    []string{module + "examples/payments/events/gen/events/payments/v1"},
+				ImportPath: testModulePrefix + "examples/inventory/events/subscriber",
+				Imports:    []string{testModulePrefix + "examples/payments/events/gen/events/payments/v1"},
 			},
 		},
 		{
 			name: "platform_helper_cannot_link_banned_module",
 			pkg: listedPackage{
-				ImportPath: module + "internal/platform/peer/peertest",
+				ImportPath: testModulePrefix + "internal/platform/peer/peertest",
 				Deps:       []string{"testing", "github.com/gogo/protobuf/proto"},
 			},
 			wantErr: "gogo/protobuf",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkPackage(tc.pkg)
+			err := checkPackage(testModulePrefix, tc.pkg)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -199,12 +242,12 @@ func TestCheckCommandAndServingDepsPrefixBoundaries(t *testing.T) {
 		{"serving_exact_nats_rejected", serving, "github.com/nats-io/nats.go", true},
 		{"serving_subpath_nats_rejected", serving, "github.com/nats-io/nats.go/jetstream", true},
 		{"serving_nats_prefix_non_collision_allowed", serving, "github.com/nats-io/nats.go2", false},
-		{"serving_payments_worker_prefix_non_collision_allowed", serving, module + "examples/payments/worker_extra", false},
-		{"serving_exact_payments_worker_rejected", serving, module + "examples/payments/worker", true},
-		{"serving_exact_resendworker_rejected", serving, module + "internal/platform/mail/resendworker", true},
+		{"serving_payments_worker_prefix_non_collision_allowed", serving, testModulePrefix + "examples/payments/worker_extra", false},
+		{"serving_exact_payments_worker_rejected", serving, testModulePrefix + "examples/payments/worker", true},
+		{"serving_exact_resendworker_rejected", serving, testModulePrefix + "internal/platform/mail/resendworker", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkCommandDeps(module+tc.from, tc.from, []string{tc.dep})
+			err := checkCommandDeps(testModulePrefix, testModulePrefix+tc.from, tc.from, []string{tc.dep})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("checkCommandDeps(%q, [%q]) = %v, wantErr=%t", tc.from, tc.dep, err, tc.wantErr)
 			}
