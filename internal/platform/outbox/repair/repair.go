@@ -17,6 +17,7 @@ import (
 	"example.com/backend/internal/platform/event"
 	jobrepair "example.com/backend/internal/platform/jobs/repair"
 	"example.com/backend/internal/platform/outbox/record"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 var (
@@ -53,15 +54,21 @@ func Inspect(ctx context.Context, js jetstream.JetStream, pub outbox.PublishEven
 	if err != nil {
 		return Evidence{}, err
 	}
+	if js == nil {
+		return Evidence{}, ErrHistory
+	}
 	stream, err := js.Stream(ctx, pub.Destination)
-	if err != nil {
+	if err != nil || stream == nil {
 		return Evidence{}, ErrHistory
 	}
 	info := stream.CachedInfo()
+	if info == nil || info.Created.IsZero() || (info.State.FirstSeq == 0 && info.State.LastSeq > 0) || info.State.Lost != nil {
+		return Evidence{}, ErrHistory
+	}
 	result := Evidence{Created: info.Created, First: info.State.FirstSeq, Last: info.State.LastSeq}
 	for seq := result.First; seq > 0 && seq <= result.Last; seq++ {
 		raw, err := stream.GetMsg(ctx, seq)
-		if err != nil || raw.Sequence != seq {
+		if err != nil || raw == nil || raw.Sequence != seq {
 			return Evidence{}, ErrHistory
 		}
 		if !mentions(raw, pub.EventID) {
@@ -85,7 +92,7 @@ func Inspect(ctx context.Context, js jetstream.JetStream, pub outbox.PublishEven
 		result.Accepted = seq
 	}
 	after, err := stream.Info(ctx)
-	if err != nil || !after.Created.Equal(result.Created) || after.State.FirstSeq != result.First || after.State.LastSeq != result.Last {
+	if err != nil || after == nil || after.State.Lost != nil || !after.Created.Equal(result.Created) || after.State.FirstSeq != result.First || after.State.LastSeq != result.Last {
 		return Evidence{}, ErrHistory
 	}
 	result.verified = result.snapshot(pub.Binding())
@@ -94,7 +101,7 @@ func Inspect(ctx context.Context, js jetstream.JetStream, pub outbox.PublishEven
 
 func mentions(raw *jetstream.RawStreamMsg, id string) bool {
 	for key, values := range raw.Header {
-		if (strings.EqualFold(key, "ce-id") || strings.EqualFold(key, "Nats-Msg-Id")) && slices.Contains(values, id) {
+		if (strict.EqualFoldASCII(key, "ce-id") || strict.EqualFoldASCII(key, "Nats-Msg-Id")) && slices.Contains(values, id) {
 			return true
 		}
 	}
@@ -128,6 +135,9 @@ func (c Case) snapshot() claim {
 }
 
 func LoadPublication(ctx context.Context, pool *pgxpool.Pool, jobID int64, state string, attempt int) (outbox.PublishEventV1, error) {
+	if pool == nil {
+		return outbox.PublishEventV1{}, ErrIneligible
+	}
 	var args []byte
 	err := pool.QueryRow(ctx, `SELECT args FROM app.river_job
 		WHERE id=$1 AND kind=$2 AND queue=$3 AND state=$4 AND attempt=$5`,
@@ -150,6 +160,9 @@ func decodePublication(args []byte) (outbox.PublishEventV1, error) {
 }
 
 func Lock(ctx context.Context, tx pgx.Tx, jobID int64) (Case, error) {
+	if tx == nil {
+		return Case{}, ErrIneligible
+	}
 	c := Case{locked: tx, jobID: jobID}
 	var args []byte
 	err := tx.QueryRow(ctx, `SELECT state::text, attempt, metadata ? 'publication', args

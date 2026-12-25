@@ -139,31 +139,40 @@ func manifestAbsent(dir string) bool {
 	return errors.Is(err, fs.ErrNotExist)
 }
 
+func readVerifySQL(path string) (check, sqlText string, err error) {
+	data, err := regularFile(path)
+	if err != nil {
+		return "", "", ErrBundle
+	}
+	sqlText = string(data)
+	if strings.TrimSpace(sqlText) == "" {
+		return "", "", ErrBundle
+	}
+	return digest(data), sqlText, nil
+}
+
 func (o Options) admit(profile Profile, files []Source) (string, []string, error) {
 	var queries []string
 	var check, extensionCheck string
 	if o.VerifyFile != "" {
-		data, err := regularFile(o.VerifyFile)
+		var sqlText string
+		var err error
+		check, sqlText, err = readVerifySQL(o.VerifyFile)
 		if err != nil {
-			return "", nil, ErrBundle
+			return "", nil, err
 		}
-		sqlText := string(data)
-		if strings.TrimSpace(sqlText) == "" {
-			return "", nil, ErrBundle
-		}
-		check = digest(data)
 		queries = append(queries, sqlText)
 	}
 	if o.Extension != "" {
-		data, err := regularFile(filepath.Join(o.Extension, "verify.sql"))
-		if check == "" || err != nil {
+		if check == "" {
 			return "", nil, ErrBundle
 		}
-		sqlText := string(data)
-		if strings.TrimSpace(sqlText) == "" {
-			return "", nil, ErrBundle
+		var sqlText string
+		var err error
+		extensionCheck, sqlText, err = readVerifySQL(filepath.Join(o.Extension, "verify.sql"))
+		if err != nil {
+			return "", nil, err
 		}
-		extensionCheck = digest(data)
 		queries = append(queries, sqlText)
 	}
 	manifestDir := filepath.Dir(o.Dir)

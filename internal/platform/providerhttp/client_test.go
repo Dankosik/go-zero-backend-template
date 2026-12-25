@@ -74,6 +74,32 @@ func newLocalTLSServer(t *testing.T, enableHTTP2 bool, h http.Handler) *httptest
 	return srv
 }
 
+func startTCPServer(t *testing.T, serve func(net.Conn)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			wg.Go(func() {
+				defer conn.Close()
+				serve(conn)
+			})
+		}
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return ln.Addr().String()
+}
+
 func doGet(t *testing.T, ctx context.Context, cl *http.Client, rawURL string, maxBytes int64) (int, []byte, error) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
@@ -368,78 +394,34 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 			t.Fatalf("plain HTTP on HTTPS URL = %v hits=%d, want ErrPreSend with 0 hits", err, plainHits.Load())
 		}
 
-		garbageLn, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = garbageLn.Close() })
-		go func() {
-			for {
-				conn, acceptErr := garbageLn.Accept()
-				if acceptErr != nil {
-					return
-				}
-				go func(c net.Conn) {
-					defer c.Close()
-					_, _ = c.Write([]byte("NOTTLS!\r\n"))
-				}(conn)
-			}
-		}()
-		if _, err := postTo(t, t.Context(), wrongCACl, "https://"+garbageLn.Addr().String()+"/send"); !errors.Is(err, providerhttp.ErrPreSend) {
+		garbageAddr := startTCPServer(t, func(c net.Conn) {
+			_, _ = c.Write([]byte("NOTTLS!\r\n"))
+		})
+		if _, err := postTo(t, t.Context(), wrongCACl, "https://"+garbageAddr+"/send"); !errors.Is(err, providerhttp.ErrPreSend) {
 			t.Fatalf("garbage banner = %v, want ErrPreSend", err)
 		}
 
-		abortLn, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = abortLn.Close() })
-		go func() {
-			for {
-				conn, acceptErr := abortLn.Accept()
-				if acceptErr != nil {
-					return
-				}
-				_ = conn.Close()
-			}
-		}()
-		if _, err := postTo(t, t.Context(), wrongCACl, "https://"+abortLn.Addr().String()+"/send"); !errors.Is(err, providerhttp.ErrPreSend) {
+		abortAddr := startTCPServer(t, func(net.Conn) {})
+		if _, err := postTo(t, t.Context(), wrongCACl, "https://"+abortAddr+"/send"); !errors.Is(err, providerhttp.ErrPreSend) {
 			t.Fatalf("TLS handshake TCP abort = %v, want ErrPreSend", err)
 		}
 
-		stallLn, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		stopStall := make(chan struct{})
-		t.Cleanup(func() {
-			close(stopStall)
-			_ = stallLn.Close()
+		ctx := t.Context()
+		stallAddr := startTCPServer(t, func(net.Conn) {
+			<-ctx.Done()
 		})
-		go func() {
-			for {
-				conn, acceptErr := stallLn.Accept()
-				if acceptErr != nil {
-					return
-				}
-				go func(c net.Conn) {
-					defer c.Close()
-					<-stopStall
-				}(conn)
-			}
-		}()
 		stallCl, err := providerhttp.NewClient(providerhttp.ClientConfig{Timeout: 2 * time.Second})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer stallCl.CloseIdleConnections()
-		if _, err := postTo(t, t.Context(), stallCl, "https://"+stallLn.Addr().String()+"/send"); !errors.Is(err, providerhttp.ErrPreSend) {
+		if _, err := postTo(t, t.Context(), stallCl, "https://"+stallAddr+"/send"); !errors.Is(err, providerhttp.ErrPreSend) {
 			t.Fatalf("TLSHandshakeTimeout = %v, want ErrPreSend", err)
 		}
 
 		for i := range 10 {
 			cancelCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
-			_, err := postTo(t, cancelCtx, stallCl, "https://"+stallLn.Addr().String()+"/send")
+			_, err := postTo(t, cancelCtx, stallCl, "https://"+stallAddr+"/send")
 			cancel()
 			if !errors.Is(err, providerhttp.ErrUnconfirmed) {
 				t.Fatalf("iteration %d cancel during TLS handshake = %v, want deterministic ErrUnconfirmed", i, err)
@@ -597,7 +579,9 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 			t.Run(ver.name, func(t *testing.T) {
 				t.Parallel()
 				s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.TLS == nil || r.TLS.Version != ver.v {
+					if r.TLS == nil {
+						t.Errorf("expected TLS connection, want version %x", ver.v)
+					} else if r.TLS.Version != ver.v {
 						t.Errorf("negotiated TLS %x, want %x", r.TLS.Version, ver.v)
 					}
 					_, _ = w.Write([]byte(`ok`))
@@ -871,14 +855,18 @@ func TestDoNonEmptySyntheticDispatchAndNoAliasing(t *testing.T) {
 		req.Header.Set("X-Caller", "before")
 
 		returned := make(chan struct{})
+		release := sync.OnceFunc(func() { close(returned) })
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		defer release()
 		readDone := make(chan string, 1)
 		cl := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			r.Header.Set("Cookie", "injected=1")
-			go func() {
+			wg.Go(func() {
 				<-returned
 				raw, _ := io.ReadAll(r.Body)
 				readDone <- string(raw) + "|" + r.Header.Get("X-Caller")
-			}()
+			})
 			return nil, errors.New("early cancel")
 		})}
 
@@ -887,7 +875,7 @@ func TestDoNonEmptySyntheticDispatchAndNoAliasing(t *testing.T) {
 		}
 		req.Header.Set("X-Caller", "after")
 		body[0] = 'X'
-		close(returned)
+		release()
 
 		if got := <-readDone; got != `{"id":"original"}|before` {
 			t.Fatalf("in-flight reader observed caller mutation: %q", got)

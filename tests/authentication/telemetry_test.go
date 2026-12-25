@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
@@ -46,7 +46,7 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	defer otel.SetMeterProvider(prevMP)
 	otel.SetMeterProvider(meterProvider)
 
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.CaptureRaw(t)
 
 	var observed strings.Builder
 	checkError := func(r *http.Request, status int) {

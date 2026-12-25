@@ -21,13 +21,13 @@ import (
 
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/oidc"
 )
@@ -362,7 +362,7 @@ func testBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
 func testBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "device-a")
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.Capture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	r := get(session, c).WithContext(ctx)

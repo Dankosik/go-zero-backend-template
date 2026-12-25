@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"math"
 	"net"
@@ -21,6 +22,7 @@ import (
 
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog"
 	"example.com/backend/internal/platform/tlsroots"
 )
 
@@ -47,19 +49,25 @@ func (c Config) Validate() error {
 	if !c.Enabled {
 		return nil
 	}
+	_, err := c.loadRoots()
+	return err
+}
+
+func (c Config) loadRoots() (*x509.CertPool, error) {
 	if _, _, err := endpoint.Target(c.Endpoint); err != nil || c.CAFile == "system" {
-		return ErrConfig
-	}
-	if _, err := tlsroots.LoadFile(c.CAFile); err != nil {
-		return ErrConfig
+		return nil, ErrConfig
 	}
 	if math.IsNaN(c.SampleRatio) || c.SampleRatio <= 0 || c.SampleRatio > 1 {
-		return ErrConfig
+		return nil, ErrConfig
 	}
 	if c.ExportIntervalMs != 0 && (c.ExportIntervalMs < 100 || c.ExportIntervalMs > 60000) {
-		return ErrConfig
+		return nil, ErrConfig
 	}
-	return nil
+	roots, err := tlsroots.LoadFile(c.CAFile)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	return roots, nil
 }
 
 type Runtime struct {
@@ -73,19 +81,16 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 	if !ValidServiceName(serviceName) {
 		return nil, ErrConfig
 	}
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-	local.ConfigureTrace()
-	local.InstallSafeLogger()
 	if !cfg.Enabled {
 		tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample()))
+		safelog.Install()
 		otel.SetTracerProvider(tp)
+		local.ConfigureTrace()
 		return &Runtime{tracerProvider: tp}, nil
 	}
-	roots, err := tlsroots.LoadFile(cfg.CAFile)
+	roots, err := cfg.loadRoots()
 	if err != nil {
-		return nil, ErrConfig
+		return nil, err
 	}
 	transport := &http.Transport{
 		Proxy: nil,
@@ -151,6 +156,9 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 			sdktrace.WithExportTimeout(exportTimeout),
 		),
 	)
+	safelog.Install()
+	otel.SetTracerProvider(tp)
+	local.ConfigureTrace()
 	mp := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp,
@@ -158,7 +166,6 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 			sdkmetric.WithTimeout(exportTimeout),
 		)),
 	)
-	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
 	return &Runtime{tracerProvider: tp, traceExporter: traceExp, meterProvider: mp, transport: transport}, nil
 }

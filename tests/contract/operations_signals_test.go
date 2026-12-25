@@ -22,7 +22,6 @@ import (
 	"github.com/yuin/goldmark"
 	mdast "github.com/yuin/goldmark/ast"
 	mdtext "github.com/yuin/goldmark/text"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -36,6 +35,7 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -292,7 +292,7 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 
 func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 	t.Helper()
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 	reader := oteltest.RecordMetrics(t)
 
 	emitWebMetrics(t)

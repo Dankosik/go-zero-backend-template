@@ -1,26 +1,17 @@
 package mailrecover
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/json/v2"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
-	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/riverqueue/river/rivertype"
 
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
-	jobrepair "example.com/backend/internal/platform/jobs/repair"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
-	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
@@ -125,71 +116,6 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-type deliveryRow struct {
-	mailworker.Delivery
-	Status           string     `db:"status"`
-	DedupeScope      *string    `db:"dedupe_scope"`
-	RequestSHA256    []byte     `db:"request_sha256"`
-	ActiveAttemptID  *string    `db:"active_attempt_id"`
-	AttemptCount     int64      `db:"attempt_count"`
-	FirstAttemptedAt *time.Time `db:"first_attempted_at"`
-	LastAttemptedAt  *time.Time `db:"last_attempted_at"`
-	UncertainSince   *time.Time `db:"uncertain_since"`
-	ProviderName     *string    `db:"provider_name"`
-	ProviderMsgID    *string    `db:"provider_message_id"`
-	ProviderReplayed *bool      `db:"provider_replayed"`
-	CancelReason     *string    `db:"cancel_reason"`
-	LastErrorCode    *string    `db:"last_error_code"`
-	RiverJobID       *int64     `db:"river_job_id"`
-	CreatedAt        time.Time  `db:"created_at"`
-	AcceptedAt       *time.Time `db:"accepted_at"`
-	FinalizedAt      *time.Time `db:"finalized_at"`
-	DBNow            time.Time  `db:"db_now"`
-}
-
-func (d deliveryRow) hadUncertain() bool {
-	return d.Status == "uncertain" || d.Status == "dispatching" || d.Status == "needs_reconciliation" || d.UncertainSince != nil
-}
-
-func (d deliveryRow) effectiveUncertain() (time.Time, bool) {
-	if ts := cmp.Or(d.UncertainSince, d.LastAttemptedAt, d.FirstAttemptedAt); ts != nil {
-		return *ts, true
-	}
-	return time.Time{}, false
-}
-
-type jobRow struct {
-	ID          int64              `db:"id"`
-	State       rivertype.JobState `db:"state"`
-	Attempt     int                `db:"attempt"`
-	MaxAttempts int                `db:"max_attempts"`
-	ScheduledAt time.Time          `db:"scheduled_at"`
-	FinalizedAt *time.Time         `db:"finalized_at"`
-	Metadata    []byte             `db:"metadata"`
-}
-
-func (j jobRow) opRef() string {
-	if len(j.Metadata) == 0 {
-		return ""
-	}
-	var meta struct {
-		OpRef string `json:"op_ref"`
-	}
-	if json.Unmarshal(j.Metadata, &meta) != nil {
-		return ""
-	}
-	return meta.OpRef
-}
-
-type priorSummary struct {
-	records          []DecisionRecord
-	operatorRetries  int64
-	hasDispose       bool
-	hasReissue       bool
-	hasConfirm       bool
-	replacementDelID string
-}
-
 func Inspect(ctx context.Context, pool *pgxpool.Pool, deliveryID string, h Handler) (Report, error) {
 	if pool == nil || h.DispatchSettleWait < 0 {
 		return Report{}, ErrUnavailable
@@ -203,23 +129,15 @@ func Inspect(ctx context.Context, pool *pgxpool.Pool, deliveryID string, h Handl
 	}
 	defer func() { _ = postgres.Rollback(ctx, tx) }()
 
-	d, err := loadDelivery(ctx, tx, deliveryID, false)
+	state, err := loadDeliveryState(ctx, tx, deliveryID, false)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Report{}, ErrIneligible
 	}
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-	jobs, primary, err := loadJobs(ctx, tx, deliveryID, d.RiverJobID, false)
-	if err != nil {
-		return Report{}, ErrUnavailable
-	}
-	prior, err := loadDecisions(ctx, tx, deliveryID)
-	if err != nil {
-		return Report{}, ErrUnavailable
-	}
-	report := buildReport(d, primary, len(jobs), prior)
-	populateDiagnostics(ctx, tx, d, h, &report)
+	report := state.report()
+	populateDiagnostics(ctx, tx, state.delivery, h, &report)
 	if ctx.Err() != nil {
 		return Report{}, ErrUnavailable
 	}
@@ -272,36 +190,102 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 		return rep, err
 	}
 
-	jobs, primary, err := loadJobs(ctx, tx, a.DeliveryID, d.RiverJobID, true)
+	state, err := loadDeliveryDetails(ctx, tx, d, true)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-	if slices.ContainsFunc(jobs, func(j jobRow) bool { return j.State == rivertype.JobStateRunning }) {
+	if state.hasRunningJob() {
 		return Report{}, ErrRunning
 	}
-	prior, err := loadDecisions(ctx, tx, a.DeliveryID)
-	if err != nil {
-		return Report{}, ErrUnavailable
-	}
 
-	if rep, done, err := replayAcceptedDelivery(a, d, jobs, primary, prior, verified); err != nil || done {
+	rtx := recoveryTx{
+		tx:         tx,
+		state:      state,
+		approval:   a,
+		handler:    h,
+		verified:   verified,
+		settleWait: cmp.Or(h.DispatchSettleWait, defaultDispatchSettleWait),
+	}
+	if rep, done, err := rtx.replayAcceptedDelivery(); err != nil || done {
 		return rep, err
 	}
 
-	jobID, jobState, jobAttempt := primaryJobSnapshot(primary)
-	if d.Status != a.ExpectedStatus || d.AttemptCount != a.ExpectedAttempt ||
-		jobState != a.ExpectedJobState || jobAttempt != a.ExpectedJobAttempt {
+	snap := state.primaryJobSnapshot()
+	if d.status != deliveryStatus(a.ExpectedStatus) || d.attemptCount != a.ExpectedAttempt ||
+		snap.state != a.ExpectedJobState || snap.attempt != a.ExpectedJobAttempt {
 		return Report{}, ErrIneligible
 	}
 
-	verificationMode, replacementID, err := applyMailAction(ctx, tx, d, jobs, primary, prior, a, h, verified)
+	outcome, err := rtx.applyAction(ctx)
 	if err != nil {
 		return Report{}, err
 	}
-	if err := insertDecision(ctx, tx, a, d, jobID, jobState, jobAttempt, verificationMode, replacementID); err != nil {
+	if err := rtx.insertDecision(ctx, snap, outcome); err != nil {
 		return Report{}, mapWriteError(err)
 	}
-	return commitAndBuildReport(ctx, tx, a.DeliveryID, replacementID)
+	return commitAndBuildReport(ctx, tx, a.DeliveryID, outcome.replacementID)
+}
+
+func validateHandler(a Approval, h Handler) error {
+	validSource := (h.Prepare == nil) != (h.PrepareRemote == nil)
+	switch a.Action {
+	case ActionRetry, ActionReissue:
+		if !validSource {
+			return ErrUnavailable
+		}
+	case ActionRetryIdempotent:
+		if !validSource || h.Transport == nil || h.Transport.IdempotencyWindow() <= 0 || strings.TrimSpace(h.Transport.DedupeScope()) == "" {
+			return ErrUnavailable
+		}
+	case ActionConfirmAccepted:
+		if a.RequireProviderCheck && h.Verify == nil {
+			return ErrUnavailable
+		}
+	}
+	return nil
+}
+
+func readDecision(ctx context.Context, pool *pgxpool.Pool, a Approval, needDelivery bool) (Report, mailworker.Delivery, error) {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
+	}
+	defer func() { _ = postgres.Rollback(ctx, tx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', '1s', true)`); err != nil {
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
+	}
+
+	existing, found, err := loadDecisionByID(ctx, tx, a.ID)
+	if err != nil {
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
+	}
+	if !found && !needDelivery {
+		return Report{}, mailworker.Delivery{}, nil
+	}
+	if found && !sameDecision(existing, a) {
+		return Report{}, mailworker.Delivery{}, ErrConflict
+	}
+	d, err := loadDelivery(ctx, tx, a.DeliveryID, false)
+	if !found && errors.Is(err, pgx.ErrNoRows) {
+		return Report{}, mailworker.Delivery{}, ErrIneligible
+	}
+	if err != nil {
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
+	}
+	if !found {
+		if d.status != deliveryStatus(a.ExpectedStatus) || d.attemptCount != a.ExpectedAttempt {
+			return Report{}, mailworker.Delivery{}, ErrIneligible
+		}
+		return Report{}, d.delivery, nil
+	}
+	state, err := loadDeliveryDetails(ctx, tx, d, false)
+	if err != nil {
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
+	}
+	report := state.report()
+	report.AlreadyApplied = true
+	return report, mailworker.Delivery{}, nil
 }
 
 func prepareRemote(ctx context.Context, a Approval, h Handler, candidate mailworker.Delivery) func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
@@ -313,11 +297,21 @@ func prepareRemote(ctx context.Context, a Approval, h Handler, candidate mailwor
 	}
 	value, prepareErr := h.PrepareRemote(ctx, candidate)
 	return func(_ context.Context, _ pgx.Tx, locked mailworker.Delivery) (mailworker.Prepared, error) {
-		if locked != candidate {
+		if !sameDelivery(locked, candidate) {
 			return mailworker.Prepared{}, ErrConflict
 		}
 		return value, prepareErr
 	}
+}
+
+func sameDelivery(a, b mailworker.Delivery) bool {
+	return a.ID == b.ID &&
+		a.DeliveryKey == b.DeliveryKey &&
+		a.SourceKind == b.SourceKind &&
+		a.SourceID == b.SourceID &&
+		a.TemplateName == b.TemplateName &&
+		a.TemplateVersion == b.TemplateVersion &&
+		a.SendBy.Equal(b.SendBy)
 }
 
 func verifyAcceptedProvider(ctx context.Context, a Approval, h Handler) (VerifiedMessage, error) {
@@ -369,70 +363,17 @@ func replayDecisionInTx(ctx context.Context, tx pgx.Tx, a Approval, d deliveryRo
 	if !sameDecision(existing, a) {
 		return Report{}, false, ErrConflict
 	}
-	jobs, primary, err := loadJobs(ctx, tx, a.DeliveryID, d.RiverJobID, false)
+	state, err := loadDeliveryDetails(ctx, tx, d, false)
 	if err != nil {
 		return Report{}, false, ErrUnavailable
 	}
-	prior, err := loadDecisions(ctx, tx, a.DeliveryID)
-	if err != nil {
-		return Report{}, false, ErrUnavailable
-	}
-	report := buildReport(d, primary, len(jobs), prior)
+	report := state.report()
 	report.AlreadyApplied = true
 	return report, true, nil
 }
 
-func replayAcceptedDelivery(a Approval, d deliveryRow, jobs []jobRow, primary *jobRow, prior priorSummary, verified VerifiedMessage) (Report, bool, error) {
-	if a.Action != ActionConfirmAccepted || d.Status != "accepted" {
-		return Report{}, false, nil
-	}
-	if d.ProviderMsgID != nil && *d.ProviderMsgID == a.ProviderMessageID &&
-		(d.ProviderName == nil || *d.ProviderName == a.ProviderName) &&
-		(!a.RequireProviderCheck || (d.DedupeScope != nil && *d.DedupeScope == verified.DedupeScope)) {
-		report := buildReport(d, primary, len(jobs), prior)
-		report.AlreadyApplied = true
-		return report, true, nil
-	}
-	return Report{}, false, ErrConflict
-}
-
-func primaryJobSnapshot(primary *jobRow) (*int64, string, int) {
-	if primary == nil {
-		return nil, JobStateMissing, 0
-	}
-	return new(primary.ID), string(primary.State), primary.Attempt
-}
-
-func applyMailAction(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, h Handler, verified VerifiedMessage) (verificationMode, replacementID string, err error) {
-	settleWait := cmp.Or(h.DispatchSettleWait, defaultDispatchSettleWait)
-	switch a.Action {
-	case ActionRetry:
-		return VerificationNone, "", applyRetry(ctx, tx, d, jobs, primary, prior, a, h)
-	case ActionRetryIdempotent:
-		return VerificationNone, "", applyRetryIdempotent(ctx, tx, d, jobs, primary, prior, a, h, settleWait)
-	case ActionConfirmAccepted:
-		verificationMode, err = applyConfirmAccepted(ctx, tx, d, jobs, a, verified)
-		return verificationMode, "", err
-	case ActionDispose:
-		return VerificationNone, "", applyDispose(ctx, tx, d, jobs, prior, settleWait)
-	case ActionReissue:
-		replacementID, err = applyReissue(ctx, tx, d, jobs, prior, a, h, settleWait)
-		return VerificationNone, replacementID, err
-	default:
-		return "", "", ErrDenied
-	}
-}
-
 func commitAndBuildReport(ctx context.Context, tx pgx.Tx, deliveryID, replacementID string) (Report, error) {
-	updatedDelivery, err := loadDelivery(ctx, tx, deliveryID, false)
-	if err != nil {
-		return Report{}, ErrUnavailable
-	}
-	updatedJobs, updatedPrimary, err := loadJobs(ctx, tx, deliveryID, updatedDelivery.RiverJobID, false)
-	if err != nil {
-		return Report{}, ErrUnavailable
-	}
-	updatedPrior, err := loadDecisions(ctx, tx, deliveryID)
+	state, err := loadDeliveryState(ctx, tx, deliveryID, false)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
@@ -442,733 +383,9 @@ func commitAndBuildReport(ctx context.Context, tx pgx.Tx, deliveryID, replacemen
 		}
 		return Report{}, mapWriteError(err)
 	}
-	report := buildReport(updatedDelivery, updatedPrimary, len(updatedJobs), updatedPrior)
+	report := state.report()
 	if replacementID != "" {
 		report.ReplacementDeliveryID = replacementID
 	}
 	return report, nil
-}
-
-func validateHandler(a Approval, h Handler) error {
-	validSource := (h.Prepare == nil) != (h.PrepareRemote == nil)
-	switch a.Action {
-	case ActionRetry, ActionReissue:
-		if !validSource {
-			return ErrUnavailable
-		}
-	case ActionRetryIdempotent:
-		if !validSource || h.Transport == nil || h.Transport.IdempotencyWindow() <= 0 || strings.TrimSpace(h.Transport.DedupeScope()) == "" {
-			return ErrUnavailable
-		}
-	case ActionConfirmAccepted:
-		if a.RequireProviderCheck && h.Verify == nil {
-			return ErrUnavailable
-		}
-	}
-	return nil
-}
-
-func readDecision(ctx context.Context, pool *pgxpool.Pool, a Approval, needDelivery bool) (Report, mailworker.Delivery, error) {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	if err != nil {
-		return Report{}, mailworker.Delivery{}, ErrUnavailable
-	}
-	defer func() { _ = postgres.Rollback(ctx, tx) }()
-
-	if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', '1s', true)`); err != nil {
-		return Report{}, mailworker.Delivery{}, ErrUnavailable
-	}
-
-	existing, found, err := loadDecisionByID(ctx, tx, a.ID)
-	if err != nil {
-		return Report{}, mailworker.Delivery{}, ErrUnavailable
-	}
-	if !found && !needDelivery {
-		return Report{}, mailworker.Delivery{}, nil
-	}
-	if found && !sameDecision(existing, a) {
-		return Report{}, mailworker.Delivery{}, ErrConflict
-	}
-	d, err := loadDelivery(ctx, tx, a.DeliveryID, false)
-	if !found && errors.Is(err, pgx.ErrNoRows) {
-		return Report{}, mailworker.Delivery{}, ErrIneligible
-	}
-	if err != nil {
-		return Report{}, mailworker.Delivery{}, ErrUnavailable
-	}
-	if !found {
-		if d.Status != a.ExpectedStatus || d.AttemptCount != a.ExpectedAttempt {
-			return Report{}, mailworker.Delivery{}, ErrIneligible
-		}
-		return Report{}, d.Delivery, nil
-	}
-	jobs, primary, err := loadJobs(ctx, tx, a.DeliveryID, d.RiverJobID, false)
-	if err != nil {
-		return Report{}, mailworker.Delivery{}, ErrUnavailable
-	}
-	prior, err := loadDecisions(ctx, tx, a.DeliveryID)
-	if err != nil {
-		return Report{}, mailworker.Delivery{}, ErrUnavailable
-	}
-	report := buildReport(d, primary, len(jobs), prior)
-	report.AlreadyApplied = true
-	return report, mailworker.Delivery{}, nil
-}
-
-func hasConflictingSiblingJob(jobs []jobRow, primaryID int64) bool {
-	for _, j := range jobs {
-		if j.ID == primaryID {
-			continue
-		}
-		switch j.State {
-		case rivertype.JobStateAvailable, rivertype.JobStateRetryable, rivertype.JobStateScheduled,
-			rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateCompleted:
-			return true
-		case rivertype.JobStateCancelled, rivertype.JobStateDiscarded:
-		}
-	}
-	return false
-}
-
-func applyRetry(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, h Handler) error {
-	if prior.hasDispose || prior.hasReissue {
-		return ErrConflict
-	}
-	if prior.hasConfirm {
-		return ErrIneligible
-	}
-	if (d.Status != "pending" && d.Status != "retryable") || d.hadUncertain() {
-		return ErrIneligible
-	}
-	if primary == nil || !retryableJobState(primary.State) {
-		return ErrIneligible
-	}
-	if hasConflictingSiblingJob(jobs, primary.ID) {
-		return ErrConflict
-	}
-	if prior.operatorRetries >= a.Budget {
-		return ErrIneligible
-	}
-	if !d.DBNow.Before(d.SendBy) {
-		return ErrIneligible
-	}
-	if _, err := verifyEligible(ctx, tx, d.Delivery, h); err != nil {
-		return err
-	}
-	return retryRiverJob(ctx, tx, primary)
-}
-
-func applyRetryIdempotent(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, h Handler, settleWait time.Duration) error {
-	if prior.hasDispose || prior.hasReissue {
-		return ErrConflict
-	}
-	if prior.hasConfirm {
-		return ErrIneligible
-	}
-	if d.Status != "uncertain" && d.Status != "dispatching" {
-		return ErrIneligible
-	}
-	if primary == nil || !retryableJobState(primary.State) {
-		return ErrIneligible
-	}
-	if hasConflictingSiblingJob(jobs, primary.ID) {
-		return ErrConflict
-	}
-	if err := checkDispatchSettled(d, settleWait); err != nil {
-		return err
-	}
-	if prior.operatorRetries >= a.Budget {
-		return ErrIneligible
-	}
-	if !d.DBNow.Before(d.SendBy) {
-		return ErrIneligible
-	}
-	effectiveUncertain, ok := d.effectiveUncertain()
-	if !ok {
-		return ErrIneligible
-	}
-	window := h.Transport.IdempotencyWindow()
-	if window <= 0 || d.DBNow.Sub(effectiveUncertain) >= window {
-		return ErrIneligible
-	}
-	currentScope := h.Transport.DedupeScope()
-	if d.DedupeScope == nil || *d.DedupeScope == "" || currentScope == "" || *d.DedupeScope != currentScope {
-		return ErrIneligible
-	}
-	req, err := verifyEligible(ctx, tx, d.Delivery, h)
-	if err != nil {
-		return err
-	}
-	outbound, err := h.Transport.Prepare(req)
-	var zeroHash [sha256.Size]byte
-	if err != nil || outbound.Send == nil || outbound.RequestSHA256 == zeroHash {
-		return ErrIneligible
-	}
-	if len(d.RequestSHA256) != sha256.Size || !bytes.Equal(d.RequestSHA256, outbound.RequestSHA256[:]) {
-		return ErrIneligible
-	}
-	if d.Status == "dispatching" {
-		if _, err := tx.Exec(ctx, `UPDATE app.mail_deliveries
-			SET status = 'uncertain',
-				active_attempt_id = NULL,
-				uncertain_since = COALESCE(uncertain_since, last_attempted_at, first_attempted_at, clock_timestamp()),
-				last_error_code = COALESCE(last_error_code, $2)
-			WHERE delivery_id = $1`, d.ID, mailworker.ErrUnconfirmed.Error()); err != nil {
-			return mapWriteError(err)
-		}
-	}
-	return retryRiverJob(ctx, tx, primary)
-}
-
-func applyConfirmAccepted(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, a Approval, verified VerifiedMessage) (string, error) {
-	if d.Status != "uncertain" && d.Status != "dispatching" && d.Status != "needs_reconciliation" {
-		return VerificationNone, ErrIneligible
-	}
-	mode := VerificationOperatorAsserted
-	var acceptedAt *time.Time
-	if a.RequireProviderCheck {
-		if d.DedupeScope == nil || *d.DedupeScope != verified.DedupeScope {
-			return VerificationNone, ErrIneligible
-		}
-		mode = VerificationProviderRetrieved
-		if !verified.AcceptedAt.IsZero() {
-			acceptedAt = new(verified.AcceptedAt.UTC())
-		}
-	}
-	tag, err := tx.Exec(ctx, `UPDATE app.mail_deliveries
-		SET status = 'accepted',
-			active_attempt_id = NULL,
-			provider_name = $2,
-			provider_message_id = $3,
-			provider_replayed = COALESCE(provider_replayed, false),
-			last_error_code = NULL,
-			accepted_at = COALESCE($4::timestamptz, clock_timestamp()),
-			finalized_at = COALESCE(finalized_at, clock_timestamp())
-		WHERE delivery_id = $1`,
-		d.ID, a.ProviderName, a.ProviderMessageID, acceptedAt)
-	if err != nil {
-		return VerificationNone, mapWriteError(err)
-	}
-	if tag.RowsAffected() != 1 {
-		return VerificationNone, ErrIneligible
-	}
-	if err := cancelOpenJobs(ctx, tx, jobs); err != nil {
-		return VerificationNone, err
-	}
-	return mode, nil
-}
-
-func applyDispose(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, prior priorSummary, settleWait time.Duration) error {
-	if prior.hasDispose || prior.hasReissue {
-		return ErrConflict
-	}
-	if d.Status == "accepted" || d.Status == "cancelled" {
-		return ErrIneligible
-	}
-	if err := checkDispatchSettled(d, settleWait); err != nil {
-		return err
-	}
-	switch d.Status {
-	case "pending", "retryable":
-		if d.UncertainSince != nil {
-			return ErrIneligible
-		}
-		if _, err := tx.Exec(ctx, `UPDATE app.mail_deliveries
-			SET status = 'cancelled',
-				active_attempt_id = NULL,
-				cancel_reason = 'operator_disposed',
-				last_error_code = NULL,
-				finalized_at = clock_timestamp()
-			WHERE delivery_id = $1`, d.ID); err != nil {
-			return mapWriteError(err)
-		}
-	case "uncertain", "dispatching":
-		if _, err := tx.Exec(ctx, `UPDATE app.mail_deliveries
-			SET status = 'needs_reconciliation',
-				active_attempt_id = NULL,
-				uncertain_since = COALESCE(uncertain_since, last_attempted_at, first_attempted_at, clock_timestamp()),
-				last_error_code = COALESCE(last_error_code, $2),
-				finalized_at = COALESCE(finalized_at, clock_timestamp())
-			WHERE delivery_id = $1`, d.ID, mailworker.ErrReconciliationRequired.Error()); err != nil {
-			return mapWriteError(err)
-		}
-	case "failed_permanent", "needs_reconciliation":
-	default:
-		return ErrIneligible
-	}
-	return cancelOpenJobs(ctx, tx, jobs)
-}
-
-func applyReissue(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, prior priorSummary, a Approval, h Handler, settleWait time.Duration) (string, error) {
-	if prior.hasDispose || prior.hasReissue {
-		return "", ErrConflict
-	}
-	if d.Status == "accepted" {
-		return "", ErrIneligible
-	}
-	if d.hadUncertain() && !a.RiskAcknowledged {
-		return "", ErrDenied
-	}
-	if err := checkDispatchSettled(d, settleWait); err != nil {
-		return "", err
-	}
-	if (d.Status == "pending" || d.Status == "retryable") && d.DBNow.Before(d.SendBy) {
-		return "", ErrIneligible
-	}
-	if !a.ReissueSendBy.After(d.DBNow) {
-		return "", ErrIneligible
-	}
-	newVer := d.TemplateVersion
-	if a.ReissueTemplateVer > 0 {
-		if a.ReissueTemplateVer < d.TemplateVersion {
-			return "", ErrIneligible
-		}
-		newVer = a.ReissueTemplateVer
-	}
-	candidate := d.Delivery
-	candidate.TemplateVersion = newVer
-	candidate.SendBy = a.ReissueSendBy.UTC()
-	if _, err := verifyEligible(ctx, tx, candidate, h); err != nil {
-		return "", err
-	}
-	switch d.Status {
-	case "pending", "retryable":
-		if _, err := tx.Exec(ctx, `UPDATE app.mail_deliveries
-			SET status = 'cancelled',
-				active_attempt_id = NULL,
-				cancel_reason = 'expired',
-				last_error_code = NULL,
-				finalized_at = clock_timestamp()
-			WHERE delivery_id = $1`, d.ID); err != nil {
-			return "", mapWriteError(err)
-		}
-	case "uncertain", "dispatching":
-		if _, err := tx.Exec(ctx, `UPDATE app.mail_deliveries
-			SET status = 'needs_reconciliation',
-				active_attempt_id = NULL,
-				uncertain_since = COALESCE(uncertain_since, last_attempted_at, first_attempted_at, clock_timestamp()),
-				last_error_code = COALESCE(last_error_code, $2),
-				finalized_at = COALESCE(finalized_at, clock_timestamp())
-			WHERE delivery_id = $1`, d.ID, mailworker.ErrReconciliationRequired.Error()); err != nil {
-			return "", mapWriteError(err)
-		}
-	case "cancelled", "failed_permanent", "needs_reconciliation":
-	default:
-		return "", ErrIneligible
-	}
-	if err := cancelOpenJobs(ctx, tx, jobs); err != nil {
-		return "", err
-	}
-	inserter, err := jobenqueue.NewInserter()
-	if err != nil {
-		return "", ErrUnavailable
-	}
-	newDeliveryID, inserted, err := mailenqueue.RecordTx(ctx, tx, inserter, mailenqueue.Spec{
-		DeliveryKey:     "reissue:" + a.ID,
-		SourceKind:      d.SourceKind,
-		SourceID:        d.SourceID,
-		TemplateName:    d.TemplateName,
-		TemplateVersion: newVer,
-		SendBy:          a.ReissueSendBy.UTC(),
-	})
-	if err != nil {
-		return "", mapWriteError(err)
-	}
-	if !inserted || newDeliveryID == "" {
-		return "", ErrConflict
-	}
-	return newDeliveryID, nil
-}
-
-func checkDispatchSettled(d deliveryRow, settleWait time.Duration) error {
-	if d.Status != "dispatching" {
-		return nil
-	}
-	if d.LastAttemptedAt == nil || d.DBNow.Sub(*d.LastAttemptedAt) < settleWait {
-		return ErrRunning
-	}
-	return nil
-}
-
-func verifyEligible(ctx context.Context, tx pgx.Tx, d mailworker.Delivery, h Handler) (mailworker.ProviderRequest, error) {
-	prepared, err := h.Prepare(ctx, tx, d)
-	if err != nil {
-		if errors.Is(err, ErrConflict) {
-			return mailworker.ProviderRequest{}, ErrConflict
-		}
-		if errors.Is(err, mailtemplate.ErrUnknown) || errors.Is(err, mailtemplate.ErrInvalid) {
-			return mailworker.ProviderRequest{}, ErrIneligible
-		}
-		return mailworker.ProviderRequest{}, ErrUnavailable
-	}
-	if prepared.RetryErr != nil || !prepared.Eligible {
-		return mailworker.ProviderRequest{}, ErrIneligible
-	}
-	req, err := mailworker.BuildRequest(d, prepared)
-	if err != nil {
-		return mailworker.ProviderRequest{}, ErrIneligible
-	}
-	return req, nil
-}
-
-func retryRiverJob(ctx context.Context, tx pgx.Tx, primary *jobRow) error {
-	client, err := jobenqueue.NewInserter()
-	if err != nil {
-		return ErrUnavailable
-	}
-	_, err = jobrepair.RetryTx(ctx, tx, client, jobrepair.Target{
-		ID:      primary.ID,
-		Kind:    mailenqueue.Kind,
-		Queue:   mailenqueue.Queue,
-		Attempt: primary.Attempt,
-	})
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, jobrepair.ErrRunning):
-		return ErrRunning
-	case errors.Is(err, jobrepair.ErrNotFound), errors.Is(err, jobrepair.ErrMismatch):
-		return ErrIneligible
-	default:
-		return ErrUnavailable
-	}
-}
-
-func cancelOpenJobs(ctx context.Context, tx pgx.Tx, jobs []jobRow) error {
-	var open []int64
-	for _, j := range jobs {
-		switch j.State {
-		case rivertype.JobStateAvailable, rivertype.JobStateRetryable, rivertype.JobStateScheduled, rivertype.JobStatePending:
-			open = append(open, j.ID)
-		case rivertype.JobStateRunning:
-			return ErrRunning
-		case rivertype.JobStateCancelled, rivertype.JobStateCompleted, rivertype.JobStateDiscarded:
-		}
-	}
-	if len(open) == 0 {
-		return nil
-	}
-	client, err := jobenqueue.NewInserter()
-	if err != nil {
-		return ErrUnavailable
-	}
-	for _, id := range open {
-		cancelled, err := client.JobCancelTx(ctx, tx, id)
-		if errors.Is(err, rivertype.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return ErrUnavailable
-		}
-		if cancelled.State == rivertype.JobStateRunning {
-			return ErrRunning
-		}
-	}
-	return nil
-}
-
-func loadDelivery(ctx context.Context, tx pgx.Tx, deliveryID string, forUpdate bool) (deliveryRow, error) {
-	query := `SELECT delivery_key, source_kind, source_id::text, template_name, template_version,
-		send_by, status, dedupe_scope, request_sha256, active_attempt_id::text,
-		attempt_count, first_attempted_at, last_attempted_at, uncertain_since,
-		provider_name, provider_message_id, provider_replayed, cancel_reason,
-		last_error_code, river_job_id, created_at, accepted_at, finalized_at,
-		clock_timestamp() AS db_now
-		FROM app.mail_deliveries
-		WHERE delivery_id = $1`
-	if forUpdate {
-		query += ` FOR UPDATE`
-	}
-	rows, err := tx.Query(ctx, query, deliveryID)
-	if err != nil {
-		return deliveryRow{}, err
-	}
-	d, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[deliveryRow])
-	if err != nil {
-		return deliveryRow{}, err
-	}
-	d.ID = deliveryID
-	return d, nil
-}
-
-func loadJobs(ctx context.Context, tx pgx.Tx, deliveryID string, recordedJobID *int64, forUpdate bool) ([]jobRow, *jobRow, error) {
-	query := `SELECT id, state::text, attempt, max_attempts, scheduled_at, finalized_at, metadata
-		FROM app.river_job
-		WHERE kind = $1 AND queue = $2 AND args @> jsonb_build_object('delivery_id', $3::text)
-		ORDER BY id ASC`
-	if forUpdate {
-		query += ` FOR UPDATE`
-	}
-	rows, err := tx.Query(ctx, query, mailenqueue.Kind, mailenqueue.Queue, deliveryID)
-	if err != nil {
-		return nil, nil, err
-	}
-	list, err := pgx.CollectRows(rows, pgx.RowToStructByName[jobRow])
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(list) == 0 {
-		return nil, nil, nil
-	}
-	primary := &list[len(list)-1]
-	if recordedJobID != nil {
-		if idx := slices.IndexFunc(list, func(j jobRow) bool { return j.ID == *recordedJobID }); idx >= 0 {
-			primary = &list[idx]
-		}
-	}
-	return list, primary, nil
-}
-
-func loadDecisions(ctx context.Context, tx pgx.Tx, deliveryID string) (priorSummary, error) {
-	rows, err := tx.Query(ctx, `SELECT decision_id::text AS decision_id, action, actor, reason, dependent_outcome,
-		evidence_ref, risk_acknowledged, prior_status, prior_job_state, prior_attempt_count,
-		prior_job_attempt, COALESCE(provider_name, '') AS provider_name, COALESCE(provider_message_id, '') AS provider_message_id,
-		verification_mode, COALESCE(replacement_delivery_id::text, '') AS replacement_delivery_id, decided_at
-		FROM app.mail_delivery_recovery
-		WHERE delivery_id = $1
-		ORDER BY decided_at ASC, decision_id ASC`, deliveryID)
-	if err != nil {
-		return priorSummary{}, err
-	}
-	var s priorSummary
-	s.records, err = pgx.AppendRows(s.records, rows, pgx.RowToStructByName[DecisionRecord])
-	if err != nil {
-		return priorSummary{}, err
-	}
-	for _, r := range s.records {
-		switch r.Action {
-		case ActionRetry, ActionRetryIdempotent:
-			s.operatorRetries++
-		case ActionDispose:
-			s.hasDispose = true
-		case ActionReissue:
-			s.hasReissue = true
-			s.replacementDelID = r.ReplacementDeliveryID
-		case ActionConfirmAccepted:
-			s.hasConfirm = true
-		}
-	}
-	return s, nil
-}
-
-type recordedDecision struct {
-	DeliveryID            string
-	Action                string
-	Actor                 string
-	Reason                string
-	DependentOutcome      string
-	EvidenceRef           string
-	RiskAcknowledged      bool
-	PriorStatus           string
-	PriorJobState         string
-	PriorAttemptCount     int64
-	PriorJobAttempt       int
-	ProviderName          string
-	ProviderMessageID     string
-	VerificationMode      string
-	ReplacementDeliveryID string
-	OrigTemplateVer       int64
-	ReplTemplateVer       *int64
-	ReplSendBy            *time.Time
-}
-
-func loadDecisionByID(ctx context.Context, tx pgx.Tx, decisionID string) (recordedDecision, bool, error) {
-	rows, err := tx.Query(ctx, `SELECT r.delivery_id::text AS delivery_id, r.action, r.actor, r.reason, r.dependent_outcome,
-		r.evidence_ref, r.risk_acknowledged, r.prior_status, r.prior_job_state,
-		r.prior_attempt_count, r.prior_job_attempt,
-		COALESCE(r.provider_name, '') AS provider_name, COALESCE(r.provider_message_id, '') AS provider_message_id,
-		r.verification_mode, COALESCE(r.replacement_delivery_id::text, '') AS replacement_delivery_id,
-		orig.template_version AS orig_template_ver, repl.template_version AS repl_template_ver, repl.send_by AS repl_send_by
-		FROM app.mail_delivery_recovery r
-		JOIN app.mail_deliveries orig ON orig.delivery_id = r.delivery_id
-		LEFT JOIN app.mail_deliveries repl ON repl.delivery_id = r.replacement_delivery_id
-		WHERE r.decision_id = $1`, decisionID)
-	if err != nil {
-		return recordedDecision{}, false, err
-	}
-	r, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[recordedDecision])
-	if errors.Is(err, pgx.ErrNoRows) {
-		return recordedDecision{}, false, nil
-	}
-	if err != nil {
-		return recordedDecision{}, false, err
-	}
-	return r, true, nil
-}
-
-func sameDecision(r recordedDecision, a Approval) bool {
-	if r.DeliveryID != a.DeliveryID ||
-		r.Action != a.Action ||
-		r.Actor != a.Actor ||
-		r.Reason != a.Reason ||
-		r.DependentOutcome != a.DependentOutcome ||
-		r.EvidenceRef != a.EvidenceRef ||
-		r.RiskAcknowledged != a.RiskAcknowledged ||
-		r.PriorStatus != a.ExpectedStatus ||
-		r.PriorJobState != a.ExpectedJobState ||
-		r.PriorAttemptCount != a.ExpectedAttempt ||
-		r.PriorJobAttempt != a.ExpectedJobAttempt ||
-		r.ProviderName != a.ProviderName ||
-		r.ProviderMessageID != a.ProviderMessageID {
-		return false
-	}
-	switch a.Action {
-	case ActionConfirmAccepted:
-		wantMode := VerificationOperatorAsserted
-		if a.RequireProviderCheck {
-			wantMode = VerificationProviderRetrieved
-		}
-		if r.VerificationMode != wantMode {
-			return false
-		}
-	case ActionReissue:
-		wantVer := r.OrigTemplateVer
-		if a.ReissueTemplateVer > 0 {
-			wantVer = a.ReissueTemplateVer
-		}
-		if r.ReplTemplateVer == nil || *r.ReplTemplateVer != wantVer {
-			return false
-		}
-		if r.ReplSendBy == nil || !r.ReplSendBy.Equal(a.ReissueSendBy.UTC().Truncate(time.Microsecond)) {
-			return false
-		}
-	}
-	return true
-}
-
-func insertDecision(ctx context.Context, tx pgx.Tx, a Approval, d deliveryRow, jobID *int64, jobState string, jobAttempt int, verificationMode, replacementID string) error {
-	var provName, provMsgID *string
-	if a.ProviderName != "" {
-		provName = new(a.ProviderName)
-	}
-	if a.ProviderMessageID != "" {
-		provMsgID = new(a.ProviderMessageID)
-	}
-	if replacementID != "" && !strict.ValidUUID(replacementID) {
-		return ErrUnavailable
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO app.mail_delivery_recovery
-		(decision_id, delivery_id, river_job_id, action, actor, reason, dependent_outcome,
-		 evidence_ref, risk_acknowledged, prior_status, prior_job_state, prior_attempt_count,
-		 prior_job_attempt, provider_name, provider_message_id, verification_mode, replacement_delivery_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid)`,
-		a.ID, d.ID, jobID, a.Action, a.Actor, a.Reason, a.DependentOutcome,
-		a.EvidenceRef, a.RiskAcknowledged, d.Status, jobState, d.AttemptCount,
-		jobAttempt, provName, provMsgID, verificationMode, replacementID)
-	return err
-}
-
-func mapWriteError(err error) error {
-	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == pgerrcode.UniqueViolation {
-		return ErrConflict
-	}
-	return ErrUnavailable
-}
-
-func buildReport(d deliveryRow, primary *jobRow, jobCount int, prior priorSummary) Report {
-	r := Report{
-		DeliveryID:            d.ID,
-		DeliveryKey:           d.DeliveryKey,
-		SourceKind:            d.SourceKind,
-		SourceID:              d.SourceID,
-		TemplateName:          d.TemplateName,
-		TemplateVersion:       d.TemplateVersion,
-		SendBy:                d.SendBy,
-		Status:                d.Status,
-		AttemptCount:          d.AttemptCount,
-		FirstAttemptedAt:      d.FirstAttemptedAt,
-		LastAttemptedAt:       d.LastAttemptedAt,
-		UncertainSince:        d.UncertainSince,
-		HadUncertain:          d.hadUncertain(),
-		WithinSendWindow:      d.DBNow.Before(d.SendBy),
-		ProviderReplayed:      d.ProviderReplayed,
-		JobState:              JobStateMissing,
-		JobCount:              jobCount,
-		OperatorRetries:       prior.operatorRetries,
-		Closed:                d.Status == "accepted" || d.Status == "cancelled" || prior.hasDispose || prior.hasReissue,
-		ReplacementDeliveryID: prior.replacementDelID,
-		DuplicateRisk:         d.Status == "accepted" && prior.hasReissue,
-		Decisions:             prior.records,
-	}
-	if d.DedupeScope != nil {
-		r.DedupeScope = *d.DedupeScope
-	}
-	if d.ProviderName != nil {
-		r.ProviderName = *d.ProviderName
-	}
-	if d.ProviderMsgID != nil {
-		r.ProviderMessageID = *d.ProviderMsgID
-	}
-	if d.CancelReason != nil {
-		r.CancelReason = *d.CancelReason
-	}
-	if d.LastErrorCode != nil {
-		r.LastErrorCode = mailworker.ReportErrorCode(*d.LastErrorCode)
-	}
-	if d.RiverJobID != nil {
-		r.RiverJobID = *d.RiverJobID
-	}
-	if primary != nil {
-		r.RiverJobID = primary.ID
-		r.JobState = string(primary.State)
-		r.JobAttempt = primary.Attempt
-		r.JobMaxAttempts = primary.MaxAttempts
-		r.OpRef = primary.opRef()
-	}
-	return r
-}
-
-func populateDiagnostics(ctx context.Context, tx pgx.Tx, d deliveryRow, h Handler, r *Report) {
-	if h.Transport != nil {
-		currentScope := h.Transport.DedupeScope()
-		if d.hadUncertain() {
-			r.ScopeMatches = new(d.DedupeScope != nil && *d.DedupeScope != "" && currentScope != "" && *d.DedupeScope == currentScope)
-		} else if d.DedupeScope != nil && *d.DedupeScope != "" && currentScope != "" {
-			r.ScopeMatches = new(*d.DedupeScope == currentScope)
-		}
-		if effective, ok := d.effectiveUncertain(); ok && d.hadUncertain() {
-			window := h.Transport.IdempotencyWindow()
-			r.WithinDedupeWindow = new(window > 0 && d.DBNow.Sub(effective) < window)
-		}
-	}
-	if h.Prepare == nil {
-		return
-	}
-	prepared, err := h.Prepare(ctx, tx, d.Delivery)
-	if err != nil {
-		r.Eligible = new(false)
-		if errors.Is(err, mailtemplate.ErrUnknown) || errors.Is(err, mailtemplate.ErrInvalid) {
-			r.EligibilityReason = mailworker.ErrRenderFailed.Error()
-		} else {
-			r.EligibilityReason = mailworker.ErrUnavailable.Error()
-		}
-		return
-	}
-	if prepared.RetryErr != nil {
-		r.Eligible = new(false)
-		if errors.Is(prepared.RetryErr, mailworker.ErrRecipientMissing) {
-			r.EligibilityReason = mailworker.ErrRecipientMissing.Error()
-		} else {
-			r.EligibilityReason = mailworker.ErrUnavailable.Error()
-		}
-		return
-	}
-	if !prepared.Eligible {
-		r.Eligible = new(false)
-		r.EligibilityReason = cmp.Or(strings.TrimSpace(prepared.CancelReason), "ineligible")
-		return
-	}
-	req, err := mailworker.BuildRequest(d.Delivery, prepared)
-	if err != nil {
-		r.Eligible = new(false)
-		r.EligibilityReason = mailworker.ErrRenderFailed.Error()
-		return
-	}
-	r.Eligible = new(true)
-	if h.Transport != nil && len(d.RequestSHA256) == sha256.Size {
-		outbound, err := h.Transport.Prepare(req)
-		if err == nil {
-			r.HashMatches = new(bytes.Equal(d.RequestSHA256, outbound.RequestSHA256[:]))
-		}
-	}
 }

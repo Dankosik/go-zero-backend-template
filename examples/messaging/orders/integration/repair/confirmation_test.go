@@ -14,7 +14,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/examples/messaging/orders/integration"
 	"example.com/backend/internal/platform/jetstream"
@@ -22,6 +21,7 @@ import (
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -63,7 +63,7 @@ func TestLostPublishConfirmation(t *testing.T) {
 	check(t, db.QueryRow(ctx, "SELECT args FROM app.river_job WHERE kind=$1", outbox.Kind).Scan(&original))
 	want, err := original.Message()
 	check(t, err)
-	log := logtest.NewCollector(t)
+	log := safelogtest.Capture(t)
 	first := jobs.NewRegistry()
 	rehearsal.RegisterExpiry(first, worker)
 	entered := make(chan struct{})

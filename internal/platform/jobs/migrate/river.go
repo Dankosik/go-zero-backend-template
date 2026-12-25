@@ -1,10 +1,12 @@
 package migrate
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"log/slog"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -53,7 +55,17 @@ func (River) Plan() (*migrate.RiverRelease, error) {
 	return r, nil
 }
 
+func validRiverRoles(roles []string) bool {
+	return slices.Equal(roles, []string{"worker"}) || slices.Equal(roles, []string{"app", "worker"})
+}
+
 func (River) Apply(ctx context.Context, pool *pgxpool.Pool, r *migrate.RiverRelease) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pool == nil || r == nil || r.Target <= 0 {
+		return migrate.ErrBundle
+	}
 	m, err := migrator(pool)
 	if err != nil {
 		return migrate.ErrBundle
@@ -64,10 +76,7 @@ func (River) Apply(ctx context.Context, pool *pgxpool.Pool, r *migrate.RiverRele
 	}
 	res, err := m.Validate(ctx, &rivermigrate.ValidateOpts{TargetVersion: r.Target})
 	if err != nil || !res.OK {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return migrate.ErrPostconditions
+		return cmp.Or(ctx.Err(), migrate.ErrPostconditions)
 	}
 	return nil
 }
@@ -95,13 +104,19 @@ const riverObjects = `SELECT
 			AND pg_get_expr(indpred,indrelid) LIKE '%river_job_state_in_bitmask(unique_states, state)%'))`
 
 func (River) Verify(ctx context.Context, tx *sql.Tx, p migrate.Profile, complete bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if tx == nil || p.River == nil || p.River.Target <= 0 || !validRiverRoles(p.Roles) {
+		return migrate.ErrHistory
+	}
 	var installed, admitted, granted bool
 	err := tx.QueryRowContext(ctx, `SELECT to_regclass('app.river_migration') IS NOT NULL,
 		count(*)>0, count(g.version_id)>0
 		FROM migrations.release_file f LEFT JOIN migrations.goose_db_version g ON g.version_id=f.version
 		WHERE f.name LIKE '%\_river.sql'`).Scan(&installed, &admitted, &granted)
 	if err != nil || installed && !admitted {
-		return migrate.ErrHistory
+		return cmp.Or(ctx.Err(), migrate.ErrHistory)
 	}
 	var version int
 	var ok bool
@@ -111,11 +126,11 @@ func (River) Verify(ctx context.Context, tx *sql.Tx, p migrate.Profile, complete
 			AND bool_and(coalesce(to_jsonb(m)->>'line','main') = $1)
 			FROM app.river_migration m`, p.River.Line).Scan(&version, &ok)
 		if err != nil || !ok || version == 0 || version > p.River.Target {
-			return migrate.ErrHistory
+			return cmp.Or(ctx.Err(), migrate.ErrHistory)
 		}
 	}
 	if err := tx.QueryRowContext(ctx, riverObjects, version).Scan(&ok); err != nil || !ok {
-		return migrate.ErrHistory
+		return cmp.Or(ctx.Err(), migrate.ErrHistory)
 	}
 	if !complete && !granted {
 		return nil
@@ -124,7 +139,7 @@ func (River) Verify(ctx context.Context, tx *sql.Tx, p migrate.Profile, complete
 		return migrate.ErrHistory
 	}
 	if err := tx.QueryRowContext(ctx, riverGrants, strings.Join(p.Roles, ",")).Scan(&ok); err != nil || !ok {
-		return migrate.ErrPostconditions
+		return cmp.Or(ctx.Err(), migrate.ErrPostconditions)
 	}
 	return nil
 }
@@ -160,6 +175,7 @@ const riverGrants = `WITH objects AS (
 			unnest(CASE WHEN fields='' THEN ARRAY[''] ELSE string_to_array(fields, ' ') END), privilege_type, false
 		FROM privileges, unnest(string_to_array($1, ',')) suffix WHERE NOT worker_only OR suffix='worker'
 	)
-	SELECT NOT EXISTS (
+	SELECT EXISTS (SELECT FROM expected WHERE object_name = 'river_leader')
+	AND NOT EXISTS (
 		(TABLE expected EXCEPT TABLE actual) UNION ALL (TABLE actual EXCEPT TABLE expected)
 	)`

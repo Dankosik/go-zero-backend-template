@@ -8,16 +8,17 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/bearer/bearertest"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 type exchangeProvider struct {
@@ -113,7 +114,7 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 	}
 
 	recorder := oteltest.RecordSpans(t)
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.CaptureRaw(t)
 
 	subjectRaw := p.signSubject(t, "openid invitations.get invitations.create", 120)
 	ctx := p.authenticatedContext(t, trust, subjectRaw)
@@ -342,7 +343,7 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	})
 
 	t.Run("canceled", func(t *testing.T) {
-		logs := logtest.NewCollector(t)
+		logs := safelogtest.CaptureRaw(t)
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
 		if _, err := ex.Exchange(canceled, req); !errors.Is(err, context.Canceled) {
@@ -353,8 +354,61 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("non_200_body_timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		p.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		})
+		if _, err := ex.Exchange(ctx, req); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("non-200 slow body timeout = %v, want DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("non_200_body_canceled", func(t *testing.T) {
+		logs := safelogtest.CaptureRaw(t)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		headersSent := make(chan struct{})
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		p.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = http.NewResponseController(w).Flush()
+			close(headersSent)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		})
+		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		wg.Go(func() {
+			select {
+			case <-headersSent:
+				cancel()
+			case <-release:
+			}
+		})
+		if _, err := ex.Exchange(cancelCtx, req); !errors.Is(err, context.Canceled) {
+			t.Fatalf("non-200 slow body cancel = %v, want Canceled", err)
+		}
+		if strings.Contains(logs.String(), `"rejected"`) || strings.Contains(logs.String(), `"unavailable"`) {
+			t.Fatalf("canceled non-200 body logged unexpected outcome: %s", logs.String())
+		}
+	})
+
 	t.Run("jwks_outage_during_exchange_returns_unavailable", func(t *testing.T) {
-		logs := logtest.NewCollector(t)
+		logs := safelogtest.CaptureRaw(t)
 		rotatedKey := newSigningKey(t, "k2-rotated")
 		subjectLong := p.signSubject(t, "openid invitations.get", 300)
 		longCtx := p.authenticatedContext(t, trust, subjectLong)

@@ -139,7 +139,7 @@ func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room
 		return "", err
 	}
 	defer conn.Release()
-	return postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (string, bool, error) {
+	return postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (string, bool, error) {
 		var rooms []string
 		err := tx.QueryRow(ctx, `SELECT rooms FROM office_staff
 			WHERE customer_id = $1 AND office = $2 FOR UPDATE`, member.ID, member.Office).Scan(&rooms)

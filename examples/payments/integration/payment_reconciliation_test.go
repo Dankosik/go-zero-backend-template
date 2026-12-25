@@ -28,7 +28,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -48,6 +47,7 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/paymenttest"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
@@ -1219,7 +1219,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 	})
 
 	t.Run("guardsForScopeDriftExpiredWindowZeroCapabilityKeyRotationAndLostTx0Commit", func(t *testing.T) {
-		logs := logtest.NewCollector(t)
+		logs := safelogtest.Capture(t)
 
 		resScope := uuid.New().String()
 		accScope, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
@@ -2736,7 +2736,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 				keyCanary   = "test-otel-marker"
 				bodyCanary  = "raw-body-otel-marker"
 			)
-			logs := logtest.NewCollector(t)
+			logs := safelogtest.Capture(t)
 			rec := tracetest.NewSpanRecorder()
 			tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
 			prevTP := otel.GetTracerProvider()
@@ -3573,7 +3573,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		check(t, err)
 		t.Cleanup(liveClient.CloseIdleConnections)
 
-		raceLogs := logtest.NewCollector(t)
+		raceLogs := safelogtest.Capture(t)
 		raceCfg := cluster.Config("payments_app")
 		raceCfg.MaxConns = 4
 		baseRacePool, err := postgres.NewPool(ctx, "payments", raceCfg)

@@ -12,14 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx/logtest"
-
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
 func TestNewProtectedRejectsFIFOWithoutBlocking(t *testing.T) {
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 	dir := t.TempDir()
 	now := time.Now()
 	validFiles := writeProtectedCertPair(t, dir, "valid", now.Add(-time.Hour), now.Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})

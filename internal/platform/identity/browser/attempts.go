@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"net/http"
 	"time"
 
@@ -39,9 +38,9 @@ func (s *Server) beginLogin(w http.ResponseWriter, r *http.Request, previousSess
 	return a, nil
 }
 
-func (s *Server) beginLogout(w http.ResponseWriter, r *http.Request, priorBinding string) (string, error) {
+func (s *Server) beginLogout(w http.ResponseWriter, r *http.Request) (string, error) {
 	a := attempt{state: rand.Text()}
-	if err := s.insertAttempt(w, r, a, priorBinding, true); err != nil {
+	if err := s.insertAttempt(w, r, a, "", true); err != nil {
 		return "", err
 	}
 	return a.state, nil
@@ -114,26 +113,12 @@ func (s *Server) consumeLogout(r *http.Request, state string) error {
 }
 
 func PruneAttempts(ctx context.Context, pool *pgxpool.Pool) error {
-	if pool == nil {
-		return fmt.Errorf("prune identity attempts: pool is nil: %w", identity.ErrUnavailable)
-	}
-	for {
-		tag, err := pool.Exec(ctx, `WITH batch AS (
-				SELECT state_hash FROM identity_attempts
-				WHERE expires_at<=statement_timestamp()
-				LIMIT $1
-				FOR UPDATE SKIP LOCKED
-			)
-			DELETE FROM identity_attempts USING batch
-			WHERE identity_attempts.state_hash=batch.state_hash`, pruneBatch)
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			return fmt.Errorf("prune identity attempts: %w", identity.ErrUnavailable)
-		}
-		if tag.RowsAffected() < pruneBatch {
-			return nil
-		}
-	}
+	return pruneBatched(ctx, pool, "prune identity attempts", `WITH batch AS (
+			SELECT state_hash FROM identity_attempts
+			WHERE expires_at<=statement_timestamp()
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		DELETE FROM identity_attempts USING batch
+		WHERE identity_attempts.state_hash=batch.state_hash`)
 }

@@ -73,6 +73,14 @@ func TestValidOriginCanonicalBounds(t *testing.T) {
 		"https://user@app.example.test",
 		"https://*.example.test",
 		"https://app.example.test%2f",
+		"https://[0:0::1]:8443",
+		"https://0.0.0.0",
+		"https://[::]:8443",
+		"https://[::ffff:127.0.0.1]:8443",
+		"https://224.0.0.1:8443",
+		"https://bad_host",
+		"https://app.example.test.",
+		"https://-bad.example.test",
 	} {
 		if validOrigin(invalid) {
 			t.Errorf("validOrigin(%q) = true, want false", invalid)
@@ -220,5 +228,8 @@ func TestRevokeAuthEscapesBasicCredentials(t *testing.T) {
 		}
 	default:
 		t.Fatal("revocation request was not sent")
+	}
+	if srv.cfg.ClientSecret != "" {
+		t.Fatalf("cfg.ClientSecret was not scrubbed after New: %q", srv.cfg.ClientSecret)
 	}
 }

@@ -18,13 +18,13 @@ import (
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
@@ -134,7 +134,7 @@ func (site *invitationSite) count(t *testing.T, n int) {
 func TestProtectedInvitation(t *testing.T) {
 	site := newSite(t)
 	api := site.mount(t, site.App, site.team)
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.Capture(t)
 	defer api.Close()
 	bad := site.post(t, api, "{")
 	bad.Header.Del("Idempotency-Key")
@@ -329,7 +329,7 @@ func TestLostInvitationReply(t *testing.T) {
 			first := site.mount(t, writer, site.team)
 			second := site.mount(t, site.App, site.team)
 			second.beforeCommit = func() error { return svc.ErrDependencyUnavailable }
-			logs := logtest.NewCollector(t)
+			logs := safelogtest.Capture(t)
 			defer gate.Drop()
 			r := site.post(t, first, payload)
 			if phase == "Commit" {
@@ -514,7 +514,7 @@ func TestInvitationWinner(t *testing.T) {
 			check(t, err)
 			t.Cleanup(pool.Close)
 			other := site.mount(t, pool, site.team)
-			logs := logtest.NewCollector(t)
+			logs := safelogtest.Capture(t)
 			k := `"` + uuid.New().String() + `"`
 			attempt := func(api *replica, body string) *http.Request {
 				r := site.post(t, api, body)

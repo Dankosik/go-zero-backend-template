@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"errors"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -87,10 +86,7 @@ func (t *Trust) VerifyLogout(ctx context.Context, raw, clientID string) (Princip
 func (t *Trust) verifyOIDC(ctx context.Context, raw, typ, clientID string) (jwt.MapClaims, error) {
 	tok, err := t.parse(ctx, raw, typ, clientID)
 	if err != nil {
-		if errors.Is(err, ErrUnavailable) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
-		}
-		return nil, ErrInvalid
+		return nil, err
 	}
 	if tok.expired || !azpMatches(tok.claims, clientID) {
 		return nil, ErrInvalid

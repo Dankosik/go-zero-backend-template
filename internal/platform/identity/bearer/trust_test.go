@@ -427,7 +427,11 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	key.public.KID = "new"
 	token := key.sign(t, "JWT", s.claims("JWT"))
 	bind := identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"}
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	started, release := make(chan struct{}, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	s.handle(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case started <- struct{}{}:
@@ -444,10 +448,10 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	first := make(chan error, 1)
-	go func() {
+	workers.Go(func() {
 		_, err := trust.VerifyLoginID(ctx, token, bind)
 		first <- err
-	}()
+	})
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):
@@ -463,18 +467,19 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	var ready sync.WaitGroup
 	ready.Add(n)
 	for range n {
-		go func() {
+		workers.Go(func() {
 			ready.Done()
 			_, err := trust.VerifyLoginID(t.Context(), token, bind)
 			results <- err
-		}()
+		})
 	}
 	ready.Wait()
 	cancel()
 	if err := <-first; !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled caller = %v, want context.Canceled", err)
 	}
-	close(release)
+	unblock()
+	workers.Wait()
 	for range n {
 		if err := <-results; err != nil {
 			t.Fatal(err)
@@ -595,10 +600,11 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 }
 
 func TestTrustRequiresTLS13(t *testing.T) {
+	key := newSigningKey(t, "k")
 	var hits atomic.Int32
 	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
-		_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{newSigningKey(t, "k").public}})
+		_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
 	}))
 	srv.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
 	srv.StartTLS()

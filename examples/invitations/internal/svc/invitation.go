@@ -10,7 +10,7 @@ import (
 
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
@@ -44,7 +44,7 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (type
 	if !actor.valid() {
 		return types.Invitation{}, ErrForbidden
 	}
-	ctx, cancel := local.OperationContext(parent, readTimeout)
+	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
 	db := inv.db()
 	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
@@ -71,7 +71,7 @@ func (inv Invitations) MailSource(parent context.Context, id string) (MailSource
 	if !strict.ValidUUID(id) {
 		return MailSource{}, ErrNotFound
 	}
-	ctx, cancel := local.OperationContext(parent, readTimeout)
+	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
 	db := inv.db()
 	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)

@@ -3,6 +3,7 @@ package endpoint
 import (
 	"errors"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -57,4 +58,27 @@ func DNSName(host string) bool {
 		}
 	}
 	return !numeric.MatchString(labels[len(labels)-1])
+}
+
+func URLHost(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := u.Hostname()
+	port := u.Port()
+	wantHost := host
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.String() != host || ip.Zone() != "" || ip.IsUnspecified() || ip.Is4In6() || ip.IsMulticast() {
+			return false
+		}
+		if ip.Is6() {
+			wantHost = "[" + host + "]"
+		}
+	} else if !DNSName(host) {
+		return false
+	}
+	if port != "" {
+		wantHost += ":" + port
+	}
+	return u.Host == wantHost
 }

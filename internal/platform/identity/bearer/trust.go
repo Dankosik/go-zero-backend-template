@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
@@ -146,7 +145,7 @@ func validIssuer(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.String() != raw ||
 		strings.HasSuffix(u.Host, ":") || strings.ContainsAny(raw, "?#%*;") || path.Clean(u.Path) != u.Path ||
-		!validIssuerHost(u) {
+		!endpoint.URLHost(u) {
 		return false
 	}
 	if port := u.Port(); port != "" {
@@ -156,15 +155,6 @@ func validIssuer(raw string) bool {
 		}
 	}
 	return path.Base(path.Dir(u.Path)) == "realms"
-}
-
-func validIssuerHost(u *url.URL) bool {
-	host := u.Hostname()
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.String() == host && ip.Zone() == "" && !ip.IsUnspecified() && !ip.Is4In6() && !ip.IsMulticast() &&
-			ip.Is6() == strings.HasPrefix(u.Host, "[")
-	}
-	return !strings.HasPrefix(u.Host, "[") && endpoint.DNSName(host)
 }
 
 type closedTransport struct{}

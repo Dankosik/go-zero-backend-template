@@ -271,7 +271,39 @@ func TestReasonErrorsImplementJobReason(t *testing.T) {
 	if nilSend.Error() != "mail_unconfirmed" {
 		t.Fatalf("nil SendError.Error() = %q, want mail_unconfirmed", nilSend.Error())
 	}
+	for _, tc := range []struct {
+		kind mailworker.OutcomeKind
+		want error
+	}{
+		{mailworker.OutcomeRejectedPermanent, mailworker.ErrRejected},
+		{mailworker.OutcomeRetryableConfig, mailworker.ErrAuthOrDomain},
+		{mailworker.OutcomeRateLimited, mailworker.ErrRateLimited},
+		{mailworker.OutcomeUnavailable, mailworker.ErrUnavailable},
+		{mailworker.OutcomeConcurrent, mailworker.ErrConcurrent},
+		{mailworker.OutcomeConflict, mailworker.ErrConflict},
+		{mailworker.OutcomeUnconfirmed, mailworker.ErrUnconfirmed},
+		{mailworker.OutcomeInvalidReply, mailworker.ErrInvalidReply},
+		{mailworker.OutcomeKind(0), mailworker.ErrUnconfirmed},
+		{mailworker.OutcomeKind(99), mailworker.ErrUnconfirmed},
+	} {
+		se := &mailworker.SendError{Kind: tc.kind}
+		if !errors.Is(se, tc.want) || se.Error() != tc.want.Error() {
+			t.Fatalf("SendError{Kind:%d} = (%v, %q), want %v", tc.kind, se, se.Error(), tc.want)
+		}
+	}
+	if got := mailworker.ReportErrorCode(""); got != "mail_unknown" {
+		t.Fatalf("ReportErrorCode empty = %q, want mail_unknown", got)
+	}
+	if got := mailworker.ReportErrorCode("custom_error"); got != "mail_unknown" {
+		t.Fatalf("ReportErrorCode unknown = %q, want mail_unknown", got)
+	}
 	if p := mailworker.Retry(nil); !errors.Is(p.RetryErr, mailworker.ErrUnavailable) {
 		t.Fatalf("Retry(nil) = %+v, want ErrUnavailable", p)
+	}
+}
+
+func TestCheckAccessNilPool(t *testing.T) {
+	if err := mailworker.CheckAccess(t.Context(), nil); !errors.Is(err, jobs.ErrAccess) {
+		t.Fatalf("CheckAccess(nil) = %v, want ErrAccess", err)
 	}
 }

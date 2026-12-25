@@ -17,6 +17,12 @@ var (
 )
 
 func Process(ctx context.Context, pool *pgxpool.Pool, d Delivery, apply func(context.Context, pgx.Tx, Delivery) error) error {
+	if apply == nil {
+		return ErrConfig
+	}
+	if pool == nil {
+		return ErrAccess
+	}
 	err := Transact(ctx, pool, func(tx pgx.Tx) error { return apply(ctx, tx, d) })
 	var reason Reason
 	switch {
@@ -43,6 +49,12 @@ func Process(ctx context.Context, pool *pgxpool.Pool, d Delivery, apply func(con
 }
 
 func Transact(ctx context.Context, pool *pgxpool.Pool, work func(pgx.Tx) error) error {
+	if work == nil {
+		return ErrConfig
+	}
+	if pool == nil {
+		return ErrAccess
+	}
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err

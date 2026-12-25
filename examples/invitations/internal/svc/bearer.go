@@ -8,6 +8,7 @@ import (
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
@@ -69,7 +70,7 @@ func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Acce
 }
 
 func (inv Invitations) resolveAccount(parent context.Context, access identity.Access, caller *Caller) error {
-	ctx, cancel := local.OperationContext(parent, readTimeout)
+	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
 	db := inv.db()
 	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)

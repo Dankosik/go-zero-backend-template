@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/pathvar"
@@ -30,6 +29,7 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
@@ -147,7 +147,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.CaptureRaw(t)
 	recorder := oteltest.RecordSpans(t)
 
 	var routes *rest.Serverless

@@ -14,19 +14,24 @@ import (
 	"example.com/backend/internal/platform/web"
 )
 
-func checkProblem(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
+func checkProblemParts(t *testing.T, gotStatus int, header http.Header, raw []byte, status int, code string) {
 	t.Helper()
 	var body struct {
 		Status int    `json:"status"`
 		Code   string `json:"code"`
 		Title  string `json:"title"`
 	}
-	err := json.Unmarshal(w.Body.Bytes(), &body, json.RejectUnknownMembers(true))
-	if err != nil || w.Header().Get("Content-Type") != "application/problem+json" ||
-		w.Code != status || body.Status != status || body.Code != code || body.Title == "" ||
-		strings.Contains(w.Body.String(), "private-marker") {
-		t.Fatalf("want %d %s, got %d %s %s", status, code, w.Code, w.Header(), w.Body)
+	err := json.Unmarshal(raw, &body, json.RejectUnknownMembers(true))
+	if err != nil || header.Get("Content-Type") != "application/problem+json" ||
+		gotStatus != status || body.Status != status || body.Code != code || body.Title == "" ||
+		strings.Contains(string(raw), "private-marker") {
+		t.Fatalf("want %d %s, got %d %s %s", status, code, gotStatus, header, raw)
 	}
+}
+
+func checkProblem(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	checkProblemParts(t, w.Code, w.Header(), w.Body.Bytes(), status, code)
 }
 
 type statusError int

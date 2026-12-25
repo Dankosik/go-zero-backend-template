@@ -3,7 +3,6 @@
 package rpctls_test
 
 import (
-	"crypto/x509"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -36,7 +35,7 @@ func TestRPCTLSRejectsFIFOWithoutBlockingOrDisclosure(t *testing.T) {
 			tc.edit(&files)
 			done := make(chan error, 1)
 			go func() {
-				_, err := files.Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
+				_, err := files.ServerCredentials([]string{"quotes.test"})
 				done <- err
 			}()
 			select {

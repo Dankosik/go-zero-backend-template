@@ -89,6 +89,7 @@ func TestCommitOutcome(t *testing.T) {
 		{"unknown_statement", &pgconn.PgError{Code: "40003"}, postgres.ErrCommitUnknown},
 		{"unknown_transaction", &pgconn.PgError{Code: "08007"}, postgres.ErrCommitUnknown},
 		{"unrecognized_constraint", &pgconn.PgError{Code: "23514"}, postgres.ErrCommitUnknown},
+		{"typed_nil_pg_error", (*pgconn.PgError)(nil), postgres.ErrCommitUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -149,4 +150,15 @@ func TestCanceledCommitAndBoundedRollback(t *testing.T) {
 			t.Fatalf("rollback of a closed transaction returned %v", err)
 		}
 	})
+}
+
+func TestWriteRejectsNilConn(t *testing.T) {
+	t.Parallel()
+	val, err := postgres.Write(t.Context(), nil, 100*time.Millisecond, postgres.Observer{}, func(context.Context, pgx.Tx) (int, bool, error) {
+		t.Fatal("save called with nil conn")
+		return 1, true, nil
+	})
+	if val != 0 || !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("Write(nil conn) = (%d, %v), want (0, ErrTarget)", val, err)
+	}
 }

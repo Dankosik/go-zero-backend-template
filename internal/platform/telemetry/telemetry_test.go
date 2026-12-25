@@ -3,6 +3,7 @@ package telemetry_test
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -29,8 +30,10 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
@@ -39,16 +42,15 @@ import (
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/telemetry"
 )
 
 func saveGlobals(t *testing.T) {
 	t.Helper()
 	oteltest.IsolateGlobals(t)
-	prevWriter := logx.Reset()
-	t.Cleanup(func() {
-		logx.SetWriter(prevWriter)
-	})
+	safelogtest.Discard(t)
 }
 
 func writeCertPEM(t *testing.T, cert *x509.Certificate) string {
@@ -61,10 +63,8 @@ func writeCertPEM(t *testing.T, cert *x509.Certificate) string {
 	return file
 }
 
-func newTLSCollector(t *testing.T, status int) (*httptest.Server, string, *collectorCapture) {
-	t.Helper()
-	capture := &collectorCapture{}
-	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func otlpCaptureHandler(capture *collectorCapture, status int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		var reader io.Reader = r.Body
 		if r.Header.Get("Content-Encoding") == "gzip" {
 			gz, err := gzip.NewReader(r.Body)
@@ -78,7 +78,13 @@ func newTLSCollector(t *testing.T, status int) (*httptest.Server, string, *colle
 		body, _ := io.ReadAll(reader)
 		capture.add(r.URL.Path, body)
 		w.WriteHeader(status)
-	}))
+	}
+}
+
+func newTLSCollector(t *testing.T, status int) (*httptest.Server, string, *collectorCapture) {
+	t.Helper()
+	capture := &collectorCapture{}
+	srv := httptest.NewTestServer(t, otlpCaptureHandler(capture, status))
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	srv.StartTLS()
 	caFile := writeCertPEM(t, srv.Certificate())
@@ -158,27 +164,9 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 func TestOTLPExportMarkerGate(t *testing.T) {
 	saveGlobals(t)
-	var logs syncBuffer
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := safelogtest.Capture(t)
 
 	srv, caFile, captured := newTLSCollector(t, http.StatusOK)
 	endpoint := strings.TrimPrefix(srv.URL, "https://")
@@ -192,6 +180,7 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
 
 	const (
 		traceID       = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -284,8 +273,7 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 
 func TestOTLPExportAssignsDistinctOpaqueInstanceIDs(t *testing.T) {
 	saveGlobals(t)
-	var logs syncBuffer
-	logx.SetWriter(logx.NewWriter(&logs))
+	_ = safelogtest.Capture(t)
 
 	srv, caFile, captured := newTLSCollector(t, http.StatusOK)
 	endpoint := strings.TrimPrefix(srv.URL, "https://")
@@ -301,6 +289,7 @@ func TestOTLPExportAssignsDistinctOpaqueInstanceIDs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
 		spanCtx, span := otel.Tracer("telemetry-test").Start(t.Context(), "replica.ping")
 		counter, err := otel.Meter("telemetry-test").Int64Counter("replica_ticks_total")
 		if err != nil {
@@ -463,8 +452,7 @@ func decodeOTLPNames(t *testing.T, capture *collectorCapture) (spans map[string]
 
 func TestCollectorOutageNeverBlocksRequestsOrShutdown(t *testing.T) {
 	saveGlobals(t)
-	var logs syncBuffer
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := safelogtest.Capture(t)
 
 	_, caFile, _ := newTLSCollector(t, http.StatusServiceUnavailable)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -473,6 +461,7 @@ func TestCollectorOutageNeverBlocksRequestsOrShutdown(t *testing.T) {
 	}
 	accepted := make(chan net.Conn, 64)
 	go func() {
+		defer close(accepted)
 		for {
 			c, err := ln.Accept()
 			if err != nil {
@@ -487,13 +476,8 @@ func TestCollectorOutageNeverBlocksRequestsOrShutdown(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		_ = ln.Close()
-		for {
-			select {
-			case c := <-accepted:
-				_ = c.Close()
-			default:
-				return
-			}
+		for c := range accepted {
+			_ = c.Close()
 		}
 	})
 
@@ -507,6 +491,7 @@ func TestCollectorOutageNeverBlocksRequestsOrShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
 
 	counter, err := otel.Meter("telemetry-test").Int64Counter("outage_requests_total")
 	if err != nil {
@@ -545,8 +530,7 @@ func TestCollectorOutageNeverBlocksRequestsOrShutdown(t *testing.T) {
 
 func TestOTLPCollectorRestartRecovery(t *testing.T) {
 	saveGlobals(t)
-	var logs syncBuffer
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := safelogtest.Capture(t)
 
 	cert, caFile := newLoopbackCert(t)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -598,21 +582,7 @@ func TestOTLPCollectorRestartRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	capture := &collectorCapture{}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var reader io.Reader = r.Body
-		if r.Header.Get("Content-Encoding") == "gzip" {
-			gz, err := gzip.NewReader(r.Body)
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			defer gz.Close()
-			reader = gz
-		}
-		body, _ := io.ReadAll(reader)
-		capture.add(r.URL.Path, body)
-		w.WriteHeader(http.StatusOK)
-	}))
+	srv := httptest.NewUnstartedServer(otlpCaptureHandler(capture, http.StatusOK))
 	_ = srv.Listener.Close()
 	srv.Listener = ln2
 	srv.TLS = &tls.Config{
@@ -638,8 +608,7 @@ func TestOTLPCollectorRestartRecovery(t *testing.T) {
 
 func TestOTLPRejectsTLS12Collector(t *testing.T) {
 	saveGlobals(t)
-	var logs syncBuffer
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := safelogtest.Capture(t)
 
 	cert, caFile := newLoopbackCert(t)
 	var hits atomic.Int32
@@ -663,6 +632,7 @@ func TestOTLPRejectsTLS12Collector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
 
 	ctx, span := otel.Tracer("telemetry-test").Start(t.Context(), "tls12.span")
 	counter, err := otel.Meter("telemetry-test").Int64Counter("tls12_ops_total")
@@ -690,8 +660,7 @@ func TestOTLPRejectsTLS12Collector(t *testing.T) {
 
 func TestOTLPDoesNotFollowRedirects(t *testing.T) {
 	saveGlobals(t)
-	var logs syncBuffer
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := safelogtest.Capture(t)
 
 	cert, caFile := newLoopbackCert(t)
 	var targetHits atomic.Int32
@@ -716,6 +685,7 @@ func TestOTLPDoesNotFollowRedirects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
 
 	ctx, span := otel.Tracer("telemetry-test").Start(t.Context(), "redirect.span")
 	counter, err := otel.Meter("telemetry-test").Int64Counter("redirect_ops_total")
@@ -755,8 +725,7 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			saveGlobals(t)
-			var logs syncBuffer
-			logx.SetWriter(logx.NewWriter(&logs))
+			logs := safelogtest.Capture(t)
 
 			cert, caFile := newLoopbackCert(t)
 			var traceHits, metricHits atomic.Int32
@@ -785,6 +754,7 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
 
 			ctx, span := otel.Tracer("telemetry-test").Start(t.Context(), "oversized.span")
 			counter, err := otel.Meter("telemetry-test").Int64Counter("oversized_ops_total")
@@ -809,8 +779,7 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 
 func TestOTLPPostTLSHangRespectsExportTimeoutAndShutdown(t *testing.T) {
 	saveGlobals(t)
-	var logs syncBuffer
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := safelogtest.Capture(t)
 
 	cert, caFile := newLoopbackCert(t)
 	entered := make(chan struct{}, 16)
@@ -845,6 +814,7 @@ func TestOTLPPostTLSHangRespectsExportTimeoutAndShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
 
 	counter, err := otel.Meter("telemetry-test").Int64Counter("hang_ops_total")
 	if err != nil {
@@ -880,5 +850,106 @@ func TestOTLPPostTLSHangRespectsExportTimeoutAndShutdown(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), endpoint) || strings.Contains(logs.String(), "127.0.0.1") {
 		t.Fatalf("post-TLS stall leaked endpoint in logs: %s", logs.String())
+	}
+}
+
+func TestStartFailureLeavesGlobalsUntouched(t *testing.T) {
+	saveGlobals(t)
+	_ = safelogtest.Capture(t)
+	srv, caFile, _ := newTLSCollector(t, http.StatusOK)
+	endpoint := strings.TrimPrefix(srv.URL, "https://")
+
+	sentinelTP := tracenoop.NewTracerProvider()
+	sentinelMP := metricnoop.NewMeterProvider()
+	sentinelProp := propagation.Baggage{}
+	otel.SetTracerProvider(sentinelTP)
+	otel.SetMeterProvider(sentinelMP)
+	otel.SetTextMapPropagator(sentinelProp)
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		cfg  telemetry.Config
+	}{
+		{
+			name: "missing_ca_file",
+			ctx:  t.Context(),
+			cfg:  telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: filepath.Join(t.TempDir(), "missing.pem"), SampleRatio: 1},
+		},
+		{
+			name: "canceled_exporter_init",
+			ctx:  canceled,
+			cfg:  telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, err := telemetry.Start(tc.ctx, "invitations", tc.cfg)
+			if !errors.Is(err, telemetry.ErrConfig) || rt != nil {
+				t.Fatalf("Start() = (%v, %v), want (nil, ErrConfig)", rt, err)
+			}
+			if otel.GetTracerProvider() != sentinelTP {
+				t.Fatalf("failed Start mutated global TracerProvider: %T", otel.GetTracerProvider())
+			}
+			if otel.GetMeterProvider() != sentinelMP {
+				t.Fatalf("failed Start mutated global MeterProvider: %T", otel.GetMeterProvider())
+			}
+			if otel.GetTextMapPropagator() != sentinelProp {
+				t.Fatalf("failed Start mutated global TextMapPropagator: %T", otel.GetTextMapPropagator())
+			}
+		})
+	}
+
+	t.Run("valid_start_installs_providers", func(t *testing.T) {
+		rt, err := telemetry.Start(t.Context(), "invitations", telemetry.Config{
+			Enabled:          true,
+			Endpoint:         endpoint,
+			CAFile:           caFile,
+			SampleRatio:      1,
+			ExportIntervalMs: 100,
+		})
+		if err != nil {
+			t.Fatalf("Start(valid) = %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
+		if otel.GetTracerProvider() == sentinelTP || otel.GetMeterProvider() == sentinelMP || otel.GetTextMapPropagator() == sentinelProp {
+			t.Fatal("valid Start did not install global OTel providers")
+		}
+	})
+}
+
+func TestStartInstallsSafeLogger(t *testing.T) {
+	saveGlobals(t)
+	srv, caFile, _ := newTLSCollector(t, http.StatusOK)
+	endpoint := strings.TrimPrefix(srv.URL, "https://")
+	const canary = "raw-telemetry-secret-canary"
+
+	for _, tc := range []struct {
+		name string
+		cfg  telemetry.Config
+	}{
+		{"disabled", telemetry.Config{}},
+		{"enabled", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1, ExportIntervalMs: 100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var safe safelogtest.Buffer
+			t.Cleanup(safelog.InstallWriter(&safe))
+			var raw safelogtest.Buffer
+			logx.SetWriter(logx.NewWriter(&raw))
+			rt, err := telemetry.Start(t.Context(), "invitations", tc.cfg)
+			if err != nil {
+				t.Fatalf("Start(%s) = %v", tc.name, err)
+			}
+			t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
+			logx.Error(canary)
+			if raw.String() != "" {
+				t.Fatalf("Start(%s) did not replace raw writer: %q", tc.name, raw.String())
+			}
+			if !strings.Contains(safe.String(), "redacted_log_message") || strings.Contains(safe.String(), canary) {
+				t.Fatalf("safe writer output = %q", safe.String())
+			}
+		})
 	}
 }

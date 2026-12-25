@@ -14,7 +14,6 @@ import (
 	"testing"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/invitations/internal/handler"
@@ -23,6 +22,7 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -409,7 +409,7 @@ func TestReadInputAndRouting(t *testing.T) {
 
 func TestOperationErrors(t *testing.T) {
 	s, st := startServer(t)
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.Capture(t)
 	defer s.Close()
 	for i, tc := range []struct {
 		err    error

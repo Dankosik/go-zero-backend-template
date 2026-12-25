@@ -64,7 +64,7 @@ func TestPriceRequests(t *testing.T) {
 	}
 	global := new(lookupValidator)
 	httpx.SetValidator(global)
-	defer httpx.SetValidator(nil)
+	t.Cleanup(func() { httpx.SetValidator(nil) })
 	read, edit := web.Bind[lookup](), web.Bind[change]()
 	meter := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) { w.Header().Set("X-Meter", "local"); next(w, r) }
@@ -95,77 +95,84 @@ func TestPriceRequests(t *testing.T) {
 	const zero = `{"value":0}`
 	const jsonType = "application/json"
 	const form = "application/x-www-form-urlencoded"
-	for _, tc := range []struct {
-		method, target, region, media, body string
-		chunked                             bool
-		status                              int
-		global, local                       int32
-		value                               int32
-	}{
-		{"GET", path + "&units=3&id=99", "na", "", "", false, 200, 1, 0, 0},
-		{"GET", "/v1/prices/no?units=2", "na", "", "", false, 400, 0, 0, 0},
-		{"GET", "/v1/prices/42", "na", "", "", false, 400, 0, 0, 0},
-		{"GET", "/v1/prices/42?units=0", "na", "", "", false, 400, 1, 0, 0},
-		{"GET", path, "", "", "", false, 400, 0, 0, 0},
-		{"GET", path, "na", jsonType, `{"Id":99}`, false, 400, 0, 0, 0},
-		{"GET", path, "na", form, "units=99", true, 400, 0, 0, 0},
-		{"POST", "/v1/empty", "", jsonType, "{}", false, 400, 0, 0, 0},
-		{"PATCH", path + "&units=3&id=90&value=66", "na", jsonType, `{"value":7}`, false, 200, 0, 1, 7},
-		{"PATCH", path, "na", jsonType, zero, true, 200, 0, 1, 0},
-		{"PATCH", path, "na", jsonType, zero + strings.Repeat(" ", 256), true, 413, 0, 0, 0},
-		{"PATCH", path, "na", form, "units=99", false, 415, 0, 0, 0},
-		{"PATCH", path, "na", jsonType, `{"value":1,"Id":99}`, false, 400, 0, 0, 0},
-		{"PATCH", path, "na", jsonType, `{"value":1,"Units":99}`, false, 400, 0, 0, 0},
-		{"PATCH", path, "na", jsonType, `{"value":1,"Region":"x"}`, false, 400, 0, 0, 0},
-		{"PATCH", path, "na", jsonType, `{"value":1,"value":2}`, false, 400, 0, 0, 0},
-		{"PATCH", path, "na", jsonType, zero + zero, false, 400, 0, 0, 0},
-		{"PATCH", path, "na", jsonType, `{"value":-1}`, false, 400, 0, 1, 0},
-		{"PATCH", path, "na", jsonType, "{}", false, 400, 0, 1, 0},
-		{"PATCH", path, "", jsonType, zero, false, 400, 0, 0, 0},
-		{"PATCH", "/v1/prices/42", "na", jsonType, zero, false, 400, 0, 0, 0},
+	type priceCase struct {
+		name    string
+		method  string
+		target  string
+		region  string
+		media   string
+		body    string
+		chunked bool
+		status  int
+		code    string
+		global  int32
+		local   int32
+		value   int32
+	}
+	for _, tc := range []priceCase{
+		{name: "get_valid_first_query_wins", method: "GET", target: path + "&units=3&id=99", region: "na", status: 200, global: 1},
+		{name: "get_invalid_path_id", method: "GET", target: "/v1/prices/no?units=2", region: "na", status: 400, code: "invalid_request"},
+		{name: "get_missing_units", method: "GET", target: "/v1/prices/42", region: "na", status: 400, code: "invalid_request"},
+		{name: "get_validator_rejects_zero_units", method: "GET", target: "/v1/prices/42?units=0", region: "na", status: 400, code: "invalid_request", global: 1},
+		{name: "get_missing_region_header", method: "GET", target: path, status: 400, code: "invalid_request"},
+		{name: "get_rejects_json_body", method: "GET", target: path, region: "na", media: jsonType, body: `{"Id":99}`, status: 400, code: "invalid_request"},
+		{name: "get_rejects_chunked_form_body", method: "GET", target: path, region: "na", media: form, body: "units=99", chunked: true, status: 400, code: "invalid_request"},
+		{name: "post_empty_rejects_body", method: "POST", target: "/v1/empty", media: jsonType, body: "{}", status: 400, code: "invalid_request"},
+		{name: "patch_valid_body_and_metadata", method: "PATCH", target: path + "&units=3&id=90&value=66", region: "na", media: jsonType, body: `{"value":7}`, status: 200, local: 1, value: 7},
+		{name: "patch_valid_chunked_zero", method: "PATCH", target: path, region: "na", media: jsonType, body: zero, chunked: true, status: 200, local: 1},
+		{name: "patch_chunked_oversized", method: "PATCH", target: path, region: "na", media: jsonType, body: zero + strings.Repeat(" ", 256), chunked: true, status: 413, code: "too_large"},
+		{name: "patch_unsupported_media_type", method: "PATCH", target: path, region: "na", media: form, body: "units=99", status: 415, code: "unsupported_media_type"},
+		{name: "patch_rejects_path_field_in_json", method: "PATCH", target: path, region: "na", media: jsonType, body: `{"value":1,"Id":99}`, status: 400, code: "invalid_request"},
+		{name: "patch_rejects_form_field_in_json", method: "PATCH", target: path, region: "na", media: jsonType, body: `{"value":1,"Units":99}`, status: 400, code: "invalid_request"},
+		{name: "patch_rejects_header_field_in_json", method: "PATCH", target: path, region: "na", media: jsonType, body: `{"value":1,"Region":"x"}`, status: 400, code: "invalid_request"},
+		{name: "patch_rejects_duplicate_json_key", method: "PATCH", target: path, region: "na", media: jsonType, body: `{"value":1,"value":2}`, status: 400, code: "invalid_request"},
+		{name: "patch_rejects_trailing_json", method: "PATCH", target: path, region: "na", media: jsonType, body: zero + zero, status: 400, code: "invalid_request"},
+		{name: "patch_validator_rejects_negative", method: "PATCH", target: path, region: "na", media: jsonType, body: `{"value":-1}`, status: 400, code: "invalid_request", local: 1},
+		{name: "patch_validator_rejects_missing_value", method: "PATCH", target: path, region: "na", media: jsonType, body: "{}", status: 400, code: "invalid_request", local: 1},
+		{name: "patch_missing_region_header", method: "PATCH", target: path, media: jsonType, body: zero, status: 400, code: "invalid_request"},
+		{name: "patch_missing_units_query", method: "PATCH", target: "/v1/prices/42", region: "na", media: jsonType, body: zero, status: 400, code: "invalid_request"},
 	} {
-		global.calls.Store(0)
-		changeChecks.Store(0)
-		calls.Store(0)
-		r, err := http.NewRequestWithContext(t.Context(), tc.method, s.URL+tc.target, strings.NewReader(tc.body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if tc.chunked {
-			r.ContentLength = -1
-		}
-		if tc.region != "" {
-			r.Header.Set("X-Region", tc.region)
-		}
-		if tc.media != "" {
-			r.Header.Set("Content-Type", tc.media)
-		}
-		res, err := client.Do(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, err := io.ReadAll(res.Body)
-		res.Body.Close()
-		if err != nil || res.StatusCode != tc.status || res.Header.Get("X-Meter") != "local" {
-			t.Errorf("%+v: %s %s %s %v", tc, res.Status, res.Header, body, err)
-		}
-		if global.calls.Load() != tc.global || changeChecks.Load() != tc.local {
-			t.Errorf("%+v: global validations %d, local %d", tc, global.calls.Load(), changeChecks.Load())
-		}
-		if tc.status == 200 {
-			var p price
-			if json.Unmarshal(body, &p) != nil || p != (price{ID: 42, Units: 2, Region: "na", Value: tc.value}) || calls.Load() != 1 {
-				t.Errorf("%+v: calls %d, reply %s", tc, calls.Load(), body)
+		t.Run(tc.name, func(t *testing.T) {
+			global.calls.Store(0)
+			changeChecks.Store(0)
+			calls.Store(0)
+			r, err := http.NewRequestWithContext(t.Context(), tc.method, s.URL+tc.target, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
 			}
-		} else {
-			var problem struct {
-				Code string `json:"code"`
+			if tc.chunked {
+				r.ContentLength = -1
 			}
-			code := map[int]string{400: "invalid_request", 413: "too_large", 415: "unsupported_media_type"}[tc.status]
-			if res.Header.Get("Content-Type") != "application/problem+json" || json.Unmarshal(body, &problem) != nil || problem.Code != code || calls.Load() != 0 {
-				t.Errorf("%+v: unexpected effect or problem: calls %d, reply %s", tc, calls.Load(), body)
+			if tc.region != "" {
+				r.Header.Set("X-Region", tc.region)
 			}
-		}
+			if tc.media != "" {
+				r.Header.Set("Content-Type", tc.media)
+			}
+			res, err := client.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			if err != nil || res.StatusCode != tc.status || res.Header.Get("X-Meter") != "local" {
+				t.Fatalf("%s %s %s %v", res.Status, res.Header, body, err)
+			}
+			if global.calls.Load() != tc.global || changeChecks.Load() != tc.local {
+				t.Fatalf("global validations %d (want %d), local %d (want %d)", global.calls.Load(), tc.global, changeChecks.Load(), tc.local)
+			}
+			if tc.status == 200 {
+				var p price
+				if json.Unmarshal(body, &p) != nil || p != (price{ID: 42, Units: 2, Region: "na", Value: tc.value}) || calls.Load() != 1 {
+					t.Fatalf("calls %d, reply %s", calls.Load(), body)
+				}
+				return
+			}
+			checkProblemParts(t, res.StatusCode, res.Header, body, tc.status, tc.code)
+			if calls.Load() != 0 {
+				t.Fatalf("handler executed %d times on rejected request", calls.Load())
+			}
+		})
 	}
 }
 
@@ -318,120 +325,51 @@ func TestGoctlBindingIsolatesMetadataAndIdentity(t *testing.T) {
 		}
 	})
 
-	t.Run("BindEmbeddedAndTaggedTypes", func(t *testing.T) {
-		type callerContext struct {
-			Subject string
+	callRoute := func(t *testing.T, serve http.HandlerFunc, method, target, tenant, body string) (int, []byte) {
+		t.Helper()
+		var rdr io.Reader = http.NoBody
+		if body != "" {
+			rdr = strings.NewReader(body)
 		}
-		type ignoredMixed struct {
-			ID            string `path:"id"`
-			callerContext `json:"-"`
-			Room          string `json:"room"`
+		r := httptest.NewRequest(method, target, rdr)
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
 		}
-		type ignoredBodyless struct {
-			ID            string `path:"id"`
-			callerContext `json:"-"`
+		if tenant != "" {
+			r.Header.Set("X-Tenant", tenant)
 		}
-		type Details struct {
-			Note string `json:"note"`
-		}
-		type namedEmbed struct {
-			ID      string `path:"id"`
-			Details `json:"details"`
-		}
-		type ExportedBody struct {
-			Room string `json:"room"`
-		}
-		type exportedPtrEmbed struct {
-			ID string `path:"id"`
-			*ExportedBody
-		}
-		type unexportedPtrEmbed struct {
-			ID string `path:"id"`
-			*embeddedBody
-		}
+		w := httptest.NewRecorder()
+		serve(w, r)
+		return w.Code, w.Body.Bytes()
+	}
 
+	t.Run("MixedEmbeddedMetadataAndBody", func(t *testing.T) {
 		var calls atomic.Int32
 		bindMixed := web.Bind[goctlMixedRequest]()
-		bindIgnoredMixed := web.Bind[ignoredMixed]()
-		bindIgnoredBodyless := web.Bind[ignoredBodyless]()
-		bindNamed := web.Bind[namedEmbed]()
-		bindExportedPtr := web.Bind[exportedPtrEmbed]()
-		bindUnexportedPtr := web.Bind[unexportedPtrEmbed]()
-
-		serve := mounted(t, nil,
-			rest.Route{Method: http.MethodPatch, Path: "/v1/reservations/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-				var req goctlMixedRequest
-				if !bindMixed(w, r, 256, &req) {
-					return
-				}
-				calls.Add(1)
-				src := ""
-				if req.Source != nil {
-					src = *req.Source
-				}
-				web.JSON(w, http.StatusOK, map[string]string{
-					"id": req.ID, "tenant": req.Tenant, "room": req.Room,
-					"source": src, "caller": req.Caller,
-				}, "")
-			}},
-			rest.Route{Method: http.MethodPatch, Path: "/ignored-mixed/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-				var req ignoredMixed
-				if bindIgnoredMixed(w, r, 1024, &req) {
-					web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "room": req.Room, "subject": req.Subject}, "")
-				}
-			}},
-			rest.Route{Method: http.MethodGet, Path: "/ignored-bodyless/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-				var req ignoredBodyless
-				if bindIgnoredBodyless(w, r, 1024, &req) {
-					web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "subject": req.Subject}, "")
-				}
-			}},
-			rest.Route{Method: http.MethodPatch, Path: "/named/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-				var req namedEmbed
-				if bindNamed(w, r, 1024, &req) {
-					web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "note": req.Note}, "")
-				}
-			}},
-			rest.Route{Method: http.MethodPatch, Path: "/ptr-ok/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-				var req exportedPtrEmbed
-				if bindExportedPtr(w, r, 1024, &req) {
-					web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "room": req.Room}, "")
-				}
-			}},
-			rest.Route{Method: http.MethodPatch, Path: "/ptr-unexported/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-				var req unexportedPtrEmbed
-				if bindUnexportedPtr(w, r, 1024, &req) {
-					web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "room": req.Room}, "")
-				}
-			}},
-		)
-
-		call := func(method, target, tenant, body string) (int, []byte) {
-			t.Helper()
-			var rdr io.Reader = http.NoBody
-			if body != "" {
-				rdr = strings.NewReader(body)
+		serve := mounted(t, nil, rest.Route{Method: http.MethodPatch, Path: "/v1/reservations/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+			var req goctlMixedRequest
+			if !bindMixed(w, r, 256, &req) {
+				return
 			}
-			r := httptest.NewRequest(method, target, rdr)
-			if body != "" {
-				r.Header.Set("Content-Type", "application/json")
+			calls.Add(1)
+			src := ""
+			if req.Source != nil {
+				src = *req.Source
 			}
-			if tenant != "" {
-				r.Header.Set("X-Tenant", tenant)
-			}
-			w := httptest.NewRecorder()
-			serve(w, r)
-			return w.Code, w.Body.Bytes()
-		}
+			web.JSON(w, http.StatusOK, map[string]string{
+				"id": req.ID, "tenant": req.Tenant, "room": req.Room,
+				"source": src, "caller": req.Caller,
+			}, "")
+		}})
 
-		status, raw := call(http.MethodPatch, "/v1/reservations/res-1?id=spoof&room=R9&caller=admin", "tenant-a", `{"room":"R1","source":"portal"}`)
+		status, raw := callRoute(t, serve, http.MethodPatch, "/v1/reservations/res-1?id=spoof&room=R9&caller=admin", "tenant-a", `{"room":"R1","source":"portal"}`)
 		var got map[string]string
 		if status != http.StatusOK || json.Unmarshal(raw, &got) != nil ||
 			got["id"] != "res-1" || got["tenant"] != "tenant-a" || got["room"] != "R1" ||
 			got["source"] != "portal" || got["caller"] != "" || calls.Load() != 1 {
 			t.Fatalf("valid mixed goctl bind = %d %s (calls=%d)", status, raw, calls.Load())
 		}
-		status, raw = call(http.MethodPatch, "/v1/reservations/res-2", "tenant-a", `{"room":"R2"}`)
+		status, raw = callRoute(t, serve, http.MethodPatch, "/v1/reservations/res-2", "tenant-a", `{"room":"R2"}`)
 		if status != http.StatusOK || json.Unmarshal(raw, &got) != nil ||
 			got["id"] != "res-2" || got["room"] != "R2" || got["source"] != "" || calls.Load() != 2 {
 			t.Fatalf("optional field omitted = %d %s (calls=%d)", status, raw, calls.Load())
@@ -445,11 +383,41 @@ func TestGoctlBindingIsolatesMetadataAndIdentity(t *testing.T) {
 			`{"room":"R1","embeddedPath":{"ID":"other"}}`,
 			`{"room":"R1","embeddedBody":{"room":"R2"}}`,
 		} {
-			if status, raw := call(http.MethodPatch, "/v1/reservations/res-1", "tenant-a", spoof); status != http.StatusBadRequest || calls.Load() != before {
+			if status, raw := callRoute(t, serve, http.MethodPatch, "/v1/reservations/res-1", "tenant-a", spoof); status != http.StatusBadRequest || calls.Load() != before {
 				t.Fatalf("spoof %s got HTTP %d %s (calls=%d)", spoof, status, raw, calls.Load())
 			}
 		}
+	})
 
+	t.Run("IgnoredEmbeddedContext", func(t *testing.T) {
+		type callerContext struct {
+			Subject string
+		}
+		type ignoredMixed struct {
+			ID            string `path:"id"`
+			callerContext `json:"-"`
+			Room          string `json:"room"`
+		}
+		type ignoredBodyless struct {
+			ID            string `path:"id"`
+			callerContext `json:"-"`
+		}
+		bindIgnoredMixed := web.Bind[ignoredMixed]()
+		bindIgnoredBodyless := web.Bind[ignoredBodyless]()
+		serve := mounted(t, nil,
+			rest.Route{Method: http.MethodPatch, Path: "/ignored-mixed/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req ignoredMixed
+				if bindIgnoredMixed(w, r, 1024, &req) {
+					web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "room": req.Room, "subject": req.Subject}, "")
+				}
+			}},
+			rest.Route{Method: http.MethodGet, Path: "/ignored-bodyless/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req ignoredBodyless
+				if bindIgnoredBodyless(w, r, 1024, &req) {
+					web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "subject": req.Subject}, "")
+				}
+			}},
+		)
 		for _, tc := range []struct {
 			method, target, body string
 			wantStatus           int
@@ -459,15 +427,70 @@ func TestGoctlBindingIsolatesMetadataAndIdentity(t *testing.T) {
 			{http.MethodPatch, "/ignored-mixed/r1", `{"room":"R1"}`, http.StatusOK, `"subject":""`},
 			{http.MethodGet, "/ignored-bodyless/r1", `{"Subject":"admin"}`, http.StatusBadRequest, ""},
 			{http.MethodGet, "/ignored-bodyless/r1", "", http.StatusOK, `"id":"r1"`},
-			{http.MethodPatch, "/named/r1", `{"details":{"note":"ok"}}`, http.StatusOK, `"note":"ok"`},
-			{http.MethodPatch, "/named/r1", `{"note":"spoof"}`, http.StatusBadRequest, ""},
-			{http.MethodPatch, "/ptr-ok/r1", `{"room":"R3"}`, http.StatusOK, `"room":"R3"`},
-			{http.MethodPatch, "/ptr-unexported/r1", `{"room":"R3"}`, http.StatusInternalServerError, ""},
 		} {
-			status, raw := call(tc.method, tc.target, "", tc.body)
+			status, raw := callRoute(t, serve, tc.method, tc.target, "", tc.body)
 			if status != tc.wantStatus || (tc.wantSubstr != "" && !strings.Contains(string(raw), tc.wantSubstr)) {
 				t.Fatalf("%s %s (%s) = HTTP %d %s, want %d %q", tc.method, tc.target, tc.body, status, raw, tc.wantStatus, tc.wantSubstr)
 			}
+		}
+	})
+
+	t.Run("NamedEmbeddedStruct", func(t *testing.T) {
+		type Details struct {
+			Note string `json:"note"`
+		}
+		type namedEmbed struct {
+			ID      string `path:"id"`
+			Details `json:"details"`
+		}
+		bindNamed := web.Bind[namedEmbed]()
+		serve := mounted(t, nil, rest.Route{Method: http.MethodPatch, Path: "/named/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+			var req namedEmbed
+			if bindNamed(w, r, 1024, &req) {
+				web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "note": req.Note}, "")
+			}
+		}})
+		if status, raw := callRoute(t, serve, http.MethodPatch, "/named/r1", "", `{"details":{"note":"ok"}}`); status != http.StatusOK || !strings.Contains(string(raw), `"note":"ok"`) {
+			t.Fatalf("named embed valid = HTTP %d %s", status, raw)
+		}
+		if status, raw := callRoute(t, serve, http.MethodPatch, "/named/r1", "", `{"note":"spoof"}`); status != http.StatusBadRequest {
+			t.Fatalf("named embed flat spoof = HTTP %d %s, want 400", status, raw)
+		}
+	})
+
+	t.Run("PointerEmbeddedStruct", func(t *testing.T) {
+		type ExportedBody struct {
+			Room string `json:"room"`
+		}
+		type exportedPtrEmbed struct {
+			ID string `path:"id"`
+			*ExportedBody
+		}
+		type unexportedPtrEmbed struct {
+			ID string `path:"id"`
+			*embeddedBody
+		}
+		bindExportedPtr := web.Bind[exportedPtrEmbed]()
+		bindUnexportedPtr := web.Bind[unexportedPtrEmbed]()
+		serve := mounted(t, nil,
+			rest.Route{Method: http.MethodPatch, Path: "/ptr-ok/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req exportedPtrEmbed
+				if bindExportedPtr(w, r, 1024, &req) {
+					web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "room": req.Room}, "")
+				}
+			}},
+			rest.Route{Method: http.MethodPatch, Path: "/ptr-unexported/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req unexportedPtrEmbed
+				if bindUnexportedPtr(w, r, 1024, &req) {
+					web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "room": req.Room}, "")
+				}
+			}},
+		)
+		if status, raw := callRoute(t, serve, http.MethodPatch, "/ptr-ok/r1", "", `{"room":"R3"}`); status != http.StatusOK || !strings.Contains(string(raw), `"room":"R3"`) {
+			t.Fatalf("exported ptr embed = HTTP %d %s", status, raw)
+		}
+		if status, raw := callRoute(t, serve, http.MethodPatch, "/ptr-unexported/r1", "", `{"room":"R3"}`); status != http.StatusInternalServerError {
+			t.Fatalf("unexported ptr embed = HTTP %d %s, want 500", status, raw)
 		}
 	})
 }

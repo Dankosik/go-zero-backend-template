@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -117,13 +116,7 @@ func startRates(t *testing.T, dir string, profile rpc.Profile, logs io.Writer) (
 		t.Fatal(err)
 	}
 	if logs != nil {
-		prev := logx.Reset()
-		logx.SetWriter(safelog.NewWriter(logx.NewWriter(logs)))
-		t.Cleanup(func() {
-			if prev != nil {
-				logx.SetWriter(prev)
-			}
-		})
+		t.Cleanup(safelog.InstallWriter(logs))
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(t.Context()) }()

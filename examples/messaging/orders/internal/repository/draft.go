@@ -17,7 +17,7 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
@@ -87,7 +87,7 @@ func (s Store) draftDB() postgres.Observer {
 }
 
 func (s Store) Lookup(ctx context.Context, req Request) (Response, error) {
-	readCtx, cancel := local.OperationContext(ctx, draftReadTimeout)
+	readCtx, cancel := correlation.OperationContext(ctx, draftReadTimeout)
 	defer cancel()
 	conn, err := s.draftDB().Acquire(readCtx, draftAcquireTimeout, draftSlowAcquireThreshold)
 	if err != nil {

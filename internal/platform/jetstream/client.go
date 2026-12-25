@@ -16,6 +16,7 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/internal/platform/endpoint"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 type Config struct {
@@ -195,7 +196,11 @@ func (cfg Config) valid() bool {
 		return false
 	}
 	port := u.Port()
-	target := strings.ToLower(strings.TrimSuffix(u.Host, port)) + strings.TrimLeft(port, "0")
+	hostPrefix, ok := strict.LowerASCII(strings.TrimSuffix(u.Host, port))
+	if !ok {
+		return false
+	}
+	target := hostPrefix + strings.TrimLeft(port, "0")
 	if _, _, err := endpoint.Target(target); err != nil {
 		return false
 	}

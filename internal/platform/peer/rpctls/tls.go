@@ -47,19 +47,16 @@ func NormalizePeers(names []string) ([]string, error) {
 	if len(names) == 0 {
 		return nil, errors.New("RPC requires at least one explicit peer DNS name")
 	}
-	peers := make([]string, 0, len(names))
-	seen := make(map[string]struct{}, len(names))
 	for _, name := range names {
 		if !endpoint.DNSName(name) {
 			return nil, errors.New("RPC requires an explicit peer DNS name")
 		}
-		if _, dup := seen[name]; dup {
-			return nil, errors.New("RPC peer DNS names must be unique")
-		}
-		seen[name] = struct{}{}
-		peers = append(peers, name)
 	}
+	peers := slices.Clone(names)
 	slices.Sort(peers)
+	if len(slices.Compact(peers)) != len(names) {
+		return nil, errors.New("RPC peer DNS names must be unique")
+	}
 	return peers, nil
 }
 
@@ -80,17 +77,22 @@ func MatchPeer(state tls.ConnectionState, allowed []string) (string, bool) {
 	return matched, matched != ""
 }
 
-func (f TLS) Credentials(allowed []string, usage x509.ExtKeyUsage) (credentials.TransportCredentials, error) {
-	if usage != x509.ExtKeyUsageClientAuth && usage != x509.ExtKeyUsageServerAuth {
-		return nil, errors.New("invalid RPC certificate usage")
+func (f TLS) ClientCredentials(serverName string) (credentials.TransportCredentials, error) {
+	if !endpoint.DNSName(serverName) {
+		return nil, errors.New("RPC requires an explicit peer DNS name")
 	}
-	peers, err := NormalizePeers(allowed)
+	return f.credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
+}
+
+func (f TLS) ServerCredentials(allowedPeers []string) (credentials.TransportCredentials, error) {
+	peers, err := NormalizePeers(allowedPeers)
 	if err != nil {
 		return nil, err
 	}
-	if usage == x509.ExtKeyUsageClientAuth && len(peers) != 1 {
-		return nil, errors.New("RPC client requires one explicit server DNS name")
-	}
+	return f.credentials(peers, x509.ExtKeyUsageServerAuth)
+}
+
+func (f TLS) credentials(peers []string, usage x509.ExtKeyUsage) (credentials.TransportCredentials, error) {
 	if f.CAFile == "system" {
 		return nil, errors.New("RPC requires an explicit CA file")
 	}

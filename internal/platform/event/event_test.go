@@ -27,137 +27,167 @@ func TestBinaryProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if message.Header["ce-subject"][0] != "%22%E2%82%AC%22%20+%20%2521%20%F0%9F%98%80" ||
-		message.Header["ce-dataschema"][0] != "https://example.org/account%2520created/v1" {
-		t.Fatalf("incorrect escaping %v", message.Header)
-	}
 	message.Header["ce-causationid"] = []string{parentID}
 	id, err := b.Parse(message)
-	if err != nil || id.Entity != entity || id.Revision != 2 || id.CausationID != parentID ||
-		id.TimeRaw != "2026-12-20T23:02:03.123456Z" || event.ExtractID(message) != eventID {
-		t.Fatalf("identity %+v, error %v", id, err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	legacy := message
-	legacy.Header = maps.Clone(message.Header)
-	legacy.Header["Ce-Subject"] = []string{`"\"%e2%82%ac\" + %2521 %f0%9f%98%80"`}
-	delete(legacy.Header, "ce-subject")
-	legacy.Header["ce-source"] = []string{"%75rn:example:accounts"}
-	legacy.Header["Traceparent"] = []string{"00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01"}
-	if got, err := b.Parse(legacy); err != nil || got != id || legacy.Traceparent() != legacy.Header["Traceparent"][0] {
-		t.Fatalf("historical headers %+v, error %v", got, err)
-	}
-	wantAt := at.UTC().Truncate(time.Microsecond)
-	legacy.Header["ce-time"] = []string{`"2026-12-20T23:02:03.123456Z"`}
-	if got, err := b.Parse(legacy); err != nil || got == id || got.TimeRaw != legacy.Header["ce-time"][0] {
-		t.Fatalf("raw occurrence lost %+v, error %v", got, err)
-	} else if parsedAt, err := got.OccurredAt(); err != nil || !parsedAt.Equal(wantAt) {
-		t.Fatalf("quoted OccurredAt = (%v, %v), want %v", parsedAt, err, wantAt)
-	}
-	delete(legacy.Header, "ce-time")
-	legacy.Header["Ce-Time"] = []string{"%32026-12-20T23:02:03.123456Z"}
-	if got, err := b.Parse(legacy); err != nil || got.TimeRaw != legacy.Header["Ce-Time"][0] {
-		t.Fatalf("escaped raw occurrence lost %+v, error %v", got, err)
-	} else if parsedAt, err := got.OccurredAt(); err != nil || !parsedAt.Equal(wantAt) {
-		t.Fatalf("escaped OccurredAt = (%v, %v), want %v", parsedAt, err, wantAt)
-	}
-	legacy.Header["Ce-Time"] = []string{"2026-12-20T23:02:03.123456789Z"}
-	wantNano := time.Date(2026, 12, 20, 23, 2, 3, 123456789, time.UTC)
-	if got, err := b.Parse(legacy); err != nil || got.TimeRaw != "2026-12-20T23:02:03.123456789Z" {
-		t.Fatalf("nanosecond occurrence lost %+v, error %v", got, err)
-	} else if parsedAt, err := got.OccurredAt(); err != nil || !parsedAt.Equal(wantNano) {
-		t.Fatalf("nanosecond OccurredAt = (%v, %v), want %v", parsedAt, err, wantNano)
-	}
-	if _, err := (event.Identity{TimeRaw: `"not-a-time"`}).OccurredAt(); !errors.Is(err, event.ErrInvalid) {
-		t.Fatalf("invalid OccurredAt returned %v, want ErrInvalid", err)
-	}
-	legacy.Header["ce-time"] = []string{id.TimeRaw}
-	if _, err := b.Parse(legacy); !errors.Is(err, event.ErrInvalid) {
-		t.Fatalf("duplicate time accepted, error %v", err)
-	}
-	for _, invalid := range []string{
-		"", "literal space", "€", `in"valid`, `"unclosed`, `"in"valid"`, `"trailing\"`,
-		"%", "%f", "%XX", "%C0%A0", "%ED%A0%80", "%00", "%7f", "%C2%91", "value\r\nInjected: value",
-	} {
-		m := message
-		m.Header = maps.Clone(message.Header)
-		m.Header["ce-subject"] = []string{invalid}
-		if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
-			t.Errorf("subject %q returned %v", invalid, err)
+
+	t.Run("encode_and_parse_round_trip", func(t *testing.T) {
+		if message.Header["ce-subject"][0] != "%22%E2%82%AC%22%20+%20%2521%20%F0%9F%98%80" ||
+			message.Header["ce-dataschema"][0] != "https://example.org/account%2520created/v1" {
+			t.Fatalf("incorrect escaping %v", message.Header)
 		}
-	}
-	for _, invalid := range []string{
-		strings.ToUpper(eventID), "019ff8c0-7248-495e-8260-53bec31e66a1",
-		"019ff8c0-7248-795e-6260-53bec31e66a1", "019ff8c0-7248-795e-c260-53bec31e66a1",
-		"urn:uuid:" + eventID, strings.ReplaceAll(eventID, "-", ""),
-	} {
-		if _, err := b.Encode(invalid, entity, 1, at, message.Data); !errors.Is(err, event.ErrInvalid) {
-			t.Errorf("id %q returned %v", invalid, err)
+		if id.Entity != entity || id.Revision != 2 || id.CausationID != parentID ||
+			id.TimeRaw != "2026-12-20T23:02:03.123456Z" || event.ExtractID(message) != eventID {
+			t.Fatalf("identity %+v", id)
 		}
-	}
-	for key := range message.Header {
-		m := message
-		m.Header = maps.Clone(message.Header)
-		delete(m.Header, key)
-		optional := key == "ce-entityrevision" || key == "ce-causationid"
-		if _, err := b.Parse(m); (err == nil) != optional {
-			t.Errorf("missing %s returned %v", key, err)
+		withCT := message
+		withCT.Header = maps.Clone(message.Header)
+		withCT.Header["Content-Type"] = []string{"Application/Protobuf"}
+		if got, err := b.Parse(withCT); err != nil || got != id {
+			t.Fatalf("ASCII mixed-case Content-Type = (%+v, %v), want %+v", got, err, id)
 		}
-	}
-	for _, tc := range []struct {
-		name   string
-		values []string
-		want   error
-	}{
-		{"Ce-Id", []string{eventID}, event.ErrInvalid},
-		{"nats-msg-id", []string{eventID}, event.ErrInvalid},
-		{"Nats-Msg-Id", []string{parentID}, event.ErrInvalid},
-		{"ce-source", []string{b.Source, b.Source}, event.ErrInvalid},
-		{"ce-source", []string{"urn:example:someoneelse"}, event.ErrInvalid},
-		{"ce-type", []string{"example.accounts.created.v2"}, event.ErrUnsupported},
-		{"ce-specversion", []string{"2.0"}, event.ErrUnsupported},
-		{"ce-unknown", []string{"true"}, event.ErrUnsupported},
-		{"ce-datacontenttype", []string{"application/json"}, event.ErrUnsupported},
-		{"ce-dataschema", []string{"urn:other"}, event.ErrUnsupported},
-		{"Content-Type", []string{"Application/CloudEvents+JSON"}, event.ErrUnsupported},
-		{"ce-entityrevision", []string{"0"}, event.ErrInvalid},
-		{"ce-entityrevision", []string{"01"}, event.ErrInvalid},
-		{"ce-entityrevision", []string{"9223372036854775808"}, event.ErrInvalid},
-		{"ce-causationid", []string{eventID}, event.ErrInvalid},
-		{"ce-time", []string{"2026-12-20T23:02:03,123456Z"}, event.ErrInvalid},
-		{"ce-time", []string{"2026-12-20T23:02:03.123456+00:00"}, event.ErrInvalid},
-		{"traceparent", []string{"00-00000000000000000000000000000000-ab426f9f223a4044-01"}, event.ErrInvalid},
-		{"traceparent", []string{"01-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01"}, event.ErrInvalid},
-		{"traceparent", []string{"00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01-"}, event.ErrInvalid},
-	} {
-		m := message
-		m.Header = maps.Clone(message.Header)
-		m.Header[tc.name] = tc.values
-		if _, err := b.Parse(m); !errors.Is(err, tc.want) {
-			t.Errorf("%s %q returned %v, want %v", tc.name, tc.values, err, tc.want)
+	})
+
+	t.Run("historical_quoted_and_escaped_headers", func(t *testing.T) {
+		legacy := message
+		legacy.Header = maps.Clone(message.Header)
+		legacy.Header["Ce-Subject"] = []string{`"\"%e2%82%ac\" + %2521 %f0%9f%98%80"`}
+		delete(legacy.Header, "ce-subject")
+		legacy.Header["ce-source"] = []string{"%75rn:example:accounts"}
+		legacy.Header["Traceparent"] = []string{"00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01"}
+		if got, err := b.Parse(legacy); err != nil || got != id || legacy.Traceparent() != legacy.Header["Traceparent"][0] {
+			t.Fatalf("historical headers %+v, error %v", got, err)
 		}
-		if tc.name == "traceparent" && m.Traceparent() != "" {
-			t.Errorf("propagated invalid trace context %q", tc.values)
+		wantAt := at.UTC().Truncate(time.Microsecond)
+		legacy.Header["ce-time"] = []string{`"2026-12-20T23:02:03.123456Z"`}
+		if got, err := b.Parse(legacy); err != nil || got == id || got.TimeRaw != legacy.Header["ce-time"][0] {
+			t.Fatalf("raw occurrence lost %+v, error %v", got, err)
+		} else if parsedAt, err := got.OccurredAt(); err != nil || !parsedAt.Equal(wantAt) {
+			t.Fatalf("quoted OccurredAt = (%v, %v), want %v", parsedAt, err, wantAt)
 		}
-	}
-	for _, key := range []string{"ce-entityrevision", "ce-causationid"} {
-		m := message
-		m.Header = maps.Clone(message.Header)
-		m.Header[key] = []string{""}
-		if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
-			t.Errorf("empty %s returned %v", key, err)
+		delete(legacy.Header, "ce-time")
+		legacy.Header["Ce-Time"] = []string{"%32026-12-20T23:02:03.123456Z"}
+		if got, err := b.Parse(legacy); err != nil || got.TimeRaw != legacy.Header["Ce-Time"][0] {
+			t.Fatalf("escaped raw occurrence lost %+v, error %v", got, err)
+		} else if parsedAt, err := got.OccurredAt(); err != nil || !parsedAt.Equal(wantAt) {
+			t.Fatalf("escaped OccurredAt = (%v, %v), want %v", parsedAt, err, wantAt)
 		}
-		m.Header["ce-specversion"] = []string{"2.0"}
-		if _, err := b.Parse(m); !errors.Is(err, event.ErrUnsupported) {
-			t.Errorf("unsupported version with empty %s returned %v", key, err)
+		legacy.Header["Ce-Time"] = []string{"2026-12-20T23:02:03.123456789Z"}
+		wantNano := time.Date(2026, 12, 20, 23, 2, 3, 123456789, time.UTC)
+		if got, err := b.Parse(legacy); err != nil || got.TimeRaw != "2026-12-20T23:02:03.123456789Z" {
+			t.Fatalf("nanosecond occurrence lost %+v, error %v", got, err)
+		} else if parsedAt, err := got.OccurredAt(); err != nil || !parsedAt.Equal(wantNano) {
+			t.Fatalf("nanosecond OccurredAt = (%v, %v), want %v", parsedAt, err, wantNano)
 		}
-	}
-	for _, subject := range []string{"", "a..b", ".*", "a.>", "a.b\n", "a. b", "other.events.v1"} {
-		m := message
-		m.Subject = subject
-		if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
-			t.Errorf("subject %q returned %v", subject, err)
+		if _, err := (event.Identity{TimeRaw: `"not-a-time"`}).OccurredAt(); !errors.Is(err, event.ErrInvalid) {
+			t.Fatalf("invalid OccurredAt returned %v, want ErrInvalid", err)
 		}
-	}
+		legacy.Header["ce-time"] = []string{id.TimeRaw}
+		if _, err := b.Parse(legacy); !errors.Is(err, event.ErrInvalid) {
+			t.Fatalf("duplicate time accepted, error %v", err)
+		}
+	})
+
+	t.Run("invalid_encoded_subjects", func(t *testing.T) {
+		for _, invalid := range []string{
+			"", "literal space", "€", `in"valid`, `"unclosed`, `"in"valid"`, `"trailing\"`,
+			"%", "%f", "%XX", "%C0%A0", "%ED%A0%80", "%00", "%7f", "%C2%91", "value\r\nInjected: value",
+		} {
+			m := message
+			m.Header = maps.Clone(message.Header)
+			m.Header["ce-subject"] = []string{invalid}
+			if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
+				t.Errorf("subject %q returned %v", invalid, err)
+			}
+		}
+	})
+
+	t.Run("invalid_event_ids", func(t *testing.T) {
+		for _, invalid := range []string{
+			strings.ToUpper(eventID), "019ff8c0-7248-495e-8260-53bec31e66a1",
+			"019ff8c0-7248-795e-6260-53bec31e66a1", "019ff8c0-7248-795e-c260-53bec31e66a1",
+			"urn:uuid:" + eventID, strings.ReplaceAll(eventID, "-", ""),
+		} {
+			if _, err := b.Encode(invalid, entity, 1, at, message.Data); !errors.Is(err, event.ErrInvalid) {
+				t.Errorf("id %q returned %v", invalid, err)
+			}
+		}
+	})
+
+	t.Run("missing_required_vs_optional_headers", func(t *testing.T) {
+		for key := range message.Header {
+			m := message
+			m.Header = maps.Clone(message.Header)
+			delete(m.Header, key)
+			optional := key == "ce-entityrevision" || key == "ce-causationid"
+			if _, err := b.Parse(m); (err == nil) != optional {
+				t.Errorf("missing %s returned %v", key, err)
+			}
+		}
+	})
+
+	t.Run("header_validation_and_contract_errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			values []string
+			want   error
+		}{
+			{"Ce-Id", []string{eventID}, event.ErrInvalid},
+			{"nats-msg-id", []string{eventID}, event.ErrInvalid},
+			{"Nats-Msg-Id", []string{parentID}, event.ErrInvalid},
+			{"ce-source", []string{b.Source, b.Source}, event.ErrInvalid},
+			{"ce-source", []string{"urn:example:someoneelse"}, event.ErrInvalid},
+			{"ce-type", []string{"example.accounts.created.v2"}, event.ErrUnsupported},
+			{"ce-specversion", []string{"2.0"}, event.ErrUnsupported},
+			{"ce-unknown", []string{"true"}, event.ErrUnsupported},
+			{"ce-datacontenttype", []string{"application/json"}, event.ErrUnsupported},
+			{"ce-dataschema", []string{"urn:other"}, event.ErrUnsupported},
+			{"Content-Type", []string{"Application/CloudEvents+JSON"}, event.ErrUnsupported},
+			{"ce-entityrevision", []string{"0"}, event.ErrInvalid},
+			{"ce-entityrevision", []string{"01"}, event.ErrInvalid},
+			{"ce-entityrevision", []string{"9223372036854775808"}, event.ErrInvalid},
+			{"ce-causationid", []string{eventID}, event.ErrInvalid},
+			{"ce-time", []string{"2026-12-20T23:02:03,123456Z"}, event.ErrInvalid},
+			{"ce-time", []string{"2026-12-20T23:02:03.123456+00:00"}, event.ErrInvalid},
+			{"traceparent", []string{"00-00000000000000000000000000000000-ab426f9f223a4044-01"}, event.ErrInvalid},
+			{"traceparent", []string{"01-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01"}, event.ErrInvalid},
+			{"traceparent", []string{"00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01-"}, event.ErrInvalid},
+		} {
+			m := message
+			m.Header = maps.Clone(message.Header)
+			m.Header[tc.name] = tc.values
+			if _, err := b.Parse(m); !errors.Is(err, tc.want) {
+				t.Errorf("%s %q returned %v, want %v", tc.name, tc.values, err, tc.want)
+			}
+			if tc.name == "traceparent" && m.Traceparent() != "" {
+				t.Errorf("propagated invalid trace context %q", tc.values)
+			}
+		}
+		for _, key := range []string{"ce-entityrevision", "ce-causationid"} {
+			m := message
+			m.Header = maps.Clone(message.Header)
+			m.Header[key] = []string{""}
+			if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
+				t.Errorf("empty %s returned %v", key, err)
+			}
+			m.Header["ce-specversion"] = []string{"2.0"}
+			if _, err := b.Parse(m); !errors.Is(err, event.ErrUnsupported) {
+				t.Errorf("unsupported version with empty %s returned %v", key, err)
+			}
+		}
+	})
+
+	t.Run("invalid_subjects", func(t *testing.T) {
+		for _, subject := range []string{"", "a..b", ".*", "a.>", "a.b\n", "a. b", "other.events.v1"} {
+			m := message
+			m.Subject = subject
+			if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
+				t.Errorf("subject %q returned %v", subject, err)
+			}
+		}
+	})
 }
 
 func TestEncodeContract(t *testing.T) {
@@ -206,6 +236,64 @@ func TestEncodeContract(t *testing.T) {
 	b.Schema, b.Source = "urn:created", "/invalid%zz"
 	if _, err := b.Encode(id, "account", 0, at, nil); !errors.Is(err, event.ErrInvalid) {
 		t.Fatal("invalid source accepted")
+	}
+}
+
+func TestExtractIDRejectsNonASCIIHeaderFold(t *testing.T) {
+	const eventID = "019ff8c0-7248-795e-8260-53bec31e66a1"
+	valid := event.Message{
+		Header: map[string][]string{
+			"ce-id":       {eventID},
+			"Nats-Msg-Id": {eventID},
+		},
+	}
+	if got := event.ExtractID(valid); got != eventID {
+		t.Fatalf("ExtractID(valid) = %q, want %q", got, eventID)
+	}
+	folded := event.Message{
+		Header: map[string][]string{
+			"ce-id":            {eventID},
+			"Nat\u017f-Msg-Id": {eventID},
+		},
+	}
+	if got := event.ExtractID(folded); got != "" {
+		t.Fatalf("ExtractID(Nat\\u017f-Msg-Id) = %q, want empty", got)
+	}
+}
+
+func TestParseDeterministicInvalidPrecedenceOverUnsupported(t *testing.T) {
+	b := event.Binding{
+		Subject: "accounts.created.v1",
+		Source:  "urn:example:accounts",
+		Type:    "example.accounts.created.v1",
+		Schema:  "https://example.org/account/v1",
+	}
+	const eventID = "019ff8c0-7248-795e-8260-53bec31e66a1"
+	at := time.Date(2026, 12, 21, 1, 2, 3, 0, time.UTC)
+	base, err := b.Encode(eventID, "acct-1", 1, at, []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	structured := event.Message{
+		Subject: b.Subject,
+		Header: map[string][]string{
+			"Content-Type": {"application/cloudevents+json"},
+		},
+	}
+	if _, err := b.Parse(structured); !errors.Is(err, event.ErrUnsupported) {
+		t.Fatalf("valid structured content-type without binary headers = %v, want ErrUnsupported", err)
+	}
+
+	for range 64 {
+		m := base
+		m.Header = maps.Clone(base.Header)
+		m.Header["ce-unknown"] = []string{"1"}
+		m.Header["Content-Type"] = []string{"application/cloudevents+json"}
+		m.Header["bad name"] = []string{"x"}
+		if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
+			t.Fatalf("invalid + unsupported headers = %v, want ErrInvalid", err)
+		}
 	}
 }
 

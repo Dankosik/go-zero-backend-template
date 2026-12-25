@@ -206,6 +206,7 @@ func (c *Cache[T]) tryCache(
 		return cacheAttempt[T]{}, err
 	}
 	if fresh(res.entry.SampledBeforeMS, time.Now().UnixMilli(), c.limitMS) {
+		c.event(ctx, start, "cache_hit")
 		return cacheAttempt[T]{value: res.entry.Value, hit: true}, nil
 	}
 	c.event(ctx, start, "cache_stale")
@@ -326,7 +327,6 @@ func (c *Cache[T]) lookup(ctx context.Context, key string) cacheLookup[T] {
 		c.event(ctx, start, "cache_stale")
 		return cacheLookup[T]{fill: true}
 	}
-	c.event(ctx, start, "cache_hit")
 	return cacheLookup[T]{entry: &env}
 }
 

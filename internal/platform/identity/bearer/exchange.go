@@ -53,26 +53,30 @@ type ExchangeRequest struct {
 	Scopes        []string
 }
 
-func (r ExchangeRequest) normalize() (ExchangeRequest, error) {
+func validDelegationScope(s string) bool {
+	return ValidScope(s) && s != "openid" && s != "offline_access"
+}
+
+func (r ExchangeRequest) normalize() (ExchangeRequest, bool) {
 	if !validName(r.Audience) {
-		return ExchangeRequest{}, errors.New("token exchange requires an explicit audience")
+		return ExchangeRequest{}, false
 	}
-	if r.AudienceScope != "" && (!ValidScope(r.AudienceScope) || r.AudienceScope == "openid" || r.AudienceScope == "offline_access") {
-		return ExchangeRequest{}, errors.New("invalid token exchange audience scope")
+	if r.AudienceScope != "" && !validDelegationScope(r.AudienceScope) {
+		return ExchangeRequest{}, false
 	}
 	if len(r.Scopes) == 0 {
-		return ExchangeRequest{}, errors.New("token exchange requires at least one scope")
+		return ExchangeRequest{}, false
 	}
 	scopes := make([]string, 0, len(r.Scopes))
 	for _, s := range r.Scopes {
-		if !ValidScope(s) || s == "openid" || s == "offline_access" {
-			return ExchangeRequest{}, errors.New("invalid token exchange scope")
+		if !validDelegationScope(s) {
+			return ExchangeRequest{}, false
 		}
 		if !slices.Contains(scopes, s) {
 			scopes = append(scopes, s)
 		}
 	}
-	return ExchangeRequest{Audience: r.Audience, AudienceScope: r.AudienceScope, Scopes: scopes}, nil
+	return ExchangeRequest{Audience: r.Audience, AudienceScope: r.AudienceScope, Scopes: scopes}, true
 }
 
 type DelegatedToken struct {
@@ -145,8 +149,8 @@ func (e *Exchanger) Exchange(ctx context.Context, req ExchangeRequest) (Delegate
 	if e == nil || e.trust == nil || e.client == nil {
 		return DelegatedToken{}, ErrUnavailable
 	}
-	norm, err := req.normalize()
-	if err != nil {
+	norm, ok := req.normalize()
+	if !ok {
 		recordExchange(ctx, "rejected")
 		return DelegatedToken{}, ErrExchangeDenied
 	}
@@ -179,62 +183,12 @@ func (e *Exchanger) Exchange(ctx context.Context, req ExchangeRequest) (Delegate
 	callCtx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
 
-	form := url.Values{
-		"grant_type":           {tokenExchangeGrant},
-		"subject_token":        {subj.raw},
-		"subject_token_type":   {accessTokenType},
-		"requested_token_type": {accessTokenType},
-		"audience":             {norm.Audience},
-	}
-	requestedScopes := norm.Scopes
-	if norm.AudienceScope != "" && !slices.Contains(requestedScopes, norm.AudienceScope) {
-		requestedScopes = append(slices.Clone(requestedScopes), norm.AudienceScope)
-	}
-	form.Set("scope", strings.Join(requestedScopes, " "))
-
-	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, e.tokenURL, strings.NewReader(form.Encode()))
+	rawToken, err := e.requestExchange(ctx, callCtx, subj.raw, norm)
 	if err != nil {
-		recordExchange(ctx, "unavailable")
-		return DelegatedToken{}, ErrUnavailable
-	}
-	httpReq.Header.Set("Authorization", e.authHeader)
-	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	httpReq.Header.Set("Accept", "application/json")
-
-	resp, err := e.client.Do(httpReq)
-	if err != nil {
-		return DelegatedToken{}, classifyExchangeTransportError(ctx, callCtx, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, min(e.maxBytes, 4<<10)))
-		return DelegatedToken{}, classifyExchangeStatus(ctx, resp.StatusCode, body)
-	}
-	if resp.ContentLength > e.maxBytes {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-		recordExchange(ctx, "invalid_reply")
-		return DelegatedToken{}, ErrInvalidReply
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, e.maxBytes+1))
-	if err != nil {
-		return DelegatedToken{}, classifyExchangeTransportError(ctx, callCtx, err)
-	}
-	if int64(len(body)) > e.maxBytes {
-		recordExchange(ctx, "invalid_reply")
-		return DelegatedToken{}, ErrInvalidReply
-	}
-	var parsed exchangeResponse
-	if err := jsonv2.Unmarshal(body, &parsed); err != nil ||
-		!strings.EqualFold(parsed.TokenType, "Bearer") ||
-		parsed.AccessToken == "" ||
-		parsed.RefreshToken != "" ||
-		parsed.IDToken != "" ||
-		parsed.IssuedTokenType != accessTokenType {
-		recordExchange(ctx, "invalid_reply")
-		return DelegatedToken{}, ErrInvalidReply
+		return DelegatedToken{}, err
 	}
 
-	access, err := e.trust.DelegatedAccess(callCtx, parsed.AccessToken, DelegatedProfile{
+	access, err := e.trust.DelegatedAccess(callCtx, rawToken, DelegatedProfile{
 		DelegatorClientID: e.clientID,
 		Audience:          norm.Audience,
 	})
@@ -258,7 +212,68 @@ func (e *Exchanger) Exchange(ctx context.Context, req ExchangeRequest) (Delegate
 		return DelegatedToken{}, ErrInvalidReply
 	}
 	recordExchange(ctx, "accepted")
-	return DelegatedToken{Access: access, raw: parsed.AccessToken}, nil
+	return DelegatedToken{Access: access, raw: rawToken}, nil
+}
+
+func (e *Exchanger) requestExchange(ctx, callCtx context.Context, subjectRaw string, req ExchangeRequest) (string, error) {
+	form := url.Values{
+		"grant_type":           {tokenExchangeGrant},
+		"subject_token":        {subjectRaw},
+		"subject_token_type":   {accessTokenType},
+		"requested_token_type": {accessTokenType},
+		"audience":             {req.Audience},
+	}
+	requestedScopes := req.Scopes
+	if req.AudienceScope != "" && !slices.Contains(requestedScopes, req.AudienceScope) {
+		requestedScopes = append(slices.Clone(requestedScopes), req.AudienceScope)
+	}
+	form.Set("scope", strings.Join(requestedScopes, " "))
+
+	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, e.tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		recordExchange(ctx, "unavailable")
+		return "", ErrUnavailable
+	}
+	httpReq.Header.Set("Authorization", e.authHeader)
+	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, err := e.client.Do(httpReq)
+	if err != nil {
+		return "", classifyExchangeTransportError(ctx, callCtx)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, min(e.maxBytes, 4<<10)))
+		if readErr != nil {
+			return "", classifyExchangeTransportError(ctx, callCtx)
+		}
+		return "", classifyExchangeStatus(ctx, resp.StatusCode, body)
+	}
+	if resp.ContentLength > e.maxBytes {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		recordExchange(ctx, "invalid_reply")
+		return "", ErrInvalidReply
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, e.maxBytes+1))
+	if err != nil {
+		return "", classifyExchangeTransportError(ctx, callCtx)
+	}
+	if int64(len(body)) > e.maxBytes {
+		recordExchange(ctx, "invalid_reply")
+		return "", ErrInvalidReply
+	}
+	var parsed exchangeResponse
+	if err := jsonv2.Unmarshal(body, &parsed); err != nil ||
+		!strings.EqualFold(parsed.TokenType, "Bearer") ||
+		parsed.AccessToken == "" ||
+		parsed.RefreshToken != "" ||
+		parsed.IDToken != "" ||
+		parsed.IssuedTokenType != accessTokenType {
+		recordExchange(ctx, "invalid_reply")
+		return "", ErrInvalidReply
+	}
+	return parsed.AccessToken, nil
 }
 
 func consistentDelegation(subject, delegated Access, requiredScopes []string) bool {
@@ -282,7 +297,7 @@ func consistentDelegation(subject, delegated Access, requiredScopes []string) bo
 	return true
 }
 
-func classifyExchangeTransportError(parent, call context.Context, _ error) error {
+func classifyExchangeTransportError(parent, call context.Context) error {
 	if errors.Is(parent.Err(), context.Canceled) {
 		return context.Canceled
 	}

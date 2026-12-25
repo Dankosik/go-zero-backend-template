@@ -3,8 +3,11 @@ package local
 import (
 	"context"
 	"errors"
+	"flag"
+	"io"
 	"math"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -25,6 +28,27 @@ const (
 	maxDurationMillis = math.MaxInt64 / int64(time.Millisecond)
 )
 
+var errConfigFlag = errors.New("invalid configuration flag")
+
+func ParseConfigFlag(name, defaultFile string, args []string) (string, error) {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	file := defaultFile
+	var sawFile bool
+	flags.Func("f", "configuration file", func(value string) error {
+		if sawFile || strings.TrimSpace(value) == "" {
+			return errConfigFlag
+		}
+		sawFile = true
+		file = value
+		return nil
+	})
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || strings.TrimSpace(file) == "" {
+		return "", errConfigFlag
+	}
+	return file, nil
+}
+
 func WorkerContext(wait time.Duration) (context.Context, context.CancelFunc) {
 	proc.Setup(proc.ShutdownConf{WaitTime: wait})
 	return cancelOnStop(context.WithCancel(context.Background()))
@@ -34,11 +58,13 @@ func Startup(timeout time.Duration) (context.Context, context.CancelFunc) {
 	return cancelOnStop(context.WithTimeout(context.Background(), timeout))
 }
 
-func OperationContext(parent context.Context, maximum time.Duration) (context.Context, context.CancelFunc) {
-	return correlation.OperationContext(parent, maximum)
-}
-
 func cancelOnStop(ctx context.Context, cancel context.CancelFunc) (context.Context, context.CancelFunc) {
+	select {
+	case <-proc.Done():
+		cancel()
+		return ctx, cancel
+	default:
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

@@ -14,7 +14,6 @@ var command = reconcile.Command{
 	Stream:      contract.Stream,
 	Filter:      contract.Created.Subject,
 	DefaultFile: "examples/invitations/events/mail/cmd/inbox-reconcile/reconcile.yaml",
-	CheckAccess: true,
 	AccessError: errAccess,
 }
 

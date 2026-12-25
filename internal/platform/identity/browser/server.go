@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
 
+	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/identity/bearer"
 )
 
@@ -56,6 +57,9 @@ type Server struct {
 	aeads    map[string]cipher.AEAD
 	client   *http.Client
 }
+
+func (Server) String() string   { return "[redacted]" }
+func (Server) GoString() string { return "browser.Server{[redacted]}" }
 
 func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Accounts) (*Server, error) {
 	if trust == nil || trust.Issuer() == "" {
@@ -120,17 +124,19 @@ func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Account
 	client := trust.Client()
 	client.Timeout = 0
 	base := trust.Issuer() + "/protocol/openid-connect/"
+	oauthCfg := oauth2.Config{
+		ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret,
+		RedirectURL: cfg.Origin + callbackPath,
+		Scopes:      []string{"openid", cfg.Scope},
+		Endpoint: oauth2.Endpoint{
+			AuthURL: base + "auth", TokenURL: base + "token", AuthStyle: oauth2.AuthStyleInHeader,
+		},
+	}
+	cfg.ClientSecret = ""
 	return &Server{
 		cfg: cfg, trust: trust, pool: pool, accounts: accounts,
 		aeads: aeads, client: client,
-		oauth: oauth2.Config{
-			ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret,
-			RedirectURL: cfg.Origin + callbackPath,
-			Scopes:      []string{"openid", cfg.Scope},
-			Endpoint: oauth2.Endpoint{
-				AuthURL: base + "auth", TokenURL: base + "token", AuthStyle: oauth2.AuthStyleInHeader,
-			},
-		},
+		oauth: oauthCfg,
 	}, nil
 }
 
@@ -138,7 +144,7 @@ func validOrigin(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		raw != "https://"+u.Host || strings.ToLower(u.Host) != u.Host ||
-		strings.HasSuffix(raw, ":") || strings.ContainsAny(raw, "*%") {
+		strings.HasSuffix(raw, ":") || strings.ContainsAny(raw, "*%") || !endpoint.URLHost(u) {
 		return false
 	}
 	if port := u.Port(); port != "" {

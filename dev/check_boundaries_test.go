@@ -241,3 +241,60 @@ func TestCheckPackageEnforcesPlatformTestHelperBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckCommandAndServingDepsPrefixBoundaries(t *testing.T) {
+	const serving = "examples/standalone/cmd/standalone"
+	const worker = "examples/payments/cmd/worker"
+
+	for _, tc := range []struct {
+		name    string
+		from    string
+		dep     string
+		wantErr bool
+	}{
+		{"worker_exact_goose_rejected", worker, "github.com/pressly/goose", true},
+		{"worker_subpath_goose_rejected", worker, "github.com/pressly/goose/v3", true},
+		{"worker_goose_prefix_non_collision_allowed", worker, "github.com/pressly/goose-extra", false},
+		{"serving_exact_goose_rejected", serving, "github.com/pressly/goose", true},
+		{"serving_subpath_goose_rejected", serving, "github.com/pressly/goose/v3", true},
+		{"serving_goose_prefix_non_collision_allowed", serving, "github.com/pressly/goose-extra", false},
+		{"serving_exact_nats_rejected", serving, "github.com/nats-io/nats.go", true},
+		{"serving_subpath_nats_rejected", serving, "github.com/nats-io/nats.go/jetstream", true},
+		{"serving_nats_prefix_non_collision_allowed", serving, "github.com/nats-io/nats.go2", false},
+		{"serving_provider_prefix_non_collision_allowed", serving, module + "examples/payments/provider_extra", false},
+		{"serving_exact_provider_rejected", serving, module + "examples/payments/provider", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkCommandDeps(module+tc.from, tc.from, []string{tc.dep})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("checkCommandDeps(%q, [%q]) = %v, wantErr=%t", tc.from, tc.dep, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckTestFileBuildTags(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		src     string
+		wantErr string
+	}{
+		{"allowed_tag", "//go:build integration && unix\n\npackage sample\n", ""},
+		{"no_tags", "package sample\n", ""},
+		{"plus_build_rejected", "// +build integration\n\npackage sample\n", "sample_test.go:1: use //go:build"},
+		{"unregistered_tag_rejected", "\n//go:build customtag\n\npackage sample\n", "sample_test.go:2: unregistered test build tag"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkTestFileBuildTags("sample_test.go", []byte(tc.src))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("checkTestFileBuildTags() = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}

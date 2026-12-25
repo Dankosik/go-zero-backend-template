@@ -12,6 +12,8 @@ import (
 
 	"github.com/zeromicro/go-zero/core/conf"
 	"go.yaml.in/yaml/v2"
+
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 func Load(file string, config any) error {
@@ -85,7 +87,10 @@ func validKeys(t reflect.Type, value any) bool {
 		seen := make(map[string]bool, len(v))
 		for raw, child := range v {
 			name, ok := raw.(string)
-			key := strings.ToLower(name)
+			if !ok {
+				return false
+			}
+			key, ok := strict.LowerASCII(name)
 			if !ok || seen[key] {
 				return false
 			}
@@ -122,7 +127,8 @@ func fieldType(t reflect.Type, key string) reflect.Type {
 		if name == "" {
 			name = field.Name
 		}
-		if name != "-" && strings.ToLower(name) == key {
+		lower, ok := strict.LowerASCII(name)
+		if name != "-" && ok && lower == key {
 			return field.Type
 		}
 	}

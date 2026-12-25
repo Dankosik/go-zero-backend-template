@@ -21,12 +21,12 @@ import (
 	"uuid"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -438,7 +438,7 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 			case <-release:
 			}
 		})
-		logs := logtest.NewCollector(t)
+		logs := safelogtest.Capture(t)
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 		defer cancel()
 		expect(t, f.api, post(logout, c, "", "").WithContext(ctx), 204)
@@ -472,7 +472,7 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 			case <-release:
 			}
 		})
-		logs := logtest.NewCollector(t)
+		logs := safelogtest.Capture(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan *httptest.ResponseRecorder, 1)
 		go func() {
@@ -501,7 +501,7 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 
 func testBackchannelBodyTimeoutReturns408(t *testing.T) {
 	f := setup(t)
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.Capture(t)
 	c := local.Config{
 		Profile: "local", ListenOn: "127.0.0.1:8080",
 		TimeoutMillis: 150, MaxBytes: 65536, MaxConcurrent: 8,
@@ -581,7 +581,7 @@ func testRevokeAuthEscapesSpecialClientSecret(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.Capture(t)
 	expect(t, replica, post(logout, c, "", ""), http.StatusNoContent)
 	if !sawRevoke {
 		t.Fatal("logout did not call provider revocation endpoint")

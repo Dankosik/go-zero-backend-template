@@ -574,18 +574,24 @@ func TestJobsWorkerTelemetrySubprocess(t *testing.T) {
 
 	switch mode {
 	case "main_with":
-		jobs.MainWith("orders", cfgPath, 4*time.Second,
-			func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
-			func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
-			func(ctx context.Context, pool *pgxpool.Pool, _ workerTelemetryConfig) error {
+		jobs.Command[workerTelemetryConfig]{
+			Owner:        "orders",
+			ConfigFile:   cfgPath,
+			ShutdownWait: 4 * time.Second,
+			Postgres:     func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
+			Telemetry:    func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
+			Run: func(ctx context.Context, pool *pgxpool.Pool, _ workerTelemetryConfig) error {
 				return runRegistry(ctx, pool)
 			},
-		)
+		}.Main()
 	case "main_with_block_startup":
-		jobs.MainWith("orders", cfgPath, 4*time.Second,
-			func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
-			func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
-			func(ctx context.Context, pool *pgxpool.Pool, _ workerTelemetryConfig) error {
+		jobs.Command[workerTelemetryConfig]{
+			Owner:        "orders",
+			ConfigFile:   cfgPath,
+			ShutdownWait: 4 * time.Second,
+			Postgres:     func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
+			Telemetry:    func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
+			Run: func(ctx context.Context, pool *pgxpool.Pool, _ workerTelemetryConfig) error {
 				conns := make([]*pgxpool.Conn, 0, 4)
 				for range 4 {
 					conn, err := pool.Acquire(ctx)
@@ -611,12 +617,15 @@ func TestJobsWorkerTelemetrySubprocess(t *testing.T) {
 				_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 				return runRegistry(ctx, pool)
 			},
-		)
+		}.Main()
 	case "main_with_drain_timeout":
-		jobs.MainWith("orders", cfgPath, 4*time.Second,
-			func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
-			func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
-			func(ctx context.Context, pool *pgxpool.Pool, _ workerTelemetryConfig) error {
+		jobs.Command[workerTelemetryConfig]{
+			Owner:        "orders",
+			ConfigFile:   cfgPath,
+			ShutdownWait: 4 * time.Second,
+			Postgres:     func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
+			Telemetry:    func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
+			Run: func(ctx context.Context, pool *pgxpool.Pool, _ workerTelemetryConfig) error {
 				r := jobs.NewRegistry()
 				r.SetStopBudget(150*time.Millisecond, 400*time.Millisecond)
 				jobs.Register(r, testQueue, 1, river.WorkFunc(func(jobCtx context.Context, _ *river.Job[telemetryJobArgs]) error {
@@ -632,7 +641,7 @@ func TestJobsWorkerTelemetrySubprocess(t *testing.T) {
 				}))
 				return jobs.Run(ctx, pool, r)
 			},
-		)
+		}.Main()
 	}
 }
 

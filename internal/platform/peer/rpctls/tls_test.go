@@ -70,20 +70,13 @@ func TestCredentialsValidationAndTrustBundle(t *testing.T) {
 	dir := standardPKI(t, now)
 	files := func(name string) rpctls.TLS { return peertest.TLSFiles(dir, name) }
 
-	if creds, err := files("server").Credentials([]string{"quotes.test"}, x509.ExtKeyUsageAny); err == nil || creds != nil {
-		t.Fatalf("accepted invalid ExtKeyUsage: (%v, %v)", creds, err)
-	}
-	if creds, err := files("quotes.test").Credentials([]string{"a.test", "b.test"}, x509.ExtKeyUsageClientAuth); err == nil || creds != nil {
-		t.Fatalf("client accepted multiple server names: (%v, %v)", creds, err)
-	}
-
 	for _, offset := range []time.Duration{-2 * time.Hour, 2 * time.Hour} {
 		shifted := standardPKI(t, now.Add(offset))
 		for name, f := range map[string]rpctls.TLS{
 			"shifted_ca":   {CAFile: filepath.Join(shifted, "ca.pem"), CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")},
 			"shifted_leaf": {CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(shifted, "server.pem"), KeyFile: filepath.Join(shifted, "server.key")},
 		} {
-			if creds, err := f.Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth); err == nil || creds != nil {
+			if creds, err := f.ServerCredentials([]string{"quotes.test"}); err == nil || creds != nil {
 				t.Errorf("%s (%v) accepted", name, offset)
 			}
 		}
@@ -104,18 +97,22 @@ func TestCredentialsValidationAndTrustBundle(t *testing.T) {
 	}
 	mixed := files("server")
 	mixed.CAFile = mixedCA
-	if _, err := mixed.Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth); err != nil {
+	if _, err := mixed.ServerCredentials([]string{"quotes.test"}); err != nil {
 		t.Fatalf("bundle with expired + current CA rejected: %v", err)
 	}
 
 	for _, role := range []string{"server", "quotes.test"} {
 		wrongUsage := "server"
-		usage := x509.ExtKeyUsageClientAuth
+		makeCreds := func(f rpctls.TLS, peerName string) (any, error) {
+			return f.ClientCredentials(peerName)
+		}
 		if role == "server" {
 			wrongUsage = "quotes.test"
-			usage = x509.ExtKeyUsageServerAuth
+			makeCreds = func(f rpctls.TLS, peerName string) (any, error) {
+				return f.ServerCredentials([]string{peerName})
+			}
 		}
-		if _, err := files(role).Credentials([]string{"peer.test"}, usage); err != nil {
+		if _, err := makeCreds(files(role), "peer.test"); err != nil {
 			t.Fatalf("valid %s credentials rejected: %v", role, err)
 		}
 		for _, invalid := range []struct {
@@ -136,7 +133,7 @@ func TestCredentialsValidationAndTrustBundle(t *testing.T) {
 			t.Run(role+"/"+invalid.name, func(t *testing.T) {
 				trust, peerName := files(role), "peer.test"
 				invalid.edit(&trust, &peerName)
-				if creds, err := trust.Credentials([]string{peerName}, usage); err == nil || creds != nil || strings.Contains(err.Error(), dir) {
+				if creds, err := makeCreds(trust, peerName); err == nil || creds != nil || strings.Contains(err.Error(), dir) {
 					t.Errorf("expected safe refusal, got (%v, %v)", creds, err)
 				}
 			})
@@ -151,8 +148,8 @@ func TestCredentialsValidationAndTrustBundle(t *testing.T) {
 		t.Chdir(work)
 		f := files("server")
 		f.CAFile = "system"
-		if creds, err := f.Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth); err == nil || creds != nil {
-			t.Fatalf("Credentials accepted CAFile=system: creds=%v err=%v", creds, err)
+		if creds, err := f.ServerCredentials([]string{"quotes.test"}); err == nil || creds != nil {
+			t.Fatalf("ServerCredentials accepted CAFile=system: creds=%v err=%v", creds, err)
 		}
 	})
 
@@ -171,7 +168,7 @@ func TestCredentialsValidationAndTrustBundle(t *testing.T) {
 			{"mixed_canonical", true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				creds, err := peertest.TLSFiles(sanDir, tc.name).Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
+				creds, err := peertest.TLSFiles(sanDir, tc.name).ServerCredentials([]string{"quotes.test"})
 				if tc.ok != (err == nil && creds != nil) {
 					t.Fatalf("%s: got (%v, %v), want ok=%t", tc.name, creds, err, tc.ok)
 				}
@@ -187,7 +184,7 @@ func TestCredentialsHandshakeEnforcesPeerAllowlist(t *testing.T) {
 		peertest.CertSpec{Name: "both", SANs: []string{"portal.test", "probe.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
 		peertest.CertSpec{Name: "other", SANs: []string{"other.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
 	)
-	serverCreds, err := peertest.TLSFiles(dir, "server").Credentials([]string{"portal.test", "probe.test"}, x509.ExtKeyUsageServerAuth)
+	serverCreds, err := peertest.TLSFiles(dir, "server").ServerCredentials([]string{"portal.test", "probe.test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +197,7 @@ func TestCredentialsHandshakeEnforcesPeerAllowlist(t *testing.T) {
 		{"other", false},
 	} {
 		t.Run(tc.client, func(t *testing.T) {
-			clientCreds, err := peertest.TLSFiles(dir, tc.client).Credentials([]string{"server.test"}, x509.ExtKeyUsageClientAuth)
+			clientCreds, err := peertest.TLSFiles(dir, tc.client).ClientCredentials("server.test")
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -9,9 +9,12 @@ import (
 )
 
 func main() {
-	jobs.MainWith("mail", "examples/invitations/events/mail/cmd/worker/worker.yaml", mailworker.DefaultShutdown,
-		func(c *worker.Config) postgres.Config { return c.Postgres },
-		func(c *worker.Config) *telemetry.Config { return c.Telemetry },
-		worker.RunWithConfig,
-	)
+	jobs.Command[worker.Config]{
+		Owner:        "mail",
+		ConfigFile:   "examples/invitations/events/mail/cmd/worker/worker.yaml",
+		ShutdownWait: mailworker.DefaultShutdown,
+		Postgres:     func(c *worker.Config) postgres.Config { return c.Postgres },
+		Telemetry:    func(c *worker.Config) *telemetry.Config { return c.Telemetry },
+		Run:          worker.RunWithConfig,
+	}.Main()
 }

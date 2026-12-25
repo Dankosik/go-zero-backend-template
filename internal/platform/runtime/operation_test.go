@@ -5,17 +5,18 @@ import (
 	"testing"
 
 	"github.com/zeromicro/go-zero/core/logx"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 func TestOperationRefAndFields(t *testing.T) {
 	const valid = "0123456789abcdef"
 	const marker = "private-marker-1"
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.CaptureRaw(t)
 	ctx := local.WithOperationRef(t.Context(), valid)
-	if got := local.OperationRef(ctx); got != valid {
+	if got := correlation.OperationRef(ctx); got != valid {
 		t.Fatalf("OperationRef = %q, want %q", got, valid)
 	}
 	logx.WithContext(ctx).Info("operation step")
@@ -25,7 +26,7 @@ func TestOperationRefAndFields(t *testing.T) {
 	logs.Reset()
 	for _, invalid := range []string{"", "0123456789abcde", "0123456789abcdef0", "0123456789ABCDEF", marker} {
 		ctx := local.WithOperationRef(t.Context(), invalid)
-		if got := local.OperationRef(ctx); got != "" {
+		if got := correlation.OperationRef(ctx); got != "" {
 			t.Fatalf("accepted invalid ref %q -> %q", invalid, got)
 		}
 		logx.WithContext(ctx).Info("ignored step")

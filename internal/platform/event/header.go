@@ -12,6 +12,7 @@ import (
 func attributes(header map[string][]string) (map[string]string, string, error) {
 	h := make(map[string]string, len(header))
 	var timeRaw string
+	unsupported := false
 	for name, values := range header {
 		if name == "" || !printable(name) || strings.ContainsAny(name, " :") || len(values) != 1 || !printable(values[0]) {
 			return nil, "", ErrInvalid
@@ -33,15 +34,18 @@ func attributes(header map[string][]string) (map[string]string, string, error) {
 			}
 			value = decoded
 		case "content-type":
-			if !strings.EqualFold(value, contentType) {
-				return nil, "", ErrUnsupported
+			if !strict.EqualFoldASCII(value, contentType) {
+				unsupported = true
 			}
 		default:
 			if strings.HasPrefix(key, "ce-") {
-				return nil, "", ErrUnsupported
+				unsupported = true
 			}
 		}
 		h[key] = value
+	}
+	if unsupported {
+		return nil, "", ErrUnsupported
 	}
 	for _, key := range []string{
 		"ce-specversion", "ce-id", "ce-source", "ce-type", "ce-subject", "ce-time",
