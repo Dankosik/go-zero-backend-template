@@ -216,7 +216,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	}
 	msg, err := buildMessage(loaded.delivery, loaded.prepared)
 	if err != nil {
-		if persistErr := w.withTx(ctx, func(tx pgx.Tx) error { return failTx(ctx, tx, loaded.delivery.ID, job.ID, ErrRenderFailed) }); persistErr != nil {
+		if persistErr := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return failTx(ctx, tx, loaded.delivery.ID, job.ID, ErrRenderFailed) }); persistErr != nil {
 			return persistErr
 		}
 		return river.JobCancel(ErrRenderFailed)
@@ -290,7 +290,7 @@ func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.
 		jobErr error
 	)
 	localMode := w.PrepareTx != nil
-	err := w.withTx(ctx, func(tx pgx.Tx) error {
+	err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		row, err := loadDelivery(ctx, tx, job.Args.DeliveryID, localMode)
 		if err != nil {
 			return err
@@ -331,7 +331,7 @@ func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.
 		out.prepared = decision.prepared
 		return out, nil
 	}
-	err = w.withTx(ctx, func(tx pgx.Tx) error {
+	err = postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		return applyDecisionTx(ctx, tx, job, out.delivery.ID, decision, &out, &jobErr)
 	})
 	return out, cmp.Or(err, jobErr)
@@ -362,7 +362,7 @@ func applyDecisionTx(
 func (w *Worker) markSent(ctx context.Context, job *river.Job[mailenqueue.Args], deliveryID string, r Receipt) error {
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
 	defer cancel()
-	return w.withTx(persistCtx, func(tx pgx.Tx) error {
+	return postgres.Transact(persistCtx, w.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(persistCtx, `UPDATE app.mail_deliveries
 			SET status = 'sent', provider_name = $2, provider_message_id = $3,
 				attempt_count = attempt_count + 1, last_error_code = NULL,
@@ -381,13 +381,13 @@ func (w *Worker) handleSendError(ctx context.Context, deliveryID string, jobID i
 		return context.Canceled
 	}
 	if errors.Is(sendErr, ErrPermanent) {
-		if err := w.withTx(ctx, func(tx pgx.Tx) error { return failTx(ctx, tx, deliveryID, jobID, ErrPermanent) }); err != nil {
+		if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return failTx(ctx, tx, deliveryID, jobID, ErrPermanent) }); err != nil {
 			return err
 		}
 		return river.JobCancel(ErrPermanent)
 	}
 	if rl, ok := errors.AsType[*RateLimitError](sendErr); ok && rl != nil {
-		if err := w.withTx(ctx, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, ErrRateLimited) }); err != nil {
+		if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, ErrRateLimited) }); err != nil {
 			return err
 		}
 		if rl.RetryAfter > 0 {
@@ -396,22 +396,10 @@ func (w *Worker) handleSendError(ctx context.Context, deliveryID string, jobID i
 		return ErrRateLimited
 	}
 	code := safeReason(sendErr, ErrRetryable)
-	if err := w.withTx(ctx, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, code) }); err != nil {
+	if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, code) }); err != nil {
 		return err
 	}
 	return code
-}
-
-func (w *Worker) withTx(ctx context.Context, fn func(pgx.Tx) error) error {
-	tx, err := w.Pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	return postgres.Commit(ctx, tx)
 }
 
 func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliveryRow, error) {

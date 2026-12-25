@@ -38,8 +38,10 @@ type writeConn interface {
 	Release()
 }
 
-// Write executes save inside a READ COMMITTED transaction on conn with pool-configured
-// local lock and statement timeouts, reserving commitReserve from op's deadline for Commit.
+// Write executes save inside a READ COMMITTED transaction on conn, reserving
+// commitReserve from op's deadline for Commit. To apply the configured local lock
+// and statement timeouts, obs.Pool must be the pool that supplied conn.
+// A nil or unregistered observer pool selects the default write timeouts.
 //
 // Write takes unconditional ownership of conn and always releases it before returning.
 // When save returns changed == true and err == nil, Write commits the transaction;
@@ -116,6 +118,21 @@ func write[T any](op context.Context, conn writeConn, commitReserve time.Duratio
 	}
 	committed = true
 	return value, nil
+}
+
+// Transact runs work in a transaction with the pool's default isolation level.
+// It returns work's error unchanged or classifies the commit result with Commit.
+// A bounded rollback releases an unfinished transaction even after cancellation.
+func Transact(ctx context.Context, pool *pgxpool.Pool, work func(pgx.Tx) error) error {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = Rollback(ctx, tx) }()
+	if err := work(tx); err != nil {
+		return err
+	}
+	return Commit(ctx, tx)
 }
 
 func Commit(ctx context.Context, tx pgx.Tx) error {

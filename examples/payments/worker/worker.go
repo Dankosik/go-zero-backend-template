@@ -279,7 +279,7 @@ func (w *Worker) settleTx(ctx context.Context, job *river.Job[payenqueue.Args], 
 	defer cancel()
 	decidedAt := time.Now().UTC()
 	eventID := uuid.NewV7().String()
-	return w.withTx(persistCtx, func(tx pgx.Tx) error {
+	return postgres.Transact(persistCtx, w.Pool, func(tx pgx.Tx) error {
 		var provName, provCharge, declineCode *string
 		if res.ProviderName != "" {
 			provName = new(res.ProviderName)
@@ -337,7 +337,7 @@ func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, bool, erro
 }
 
 func (w *Worker) markDispatching(ctx context.Context, id string, jobID int64) error {
-	return w.withTx(ctx, func(tx pgx.Tx) error {
+	return postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE app.payments
 			SET status = 'uncertain', dispatch_count = dispatch_count + 1,
 				uncertain_since = COALESCE(uncertain_since, now()), river_job_id = $2
@@ -351,7 +351,7 @@ func (w *Worker) markProcessing(ctx context.Context, id string, jobID int64, res
 	if inquired {
 		inc = 1
 	}
-	return w.withTx(ctx, func(tx pgx.Tx) error {
+	return postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE app.payments
 			SET status = 'processing', inquiry_count = inquiry_count + $5,
 				provider_name = $2, provider_charge_id = $3,
@@ -367,7 +367,7 @@ func (w *Worker) recordAttempt(ctx context.Context, id string, jobID int64, inqu
 	if inquired {
 		inc = 1
 	}
-	return w.withTx(ctx, func(tx pgx.Tx) error {
+	return postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE app.payments
 			SET inquiry_count = inquiry_count + $3,
 				last_error_code = COALESCE(NULLIF($4, ''), last_error_code), river_job_id = $2
@@ -375,18 +375,6 @@ func (w *Worker) recordAttempt(ctx context.Context, id string, jobID int64, inqu
 			id, jobID, inc, code)
 		return err
 	})
-}
-
-func (w *Worker) withTx(ctx context.Context, fn func(pgx.Tx) error) error {
-	tx, err := w.Pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	return postgres.Commit(ctx, tx)
 }
 
 // DemoGateway is a deterministic in-process Gateway for standalone example binaries.
