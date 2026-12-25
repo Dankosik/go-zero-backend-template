@@ -1,6 +1,7 @@
 package otelcache_test
 
 import (
+	"context"
 	"testing"
 
 	"go.opentelemetry.io/otel"
@@ -9,6 +10,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
 	"example.com/backend/internal/platform/runtime/otelcache"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 type nonComparableProvider struct {
@@ -17,8 +19,7 @@ type nonComparableProvider struct {
 }
 
 func TestCacheReusesAndRefreshesAcrossProviders(t *testing.T) {
-	prev := otel.GetMeterProvider()
-	t.Cleanup(func() { otel.SetMeterProvider(prev) })
+	oteltest.IsolateGlobals(t)
 
 	var cache otelcache.Cache[int]
 	builds := 0
@@ -28,11 +29,11 @@ func TestCacheReusesAndRefreshesAcrossProviders(t *testing.T) {
 	}
 
 	first := sdkmetric.NewMeterProvider()
-	defer func() {
-		if err := first.Shutdown(t.Context()); err != nil {
+	t.Cleanup(func() {
+		if err := first.Shutdown(context.WithoutCancel(t.Context())); err != nil {
 			t.Errorf("shutdown first meter provider: %v", err)
 		}
-	}()
+	})
 	otel.SetMeterProvider(first)
 	if got := cache.Get("test.scope", build); got != 1 {
 		t.Fatalf("first build = %d, want 1", got)
@@ -45,11 +46,11 @@ func TestCacheReusesAndRefreshesAcrossProviders(t *testing.T) {
 	}
 
 	second := sdkmetric.NewMeterProvider()
-	defer func() {
-		if err := second.Shutdown(t.Context()); err != nil {
+	t.Cleanup(func() {
+		if err := second.Shutdown(context.WithoutCancel(t.Context())); err != nil {
 			t.Errorf("shutdown second meter provider: %v", err)
 		}
-	}()
+	})
 	otel.SetMeterProvider(second)
 	if got := cache.Get("other.scope", build); got != 3 {
 		t.Fatalf("refreshed build = %d, want 3", got)

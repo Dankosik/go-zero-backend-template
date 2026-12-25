@@ -2,7 +2,6 @@ package browser_test
 
 import (
 	"context"
-	"crypto/x509"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -15,32 +14,22 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/identity/bearer/bearertest"
 	"example.com/backend/internal/platform/identity/browser"
+	"example.com/backend/internal/platform/postgres/postgrestest"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
 
 func TestClosedByDefault(t *testing.T) {
-	issuer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	trust := bearertest.NewTrustServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("unexpected request to issuer before authentication")
 		w.WriteHeader(http.StatusBadRequest)
-	}))
-	defer issuer.Close()
-	roots := x509.NewCertPool()
-	roots.AddCert(issuer.Certificate())
-	trust, err := identity.NewTrust(identity.Config{
-		Issuer: issuer.URL + "/realms/test", Roots: roots, MaxAge: time.Minute, RefreshInterval: time.Second,
-		Timeout: time.Second, MaxBytes: 65536,
+	}, func(c *identity.Config) {
+		c.MaxAge = time.Minute
+		c.RefreshInterval = time.Second
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer trust.Close()
-	pool, err := pgxpool.New(t.Context(), "postgres://localhost:1/test?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := postgrestest.UnreachablePool(t)
 	accounts := func(context.Context, browser.AccountQuery) (uuid.UUID, error) {
 		t.Fatal("account lookup before authentication")
 		return uuid.Nil(), nil
@@ -245,11 +234,7 @@ func TestZeroBrowserServerFailsClosed(t *testing.T) {
 	if err := browser.PruneAttempts(t.Context(), nil); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("PruneAttempts(nil) = %v, want ErrUnavailable", err)
 	}
-	pool, err := pgxpool.New(t.Context(), "postgres://localhost:1/test?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := postgrestest.UnreachablePool(t)
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := browser.PruneSessions(canceled, pool); !errors.Is(err, context.Canceled) {

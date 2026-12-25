@@ -12,12 +12,11 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"go.opentelemetry.io/otel"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"example.com/backend/internal/platform/jobs"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 type stubTransport struct {
@@ -189,16 +188,9 @@ func TestWorkerValidation(t *testing.T) {
 }
 
 func TestWorkContinuesActiveAttemptSpan(t *testing.T) {
-	rec := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
-	t.Cleanup(func() {
-		otel.SetTracerProvider(prev)
-		_ = tp.Shutdown(context.Background())
-	})
+	rec := oteltest.RecordSpans(t)
 
-	parentCtx, parentSpan := tp.Tracer("jobs").Start(t.Context(), "river.attempt")
+	parentCtx, parentSpan := otel.Tracer("jobs").Start(t.Context(), "river.attempt")
 	job := &river.Job[mailenqueue.Args]{
 		JobRow: &rivertype.JobRow{
 			Attempt:  2,

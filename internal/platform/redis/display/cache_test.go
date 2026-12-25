@@ -684,20 +684,22 @@ func TestLateSetAfterDeleteBoundsStaleness(t *testing.T) {
 			t.Fatal("stale load wrote to cache past freshness bound")
 		}
 
-		untrustedPolicy := policy
-		untrustedPolicy.TrustedClock = false
-		untrusted, err := display.New(nil, untrustedPolicy, cardCodec())
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := card{ID: 11, Title: "within-max-age", Revision: 2}
-		got, found, err := untrusted.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
-			time.Sleep(330 * time.Millisecond)
-			return want, true, nil
+		synctest.Test(t, func(t *testing.T) {
+			untrustedPolicy := policy
+			untrustedPolicy.TrustedClock = false
+			untrusted, err := display.New(nil, untrustedPolicy, cardCodec())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := card{ID: 11, Title: "within-max-age", Revision: 2}
+			got, found, err := untrusted.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
+				time.Sleep(330 * time.Millisecond)
+				return want, true, nil
+			})
+			if err != nil || !found || got != want {
+				t.Fatalf("untrusted clock between Limit and MaxAge = (%+v, %t, %v), want success", got, found, err)
+			}
 		})
-		if err != nil || !found || got != want {
-			t.Fatalf("untrusted clock between Limit and MaxAge = (%+v, %t, %v), want success", got, found, err)
-		}
 	})
 
 	t.Run("jitter_exhausted_ttl_skips_set_without_immortal_key", func(t *testing.T) {

@@ -3,27 +3,18 @@ package delegation_test
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
 	"encoding/json/v2"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/grpc"
@@ -34,27 +25,20 @@ import (
 
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/identity/bearer/bearertest"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 func TestNewServerAndExchangerValidation(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	trust := bearertest.NewTrustServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer srv.Close()
-	roots := x509.NewCertPool()
-	roots.AddCert(srv.Certificate())
-	trust, err := identity.NewTrust(identity.Config{
-		Issuer: srv.URL + "/realms/test", Roots: roots,
-		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 4096,
+	}, func(c *identity.Config) {
+		c.MaxBytes = 4096
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer trust.Close()
 
 	if _, ok := delegation.Caller(t.Context()); ok {
 		t.Fatal("empty context reported verified caller")
@@ -143,144 +127,48 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 	}
 }
 
-func writeTestPKI(t *testing.T, dir string, clients ...string) {
-	t.Helper()
-	now := time.Now()
-	write := func(name, kind string, data []byte) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	caPub, caKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca := &x509.Certificate{
-		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
-		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
-	}
-	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, caPub, caKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	write("ca.pem", "CERTIFICATE", caDER)
-
-	all := append([]string{"server"}, clients...)
-	for i, name := range all {
-		pub, key, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		leaf := &x509.Certificate{
-			SerialNumber: big.NewInt(int64(i) + 2), NotBefore: ca.NotBefore, NotAfter: ca.NotAfter,
-			KeyUsage: x509.KeyUsageDigitalSignature,
-		}
-		if name == "server" {
-			leaf.DNSNames = []string{"server.test"}
-			leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
-		} else {
-			leaf.DNSNames = []string{name}
-			leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
-		}
-		raw, err := x509.CreateCertificate(rand.Reader, leaf, ca, pub, caKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		write(name+".pem", "CERTIFICATE", raw)
-		der, err := x509.MarshalPKCS8PrivateKey(key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		write(name+".key", "PRIVATE KEY", der)
-	}
-}
-
 func TestDelegationEndToEndOverMTLS(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	jwk, err := jwkset.NewJWKFromKey(&priv.PublicKey, jwkset.JWKOptions{
-		Metadata: jwkset.JWKMetadataOptions{KID: "k1", USE: "sig", ALG: "RS256"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var issuerURL string
-	sign := func(kid string, claims jwt.MapClaims) string {
-		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-		tok.Header["typ"] = "at+jwt"
-		tok.Header["kid"] = kid
-		raw, err := tok.SignedString(priv)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
-	var serverClock atomic.Int64
-	serverClock.Store(time.Now().Unix())
-	var certsMode atomic.Int32
+	iss := bearertest.NewIssuer(t)
 	var gotExchangeScope atomic.Value
 	releaseCerts := make(chan struct{})
-	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/realms/test/protocol/openid-connect/certs":
-			switch certsMode.Load() {
-			case 1:
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			case 2:
-				select {
-				case <-r.Context().Done():
-				case <-releaseCerts:
-				}
-				return
-			}
-			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
-		case "/realms/test/protocol/openid-connect/token":
-			if err := r.ParseForm(); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			rawScope := r.PostForm.Get("scope")
-			gotExchangeScope.Store(rawScope)
-			grantedScopes := make([]string, 0, 2)
-			for s := range strings.SplitSeq(rawScope, " ") {
-				if s != "" && s != "aud-target-rpc" {
-					grantedScopes = append(grantedScopes, s)
-				}
-			}
-			nowSec := serverClock.Load()
-			_ = json.MarshalWrite(w, map[string]any{
-				"access_token": sign("k1", jwt.MapClaims{
-					"iss": issuerURL, "aud": r.PostForm.Get("audience"),
-					"client_id": "portal-api", "azp": "portal-api",
-					"sub": "user-1", "sid": "sess-1", "jti": "jti-2",
-					"scope": strings.Join(grantedScopes, " "), "iat": nowSec, "exp": nowSec + 30,
-				}),
-				"token_type":        "Bearer",
-				"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(oidcSrv.Close)
 	t.Cleanup(func() { close(releaseCerts) })
-	issuerURL = oidcSrv.URL + "/realms/test"
 
-	roots := x509.NewCertPool()
-	roots.AddCert(oidcSrv.Certificate())
-	serverTrust, err := identity.NewTrust(identity.Config{
-		Issuer: issuerURL, Roots: roots,
-		RefreshInterval: 5 * time.Second, MaxAge: time.Hour, Timeout: 2 * time.Second, MaxBytes: 16 << 10,
-		Now: func() time.Time { return time.Unix(serverClock.Load(), 0) },
+	iss.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		rawScope := r.PostForm.Get("scope")
+		gotExchangeScope.Store(rawScope)
+		grantedScopes := make([]string, 0, 2)
+		for s := range strings.SplitSeq(rawScope, " ") {
+			if s != "" && s != "aud-target-rpc" {
+				grantedScopes = append(grantedScopes, s)
+			}
+		}
+		nowSec := iss.Clock.Load()
+		tok, err := iss.SignToken(jwt.MapClaims{
+			"iss": iss.URL, "aud": r.PostForm.Get("audience"),
+			"client_id": "portal-api", "azp": "portal-api",
+			"sub": "user-1", "sid": "sess-1", "jti": "jti-2",
+			"scope": strings.Join(grantedScopes, " "), "iat": nowSec, "exp": nowSec + 30,
+		})
+		if err != nil {
+			t.Errorf("sign token: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.MarshalWrite(w, map[string]any{
+			"access_token":      tok,
+			"token_type":        "Bearer",
+			"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+		})
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(serverTrust.Close)
+
+	serverTrust := iss.Trust(t, func(c *identity.Config) {
+		c.RefreshInterval = 5 * time.Second
+		c.MaxAge = time.Hour
+	})
 
 	guard, err := delegation.NewServer(serverTrust, delegation.ServerConfig{
 		Audience: "target-rpc",
@@ -302,8 +190,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir := t.TempDir()
-	writeTestPKI(t, dir, "portal.test", "other.test", "probe.test")
+	dir := peertest.WriteStandardPKI(t, time.Now(), "portal.test", "other.test", "probe.test")
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -313,11 +200,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 
 	srv, err := peer.NewTLSServer("target", local.Server{
 		ListenOn: addr, TimeoutMillis: 250, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
-	}, peer.TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "server.pem"),
-		KeyFile:  filepath.Join(dir, "server.key"),
-	}, guard.AllowedPeers(), func(*grpc.Server) {}, peer.WithUnaryInterceptors(
+	}, peertest.TLSFiles(dir, "server"), guard.AllowedPeers(), func(*grpc.Server) {}, peer.WithUnaryInterceptors(
 		guard.UnaryServerInterceptor(),
 		func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 			if id, _ := peer.Identity(ctx); id == "portal.test" {
@@ -346,15 +229,10 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		}
 	})
 
-	portalTrust, err := identity.NewTrust(identity.Config{
-		Issuer: issuerURL, Roots: roots,
-		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 16 << 10,
-		Now: func() time.Time { return time.Unix(serverClock.Load(), 0) },
+	portalTrust := iss.Trust(t, func(c *identity.Config) {
+		c.MaxAge = time.Hour
+		c.Timeout = time.Second
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer portalTrust.Close()
 
 	ex, err := delegation.NewExchanger(portalTrust, delegation.ExchangerConfig{
 		ClientID: "portal-api", ClientSecret: "portal-secret", Timeout: time.Second, MaxBytes: 8192,
@@ -370,28 +248,14 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		t.Fatal("HasTarget did not match configured targets")
 	}
 
-	auth, err := identity.Bearer(portalTrust, identity.Profile{ClientID: "web", Audience: "portal-api"}, "items.read")
-	if err != nil {
-		t.Fatal(err)
-	}
-	nowSec := serverClock.Load()
-	subjectTok := sign("k1", jwt.MapClaims{
-		"iss": issuerURL, "aud": "portal-api", "client_id": "web", "azp": "web",
+	nowSec := iss.Clock.Load()
+	subjectTok := iss.Sign(t, jwt.MapClaims{
+		"iss": iss.URL, "aud": "portal-api", "client_id": "web", "azp": "web",
 		"sub": "user-1", "sid": "sess-1", "jti": "jti-1",
 		"scope": "items.read items.write", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
-	authedCtxCh := make(chan context.Context, 1)
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items", nil)
-	req.Header.Set("Authorization", "Bearer "+subjectTok)
-	w := httptest.NewRecorder()
-	auth.Middleware(func(w http.ResponseWriter, r *http.Request) {
-		authedCtxCh <- r.Context()
-		w.WriteHeader(http.StatusOK)
-	})(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("bearer auth HTTP %d", w.Code)
-	}
-	creds, err := ex.Exchange(<-authedCtxCh, "target", "items.write")
+	authedCtx := bearertest.AuthenticatedContext(t, portalTrust, identity.Profile{ClientID: "web", Audience: "portal-api"}, "items.read", subjectTok)
+	creds, err := ex.Exchange(authedCtx, "target", "items.write")
 	if err != nil {
 		t.Fatalf("exchange failed: %v", err)
 	}
@@ -402,8 +266,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	dial := func(role string) *grpc.ClientConn {
 		t.Helper()
 		clientCfg := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
-		files := peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, role+".pem"), KeyFile: filepath.Join(dir, role+".key")}
-		conn, err := rpcclient.ConnectTLS("target", clientCfg, rpcclient.Target{Target: addr, TimeoutMillis: 3000}, files, "server.test")
+		conn, err := rpcclient.ConnectTLS("target", clientCfg, rpcclient.Target{Target: addr, TimeoutMillis: 3000}, peertest.TLSFiles(dir, role), "server.test")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -436,22 +299,29 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		t.Fatalf("mismatched peer replaying portal credentials returned %v, want Unauthenticated", err)
 	}
 
-	unknownKeyRaw := sign("k-unknown", jwt.MapClaims{
-		"iss": issuerURL, "aud": "target-rpc", "client_id": "portal-api", "azp": "portal-api",
+	unknownKeyRaw := iss.SignWithKID(t, "k-unknown", jwt.MapClaims{
+		"iss": iss.URL, "aud": "target-rpc", "client_id": "portal-api", "azp": "portal-api",
 		"sub": "user-1", "sid": "sess-1", "jti": "jti-jwks", "scope": "items.write",
 		"iat": nowSec, "exp": nowSec + 30,
 	})
 	unknownCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+unknownKeyRaw))
 
-	serverClock.Add(5)
-	certsMode.Store(1)
+	iss.Clock.Add(5)
+	iss.SetCertsHandler(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
 	var trailer metadata.MD
 	if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&trailer)); status.Code(err) != codes.Unavailable || !delegation.Uncommitted(trailer) {
 		t.Fatalf("receiver JWKS outage returned %v trailer=%v, want Unavailable+uncommitted", err, trailer)
 	}
 
-	serverClock.Add(5)
-	certsMode.Store(2)
+	iss.Clock.Add(5)
+	iss.SetCertsHandler(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-releaseCerts:
+		}
+	})
 	logMu.Lock()
 	logOffset := logBuf.Len()
 	logMu.Unlock()
@@ -465,7 +335,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if !strings.Contains(timeoutLogs, `"access_reason":"source_timeout"`) || !strings.Contains(timeoutLogs, `"caller_kind":"delegated"`) {
 		t.Fatalf("receiver JWKS timeout missing delegated source_timeout log: %s", timeoutLogs)
 	}
-	certsMode.Store(0)
+	iss.SetCertsHandler(nil)
 }
 
 type lockedWriter struct {

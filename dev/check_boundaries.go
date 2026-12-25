@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 
 	"golang.org/x/mod/modfile"
@@ -97,11 +98,11 @@ func checkPackage(pkg listedPackage) error {
 	if !ok || strings.HasSuffix(from, ".test") {
 		return nil
 	}
-	for _, path := range pkg.Imports {
-		imported, _, _ := strings.Cut(path, " [")
+	for _, imp := range pkg.Imports {
+		imported, _, _ := strings.Cut(imp, " [")
 		to, ok := strings.CutPrefix(imported, module)
-		if ok && forbidden(from, to) {
-			return fmt.Errorf("%s imports %s", pkg.ImportPath, path)
+		if ok && (forbidden(from, to) || (pkg.ForTest == "" && !isTestSupport(from) && isPlatformTestHelper(to))) {
+			return fmt.Errorf("%s imports %s", pkg.ImportPath, imp)
 		}
 	}
 	if pkg.ForTest != "" {
@@ -110,7 +111,7 @@ func checkPackage(pkg listedPackage) error {
 	if err := checkCommandDeps(name, from, pkg.Deps); err != nil {
 		return err
 	}
-	return checkRuntimeDeps(name, pkg.Deps)
+	return checkRuntimeDeps(name, from, pkg.Deps)
 }
 
 func checkCommandDeps(name, from string, deps []string) error {
@@ -157,12 +158,21 @@ func isForbiddenServingDep(dep string) bool {
 	return false
 }
 
-func checkRuntimeDeps(name string, deps []string) error {
+func checkRuntimeDeps(name, from string, deps []string) error {
 	hasRecovery := name == module+"internal/platform/recovery" || name == module+"internal/platform/runtime/safelog"
 	hasProc := false
+	testSupport := isTestSupport(from)
 	for _, dep := range deps {
 		if isBannedModule(dep) {
 			return fmt.Errorf("%s links %s", name, dep)
+		}
+		if !testSupport {
+			if dep == "testing" {
+				return fmt.Errorf("%s links %s", name, dep)
+			}
+			if depRel, ok := strings.CutPrefix(dep, module); ok && isPlatformTestHelper(depRel) {
+				return fmt.Errorf("%s links %s", name, dep)
+			}
 		}
 		if dep == module+"internal/platform/recovery" {
 			hasRecovery = true
@@ -175,6 +185,14 @@ func checkRuntimeDeps(name string, deps []string) error {
 		return fmt.Errorf("%s links github.com/zeromicro/go-zero/core/proc", name)
 	}
 	return nil
+}
+
+func isTestSupport(rel string) bool {
+	return isPlatformTestHelper(rel) || strings.HasPrefix(rel, "tests/")
+}
+
+func isPlatformTestHelper(rel string) bool {
+	return strings.HasPrefix(rel, "internal/platform/") && strings.HasSuffix(path.Base(rel), "test")
 }
 
 func checkGoMod(path string, data []byte) error {

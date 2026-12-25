@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpctls"
 )
 
@@ -21,11 +22,7 @@ func TestRPCTLSRejectsFIFOWithoutBlockingOrDisclosure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	base := rpctls.TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "server.pem"),
-		KeyFile:  filepath.Join(dir, "server.key"),
-	}
+	base := peertest.TLSFiles(dir, "server")
 	for _, tc := range []struct {
 		name string
 		edit func(*rpctls.TLS)

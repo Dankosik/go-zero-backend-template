@@ -651,13 +651,17 @@ func (s *fakeNATSServer) handle(raw net.Conn, attempt int32) {
 func (s *fakeNATSServer) servePingPong(r *bufio.Reader, tc net.Conn, dropOnSignal bool) {
 	if dropOnSignal {
 		done := make(chan struct{})
-		defer close(done)
-		go func() {
+		var watchWG sync.WaitGroup
+		watchWG.Go(func() {
 			select {
 			case <-s.dropActiveConnCh:
 				_ = tc.Close()
 			case <-done:
 			}
+		})
+		defer func() {
+			close(done)
+			watchWG.Wait()
 		}()
 	}
 	unsubs := 0
@@ -763,7 +767,7 @@ func TestOpenTCPDial(t *testing.T) {
 			cancel()
 			return dial.Err()
 		}}
-		c, err := openWithDialer(ctx, srv.cfg, tcp)
+		c, err := openWithDialer(ctx, srv.cfg, tcp, openTimeout)
 		requireNoClient(t, c)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("TCP cancellation = %v, want context.Canceled", err)
@@ -787,7 +791,7 @@ func TestOpenTCPDial(t *testing.T) {
 				time.Sleep(time.Until(ctx.deadline))
 				return tc.cause
 			}}
-			c, err := openWithDialer(ctx, srv.cfg, tcp)
+			c, err := openWithDialer(ctx, srv.cfg, tcp, openTimeout)
 			requireNoClient(t, c)
 			if ctx.Err() != nil || !errors.Is(err, tc.want) {
 				t.Fatalf("TCP dial = %v with parent %v, want %v", err, ctx.Err(), tc.want)
@@ -997,11 +1001,13 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 
 func TestOpenInternalTimeoutWithLiveParent(t *testing.T) {
 	t.Parallel()
+	const timeout = 150 * time.Millisecond
 	srv := startFakeNATS(t, newTestPKI(t), fakeHoldFlush)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	err := failedOpen(t, ctx, srv.cfg)
+	c, err := openWithDialer(ctx, srv.cfg, &net.Dialer{}, timeout)
+	requireNoClient(t, c)
 	elapsed := time.Since(start)
 	if ctx.Err() != nil {
 		t.Fatalf("parent ended unexpectedly: %v", ctx.Err())
@@ -1010,8 +1016,8 @@ func TestOpenInternalTimeoutWithLiveParent(t *testing.T) {
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		t.Fatalf("internal timeout = %v (elapsed %v), want ErrUnavailable", err, elapsed)
 	}
-	if elapsed < 2500*time.Millisecond || elapsed > 5*time.Second {
-		t.Fatalf("internal timeout elapsed = %v, want ~3s", elapsed)
+	if elapsed < 100*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("internal timeout elapsed = %v, want bounded near %v", elapsed, timeout)
 	}
 	srv.waitClientClosed(t)
 }

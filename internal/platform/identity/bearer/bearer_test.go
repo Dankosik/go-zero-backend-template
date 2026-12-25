@@ -19,12 +19,10 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
-	"go.opentelemetry.io/otel"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -365,15 +363,7 @@ func TestBearerReadinessDuringSlowRefresh(t *testing.T) {
 func TestBearerTelemetry(t *testing.T) {
 	issuer := newBearerIssuer(t)
 	api := mountBearer(t, issuer.trust(t), "a")
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	defer func() {
-		if err := provider.Shutdown(t.Context()); err != nil {
-			t.Error(err)
-		}
-	}()
-	defer otel.SetTracerProvider(otel.GetTracerProvider())
-	otel.SetTracerProvider(provider)
+	recorder := oteltest.RecordSpans(t)
 	logs := logtest.NewCollector(t)
 	valid := issuer.sign(t, issuer.token("a"))
 	expired, denied := issuer.token("a"), issuer.token("a")

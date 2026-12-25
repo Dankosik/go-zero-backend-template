@@ -12,6 +12,7 @@ import (
 )
 
 func TestAccessRejectsAmbiguousSignedFields(t *testing.T) {
+	t.Parallel()
 	s := newKeySource(t)
 	key := newSigningKey(t, "key")
 	s.publish(key.public)
@@ -45,6 +46,7 @@ func TestAccessRejectsAmbiguousSignedFields(t *testing.T) {
 }
 
 func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
+	t.Parallel()
 	s := newKeySource(t)
 	key := newSigningKey(t, "key")
 	s.publish(key.public)
@@ -82,6 +84,7 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 		"invalid_scope": func(c jwt.MapClaims) { c["scope"] = "read\twrite" },
 	} {
 		t.Run("access_"+name, func(t *testing.T) {
+			t.Parallel()
 			c := s.claims("at+jwt")
 			mutate(c)
 			if a, err := trust.Access(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
@@ -122,6 +125,7 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 }
 
 func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
+	t.Parallel()
 	s := newKeySource(t)
 	key := newSigningKey(t, "key")
 	s.publish(key.public)
@@ -164,6 +168,7 @@ func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 		"blank_sub":       func(c jwt.MapClaims) { c["sub"] = " " },
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			c := validClaims()
 			mutate(c)
 			if a, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || a != (identity.Access{}) {

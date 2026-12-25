@@ -10,7 +10,8 @@ import (
 )
 
 func TestPublicErrorMappingAndRedaction(t *testing.T) {
-	const marker = "private-marker@example.test"
+	t.Parallel()
+	const marker = "privateMarkerCanary914"
 	for _, tc := range []struct {
 		name string
 		in   error
@@ -28,6 +29,7 @@ func TestPublicErrorMappingAndRedaction(t *testing.T) {
 		{"unexpected", errors.New("postgres detail: " + marker), ErrUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got := publicError(tc.in)
 			if !errors.Is(got, tc.want) || got.Error() != tc.want.Error() {
 				t.Fatalf("publicError(%v) = %v, want %v", tc.in, got, tc.want)

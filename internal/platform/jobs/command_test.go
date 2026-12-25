@@ -4,16 +4,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,23 +27,19 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/postgres/postgrestest"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
 )
 
 func isolateWorkerTelemetry(t *testing.T) {
 	t.Helper()
-	prevTP := otel.GetTracerProvider()
-	prevMP := otel.GetMeterProvider()
-	prevProp := otel.GetTextMapPropagator()
+	oteltest.IsolateGlobals(t)
 	prevWriter := logx.Reset()
 	otel.SetMeterProvider(noop.NewMeterProvider())
 	t.Cleanup(func() {
-		otel.SetTracerProvider(prevTP)
-		otel.SetMeterProvider(prevMP)
-		otel.SetTextMapPropagator(prevProp)
 		logx.SetWriter(prevWriter)
 	})
 }
@@ -106,43 +97,8 @@ func (r *spyRegistration) Unregister() error {
 
 func writeTestPGFixture(t *testing.T) (addr, caPath, passPath string) {
 	t.Helper()
-	for _, entry := range os.Environ() {
-		if key, _, _ := strings.Cut(entry, "="); strings.HasPrefix(key, "PG") {
-			t.Setenv(key, "")
-			if err := os.Unsetenv(key); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := &x509.Certificate{
-		SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	caPath = filepath.Join(dir, "ca.pem")
-	passPath = filepath.Join(dir, "password")
-	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(passPath, []byte("worker-secret-pass-canary\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr = ln.Addr().String()
-	_ = ln.Close()
-	return addr, caPath, passPath
+	fix := postgrestest.WriteFixture(t, "worker-secret-pass-canary\n")
+	return fix.Address, fix.CAFile, fix.PasswordFile
 }
 
 func writeWorkerYAML(t *testing.T, owner, addr, caPath, passPath, extra string) string {
@@ -162,29 +118,12 @@ func writeWorkerYAML(t *testing.T, owner, addr, caPath, passPath, extra string) 
 	return path
 }
 
-func isClosedPool(pool *pgxpool.Pool) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	conn, err := pool.Acquire(ctx)
-	if conn != nil {
-		conn.Release()
-		return false
-	}
-	return err != nil && strings.Contains(err.Error(), "closed pool")
-}
-
 func collectPoolMetricNames(t *testing.T, reader *sdkmetric.ManualReader) map[string]bool {
 	t.Helper()
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(t.Context(), &rm); err != nil {
-		t.Fatal(err)
-	}
 	names := make(map[string]bool)
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if strings.HasPrefix(m.Name, "db_pool_") {
-				names[m.Name] = true
-			}
+	for name := range oteltest.CollectMetrics(t, reader) {
+		if strings.HasPrefix(name, "db_pool_") {
+			names[name] = true
 		}
 	}
 	return names
@@ -406,13 +345,13 @@ func TestServeWithCleanupOrderObservationStopAndErrorPreservation(t *testing.T) 
 			isolateWorkerTelemetry(t)
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			t.Cleanup(func() { _ = mp.Shutdown(context.WithoutCancel(t.Context())) })
 
 			var poolRef *pgxpool.Pool
 			otel.SetMeterProvider(&spyMeterProvider{
 				MeterProvider: mp,
 				onUnregister: func() {
-					if poolRef == nil || isClosedPool(poolRef) {
+					if poolRef == nil || postgrestest.IsClosedPool(t.Context(), poolRef) {
 						t.Error("pool must remain open until observation stops")
 					}
 				},
@@ -436,7 +375,7 @@ func TestServeWithCleanupOrderObservationStopAndErrorPreservation(t *testing.T) 
 					t.Fatalf("missing pool metric %s during run (got %v)", wantMetric, observedDuringRun)
 				}
 			}
-			if poolRef == nil || !isClosedPool(poolRef) {
+			if poolRef == nil || !postgrestest.IsClosedPool(t.Context(), poolRef) {
 				t.Fatal("pool was not closed on exit")
 			}
 			if after := collectPoolMetricNames(t, reader); len(after) != 0 {
@@ -454,7 +393,7 @@ func TestServeWithTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 		var poolRef atomic.Pointer[pgxpool.Pool]
 		var sawTraces, sawMetrics atomic.Bool
 		endpoint, collectorCA := startWorkerCollector(t, func(w http.ResponseWriter, r *http.Request) {
-			if pool := poolRef.Load(); pool == nil || !isClosedPool(pool) {
+			if pool := poolRef.Load(); pool == nil || !postgrestest.IsClosedPool(r.Context(), pool) {
 				t.Error("pool was still open during telemetry shutdown flush")
 			}
 			var reader io.Reader = r.Body
@@ -565,7 +504,7 @@ func TestServeWithTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 		if !errors.Is(err, ErrAccess) {
 			t.Fatalf("partial init run failure returned %v, want ErrAccess", err)
 		}
-		if poolRef == nil || !isClosedPool(poolRef) {
+		if poolRef == nil || !postgrestest.IsClosedPool(t.Context(), poolRef) {
 			t.Fatal("pool was not closed after partial init run failure")
 		}
 		if elapsed > 1500*time.Millisecond {
@@ -636,7 +575,7 @@ func TestExecuteDrainTimeoutSkipsCleanupAndWritesReason(t *testing.T) {
 
 		reader := sdkmetric.NewManualReader()
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+		t.Cleanup(func() { _ = mp.Shutdown(context.WithoutCancel(t.Context())) })
 
 		var unregistered atomic.Bool
 		otel.SetMeterProvider(&spyMeterProvider{
@@ -661,7 +600,7 @@ func TestExecuteDrainTimeoutSkipsCleanupAndWritesReason(t *testing.T) {
 		if stderr.String() != "orders jobs failed job_drain_timeout\n" {
 			t.Fatalf("stderr = %q, want %q", stderr.String(), "orders jobs failed job_drain_timeout\n")
 		}
-		if poolRef == nil || isClosedPool(poolRef) {
+		if poolRef == nil || postgrestest.IsClosedPool(t.Context(), poolRef) {
 			t.Fatal("pool must remain open on ErrDrainTimeout")
 		}
 		if unregistered.Load() {
@@ -706,7 +645,7 @@ func TestExecuteDrainTimeoutSkipsCleanupAndWritesReason(t *testing.T) {
 		if stderr.String() != "orders jobs failed job_drain_timeout\n" {
 			t.Fatalf("stderr = %q, want %q", stderr.String(), "orders jobs failed job_drain_timeout\n")
 		}
-		if poolRef == nil || isClosedPool(poolRef) {
+		if poolRef == nil || postgrestest.IsClosedPool(t.Context(), poolRef) {
 			t.Fatal("pool must remain open on ErrDrainTimeout")
 		}
 		if sawExport.Load() {

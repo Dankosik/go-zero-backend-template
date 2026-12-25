@@ -15,12 +15,11 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zeromicro/go-zero/core/logx"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 func TestClassify(t *testing.T) {
@@ -224,16 +223,7 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 }
 
 func TestObservePoolAndOperationMetrics(t *testing.T) {
-	reader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	prev := otel.GetMeterProvider()
-	otel.SetMeterProvider(mp)
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prev)
-		if err := mp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Error(err)
-		}
-	})
+	reader := oteltest.RecordMetrics(t)
 
 	var logs bytes.Buffer
 	defer logx.SetWriter(logx.Reset())
@@ -258,17 +248,7 @@ func TestObservePoolAndOperationMetrics(t *testing.T) {
 	_ = obs.Report(ctx, "write", time.Now().Add(-5*time.Millisecond), &pgconn.PgError{Code: "57014"})
 	_ = obs.Report(ctx, "commit", time.Now().Add(-10*time.Millisecond), errors.Join(postgres.ErrCommitUnknown, io.ErrUnexpectedEOF))
 
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(t.Context(), &rm); err != nil {
-		t.Fatal(err)
-	}
-
-	metricsByName := map[string]metricdata.Metrics{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			metricsByName[m.Name] = m
-		}
-	}
+	metricsByName := oteltest.CollectMetrics(t, reader)
 
 	poolGauge, ok := metricsByName["db_pool_connections"].Data.(metricdata.Gauge[int64])
 	if !ok {
@@ -309,9 +289,9 @@ func TestObservePoolAndOperationMetrics(t *testing.T) {
 		}
 	}
 
-	opsSum, ok := metricsByName["db_operations_total"].Data.(metricdata.Sum[int64])
-	if !ok || len(opsSum.DataPoints) != 3 {
-		t.Fatalf("db_operations_total = %+v, want 3 data points", metricsByName["db_operations_total"])
+	opsPoints := oteltest.IntSumPoints(t, metricsByName, "db_operations_total")
+	if len(opsPoints) != 3 {
+		t.Fatalf("db_operations_total = %+v, want 3 data points", opsPoints)
 	}
 	for _, wantSet := range []attribute.Set{
 		attribute.NewSet(attribute.String("db.phase", "acquire"), attribute.String("db.outcome", "unavailable"), attribute.String("db.cause", "deadline")),
@@ -319,14 +299,14 @@ func TestObservePoolAndOperationMetrics(t *testing.T) {
 		attribute.NewSet(attribute.String("db.phase", "commit"), attribute.String("db.outcome", "outcome_unknown"), attribute.String("db.cause", "connection")),
 	} {
 		found := false
-		for _, dp := range opsSum.DataPoints {
+		for _, dp := range opsPoints {
 			if dp.Attributes.Equals(&wantSet) && dp.Value == 1 {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Fatalf("missing db_operations_total point %v in %+v", wantSet.ToSlice(), opsSum.DataPoints)
+			t.Fatalf("missing db_operations_total point %v in %+v", wantSet.ToSlice(), opsPoints)
 		}
 	}
 
@@ -342,27 +322,20 @@ func TestObservePoolAndOperationMetrics(t *testing.T) {
 		t.Fatalf("db_operation_duration_seconds total count = %d, want 3", durCount)
 	}
 
-	commitSum, ok := metricsByName["db_commit_outcomes_total"].Data.(metricdata.Sum[int64])
-	if !ok || len(commitSum.DataPoints) != 1 || commitSum.DataPoints[0].Value != 1 {
-		t.Fatalf("db_commit_outcomes_total = %+v, want single commit point", metricsByName["db_commit_outcomes_total"])
+	commitPoints := oteltest.IntSumPoints(t, metricsByName, "db_commit_outcomes_total")
+	if len(commitPoints) != 1 || commitPoints[0].Value != 1 {
+		t.Fatalf("db_commit_outcomes_total = %+v, want single commit point", commitPoints)
 	}
 	wantCommit := attribute.NewSet(attribute.String("db.outcome", "outcome_unknown"))
-	if !commitSum.DataPoints[0].Attributes.Equals(&wantCommit) {
-		t.Fatalf("db_commit_outcomes_total attrs = %v, want %v", commitSum.DataPoints[0].Attributes.ToSlice(), wantCommit.ToSlice())
+	if !commitPoints[0].Attributes.Equals(&wantCommit) {
+		t.Fatalf("db_commit_outcomes_total attrs = %v, want %v", commitPoints[0].Attributes.ToSlice(), wantCommit.ToSlice())
 	}
 
 	stopPool()
-	var afterStop metricdata.ResourceMetrics
-	if err := reader.Collect(t.Context(), &afterStop); err != nil {
-		t.Fatal(err)
-	}
-	for _, sm := range afterStop.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name == "db_pool_connections" {
-				if g, ok := m.Data.(metricdata.Gauge[int64]); ok && len(g.DataPoints) != 0 {
-					t.Fatalf("unregistered ObservePool still emitted %d points", len(g.DataPoints))
-				}
-			}
+	afterStop := oteltest.CollectMetrics(t, reader)
+	if m, ok := afterStop["db_pool_connections"]; ok {
+		if g, ok := m.Data.(metricdata.Gauge[int64]); ok && len(g.DataPoints) != 0 {
+			t.Fatalf("unregistered ObservePool still emitted %d points", len(g.DataPoints))
 		}
 	}
 }

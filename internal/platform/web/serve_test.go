@@ -196,7 +196,7 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- httpSrv.ServeTLS(ln, "", "") }()
 	t.Cleanup(func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)
 		if err := <-serveDone; err != nil && !errors.Is(err, http.ErrServerClosed) {

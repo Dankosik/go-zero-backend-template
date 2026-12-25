@@ -12,6 +12,7 @@ import (
 )
 
 func TestVerifyIDBindsLoginAndRefreshedTokens(t *testing.T) {
+	t.Parallel()
 	s := newKeySource(t)
 	key := newSigningKey(t, "key")
 	s.publish(key.public)
@@ -63,6 +64,7 @@ func TestVerifyIDBindsLoginAndRefreshedTokens(t *testing.T) {
 }
 
 func TestVerifyIDAndLogoutRejectMisdirectedOrUnverifiedTokens(t *testing.T) {
+	t.Parallel()
 	s := newKeySource(t)
 	key := newSigningKey(t, "key")
 	other := newSigningKey(t, "key")
@@ -70,6 +72,7 @@ func TestVerifyIDAndLogoutRejectMisdirectedOrUnverifiedTokens(t *testing.T) {
 	trust := s.trust(t)
 	for _, typ := range []string{"JWT", "logout+jwt"} {
 		t.Run(typ, func(t *testing.T) {
+			t.Parallel()
 			reject := func(raw string) {
 				t.Helper()
 				var id identity.Principal
@@ -121,6 +124,7 @@ func TestVerifyIDAndLogoutRejectMisdirectedOrUnverifiedTokens(t *testing.T) {
 }
 
 func TestVerifyLogoutRequiresEventAndSessionAndForbidsNonce(t *testing.T) {
+	t.Parallel()
 	s := newKeySource(t)
 	key := newSigningKey(t, "key")
 	s.publish(key.public)

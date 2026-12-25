@@ -3,42 +3,28 @@ package browser
 import (
 	"bytes"
 	"context"
-	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
 	"uuid"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/identity/bearer/bearertest"
+	"example.com/backend/internal/platform/postgres/postgrestest"
 )
 
 func newStandaloneServer(t *testing.T, clientID, clientSecret, activeKey string, keys map[string][]byte) *Server {
 	t.Helper()
-	issuer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	trust := bearertest.NewTrustServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-	}))
-	t.Cleanup(issuer.Close)
-	roots := x509.NewCertPool()
-	roots.AddCert(issuer.Certificate())
-	trust, err := identity.NewTrust(identity.Config{
-		Issuer: issuer.URL + "/realms/test", Roots: roots,
-		MaxAge: time.Minute, RefreshInterval: time.Second, Timeout: time.Second, MaxBytes: 65536,
+	}, func(c *identity.Config) {
+		c.MaxAge = time.Minute
+		c.RefreshInterval = time.Second
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(trust.Close)
-	pool, err := pgxpool.New(t.Context(), "postgres://localhost:1/test?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	pool := postgrestest.UnreachablePool(t)
 	srv, err := New(Config{
 		Origin:         "https://app.example.test",
 		ClientID:       clientID,
