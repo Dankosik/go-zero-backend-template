@@ -23,6 +23,7 @@ type cacheHook struct {
 	getErr   error
 	onGet    func()
 	onGetCtx func(context.Context) error
+	onSetCtx func(context.Context)
 	lastTTL  time.Duration
 	setCalls atomic.Int32
 }
@@ -46,6 +47,9 @@ func (h *cacheHook) ProcessHook(goredis.ProcessHook) goredis.ProcessHook {
 			err := onGetCtx(ctx)
 			c.SetErr(err)
 			return err
+		}
+		if cmd.Name() == "set" && h.onSetCtx != nil {
+			h.onSetCtx(ctx)
 		}
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -445,22 +449,44 @@ func TestPreviewSingleflightCoalescingAndCancellation(t *testing.T) {
 
 	t.Run("wait_drains_detached_flight", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			release := make(chan struct{})
-			view := NewPreview(Notes{SpaceID: 1}, nil)
-			view.load = func(context.Context, int64) (Note, error) {
-				<-release
+			type requestKey struct{}
+			const requestValue = "preview"
+			const loadTime = 400 * time.Millisecond
+			const requestTimeout = 10 * time.Millisecond
+
+			client, hook := newHookedRedis(t)
+			writeStarted := make(chan struct{})
+			releaseWrite := make(chan struct{})
+			hook.onSetCtx = func(ctx context.Context) {
+				deadline, _ := ctx.Deadline()
+				if got := time.Until(deadline); got != writeTimeout || ctx.Value(requestKey{}) != requestValue {
+					t.Errorf("cache write context: timeout=%v, request value=%v", got, ctx.Value(requestKey{}))
+				}
+				close(writeStarted)
+				select {
+				case <-releaseWrite:
+				case <-ctx.Done():
+					t.Errorf("cache write stopped: %v", ctx.Err())
+				}
+			}
+			view := NewPreview(Notes{SpaceID: 1}, client)
+			view.load = func(ctx context.Context, _ int64) (Note, error) {
+				deadline, _ := ctx.Deadline()
+				if got := time.Until(deadline); got != sourceTimeout || ctx.Value(requestKey{}) != requestValue {
+					t.Errorf("source context: timeout=%v, request value=%v", got, ctx.Value(requestKey{}))
+				}
+				time.Sleep(loadTime)
 				return Note{Title: "detached", Revision: 1}, nil
 			}
-			callerCtx, cancel := context.WithCancel(t.Context())
+			callerCtx, cancel := context.WithTimeout(context.WithValue(t.Context(), requestKey{}, requestValue), requestTimeout)
+			defer cancel()
 			showDone := make(chan error, 1)
 			go func() {
 				_, err := view.Show(callerCtx, 13, func() bool { return true })
 				showDone <- err
 			}()
-			synctest.Wait()
-			cancel()
-			if err := <-showDone; !errors.Is(err, context.Canceled) {
-				t.Fatalf("canceled caller = %v, want context.Canceled", err)
+			if err := <-showDone; !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("timed-out caller = %v, want context.DeadlineExceeded", err)
 			}
 			waitDone := make(chan struct{})
 			go func() {
@@ -473,7 +499,14 @@ func TestPreviewSingleflightCoalescingAndCancellation(t *testing.T) {
 				t.Fatal("Wait returned while detached singleflight load was still running")
 			default:
 			}
-			close(release)
+			<-writeStarted
+			synctest.Wait()
+			select {
+			case <-waitDone:
+				t.Fatal("Wait returned while detached cache write was still running")
+			default:
+			}
+			close(releaseWrite)
 			<-waitDone
 		})
 	})

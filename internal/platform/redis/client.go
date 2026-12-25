@@ -65,7 +65,8 @@ func timeoutOrDefault(ms int64, fallback time.Duration) (time.Duration, bool) {
 // NewClient validates cfg and returns a lazy RESP3 go-redis client configured
 // with verified TLS 1.2+, explicit ACL credentials, single-attempt execution,
 // bounded pools, and context-aware deadlines. Callers must Close the returned
-// client when finished.
+// client when finished. Successful construction disables go-redis logging for
+// the entire process, replacing any previously configured go-redis logger.
 func NewClient(cfg Config) (*goredis.Client, error) {
 	if !roleName.MatchString(cfg.User) || cfg.MaxConns < 1 || cfg.MaxConns > math.MaxInt32 {
 		return nil, ErrConfig

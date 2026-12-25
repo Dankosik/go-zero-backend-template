@@ -36,7 +36,7 @@ const (
 )
 
 type Preview struct {
-	notes    Notes
+	spaceID  int64
 	cache    *redis.Client
 	draining func() bool
 	load     func(context.Context, int64) (Note, error)
@@ -48,12 +48,15 @@ func displayKey(space, id int64) string {
 	return fmt.Sprintf("local:notes:display:v2:%d:public:ru:%d", space, id)
 }
 
+// NewPreview builds a preview backed by notes and an optional cache. Stop
+// admission to Show, drain its callers, and call [Preview.Wait] before closing
+// the database or cache.
 func NewPreview(notes Notes, cache *redis.Client) *Preview {
 	return newPreview(notes, cache, nil)
 }
 
 func newPreview(notes Notes, cache *redis.Client, draining func() bool) *Preview {
-	return &Preview{notes: notes, cache: cache, draining: draining}
+	return &Preview{spaceID: notes.SpaceID, load: notes.Get, cache: cache, draining: draining}
 }
 
 func (p *Preview) isDraining() bool {
@@ -79,7 +82,7 @@ func (p *Preview) Show(ctx context.Context, id int64, allowed func() bool) (Note
 	if err := ctx.Err(); err != nil {
 		return Note{}, err
 	}
-	key := displayKey(p.notes.SpaceID, id)
+	key := displayKey(p.spaceID, id)
 	note, disposition := p.getCached(ctx, key, id)
 	if disposition == cacheHit {
 		if !allowed() {
@@ -90,46 +93,49 @@ func (p *Preview) Show(ctx context.Context, id int64, allowed func() bool) (Note
 	if err := ctx.Err(); err != nil {
 		return Note{}, err
 	}
-	fetch := p.notes.Get
-	if p.load != nil {
-		fetch = p.load
+	res := p.waitForSharedLoad(ctx, key, id, disposition)
+	if err := ctx.Err(); err != nil {
+		return Note{}, err
 	}
+	if !allowed() {
+		return Note{}, ErrPermission
+	}
+	if res.Err != nil {
+		return Note{}, res.Err
+	}
+	loaded, ok := res.Val.(Note)
+	if !ok {
+		return Note{}, ErrUnavailable
+	}
+	return loaded, nil
+}
+
+func (p *Preview) waitForSharedLoad(ctx context.Context, key string, id int64, disposition cacheDisposition) singleflight.Result {
 	p.inFlight.Add(1)
 	ch := p.group.DoChan(key, func() (any, error) {
-		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sourceTimeout)
+		sharedCtx := context.WithoutCancel(ctx)
+		loadCtx, cancel := context.WithTimeout(sharedCtx, sourceTimeout)
 		defer cancel()
-		loaded, err := fetch(loadCtx, id)
+		loaded, err := p.load(loadCtx, id)
 		if err != nil {
 			return Note{}, err
 		}
 		if disposition == cacheRefill && !p.isDraining() {
-			p.setCached(ctx, key, id, loaded)
+			p.setCached(sharedCtx, key, id, loaded)
 		}
 		return loaded, nil
 	})
 	select {
 	case <-ctx.Done():
+		// Keep the load tracked until it finishes, even after Show returns.
 		go func() {
 			<-ch
 			p.inFlight.Done()
 		}()
-		return Note{}, ctx.Err()
+		return singleflight.Result{}
 	case res := <-ch:
 		p.inFlight.Done()
-		if err := ctx.Err(); err != nil {
-			return Note{}, err
-		}
-		if !allowed() {
-			return Note{}, ErrPermission
-		}
-		if res.Err != nil {
-			return Note{}, res.Err
-		}
-		loaded, ok := res.Val.(Note)
-		if !ok {
-			return Note{}, ErrUnavailable
-		}
-		return loaded, nil
+		return res
 	}
 }
 
@@ -159,7 +165,7 @@ func (p *Preview) setCached(ctx context.Context, key string, id int64, note Note
 	if err != nil {
 		return
 	}
-	setCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	setCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 	_ = p.cache.Set(setCtx, key, raw, displayTTL).Err()
 }
@@ -170,5 +176,5 @@ func (p *Preview) Invalidate(ctx context.Context, id int64, result EditResult) {
 	}
 	delCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	_ = p.cache.Del(delCtx, displayKey(p.notes.SpaceID, id)).Err()
+	_ = p.cache.Del(delCtx, displayKey(p.spaceID, id)).Err()
 }
