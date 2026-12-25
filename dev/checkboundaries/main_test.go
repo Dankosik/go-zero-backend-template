@@ -13,6 +13,7 @@ func TestRunUsesDeclaredModule(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
 	t.Setenv("GOWORK", "off")
+	t.Setenv("GOFLAGS", "") // The Linux go list probe disables cgo and cannot inherit -race.
 	write := func(name, content string) {
 		t.Helper()
 		if err := os.MkdirAll(filepath.Dir(name), 0o750); err != nil {
