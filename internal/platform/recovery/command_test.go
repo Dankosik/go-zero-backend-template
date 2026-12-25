@@ -408,21 +408,22 @@ func TestExecuteFlagsOutputErrorsAndCancellation(t *testing.T) {
 	t.Run("parentCancellationStopsRunAndRedacts", func(t *testing.T) {
 		t.Parallel()
 		parent, cancel := context.WithCancel(t.Context())
-		started := make(chan struct{})
-		go func() {
-			<-started
-			cancel()
-		}()
+		defer cancel()
 		var stdout, stderr bytes.Buffer
+		var runCtxErr error
 		code := recovery.Execute(parent, []string{"-f", "cfg.yaml"}, &stdout, &stderr, recovery.Command[map[string]string]{
 			Timeout: 5 * time.Second,
 			Run: func(ctx context.Context, _ string) (map[string]string, error) {
-				close(started)
+				cancel()
 				<-ctx.Done()
+				runCtxErr = ctx.Err()
 				return nil, errors.New("canceled: " + marker)
 			},
 			PublicError: mapErr,
 		})
+		if !errors.Is(runCtxErr, context.Canceled) {
+			t.Fatalf("run context err = %v, want context.Canceled", runCtxErr)
+		}
 		if code != 1 || stdout.Len() != 0 || strings.TrimSpace(stderr.String()) != errUnavailable.Error() || strings.Contains(stderr.String(), marker) {
 			t.Fatalf("cancel failure: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 		}

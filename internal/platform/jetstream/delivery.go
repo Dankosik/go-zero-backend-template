@@ -62,7 +62,11 @@ func (c *Client) Bind(ctx context.Context, spec ConsumerSpec) (js.Consumer, erro
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	cfg := consumer.CachedInfo().Config
+	info := consumer.CachedInfo()
+	if info == nil {
+		return nil, ErrConsumer
+	}
+	cfg := info.Config
 	if cfg.Durable != spec.Durable || cfg.MemoryStorage || spec.Subject == "" || cfg.FilterSubject != spec.Subject || len(cfg.FilterSubjects) > 0 ||
 		cfg.AckPolicy != js.AckExplicitPolicy || cfg.DeliverPolicy != js.DeliverAllPolicy ||
 		cfg.HeadersOnly || cfg.InactiveThreshold != 0 || !validLimits(cfg, spec.HandlerBudget) {

@@ -2,6 +2,7 @@ package reconcile_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,10 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"example.com/backend/internal/platform/inbox/reconcile"
 )
 
-func TestRunCommandValidationAndCustomAccessError(t *testing.T) {
+func TestRunCommandValidationAndCheckAccess(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	writeFile := func(name, content string) string {
@@ -42,11 +45,13 @@ func TestRunCommandValidationAndCustomAccessError(t *testing.T) {
 			}
 		})
 	}
-	customErr := errors.New("custom_access_failed")
-	customCmd := cmd
-	customCmd.AccessError = customErr
-	if err := customCmd.CheckPool(t.Context(), nil); !errors.Is(err, customErr) {
-		t.Fatalf("CheckPool with AccessError = %v, want %v", err, customErr)
+	if err := reconcile.CheckAccess(t.Context(), nil); !errors.Is(err, reconcile.ErrAccess) {
+		t.Fatalf("CheckAccess(nil pool) = %v, want ErrAccess", err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := reconcile.CheckAccess(canceled, &pgxpool.Pool{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CheckAccess(canceled) = %v, want context.Canceled", err)
 	}
 }
 
@@ -62,6 +67,8 @@ func TestExecuteSuppressesRawFlagErrors(t *testing.T) {
 		{"-start=" + marker},
 		{"-unknown=" + marker},
 		{"extra-" + marker},
+		{"-f", validFile, "-f", marker},
+		{"-f", "   "},
 		{"-f", validFile, "-init"},
 		{"-f", validFile, "-start=1"},
 	} {
@@ -86,5 +93,9 @@ func TestExecuteSuppressesRawFlagErrors(t *testing.T) {
 	}
 	if strings.TrimSpace(stderr.String()) != "reconciliation incomplete, check dependencies and inspect coverage before retry" {
 		t.Fatalf("Execute(-f validFile) stderr = %q, want config/dependency error past subscription validation", stderr.String())
+	}
+	var stderrNilStdout bytes.Buffer
+	if code := reconcile.Execute(t.Context(), []string{"-f", "   "}, nil, &stderrNilStdout, cmd); code != 1 {
+		t.Fatalf("Execute(nil stdout) = %d, want 1", code)
 	}
 }

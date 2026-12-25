@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	js "github.com/nats-io/nats.go/jetstream"
 )
@@ -56,5 +57,24 @@ func TestSubscriberFailClosedOnNilAndCanceledStartup(t *testing.T) {
 	}
 	if !ValidSubscriptionName("c") || ValidSubscriptionName("") || ValidSubscriptionName(" c ") {
 		t.Fatal("ValidSubscriptionName failed boundary check")
+	}
+}
+
+func TestProcessAndTransactFailClosedOnNilDependencies(t *testing.T) {
+	noopApply := func(context.Context, pgx.Tx, Delivery) error { return nil }
+	noopWork := func(pgx.Tx) error { return nil }
+	finalDelivery := Delivery{Final: true}
+
+	if err := Process(t.Context(), &pgxpool.Pool{}, finalDelivery, nil); !errors.Is(err, ErrConfig) {
+		t.Fatalf("Process(nil apply) = %v, want ErrConfig", err)
+	}
+	if err := Process(t.Context(), nil, finalDelivery, noopApply); !errors.Is(err, ErrAccess) {
+		t.Fatalf("Process(nil pool) = %v, want ErrAccess", err)
+	}
+	if err := Transact(t.Context(), &pgxpool.Pool{}, nil); !errors.Is(err, ErrConfig) {
+		t.Fatalf("Transact(nil work) = %v, want ErrConfig", err)
+	}
+	if err := Transact(t.Context(), nil, noopWork); !errors.Is(err, ErrAccess) {
+		t.Fatalf("Transact(nil pool) = %v, want ErrAccess", err)
 	}
 }

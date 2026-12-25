@@ -25,9 +25,8 @@ const (
 	shutdownWait             = 4 * time.Second
 	drainTimeout             = time.Second
 	telemetryShutdownTimeout = 500 * time.Millisecond
+	defaultStartupTimeout    = 5 * time.Second
 )
-
-var startupTimeout = 5 * time.Second
 
 var (
 	ErrConfig  = inbox.ErrConfig
@@ -69,7 +68,11 @@ func (s Subscriber) Main(defaultConfig string) {
 	os.Exit(s.runMain(defaultConfig, args, os.Stderr))
 }
 
-func (s Subscriber) Run(ctx context.Context, cfg Config) (err error) {
+func (s Subscriber) Run(ctx context.Context, cfg Config) error {
+	return s.run(ctx, cfg, defaultStartupTimeout)
+}
+
+func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Duration) (err error) {
 	if err := s.validate(); err != nil {
 		return err
 	}
@@ -92,7 +95,13 @@ func (s Subscriber) Run(ctx context.Context, cfg Config) (err error) {
 	}
 	tel, err := telemetry.Start(ctx, s.ServiceName, telCfg)
 	if err != nil {
-		return classifyStartupError(ctx, ctx, err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if errors.Is(err, telemetry.ErrConfig) {
+			return err
+		}
+		return errStartup
 	}
 	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
 		_ = tel.Shutdown(telemetryShutdownTimeout)
@@ -186,56 +195,63 @@ func (s Subscriber) reason(err error) string {
 	}
 }
 
+type execEnv struct {
+	done          <-chan struct{}
+	wrapped       func()
+	defaultConfig string
+	args          []string
+	run           func(context.Context, Config) error
+	stderr        io.Writer
+}
+
 func (s Subscriber) runMain(defaultConfig string, args []string, stderr io.Writer) int {
 	ctx, stop := local.WorkerContext(shutdownWait)
+	defer stop()
 	wrapped := proc.AddWrapUpListener(func() {
 		logx.Info(s.stoppingEvent())
 	})
-	return s.execute(ctx, stop, proc.Done(), wrapped, defaultConfig, args, s.Run, stderr)
+	return s.execute(ctx, execEnv{
+		done:          proc.Done(),
+		wrapped:       wrapped,
+		defaultConfig: defaultConfig,
+		args:          args,
+		run:           s.Run,
+		stderr:        stderr,
+	})
 }
 
-func (s Subscriber) execute(
-	ctx context.Context,
-	stop context.CancelFunc,
-	done <-chan struct{},
-	wrapped func(),
-	defaultConfig string,
-	args []string,
-	runFn func(context.Context, Config) error,
-	stderr io.Writer,
-) int {
-	if stop != nil {
-		defer stop()
-	}
+func (s Subscriber) fail(stderr io.Writer, err error) int {
+	_, _ = fmt.Fprintln(stderr, s.commandLabel(), "failed", s.reason(err))
+	return 1
+}
+
+func (s Subscriber) execute(ctx context.Context, env execEnv) int {
+	stderr := env.stderr
 	if stderr == nil {
 		stderr = os.Stderr
 	}
 	if s.validate() != nil {
-		_, _ = fmt.Fprintln(stderr, s.commandLabel(), "failed", ErrConfig)
-		return 1
+		return s.fail(stderr, ErrConfig)
 	}
 	select {
-	case <-done:
+	case <-env.done:
 		return 0
 	default:
 	}
-	file, err := s.parseConfigFlag(defaultConfig, args)
+	file, err := s.parseConfigFlag(env.defaultConfig, env.args)
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, s.commandLabel(), "failed", ErrConfig)
-		return 1
+		return s.fail(stderr, ErrConfig)
 	}
 	var cfg Config
 	if local.LoadWithOptional(file, &cfg) != nil {
-		_, _ = fmt.Fprintln(stderr, s.commandLabel(), "failed", ErrConfig)
-		return 1
+		return s.fail(stderr, ErrConfig)
 	}
-	err = runFn(ctx, cfg)
-	if ctx.Err() != nil && wrapped != nil {
-		wrapped()
+	err = env.run(ctx, cfg)
+	if ctx.Err() != nil && env.wrapped != nil {
+		env.wrapped()
 	}
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, s.commandLabel(), "failed", s.reason(err))
-		return 1
+		return s.fail(stderr, err)
 	}
 	logx.Info(s.drainedEvent())
 	return 0

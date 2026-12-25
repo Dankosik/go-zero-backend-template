@@ -168,7 +168,7 @@ func (p *scan) sameSource(info *js.StreamInfo) bool {
 }
 
 func walk(ctx context.Context, stream js.Stream, filter string, first, last uint64, visit func(*js.RawStreamMsg) error) error {
-	for next := first; next <= last; {
+	for next := max(first, 1); next <= last; {
 		msg, err := stream.GetMsg(ctx, next, js.WithGetMsgSubject(filter))
 		if errors.Is(err, js.ErrMsgNotFound) {
 			break

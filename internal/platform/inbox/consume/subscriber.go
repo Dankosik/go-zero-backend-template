@@ -34,43 +34,53 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 		return ErrConfig
 	}
 	for ctx.Err() == nil {
-		fetch, cancel := context.WithTimeout(ctx, min(time.Second, info.Config.MaxRequestExpires))
-		batch, err := consumer.Fetch(1, js.FetchMaxBytes(info.Config.MaxRequestMaxBytes), js.FetchContext(fetch))
+		msg, err := pullOne(ctx, consumer, &info.Config)
+		if err == nil && msg == nil {
+			continue
+		}
+		var d Delivery
+		var delivered uint64
+		if err == nil {
+			md, mdErr := msg.Metadata()
+			if mdErr != nil || md.Stream != info.Stream || md.Consumer != info.Name || md.Sequence.Stream == 0 || md.NumDelivered == 0 {
+				return errors.New("inbox metadata mismatch")
+			}
+			d = Delivery{
+				LogicalConsumer: logicalConsumer, Stream: md.Stream, Generation: generation, Sequence: md.Sequence.Stream,
+				Message: event.Message{Subject: msg.Subject(), Header: msg.Headers(), Data: msg.Data()},
+				Final:   md.NumDelivered >= uint64(info.Config.MaxDeliver),
+			}
+			delivered = md.NumDelivered
+			err = ctx.Err()
+		}
 		if err != nil {
-			cancel()
 			if ctx.Err() != nil {
 				return nil //nolint:nilerr // clean subscriber shutdown on parent context cancellation
 			}
-			return errors.New("inbox pull failed")
+			return err
 		}
-		msg := <-batch.Messages()
-		cancel()
-		if ctx.Err() != nil {
-			return nil //nolint:nilerr // clean subscriber shutdown on parent context cancellation
-		}
-		if err := batch.Error(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-			return errors.New("inbox fetch failed")
-		}
-		if msg == nil {
-			continue
-		}
-		md, err := msg.Metadata()
-		if err != nil || md.Stream != info.Stream || md.Consumer != info.Name || md.Sequence.Stream == 0 || md.NumDelivered == 0 {
-			return errors.New("inbox metadata mismatch")
-		}
-		d := Delivery{
-			LogicalConsumer: logicalConsumer, Stream: md.Stream, Generation: generation, Sequence: md.Sequence.Stream,
-			Message: event.Message{Subject: msg.Subject(), Header: msg.Headers(), Data: msg.Data()},
-			Final:   md.NumDelivered >= uint64(info.Config.MaxDeliver),
-		}
-		if ctx.Err() != nil {
-			return nil //nolint:nilerr // clean subscriber shutdown on parent context cancellation
-		}
-		if err := s.consume(ctx, msg, d, &info.Config, md.NumDelivered, apply); err != nil {
+		if err := s.consume(ctx, msg, d, &info.Config, delivered, apply); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func pullOne(ctx context.Context, consumer js.Consumer, cfg *js.ConsumerConfig) (js.Msg, error) {
+	fetch, cancel := context.WithTimeout(ctx, min(time.Second, cfg.MaxRequestExpires))
+	defer cancel()
+	batch, err := consumer.Fetch(1, js.FetchMaxBytes(cfg.MaxRequestMaxBytes), js.FetchContext(fetch))
+	if err != nil {
+		return nil, errors.New("inbox pull failed")
+	}
+	msg := <-batch.Messages()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := batch.Error(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return nil, errors.New("inbox fetch failed")
+	}
+	return msg, nil
 }
 
 func retryDelay(cfg *js.ConsumerConfig, attempt uint64) time.Duration {

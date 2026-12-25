@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,6 +56,7 @@ func TestConfigRequiresOneTLSAuthorityAndRoleInbox(t *testing.T) {
 		"tls://0.0.0.0:4222", "tls://[::]:4222", "tls://[::ffff:127.0.0.1]:4222",
 		"tls://127.1:4222", "tls://300.0.0.1:4222",
 		"tls://*.broker.test:4222", "tls://broker..test:4222", "tls://broker.:4222",
+		"tls://bro\u212aer.test:4222",
 	} {
 		cfg := good
 		cfg.URL = bad
@@ -184,10 +186,14 @@ func (s *stubJS) Consumer(ctx context.Context, stream, consumer string) (js.Cons
 
 type stubConsumer struct {
 	js.Consumer
-	cfg js.ConsumerConfig
+	cfg     js.ConsumerConfig
+	nilInfo bool
 }
 
 func (s *stubConsumer) CachedInfo() *js.ConsumerInfo {
+	if s.nilInfo {
+		return nil
+	}
 	return &js.ConsumerInfo{Config: s.cfg}
 }
 
@@ -276,6 +282,15 @@ func TestBindValidation(t *testing.T) {
 		}}}
 		if _, err := c.Bind(t.Context(), baseSpec()); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("Bind lookup error = %v, want ErrUnavailable", err)
+		}
+	})
+
+	t.Run("nil_cached_info", func(t *testing.T) {
+		c := &Client{JS: &stubJS{consumerFn: func(context.Context, string, string) (js.Consumer, error) {
+			return &stubConsumer{nilInfo: true}, nil
+		}}}
+		if _, err := c.Bind(t.Context(), baseSpec()); !errors.Is(err, ErrConsumer) {
+			t.Fatalf("Bind nil cached info = %v, want ErrConsumer", err)
 		}
 	})
 
@@ -725,12 +740,24 @@ type openResult struct {
 	err    error
 }
 
-func startOpen(ctx context.Context, cfg Config) <-chan openResult {
+func startOpen(t *testing.T, ctx context.Context, cfg Config) <-chan openResult {
+	t.Helper()
 	done := make(chan openResult, 1)
-	go func() {
+	var opened atomic.Pointer[Client]
+	var wg sync.WaitGroup
+	wg.Go(func() {
 		c, err := Open(ctx, cfg)
+		if c != nil {
+			opened.Store(c)
+		}
 		done <- openResult{c, err}
-	}()
+	})
+	t.Cleanup(func() {
+		wg.Wait()
+		if c := opened.Load(); c != nil && c.Conn != nil {
+			c.Conn.Close()
+		}
+	})
 	return done
 }
 
@@ -803,80 +830,79 @@ func TestOpenTCPDial(t *testing.T) {
 	}
 }
 
+func TestOpenHealthyControlAndDrain(t *testing.T) {
+	srv := startFakeNATS(t, newTestPKI(t), fakeHealthy)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	c, err := Open(ctx, srv.cfg)
+	if err != nil {
+		t.Fatalf("healthy Open failed: %v", err)
+	}
+	defer c.Conn.Close()
+	if c.Conn.Opts.Timeout != openTimeout || c.Conn.Opts.MaxReconnect != -1 || c.Conn.Opts.ReconnectBufSize != -1 || !c.Conn.Opts.SkipHostLookup {
+		t.Fatalf("unexpected client options: timeout=%v maxReconnect=%d bufSize=%d skipHostLookup=%v",
+			c.Conn.Opts.Timeout, c.Conn.Opts.MaxReconnect, c.Conn.Opts.ReconnectBufSize, c.Conn.Opts.SkipHostLookup)
+	}
+	if c.Conn.NumSubscriptions() != 0 {
+		t.Fatalf("probe subscription leaked: count=%d", c.Conn.NumSubscriptions())
+	}
+	drainCtx, drainCancel := context.WithTimeout(t.Context(), time.Second)
+	defer drainCancel()
+	if err := c.Drain(drainCtx); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+	srv.waitClientClosed(t)
+	if !srv.sawConnect.Load() || !srv.sawSub.Load() || !srv.sawFlushPing.Load() || !srv.sawUnsub.Load() {
+		t.Fatalf("incomplete healthy exchange: connect=%v sub=%v ping=%v unsub=%v",
+			srv.sawConnect.Load(), srv.sawSub.Load(), srv.sawFlushPing.Load(), srv.sawUnsub.Load())
+	}
+}
+
+func TestOpenHostnameResolvesWithSkipHostLookup(t *testing.T) {
+	srv := startFakeNATS(t, newTestPKI(t), fakeHealthy)
+	cfg := srv.cfg
+	cfg.URL = strings.Replace(cfg.URL, "127.0.0.1:", "LocalHost:0", 1)
+	c, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("hostname Open failed: %v", err)
+	}
+	defer c.Conn.Close()
+	drainCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := c.Drain(drainCtx); err != nil {
+		t.Fatalf("hostname Drain failed: %v", err)
+	}
+}
+
+func TestOpenReconnectOutlivesStartupDeadline(t *testing.T) {
+	srv := startFakeNATS(t, newTestPKI(t), fakeSlowReconnect)
+	startup, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	c, err := Open(startup, srv.cfg)
+	cancel()
+	if err != nil {
+		t.Fatalf("initial Open failed: %v", err)
+	}
+	defer c.Conn.Close()
+	changes := c.Conn.StatusChanged(nats.RECONNECTING, nats.CONNECTED)
+	defer c.Conn.RemoveStatusListener(changes)
+	srv.dropFirstConn()
+	for _, want := range []nats.Status{nats.RECONNECTING, nats.CONNECTED} {
+		select {
+		case got := <-changes:
+			if got != want {
+				t.Fatalf("status = %s, want %s", got, want)
+			}
+		case <-time.After(6 * time.Second):
+			t.Fatalf("timed out waiting for %s", want)
+		}
+	}
+	if err := c.Conn.FlushTimeout(time.Second); err != nil {
+		t.Fatalf("post-reconnect Flush failed: %v", err)
+	}
+}
+
 func TestOpenCancellationAndDeadline(t *testing.T) {
 	pki := newTestPKI(t)
-
-	t.Run("healthy_control_and_drain", func(t *testing.T) {
-		srv := startFakeNATS(t, pki, fakeHealthy)
-		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		defer cancel()
-		c, err := Open(ctx, srv.cfg)
-		if err != nil {
-			t.Fatalf("healthy Open failed: %v", err)
-		}
-		if c.Conn.Opts.Timeout != openTimeout || c.Conn.Opts.MaxReconnect != -1 || c.Conn.Opts.ReconnectBufSize != -1 || !c.Conn.Opts.SkipHostLookup {
-			c.Conn.Close()
-			t.Fatalf("unexpected client options: timeout=%v maxReconnect=%d bufSize=%d skipHostLookup=%v",
-				c.Conn.Opts.Timeout, c.Conn.Opts.MaxReconnect, c.Conn.Opts.ReconnectBufSize, c.Conn.Opts.SkipHostLookup)
-		}
-		if c.Conn.NumSubscriptions() != 0 {
-			c.Conn.Close()
-			t.Fatalf("probe subscription leaked: count=%d", c.Conn.NumSubscriptions())
-		}
-		drainCtx, drainCancel := context.WithTimeout(t.Context(), time.Second)
-		defer drainCancel()
-		if err := c.Drain(drainCtx); err != nil {
-			t.Fatalf("Drain failed: %v", err)
-		}
-		srv.waitClientClosed(t)
-		if !srv.sawConnect.Load() || !srv.sawSub.Load() || !srv.sawFlushPing.Load() || !srv.sawUnsub.Load() {
-			t.Fatalf("incomplete healthy exchange: connect=%v sub=%v ping=%v unsub=%v",
-				srv.sawConnect.Load(), srv.sawSub.Load(), srv.sawFlushPing.Load(), srv.sawUnsub.Load())
-		}
-	})
-
-	t.Run("hostname_localhost_resolves_with_skip_host_lookup", func(t *testing.T) {
-		srv := startFakeNATS(t, pki, fakeHealthy)
-		cfg := srv.cfg
-		cfg.URL = strings.Replace(cfg.URL, "127.0.0.1:", "LocalHost:0", 1)
-		c, err := Open(t.Context(), cfg)
-		if err != nil {
-			t.Fatalf("hostname Open failed: %v", err)
-		}
-		drainCtx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		if err := c.Drain(drainCtx); err != nil {
-			t.Fatalf("hostname Drain failed: %v", err)
-		}
-	})
-
-	t.Run("runtime_reconnect_outlives_canceled_short_startup_deadline", func(t *testing.T) {
-		srv := startFakeNATS(t, pki, fakeSlowReconnect)
-		startup, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
-		c, err := Open(startup, srv.cfg)
-		cancel()
-		if err != nil {
-			t.Fatalf("initial Open failed: %v", err)
-		}
-		defer c.Conn.Close()
-		changes := c.Conn.StatusChanged(nats.RECONNECTING, nats.CONNECTED)
-		defer c.Conn.RemoveStatusListener(changes)
-		srv.dropFirstConn()
-		for _, want := range []nats.Status{nats.RECONNECTING, nats.CONNECTED} {
-			select {
-			case got := <-changes:
-				if got != want {
-					t.Fatalf("status = %s, want %s", got, want)
-				}
-			case <-time.After(6 * time.Second):
-				t.Fatalf("timed out waiting for %s", want)
-			}
-		}
-		if err := c.Conn.FlushTimeout(time.Second); err != nil {
-			t.Fatalf("post-reconnect Flush failed: %v", err)
-		}
-	})
-
 	for _, stage := range []struct {
 		name  string
 		mode  fakeMode
@@ -922,7 +948,7 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 				}
 				defer cancel()
 				start := time.Now()
-				done := startOpen(ctx, srv.cfg)
+				done := startOpen(t, ctx, srv.cfg)
 				srv.waitReached(t)
 				stage.check(t, srv)
 				if tc.timeout == 0 {
@@ -945,15 +971,18 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 			})
 		}
 	}
+}
 
-	t.Run("drop_after_connect_pong_before_flush_returns_unavailable_promptly", func(t *testing.T) {
-		for range 8 {
+func TestOpenDropAfterConnectPongReturnsUnavailable(t *testing.T) {
+	pki := newTestPKI(t)
+	for i := range 8 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			srv := startFakeNATS(t, pki, fakeDropAfterConnectPong)
 			ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
+			defer cancel()
 			start := time.Now()
 			err := failedOpen(t, ctx, srv.cfg)
 			elapsed := time.Since(start)
-			cancel()
 			if !srv.sawConnect.Load() {
 				t.Fatal("did not reach CONNECT PONG")
 			}
@@ -964,39 +993,39 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 			if elapsed >= time.Second {
 				t.Fatalf("post-connect drop hung %v, expected prompt ErrUnavailable", elapsed)
 			}
-			srv.close()
-		}
-	})
+		})
+	}
+}
 
-	t.Run("broker_failures_with_live_parent_return_unavailable", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			mode fakeMode
-		}{
-			{"permission_violation", fakePermErrOnFlush},
-			{"broker_drop_during_flush", fakeDropDuringFlush},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				srv := startFakeNATS(t, pki, tc.mode)
-				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-				defer cancel()
-				start := time.Now()
-				err := failedOpen(t, ctx, srv.cfg)
-				elapsed := time.Since(start)
-				if !srv.sawSub.Load() || !srv.sawFlushPing.Load() {
-					t.Fatal("did not reach Flush stage")
-				}
-				if !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() ||
-					errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("%s = %v (elapsed %v), want ErrUnavailable", tc.name, err, elapsed)
-				}
-				if elapsed >= time.Second {
-					t.Fatalf("%s hung %v", tc.name, elapsed)
-				}
-				srv.waitClientClosed(t)
-			})
-		}
-	})
+func TestOpenBrokerFailuresReturnUnavailable(t *testing.T) {
+	pki := newTestPKI(t)
+	for _, tc := range []struct {
+		name string
+		mode fakeMode
+	}{
+		{"permission_violation", fakePermErrOnFlush},
+		{"broker_drop_during_flush", fakeDropDuringFlush},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startFakeNATS(t, pki, tc.mode)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			start := time.Now()
+			err := failedOpen(t, ctx, srv.cfg)
+			elapsed := time.Since(start)
+			if !srv.sawSub.Load() || !srv.sawFlushPing.Load() {
+				t.Fatal("did not reach Flush stage")
+			}
+			if !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() ||
+				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("%s = %v (elapsed %v), want ErrUnavailable", tc.name, err, elapsed)
+			}
+			if elapsed >= time.Second {
+				t.Fatalf("%s hung %v", tc.name, elapsed)
+			}
+			srv.waitClientClosed(t)
+		})
+	}
 }
 
 func TestOpenInternalTimeoutWithLiveParent(t *testing.T) {

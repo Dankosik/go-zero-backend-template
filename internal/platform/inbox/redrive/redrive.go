@@ -61,6 +61,9 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 	if err := a.Validate(); err != nil {
 		return Report{}, err
 	}
+	if pool == nil {
+		return Report{}, ErrUnavailable
+	}
 	if a.Action == ActionRedrive && h.Apply == nil {
 		return Report{}, ErrUnavailable
 	}

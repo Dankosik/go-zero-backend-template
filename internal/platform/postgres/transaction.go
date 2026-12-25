@@ -32,45 +32,57 @@ func WorkContext(op context.Context, commitReserve time.Duration) (context.Conte
 	return context.WithDeadline(op, deadline.Add(-commitReserve))
 }
 
+type writeConn interface {
+	BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error)
+	Release()
+}
+
 func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Duration,
-	report func(context.Context, string, time.Time, error) error,
+	obs Observer,
 	save func(context.Context, pgx.Tx) (T, bool, error),
 ) (result T, err error) {
 	if conn == nil {
 		return result, ErrTarget
 	}
-	if report == nil {
-		report = func(context.Context, string, time.Time, error) error { return nil }
-	}
+	return write(op, conn, commitReserve, obs, save)
+}
+
+func write[T any](op context.Context, conn writeConn, commitReserve time.Duration,
+	obs Observer,
+	save func(context.Context, pgx.Tx) (T, bool, error),
+) (result T, err error) {
 	work, stop := WorkContext(op, commitReserve)
 	defer stop()
 	var tx pgx.Tx
+	var committed bool
 	phase, start := "begin", time.Now()
 	defer func() {
-		finish := time.Now()
+		phaseElapsed := time.Since(start)
 		ctx := work
 		if phase == "commit" || work.Err() == nil {
 			ctx = context.WithoutCancel(op)
 		}
 		var cleanup error
+		var rollbackElapsed time.Duration
 		if tx != nil {
+			rollbackStart := time.Now()
 			cleanup = Rollback(op, tx)
+			rollbackElapsed = time.Since(rollbackStart)
 		}
 		conn.Release()
-		if err != nil || phase == "commit" {
-			if mapped := report(ctx, phase, start, err); err != nil && mapped != nil {
+		if err != nil || committed {
+			if mapped := obs.report(ctx, phase, phaseElapsed, err); err != nil && mapped != nil {
 				err = mapped
 			}
 		}
 		if tx != nil && !errors.Is(cleanup, pgx.ErrTxClosed) {
-			_ = report(context.WithoutCancel(op), "rollback", finish, cleanup)
+			_ = obs.report(context.WithoutCancel(op), "rollback", rollbackElapsed, cleanup)
 		}
 	}()
 	tx, err = conn.BeginTx(work, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return result, err
 	}
-	_ = report(work, phase, start, nil)
 	phase, start = "write", time.Now()
 	if _, err = tx.Exec(work, "SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'"); err != nil {
 		return result, err
@@ -79,7 +91,7 @@ func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Dur
 	if err != nil {
 		return result, err
 	}
-	_ = report(work, phase, start, nil)
+	_ = obs.report(work, phase, time.Since(start), nil)
 	if !changed {
 		return value, nil
 	}
@@ -91,6 +103,7 @@ func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Dur
 	if err := Commit(op, tx); err != nil {
 		return result, err
 	}
+	committed = true
 	return value, nil
 }
 
@@ -105,7 +118,7 @@ func Commit(ctx context.Context, tx pgx.Tx) error {
 	if errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err) {
 		return commitError{outcome: ErrCommitAborted, cause: err}
 	}
-	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && (pg.Code == pgerrcode.SerializationFailure || pg.Code == pgerrcode.DeadlockDetected) {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg != nil && (pg.Code == pgerrcode.SerializationFailure || pg.Code == pgerrcode.DeadlockDetected) {
 		return commitError{outcome: ErrCommitAborted, cause: err}
 	}
 	return commitError{outcome: ErrCommitUnknown, cause: err}

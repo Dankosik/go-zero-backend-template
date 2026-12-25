@@ -85,6 +85,11 @@ func (r Runner) runProcess(ctx context.Context, cfg Config) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ifDrained := func(fn func()) {
+		if !errors.Is(err, jobs.ErrDrainTimeout) {
+			fn()
+		}
+	}
 	var telCfg telemetry.Config
 	if cfg.Telemetry != nil {
 		telCfg = *cfg.Telemetry
@@ -96,11 +101,9 @@ func (r Runner) runProcess(ctx context.Context, cfg Config) (err error) {
 		}
 		return err
 	}
-	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
-		if !errors.Is(err, jobs.ErrDrainTimeout) {
-			_ = rt.Shutdown(telemetryShutdownTimeout)
-		}
-	}()
+	defer ifDrained(func() { //nolint:contextcheck // detached telemetry flush during shutdown
+		_ = rt.Shutdown(telemetryShutdownTimeout)
+	})
 
 	pgStartup, cancelPG := context.WithTimeout(ctx, startupTimeout)
 	pool, err := postgres.NewWorkerPool(pgStartup, r.Owner, cfg.Postgres)
@@ -115,17 +118,9 @@ func (r Runner) runProcess(ctx context.Context, cfg Config) (err error) {
 		}
 		return err
 	}
-	defer func() {
-		if !errors.Is(err, jobs.ErrDrainTimeout) {
-			pool.Close()
-		}
-	}()
+	defer ifDrained(pool.Close)
 	stopPoolMetrics := postgres.ObservePool(pool, "worker")
-	defer func() {
-		if !errors.Is(err, jobs.ErrDrainTimeout) {
-			stopPoolMetrics()
-		}
-	}()
+	defer ifDrained(stopPoolMetrics)
 
 	if err := r.checkStartupAccess(ctx, pool); err != nil {
 		return err
@@ -137,16 +132,13 @@ func (r Runner) runProcess(ctx context.Context, cfg Config) (err error) {
 		}
 		return err
 	}
-	defer func() {
-		if errors.Is(err, jobs.ErrDrainTimeout) {
-			return
-		}
+	defer ifDrained(func() {
 		drain, stop := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
 		defer stop()
 		if client.Drain(drain) != nil {
 			err = errors.Join(err, broker.ErrDrain)
 		}
-	}()
+	})
 	if err := ctx.Err(); err != nil {
 		return err
 	}

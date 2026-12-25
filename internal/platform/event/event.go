@@ -220,7 +220,7 @@ func (m Message) Traceparent() string {
 func single(h map[string][]string, key string) string {
 	var value string
 	for name, values := range h {
-		if strings.EqualFold(name, key) {
+		if equalFoldASCII(name, key) {
 			if len(values) != 1 || values[0] == "" || value != "" {
 				return ""
 			}

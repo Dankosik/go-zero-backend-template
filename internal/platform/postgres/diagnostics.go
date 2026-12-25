@@ -80,7 +80,7 @@ func classifyError(err error) (Kind, string) {
 	case errors.Is(err, pgconn.ErrConnClosed), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return Unavailable, "connection"
 	}
-	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg != nil {
 		switch pg.Code {
 		case pgerrcode.SerializationFailure, pgerrcode.DeadlockDetected,
 			pgerrcode.InsufficientPrivilege, pgerrcode.UndefinedTable, pgerrcode.UndefinedColumn,
@@ -165,13 +165,16 @@ func (o Observer) Acquire(ctx context.Context, maxWait, slowThreshold time.Durat
 }
 
 func (o Observer) Observe(ctx context.Context, phase string, start time.Time, err error) error {
+	return o.observe(ctx, phase, time.Since(start), err)
+}
+
+func (o Observer) observe(ctx context.Context, phase string, elapsed time.Duration, err error) error {
 	res := o.classify(ctx, err)
-	o.emit(ctx, phase, time.Since(start), res.Outcome, res.Cause)
+	o.emit(ctx, phase, elapsed, res.Outcome, res.Cause)
 	return res.Err
 }
 
-func (o Observer) Report(ctx context.Context, phase string, start time.Time, err error) error {
-	elapsed := time.Since(start)
+func (o Observer) report(ctx context.Context, phase string, elapsed time.Duration, err error) error {
 	switch phase {
 	case "commit":
 		if err != nil && o.MapCommit != nil {
@@ -188,7 +191,7 @@ func (o Observer) Report(ctx context.Context, phase string, start time.Time, err
 		return err
 	default:
 		if err != nil {
-			return o.Observe(ctx, phase, start, err)
+			return o.observe(ctx, phase, elapsed, err)
 		}
 		if phase == "write" {
 			o.emit(ctx, phase, elapsed, "ok", "none")
