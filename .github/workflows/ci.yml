@@ -12,6 +12,7 @@ env:
   GOTOOLCHAIN: local
   GOENV: off
   GOTELEMETRY: off
+  GORACE: atexit_sleep_ms=0
 jobs:
   changes:
     name: changes
