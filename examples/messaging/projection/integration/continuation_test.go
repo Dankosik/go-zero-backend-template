@@ -7,8 +7,9 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,9 +43,11 @@ func message(t *testing.T, draft string, revision int64, quantity int32) event.M
 		DraftId: draft, ProductId: "81254c63-9f7d-46c1-8134-479092e76ebb", Quantity: new(quantity),
 		Currency: "USD", AmountMinor: new(120 * int64(quantity)), OfferRevision: proto.Int64(8),
 	}
-	id, err := uuid.NewV7()
-	check(t, err)
-	var m event.Message
+	id := uuid.NewV7()
+	var (
+		m   event.Message
+		err error
+	)
 	if revision == 1 {
 		m, err = drafted.Encode(id.String(), time.Now(), payload)
 	} else {
@@ -128,7 +131,7 @@ func TestProjectionContinuation(t *testing.T) {
 	_, err = admin.Exec(ctx, "REVOKE USAGE ON SEQUENCE app.river_job_id_seq FROM projection_worker")
 	check(t, err)
 	err = apply(first, 1)
-	if pgerr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgerr.Code != "42501" {
+	if pgerr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgerr.Code != pgerrcode.InsufficientPrivilege {
 		t.Fatalf("wanted failed InsertTx, got %v", err)
 	}
 	inspect(t, cluster, `SELECT NOT EXISTS (SELECT FROM app.inbox)

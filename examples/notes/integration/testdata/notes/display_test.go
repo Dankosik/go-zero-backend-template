@@ -501,9 +501,7 @@ func TestPreview(t *testing.T) {
 		release := make(chan struct{})
 		var wg sync.WaitGroup
 		for range 2 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				var calls int
 				_, _ = view.Show(ctx, 141, func() bool {
 					calls++
@@ -513,7 +511,7 @@ func TestPreview(t *testing.T) {
 					}
 					return true
 				})
-			}()
+			})
 		}
 		<-entered
 		<-entered

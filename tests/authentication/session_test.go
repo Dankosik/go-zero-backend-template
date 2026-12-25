@@ -7,14 +7,15 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -77,7 +78,7 @@ func (f sessionTest) withPool(t *testing.T, cfg *pgxpool.Config) *sessionReplica
 	s, err := browser.New(f.cfg, trust, pool, func(_ context.Context, q browser.AccountQuery) (uuid.UUID, error) {
 		if q.Issuer != f.provider.Issuer || q.Subject != "employee" {
 			t.Error("session identity changed")
-			return uuid.Nil, browser.ErrForbidden
+			return uuid.Nil(), browser.ErrForbidden
 		}
 		return f.account, nil
 	})
@@ -158,7 +159,10 @@ func (f sessionTest) revoke(t *testing.T, s *sessionReplica, c *http.Cookie, wan
 		t.Fatal("unexpected number of provider revocations")
 	}
 	for line := range strings.Lines(logs.String()) {
-		var entry struct{ Action, Outcome string }
+		var entry struct {
+			Action  string `json:"action"`
+			Outcome string `json:"outcome"`
+		}
 		if json.Unmarshal([]byte(line), &entry) == nil && entry.Action == "revocation" && entry.Outcome == outcome {
 			return
 		}
@@ -204,7 +208,7 @@ func testSessionProtectionReplacementAndRevocation(t *testing.T) {
 		(cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until)
 		VALUES (sha256('nil-account'::bytea), '00000000-0000-0000-0000-000000000000', $1, $2, 'u', 'sid', 'v1', '\x00'::bytea,
 		        clock_timestamp()+interval '1 minute', clock_timestamp()+interval '1 minute')`, f.provider.Issuer, f.cfg.ClientID)
-	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "23514" {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.CheckViolation {
 		t.Fatalf("nil account_id insert = %v, want check violation 23514", err)
 	}
 }
@@ -271,8 +275,7 @@ func testSessionTableRejectsUnrelatedRole(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = tx.Exec(ctx, query)
-		var denied *pgconn.PgError
-		if !errors.As(err, &denied) || denied.Code != "42501" {
+		if denied, ok := errors.AsType[*pgconn.PgError](err); !ok || denied.Code != pgerrcode.InsufficientPrivilege {
 			t.Fatalf("%s: expected insufficient_privilege, got %v", query, err)
 		}
 		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT check_denied"); err != nil {

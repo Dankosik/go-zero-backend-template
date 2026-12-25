@@ -7,6 +7,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/cenkalti/backoff/v7"
 )
 
 func WaitClosed(t *testing.T, addr string, timeout time.Duration) {
@@ -14,20 +16,25 @@ func WaitClosed(t *testing.T, addr string, timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
-	for {
+	stillOpen := errors.New("listener still accepting")
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
 		conn, err := dialer.DialContext(ctx, "tcp", addr)
 		switch {
 		case errors.Is(err, syscall.ECONNREFUSED):
-			return
+			return struct{}{}, nil
 		case err == nil:
 			_ = conn.Close()
-		case !errors.Is(err, syscall.ECONNRESET):
-			t.Fatalf("check listener shutdown: %v", err)
+			return struct{}{}, stillOpen
+		case errors.Is(err, syscall.ECONNRESET):
+			return struct{}{}, stillOpen
+		default:
+			return struct{}{}, backoff.Permanent(err)
 		}
-		select {
-		case <-ctx.Done():
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		if ctx.Err() != nil {
 			t.Fatalf("listener did not refuse connections within %s", timeout)
-		case <-time.After(10 * time.Millisecond):
 		}
+		t.Fatalf("check listener shutdown: %v", err)
 	}
 }

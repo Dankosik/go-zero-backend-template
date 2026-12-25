@@ -9,11 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"go.yaml.in/yaml/v2"
@@ -62,7 +63,7 @@ func TestWorkerRecovery(t *testing.T) {
 		t.Helper()
 		var id int64
 		checkWorker(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-			check := orders.DraftExpiryCheck{TenantID: uuid.NewString(), DraftID: uuid.NewString(), Revision: 1}
+			check := orders.DraftExpiryCheck{TenantID: uuid.New().String(), DraftID: uuid.New().String(), Revision: 1}
 			var due time.Time
 			err := tx.QueryRow(ctx, `INSERT INTO app.order_draft
 				(tenant_id,draft_id,principal_id,product_id,quantity,amount_minor,currency,offer_revision,expires_at)
@@ -96,24 +97,12 @@ func TestWorkerRecovery(t *testing.T) {
 	}
 	await := func(sql string, args ...any) {
 		t.Helper()
-		deadline := time.Now().Add(30 * time.Second)
-		for {
-			var ok bool
-			checkWorker(t, db.QueryRow(ctx, sql, args...).Scan(&ok))
-			if ok {
-				return
-			}
-			if time.Now().After(deadline) {
-				record("timeout")
-				t.Fatalf("state did not converge: %s", sql)
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
+		pgtest.AwaitSQL(t, db, 30*time.Second, 25*time.Millisecond, sql, args...)
 	}
 	await(`SELECT state='scheduled' AND scheduled_at>now() AND kind='order_draft_expiry_v1' FROM app.river_job WHERE id=$1`, scheduled)
 	record("before relay enrollment")
 
-	checkWorker(t, orders.Save(ctx, pool, uuid.NewString()))
+	checkWorker(t, orders.Save(ctx, pool, uuid.New().String()))
 	var pub outbox.PublishEventV1
 	var publication int64
 	checkWorker(t, db.QueryRow(ctx, `SELECT j.id, j.args FROM app.draft_request d JOIN app.river_job j
@@ -134,7 +123,10 @@ func TestWorkerRecovery(t *testing.T) {
 			dir = faults
 		}
 		cmd := exec.CommandContext(ctx, dir+"/"+name, "-f", bin+"/"+name+".yaml")
-		cmd.Dir, cmd.Env = bin, append([]string{}, env...)
+		cmd.Dir, cmd.Env = bin, []string{}
+		if len(env) > 0 {
+			cmd.Env = slices.Clone(env)
+		}
 		return cmd
 	}
 	refuse := func(name, reason string) {

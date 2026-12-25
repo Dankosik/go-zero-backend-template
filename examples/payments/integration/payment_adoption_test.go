@@ -5,7 +5,7 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,14 +18,15 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/paymenttest"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 func TestPaymentsStandaloneAdoption(t *testing.T) {
@@ -63,9 +64,9 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		"internal/platform/web",
 	}
 	for _, rel := range platformDirs {
-		copyTreeForAdoption(t, filepath.Join(root, rel), filepath.Join(dir, rel), nil)
+		adoptiontest.CopyTreeSkip(t, filepath.Join(root, rel), filepath.Join(dir, rel), nil)
 	}
-	copyTreeForAdoption(t, filepath.Join(root, "examples", "payments"), filepath.Join(dir, "services", "payments"), map[string]bool{
+	adoptiontest.CopyTreeSkip(t, filepath.Join(root, "examples", "payments"), filepath.Join(dir, "services", "payments"), map[string]bool{
 		"events":      true,
 		"integration": true,
 	})
@@ -261,11 +262,11 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 	t.Cleanup(provPool.Close)
 	sim := paymenttest.Start(t, provPool)
 
-	tenantID := uuid.Must(uuid.NewV7()).String()
-	principalID := uuid.Must(uuid.NewV7()).String()
-	reservationID := uuid.Must(uuid.NewV7()).String()
-	orderID := uuid.Must(uuid.NewV7()).String()
-	idemKey := uuid.Must(uuid.NewV7()).String()
+	tenantID := uuid.NewV7().String()
+	principalID := uuid.NewV7().String()
+	reservationID := uuid.NewV7().String()
+	orderID := uuid.NewV7().String()
+	idemKey := uuid.NewV7().String()
 
 	apiAddr := freePort(t)
 	appCfg := cluster.Config("payments_app")
@@ -286,7 +287,7 @@ Postgres:
   MaxConns: 4
 `, apiAddr, tenantID, principalID, appCfg.Address, appCfg.Database, appCfg.User, appCfg.PasswordFile, appCfg.CAFile)), 0o600))
 
-	apiLogs := &syncBuffer{}
+	apiLogs := &probe.SyncBuffer{}
 	apiCmd := exec.CommandContext(t.Context(), apiBin, "-f", apiCfgFile)
 	apiCmd.Dir = productDir
 	apiCmd.Env = cleanPGEnv(os.Environ())
@@ -303,8 +304,8 @@ Postgres:
 	baseURL := "http://" + apiAddr
 	waitReady(t, baseURL, apiLogs)
 
-	badStatus, _, _ := postPayment(t, baseURL, uuid.Must(uuid.NewV7()).String(), map[string]any{
-		"reservation_id": uuid.Must(uuid.NewV7()).String(),
+	badStatus, _, _ := postPayment(t, baseURL, uuid.NewV7().String(), map[string]any{
+		"reservation_id": uuid.NewV7().String(),
 		"order_id":       orderID,
 		"amount_minor":   1500,
 		"currency":       "usd",
@@ -357,7 +358,7 @@ Provider:
 `, workerPG.Address, workerPG.Database, workerPG.User, workerPG.PasswordFile, workerPG.CAFile,
 		simCfg.ProviderName, simCfg.BaseURL, simCfg.AccountID, simCfg.APIKeyFile, simCfg.CAFile)), 0o600))
 
-	workerLogs := &syncBuffer{}
+	workerLogs := &probe.SyncBuffer{}
 	workerCmd := exec.CommandContext(t.Context(), workerBin, "-f", workerCfgFile)
 	workerCmd.Dir = productDir
 	workerCmd.Env = cleanPGEnv(os.Environ())
@@ -365,26 +366,18 @@ Provider:
 	check(t, workerCmd.Start())
 	workerStopped := false
 	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("worker logs:\n%s", workerLogs.String())
+		}
 		if !workerStopped {
 			_ = workerCmd.Process.Signal(syscall.SIGTERM)
 			_ = workerCmd.Wait()
 		}
 	})
 
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		var settled bool
-		err := payAdmin.QueryRow(ctx, `SELECT p.status = 'succeeded'
-			AND EXISTS (SELECT 1 FROM app.payment_facts f WHERE f.payment_id = p.payment_id AND f.outcome = 'succeeded')
-			FROM app.payments p WHERE p.payment_id = $1`, accepted.PaymentID).Scan(&settled)
-		if err == nil && settled {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("adopted payments-worker did not settle payment %s (err=%v)\nworker logs:\n%s", accepted.PaymentID, err, workerLogs.String())
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, payAdmin, 20*time.Second, 50*time.Millisecond, `SELECT p.status = 'succeeded'
+		AND EXISTS (SELECT 1 FROM app.payment_facts f WHERE f.payment_id = p.payment_id AND f.outcome = 'succeeded')
+		FROM app.payments p WHERE p.payment_id = $1`, accepted.PaymentID)
 
 	check(t, workerCmd.Process.Signal(syscall.SIGTERM))
 	workerErr := workerCmd.Wait()
@@ -402,7 +395,7 @@ Provider:
 
 	approvalFile := filepath.Join(runtimeDir, "approval.json")
 	approvalBytes, err := json.Marshal(map[string]any{
-		"decision_id": uuid.Must(uuid.NewV7()).String(),
+		"decision_id": uuid.NewV7().String(),
 		"payment_id":  accepted.PaymentID,
 		"action":      "inspect",
 		"actor":       "op-adoption",
@@ -446,13 +439,9 @@ ApprovalFile: %s
 }
 
 func cleanPGEnv(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, entry := range env {
-		if !strings.HasPrefix(entry, "PG") {
-			out = append(out, entry)
-		}
-	}
-	return out
+	return slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
+		return strings.HasPrefix(entry, "PG")
+	})
 }
 
 func runCommandCleanPG(t *testing.T, dir, binary string, extraEnv ...string) (string, error) {
@@ -462,31 +451,6 @@ func runCommandCleanPG(t *testing.T, dir, binary string, extraEnv ...string) (st
 	cmd.Env = append(cleanPGEnv(os.Environ()), extraEnv...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
-}
-
-func copyTreeForAdoption(t *testing.T, src, dst string, skipDirs map[string]bool) {
-	t.Helper()
-	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if skipDirs != nil && skipDirs[d.Name()] {
-				return filepath.SkipDir
-			}
-			return os.MkdirAll(filepath.Join(dst, rel), 0o750)
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(filepath.Join(dst, rel), data, 0o600)
-	})
-	check(t, err)
 }
 
 func packagesWithTests(t *testing.T, dir string) []string {

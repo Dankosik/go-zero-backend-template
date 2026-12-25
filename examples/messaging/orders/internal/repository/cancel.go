@@ -2,15 +2,15 @@ package repository
 
 import (
 	"context"
-	"encoding/json"
-	jsonv2 "encoding/json/v2"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/idempotency"
@@ -74,11 +74,11 @@ const cancelAuthSQL = `SELECT principal_id, product_id
 	WHERE tenant_id=$1 AND draft_id=$2`
 
 func encodeCancelReceipt(intent CancelIntent, resp CancelResponse) (idempotency.Receipt, error) {
-	rawIntent, err := jsonv2.Marshal(intent)
+	rawIntent, err := json.Marshal(intent)
 	if err != nil {
 		return idempotency.Receipt{}, err
 	}
-	rawResp, err := jsonv2.Marshal(resp)
+	rawResp, err := json.Marshal(resp)
 	if err != nil {
 		return idempotency.Receipt{}, err
 	}
@@ -220,16 +220,16 @@ func cancelTx(ctx context.Context, tx pgx.Tx, scope idempotency.Scope, req Cance
 func replayCancel(ctx context.Context, db idempotency.RowQuerier, req CancelRequest, saved idempotency.Receipt) (CancelResponse, error) {
 	var resp CancelResponse
 	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusOK ||
-		jsonv2.Unmarshal(saved.Response, &resp, jsonv2.RejectUnknownMembers(true)) != nil ||
+		json.Unmarshal(saved.Response, &resp, json.RejectUnknownMembers(true)) != nil ||
 		!strict.ValidUUID(resp.DraftID) || resp.Status != "cancelled" || resp.Revision < 2 {
 		return CancelResponse{}, idempotency.ErrUnresolved
 	}
 	if err := authorizeSavedDraft(ctx, db, req, resp.DraftID); err != nil {
 		return CancelResponse{}, err
 	}
-	_, err := saved.Match(func(version int, raw json.RawMessage) (bool, error) {
+	_, err := saved.Match(func(version int, raw jsontext.Value) (bool, error) {
 		var original CancelIntent
-		if version != 1 || jsonv2.Unmarshal(raw, &original, jsonv2.RejectUnknownMembers(true)) != nil ||
+		if version != 1 || json.Unmarshal(raw, &original, json.RejectUnknownMembers(true)) != nil ||
 			!original.Valid() || original.DraftID != resp.DraftID || original.ExpectedRevision+1 != resp.Revision {
 			return false, idempotency.ErrUnresolved
 		}

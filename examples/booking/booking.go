@@ -3,8 +3,8 @@ package booking
 import (
 	"context"
 	"errors"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -108,7 +108,7 @@ func newServiceContext(pool *pgxpool.Pool, maxBytes int64, afterReserve func(con
 		Customer: func(ctx context.Context) (uuid.UUID, error) {
 			caller, ok := identity.Caller(ctx)
 			if !ok {
-				return uuid.Nil, identity.ErrInvalid
+				return uuid.Nil(), identity.ErrInvalid
 			}
 			return svc.CustomerID(ctx, pool, caller.Issuer, caller.Subject)
 		},

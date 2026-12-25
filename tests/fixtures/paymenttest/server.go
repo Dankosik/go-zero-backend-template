@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	_ "embed"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -14,7 +14,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -106,7 +105,7 @@ func Start(t *testing.T, pool *pgxpool.Pool) *Server {
 		chargeActions:  make(map[string][]ChargeAction),
 		inquiryActions: make(map[string][]InquiryAction),
 	}
-	s.srv = httptest.NewTLSServer(http.HandlerFunc(s.handle))
+	s.srv = httptest.NewTLSServer(s.routes())
 	t.Cleanup(s.srv.Close)
 	dir := t.TempDir()
 	caPath := filepath.Join(dir, "payment_ca.crt")
@@ -284,48 +283,56 @@ type wireCharge struct {
 	SettledAt      string `json:"settled_at,omitempty"`
 }
 
-func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
+func (s *Server) accountID() string {
 	s.mu.Lock()
-	expectedKey := s.apiKey
-	operatorKey := s.operatorKey
-	accountID := s.AccountID
-	s.mu.Unlock()
-
-	auth := r.Header.Get("Authorization")
-	isWorkerKey := auth == "Bearer "+expectedKey
-	isOperatorKey := auth == "Bearer "+operatorKey
-	if !isWorkerKey && !isOperatorKey {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"code":"unauthorized"}`))
-		return
-	}
-	if r.Header.Get("User-Agent") == "" {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"code":"missing_user_agent"}`))
-		return
-	}
-
-	if r.Method == http.MethodGet && r.URL.Path == "/v1/charges" {
-		s.handleInquiryByRef(w, r, accountID)
-		return
-	}
-	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/charges/") {
-		s.handleInquiryByID(w, r, accountID, strings.TrimPrefix(r.URL.Path, "/v1/charges/"))
-		return
-	}
-	if !isWorkerKey {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"code":"restricted_api_key"}`))
-		return
-	}
-	if r.Method == http.MethodPost && r.URL.Path == "/v1/charges" {
-		s.handleCharge(w, r, accountID)
-		return
-	}
-	w.WriteHeader(http.StatusNotFound)
+	defer s.mu.Unlock()
+	return s.AccountID
 }
 
-func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request, accountID string) {
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/charges", s.handleInquiryByRef)
+	mux.HandleFunc("GET /v1/charges/{id}", s.handleInquiryByID)
+	mux.HandleFunc("POST /v1/charges", s.handleCharge)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		expectedKey := s.apiKey
+		operatorKey := s.operatorKey
+		s.mu.Unlock()
+
+		auth := r.Header.Get("Authorization")
+		isWorkerKey := expectedKey != "" && auth == "Bearer "+expectedKey
+		isOperatorKey := operatorKey != "" && auth == "Bearer "+operatorKey
+		if !isWorkerKey && !isOperatorKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"code":"unauthorized"}`))
+			return
+		}
+		if r.Header.Get("User-Agent") == "" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":"missing_user_agent"}`))
+			return
+		}
+		if _, pattern := mux.Handler(r); pattern == "" || r.Method == http.MethodHead {
+			if !isWorkerKey {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"restricted_api_key"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if !isWorkerKey && r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":"restricted_api_key"}`))
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request) {
+	accountID := s.accountID()
 	merchantRef := r.URL.Query().Get("merchant_ref")
 	if merchantRef == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -385,12 +392,14 @@ func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request, acco
 		_, _ = io.WriteString(w, act.RawReply)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(struct {
+	_ = json.MarshalWrite(w, struct {
 		Charges []wireCharge `json:"charges"`
 	}{Charges: charges})
 }
 
-func (s *Server) handleInquiryByID(w http.ResponseWriter, r *http.Request, accountID, chargeID string) {
+func (s *Server) handleInquiryByID(w http.ResponseWriter, r *http.Request) {
+	accountID := s.accountID()
+	chargeID := r.PathValue("id")
 	act, hasAct := s.popInquiryAction(chargeID)
 	if hasAct && act.Status != 0 {
 		s.recordAudit(r.Context(), "status_inquiry", accountID, chargeID, "", "", act.Status)
@@ -426,10 +435,11 @@ func (s *Server) handleInquiryByID(w http.ResponseWriter, r *http.Request, accou
 	}
 	s.recordAudit(r.Context(), "status_inquiry", accountID, wc.MerchantRef, wc.ReservationRef, "", http.StatusOK)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(wc)
+	_ = json.MarshalWrite(w, wc)
 }
 
-func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request, accountID string) {
+func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
+	accountID := s.accountID()
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -558,7 +568,7 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request, accountID 
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Idempotent-Replayed", "true")
-		_ = json.NewEncoder(w).Encode(wc)
+		_ = json.MarshalWrite(w, wc)
 		return
 	}
 
@@ -673,7 +683,7 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request, accountID 
 		wc.SettledAt = settledAt.UTC().Format(time.RFC3339Nano)
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(wc)
+	_ = json.MarshalWrite(w, wc)
 }
 
 func (s *Server) recordAudit(ctx context.Context, kind, accountID, merchantRef, reservationRef, idemKey string, status int) {

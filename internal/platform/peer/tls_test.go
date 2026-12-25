@@ -244,7 +244,7 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 	}
 
 	mu.Lock()
-	got := append([]string(nil), seen...)
+	got := slices.Clone(seen)
 	mu.Unlock()
 	if !slices.Equal(got, []string{"portal.test", "probe.test", "portal.test", "portal.test"}) {
 		t.Fatalf("verified identities = %v, want [portal.test probe.test portal.test portal.test]", got)

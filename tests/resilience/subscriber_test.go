@@ -4,12 +4,16 @@ package resilience_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/messaging/audit/integration"
@@ -71,17 +75,21 @@ func TestInboxCommitSignals(t *testing.T) {
 				t.Fatalf("commit %q: got %q, want %q", code, got.Data, want)
 			}
 		}
-		for {
+		waitingPending := errors.New("waiting for consumer ack pending count")
+		_, err = backoff.Retry(ctx, func() (struct{}, error) {
 			info, err := sub.Info(ctx)
-			requireHistory(t, err)
+			if err != nil {
+				return struct{}{}, backoff.Permanent(err)
+			}
 			if info.Delivered.Consumer != attempts {
-				t.Fatalf("commit %q: got %d attempts, want %d", code, info.Delivered.Consumer, attempts)
+				return struct{}{}, backoff.Permanent(fmt.Errorf("commit %q: got %d attempts, want %d", code, info.Delivered.Consumer, attempts))
 			}
 			if info.NumAckPending == pending {
-				break
+				return struct{}{}, nil
 			}
-			time.Sleep(20 * time.Millisecond)
-		}
+			return struct{}{}, waitingPending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+		requireHistory(t, err)
 		requireHistory(t, observer.Conn.FlushWithContext(ctx))
 		n, _, err := signals.Pending()
 		requireHistory(t, err)
@@ -90,8 +98,8 @@ func TestInboxCommitSignals(t *testing.T) {
 		}
 	}
 	h.send(t, samples["legacy"], 1)
-	receive("40001", "-NAK {", 1, 1)
-	receive("40003", "", 2, 1)
+	receive(pgerrcode.SerializationFailure, "-NAK {", 1, 1)
+	receive(pgerrcode.StatementCompletionUnknown, "", 2, 1)
 	var ok bool
 	requireHistory(t, admin.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM app.inbox)
 		AND NOT EXISTS(SELECT FROM app.audit_entry) AND NOT EXISTS(SELECT FROM app.inbox_quarantine)`).Scan(&ok))

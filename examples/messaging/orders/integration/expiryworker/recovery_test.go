@@ -4,7 +4,7 @@ package expiryworker_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -311,7 +311,7 @@ func (l *lab) obsolete(t *testing.T, cancelled bool) {
 		got, _, err := store.Cancel(ctx, repository.CancelRequest{
 			TenantID:    l.args.TenantID,
 			PrincipalID: l.args.TenantID,
-			Key:         uuid.NewString(),
+			Key:         uuid.New().String(),
 			Intent: repository.CancelIntent{
 				DraftID:          l.args.DraftID,
 				ExpectedRevision: l.args.Revision,
@@ -594,7 +594,12 @@ func expectAttempt(t *testing.T, outcome, reason string) {
 		}
 		attempts := 0
 		for line := range strings.Lines(records) {
-			var entry struct{ Content, Level, Outcome, Reason string }
+			var entry struct {
+				Content string `json:"content"`
+				Level   string `json:"level"`
+				Outcome string `json:"outcome"`
+				Reason  string `json:"reason"`
+			}
 			check(t, json.Unmarshal([]byte(line), &entry))
 			if entry.Level == "stat" {
 				continue

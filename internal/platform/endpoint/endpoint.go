@@ -35,6 +35,17 @@ func Target(address string) (string, uint16, error) {
 	return host, uint16(n), nil
 }
 
+func SameTarget(listen netip.AddrPort, host string, port uint16) bool {
+	if !listen.IsValid() || port != listen.Port() {
+		return false
+	}
+	addr := listen.Addr()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip == addr || addr.IsUnspecified() && ip.IsLoopback()
+	}
+	return host == "localhost" && (addr.IsUnspecified() || addr.IsLoopback())
+}
+
 func DNSName(host string) bool {
 	if len(host) > 253 {
 		return false

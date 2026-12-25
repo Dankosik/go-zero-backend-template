@@ -4,16 +4,17 @@ package adoption_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -38,12 +39,12 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		"runtime", "secretfile", "telemetry", "tlsroots", "web",
 	}
 	for _, rel := range platformDirs {
-		copyTreeSkip(t, filepath.Join(root, "internal", "platform", rel), filepath.Join(dir, "internal", "platform", rel), nil)
+		adoptiontest.CopyTreeSkipTests(t, filepath.Join(root, "internal", "platform", rel), filepath.Join(dir, "internal", "platform", rel), nil)
 	}
-	copyTreeSkip(t, filepath.Join(root, "examples", "inventory"), filepath.Join(dir, "services", "inventory"), map[string]bool{
+	adoptiontest.CopyTreeSkip(t, filepath.Join(root, "examples", "inventory"), filepath.Join(dir, "services", "inventory"), map[string]bool{
 		"integration": true,
 	})
-	copyTreeSkip(t, filepath.Join(root, "examples", "payments"), filepath.Join(dir, "services", "payments"), map[string]bool{
+	adoptiontest.CopyTreeSkip(t, filepath.Join(root, "examples", "payments"), filepath.Join(dir, "services", "payments"), map[string]bool{
 		"integration": true,
 	})
 	check(t, os.RemoveAll(filepath.Join(dir, "services", "payments", "events", "gen")))
@@ -172,7 +173,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 	}
 	payPlanRaw := strings.TrimSpace(run(t, filepath.Join(dir, "services", "payments"), filepath.Join(binDir, "payments-migrate"), "--plan"))
 	if err := json.Unmarshal([]byte(payPlanRaw), &payPlan); err != nil ||
-		len(payPlan.Roles) != 2 || payPlan.Roles[0] != "app" || payPlan.Roles[1] != "worker" ||
+		!slices.Equal(payPlan.Roles, []string{"app", "worker"}) ||
 		payPlan.River == nil || payPlan.River.Line != "main" || payPlan.River.Target < 1 {
 		t.Fatalf("unexpected payments-migrate --plan output: %s (err=%v)", payPlanRaw, err)
 	}
@@ -231,7 +232,7 @@ func checkSagaGrants(t *testing.T, cluster *pgtest.Cluster, owner, peer, stateme
 			if err != nil {
 				t.Fatalf("%s cannot read and insert using %q: %v", login, statement, err)
 			}
-		} else if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+		} else if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
 			t.Fatalf("%s executing %q: got %v, want insufficient privilege", login, statement, err)
 		}
 
@@ -241,36 +242,8 @@ func checkSagaGrants(t *testing.T, cluster *pgtest.Cluster, owner, peer, stateme
 			check(t, conn.Close(ctx))
 			t.Fatalf("%s connected to %s", login, peer)
 		}
-		if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+		if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
 			t.Fatalf("%s connecting to %s: got %v, want insufficient privilege", login, peer, err)
 		}
 	}
-}
-
-func copyTreeSkip(t *testing.T, src, dst string, skipDirs map[string]bool) {
-	t.Helper()
-	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if skipDirs != nil && skipDirs[d.Name()] {
-				return filepath.SkipDir
-			}
-			return os.MkdirAll(filepath.Join(dst, rel), 0o750)
-		}
-		if strings.HasSuffix(d.Name(), "_test.go") && strings.Contains(src, filepath.Join("internal", "platform")) {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(filepath.Join(dst, rel), data, 0o600)
-	})
-	check(t, err)
 }

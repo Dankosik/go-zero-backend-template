@@ -20,6 +20,11 @@ func Write(dir string, roles ...string) error {
 }
 
 func WriteServer(dir, serverName string, now time.Time, roles ...string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
 	ca := &x509.Certificate{
 		Subject:   pkix.Name{CommonName: "Disposable test CA"},
 		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
@@ -34,7 +39,7 @@ func WriteServer(dir, serverName string, now time.Time, roles ...string) error {
 	if err != nil {
 		return err
 	}
-	if err := write(dir, "ca.pem", "CERTIFICATE", raw); err != nil {
+	if err := write(root, "ca.pem", "CERTIFICATE", raw); err != nil {
 		return err
 	}
 	for i, name := range append([]string{"server"}, roles...) {
@@ -63,20 +68,20 @@ func WriteServer(dir, serverName string, now time.Time, roles ...string) error {
 		if err != nil {
 			return err
 		}
-		if err := write(dir, name+".pem", "CERTIFICATE", cert); err != nil {
+		if err := write(root, name+".pem", "CERTIFICATE", cert); err != nil {
 			return err
 		}
 		pkcs8, err := x509.MarshalPKCS8PrivateKey(private)
 		if err != nil {
 			return err
 		}
-		if err := write(dir, name+".key", "PRIVATE KEY", pkcs8); err != nil {
+		if err := write(root, name+".key", "PRIVATE KEY", pkcs8); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func write(dir, name, kind string, data []byte) error {
-	return os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600)
+func write(root *os.Root, name, kind string, data []byte) error {
+	return root.WriteFile(name, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600)
 }

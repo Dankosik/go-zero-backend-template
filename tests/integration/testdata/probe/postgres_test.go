@@ -12,10 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 const trust = "/run/probe/ca.crt"
@@ -92,7 +94,7 @@ func TestRoles(t *testing.T) {
 	assertSQL(t, owner, `SELECT datdba='postgres'::regrole AND
 		(SELECT count(*)=2 AND bool_and(nspowner='postgres'::regrole) FROM pg_namespace WHERE nspname IN ('app','migrations'))
 		FROM pg_database WHERE datname=current_database()`)
-	if _, err := owner.Exec(t.Context(), "INSERT INTO app.note(space_id,id,title) VALUES (1,1,'duplicate')"); sqlState(err) != "23505" {
+	if _, err := owner.Exec(t.Context(), "INSERT INTO app.note(space_id,id,title) VALUES (1,1,'duplicate')"); sqlState(err) != pgerrcode.UniqueViolation {
 		t.Fatal("duplicate key was not rejected by the note primary key")
 	}
 	assertSQL(t, owner, `SELECT bool_and(n.nspowner <> c.relowner AND c.relowner=current_user::regrole)
@@ -110,7 +112,7 @@ func TestRoles(t *testing.T) {
 		"SELECT id FROM app.future", "SELECT app.future_value()", "SELECT setval('app.future_id_seq',100)", "SELECT nextval('app.future_id_seq')",
 	} {
 		_, err := app.Exec(t.Context(), stmt)
-		if sqlState(err) != "42501" {
+		if sqlState(err) != pgerrcode.InsufficientPrivilege {
 			t.Fatalf("expected application denial, got %s", sqlState(err))
 		}
 	}
@@ -118,7 +120,7 @@ func TestRoles(t *testing.T) {
 		c := session(t, user)
 		for _, stmt := range []string{"CREATE TEMP TABLE extra(i int)", "CREATE SCHEMA extra", "CREATE TABLE public.extra(i int)"} {
 			_, err := c.Exec(t.Context(), stmt)
-			if sqlState(err) != "42501" {
+			if sqlState(err) != pgerrcode.InsufficientPrivilege {
 				t.Fatalf("expected DDL denial for %s, got %s", user, sqlState(err))
 			}
 		}
@@ -126,7 +128,7 @@ func TestRoles(t *testing.T) {
 		if strings.HasPrefix(user, "neighbor_") {
 			other = "notes"
 		}
-		if c, err := login(t.Context(), other, user); c != nil || sqlState(err) != "42501" {
+		if c, err := login(t.Context(), other, user); c != nil || sqlState(err) != pgerrcode.InsufficientPrivilege {
 			t.Fatalf("expected cross-database denial for %s, got %s", user, sqlState(err))
 		}
 	}
@@ -191,20 +193,8 @@ func TestSessions(t *testing.T) {
 	if !errors.Is(db.Ping(ctx), postgres.ErrTarget) {
 		t.Fatal("excessive migration privileges accepted")
 	}
-	until := time.Now().Add(time.Second)
-	for {
-		var count int
-		if err := admin.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE usename='notes_migrator'").Scan(&count); err != nil {
-			t.Fatal("could not observe migrator sessions")
-		}
-		if count == 0 {
-			break
-		}
-		if time.Now().After(until) {
-			t.Fatal("rejected session remains on server")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, admin, time.Second, time.Millisecond,
+		"SELECT count(*) = 0 FROM pg_stat_activity WHERE usename='notes_migrator'")
 	execSQL(t, admin, "REVOKE TEMP ON DATABASE notes FROM notes_migrator")
 	var pid int
 	if err := db.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {

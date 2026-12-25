@@ -4,7 +4,7 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,8 +12,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -193,7 +194,7 @@ func TestInventoryMigrationAndAccess(t *testing.T) {
 			"INSERT INTO app.stock_reservation_decision (tenant_id, reservation_id, principal_id, request_key, outcome, reason, evidence_ref, decided_at) VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'released','payment_declined','p1',now())",
 		} {
 			_, err := w.app.Exec(ctx, sql)
-			if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+			if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
 				t.Fatalf("%q returned %v, want SQLSTATE 42501", sql, err)
 			}
 		}
@@ -203,9 +204,9 @@ func TestInventoryMigrationAndAccess(t *testing.T) {
 func TestInventoryLastUnitContention(t *testing.T) {
 	w := newWarehouse(t)
 	ctx := t.Context()
-	tenant := uuid.Must(uuid.NewV7())
-	actor1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
-	actor2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	tenant := uuid.NewV7()
+	actor1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
+	actor2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
 
 	for _, tc := range []struct {
 		name     string
@@ -222,7 +223,7 @@ func TestInventoryLastUnitContention(t *testing.T) {
 			auth := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, target stock.Reservation) error {
 				mu.Lock()
 				defer mu.Unlock()
-				if target.ID != uuid.Nil && denied[target.ID] {
+				if target.ID != uuid.Nil() && denied[target.ID] {
 					return stock.ErrForbidden
 				}
 				return nil
@@ -240,8 +241,8 @@ func TestInventoryLastUnitContention(t *testing.T) {
 			}
 			defer func() { _ = postgres.Rollback(ctx, tx) }()
 
-			req1 := stock.ReserveRequest{OrderID: uuid.Must(uuid.NewV7()), SKU: tc.sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())}
-			req2 := stock.ReserveRequest{OrderID: uuid.Must(uuid.NewV7()), SKU: tc.sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())}
+			req1 := stock.ReserveRequest{OrderID: uuid.NewV7(), SKU: tc.sku, Quantity: 1, Key: uuid.NewV7()}
+			req2 := stock.ReserveRequest{OrderID: uuid.NewV7(), SKU: tc.sku, Quantity: 1, Key: uuid.NewV7()}
 			res1, changed1, err := stock.ReserveTx(ctx, tx, actor1, req1, auth)
 			if err != nil || !changed1 {
 				t.Fatalf("first ReserveTx failed: changed=%v err=%v", changed1, err)
@@ -272,7 +273,7 @@ func TestInventoryLastUnitContention(t *testing.T) {
 
 			w.assertConservation(t, tenant, tc.sku, 1, 0)
 			if tc.rollback {
-				if err2 != nil || outcome2 != idempotency.OutcomeCreated || res2.ID == uuid.Nil {
+				if err2 != nil || outcome2 != idempotency.OutcomeCreated || res2.ID == uuid.Nil() {
 					t.Fatalf("second reserve after rollback: res=%+v outcome=%q err=%v", res2, outcome2, err2)
 				}
 				var ok bool
@@ -308,7 +309,7 @@ func TestInventoryLastUnitContention(t *testing.T) {
 
 			for _, mismatchReq := range []stock.ReserveRequest{
 				{OrderID: req1.OrderID, SKU: tc.sku, Quantity: 2, Key: req1.Key},
-				{OrderID: uuid.Must(uuid.NewV7()), SKU: tc.sku, Quantity: 1, Key: req1.Key},
+				{OrderID: uuid.NewV7(), SKU: tc.sku, Quantity: 1, Key: req1.Key},
 				{OrderID: req1.OrderID, SKU: "NONEXISTENT-SKU", Quantity: 1, Key: req1.Key},
 			} {
 				if _, _, err := store.Reserve(ctx, actor1, mismatchReq); !errors.Is(err, idempotency.ErrMismatch) {
@@ -327,7 +328,7 @@ func TestInventoryLastUnitContention(t *testing.T) {
 			delete(denied, res1.ID)
 			mu.Unlock()
 
-			missingReq := stock.ReserveRequest{OrderID: uuid.Must(uuid.NewV7()), SKU: "NONEXISTENT-SKU", Quantity: 1, Key: uuid.Must(uuid.NewV7())}
+			missingReq := stock.ReserveRequest{OrderID: uuid.NewV7(), SKU: "NONEXISTENT-SKU", Quantity: 1, Key: uuid.NewV7()}
 			if _, _, err := store.Reserve(ctx, actor1, missingReq); !errors.Is(err, stock.ErrUnavailable) {
 				t.Fatalf("fresh missing SKU returned %v, want ErrUnavailable", err)
 			}
@@ -339,20 +340,20 @@ func TestInventoryLastUnitContention(t *testing.T) {
 func TestInventoryConfirmAndRelease(t *testing.T) {
 	w := newWarehouse(t)
 	ctx := t.Context()
-	tenant := uuid.Must(uuid.NewV7())
-	actor1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
-	actor2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	tenant := uuid.NewV7()
+	actor1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
+	actor2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
 
 	t.Run("confirm_blocks_late_release_and_second_keys", func(t *testing.T) {
 		sku := "CONFIRM-1"
 		w.seed(t, tenant, sku, 1)
 		store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
-		orderID := uuid.Must(uuid.NewV7())
-		res, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		orderID := uuid.NewV7()
+		res, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
-		confirmKey := uuid.Must(uuid.NewV7())
+		confirmKey := uuid.NewV7()
 		dec, err := store.Confirm(ctx, actor1, stock.DecisionRequest{
 			ReservationID: res.ID, OrderID: orderID, Key: confirmKey,
 			Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-1",
@@ -376,7 +377,7 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 			{actor2, "pay-other"},
 		} {
 			if _, err := store.Confirm(ctx, tc.actor, stock.DecisionRequest{
-				ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+				ReservationID: res.ID, OrderID: orderID, Key: uuid.NewV7(),
 				Reason: stock.ReasonPaymentSettled, EvidenceRef: tc.evidence,
 			}); !errors.Is(err, stock.ErrAlreadyConfirmed) {
 				t.Fatalf("Confirm second key (%+v) = %v, want ErrAlreadyConfirmed", tc, err)
@@ -389,7 +390,7 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 			t.Fatalf("Confirm same key different evidence = %v, want ErrMismatch", err)
 		}
 		if _, err := store.Release(ctx, actor1, stock.DecisionRequest{
-			ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+			ReservationID: res.ID, OrderID: orderID, Key: uuid.NewV7(),
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-1",
 		}); !errors.Is(err, stock.ErrAlreadyConfirmed) {
 			t.Fatalf("late Release after Confirm = %v, want ErrAlreadyConfirmed", err)
@@ -415,8 +416,8 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				w.seed(t, tenant, tc.sku, 1)
 				store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
-				orderID := uuid.Must(uuid.NewV7())
-				res, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: tc.sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+				orderID := uuid.NewV7()
+				res, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: tc.sku, Quantity: 1, Key: uuid.NewV7()})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -433,14 +434,14 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 
 				if tc.holderAction == stock.OutcomeConfirmed {
 					if _, changed, err := stock.ConfirmTx(ctx, tx, actor1, stock.DecisionRequest{
-						ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+						ReservationID: res.ID, OrderID: orderID, Key: uuid.NewV7(),
 						Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-race",
 					}, allowAuthorizer); err != nil || !changed {
 						t.Fatalf("ConfirmTx failed: changed=%v err=%v", changed, err)
 					}
 				} else {
 					if _, changed, err := stock.ReleaseTx(ctx, tx, actor1, stock.DecisionRequest{
-						ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+						ReservationID: res.ID, OrderID: orderID, Key: uuid.NewV7(),
 						Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-race",
 					}, allowAuthorizer); err != nil || !changed {
 						t.Fatalf("ReleaseTx failed: changed=%v err=%v", changed, err)
@@ -453,12 +454,12 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 					defer close(done)
 					if tc.holderAction == stock.OutcomeConfirmed {
 						_, contenderErr = store.Release(ctx, actor2, stock.DecisionRequest{
-							ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+							ReservationID: res.ID, OrderID: orderID, Key: uuid.NewV7(),
 							Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-race",
 						})
 					} else {
 						_, contenderErr = store.Confirm(ctx, actor2, stock.DecisionRequest{
-							ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+							ReservationID: res.ID, OrderID: orderID, Key: uuid.NewV7(),
 							Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-race",
 						})
 					}
@@ -504,19 +505,19 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 		auth := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, target stock.Reservation) error {
 			mu.Lock()
 			defer mu.Unlock()
-			if target.ID != uuid.Nil && denied[target.ID] {
+			if target.ID != uuid.Nil() && denied[target.ID] {
 				return stock.ErrForbidden
 			}
 			return nil
 		}
 		store := stock.Store{DB: w.rrApp, Authorize: auth}
 
-		order1 := uuid.Must(uuid.NewV7())
-		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		order1 := uuid.NewV7()
+		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
-		relKey := uuid.Must(uuid.NewV7())
+		relKey := uuid.NewV7()
 		dec1, err := store.Release(ctx, actor1, stock.DecisionRequest{
 			ReservationID: h1.ID, OrderID: order1, Key: relKey,
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
@@ -535,7 +536,7 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 		}
 		w.assertConservation(t, tenant, sku, 1, 1)
 
-		k2 := uuid.Must(uuid.NewV7())
+		k2 := uuid.NewV7()
 		if _, err := store.Release(ctx, actor1, stock.DecisionRequest{
 			ReservationID: h1.ID, OrderID: order1, Key: k2,
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
@@ -548,8 +549,8 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 		}
 		w.assertConservation(t, tenant, sku, 1, 1)
 
-		order2 := uuid.Must(uuid.NewV7())
-		h2, _, err := store.Reserve(ctx, actor2, stock.ReserveRequest{OrderID: order2, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		order2 := uuid.NewV7()
+		h2, _, err := store.Reserve(ctx, actor2, stock.ReserveRequest{OrderID: order2, SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -563,7 +564,7 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 			t.Fatalf("late Release(H1, K1) after H2 failed: dec=%+v err=%v", late, err)
 		}
 		if _, err := store.Release(ctx, actor2, stock.DecisionRequest{
-			ReservationID: h1.ID, OrderID: order1, Key: uuid.Must(uuid.NewV7()),
+			ReservationID: h1.ID, OrderID: order1, Key: uuid.NewV7(),
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
 		}); !errors.Is(err, stock.ErrAlreadyReleased) {
 			t.Fatalf("late Release(H1, otherKey) after H2 = %v, want ErrAlreadyReleased", err)
@@ -633,8 +634,8 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 		sku := "EPQ-2"
 		w.seed(t, tenant, sku, 2)
 		store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
-		order1 := uuid.Must(uuid.NewV7())
-		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		order1 := uuid.NewV7()
+		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -650,7 +651,7 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 		}
 		defer func() { _ = postgres.Rollback(ctx, tx) }()
 		if _, changed, err := stock.ReserveTx(ctx, tx, actor2, stock.ReserveRequest{
-			OrderID: uuid.Must(uuid.NewV7()), SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+			OrderID: uuid.NewV7(), SKU: sku, Quantity: 1, Key: uuid.NewV7(),
 		}, allowAuthorizer); err != nil || !changed {
 			t.Fatalf("ReserveTx failed: changed=%v err=%v", changed, err)
 		}
@@ -660,7 +661,7 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 		go func() {
 			defer close(done)
 			_, relErr = store.Release(ctx, actor1, stock.DecisionRequest{
-				ReservationID: h1.ID, OrderID: order1, Key: uuid.Must(uuid.NewV7()),
+				ReservationID: h1.ID, OrderID: order1, Key: uuid.NewV7(),
 				Reason: stock.ReasonCancelledBeforePayment, EvidenceRef: "cancel-epq",
 			})
 		}()
@@ -687,16 +688,16 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 			},
 		}
 		if _, _, err := failReserve.Reserve(ctx, actor1, stock.ReserveRequest{
-			OrderID: uuid.Must(uuid.NewV7()), SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+			OrderID: uuid.NewV7(), SKU: sku, Quantity: 1, Key: uuid.NewV7(),
 		}); err == nil {
 			t.Fatal("expected error from failing AfterReserve")
 		}
 		w.assertConservation(t, tenant, sku, 1, 1)
 
 		okStore := stock.Store{DB: w.app, Authorize: allowAuthorizer}
-		orderID := uuid.Must(uuid.NewV7())
+		orderID := uuid.NewV7()
 		res, _, err := okStore.Reserve(ctx, actor1, stock.ReserveRequest{
-			OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+			OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.NewV7(),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -709,7 +710,7 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 			},
 		}
 		if _, err := failDecision.Release(ctx, actor1, stock.DecisionRequest{
-			ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+			ReservationID: res.ID, OrderID: orderID, Key: uuid.NewV7(),
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-hook",
 		}); err == nil {
 			t.Fatal("expected error from failing AfterDecision")
@@ -720,11 +721,11 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 
 func TestInventoryHTTPWorkflow(t *testing.T) {
 	w := newWarehouse(t)
-	tenant := uuid.Must(uuid.NewV7())
-	otherTenant := uuid.Must(uuid.NewV7())
-	buyer1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
-	buyer2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
-	outsider := stock.Actor{TenantID: otherTenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	tenant := uuid.NewV7()
+	otherTenant := uuid.NewV7()
+	buyer1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
+	buyer2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
+	outsider := stock.Actor{TenantID: otherTenant, PrincipalID: uuid.NewV7()}
 	w.seed(t, tenant, "HTTP-1", 1)
 
 	store := stock.Store{DB: w.app, Authorize: allowAuthorizer}
@@ -767,8 +768,8 @@ func TestInventoryHTTPWorkflow(t *testing.T) {
 		return rec
 	}
 
-	order1 := uuid.Must(uuid.NewV7()).String()
-	key1 := uuid.Must(uuid.NewV7()).String()
+	order1 := uuid.NewV7().String()
+	key1 := uuid.NewV7().String()
 	resW := call(http.MethodPost, "/v1/reservations", "buyer1", key1, `{"orderId":"`+order1+`","sku":"HTTP-1","quantity":1}`)
 	if resW.Code != http.StatusCreated {
 		t.Fatalf("reserve = %d body=%s, want 201", resW.Code, resW.Body.String())
@@ -781,8 +782,8 @@ func TestInventoryHTTPWorkflow(t *testing.T) {
 		t.Fatalf("unexpected reserve response: location=%q res=%+v", resW.Header().Get("Location"), created)
 	}
 
-	loserW := call(http.MethodPost, "/v1/reservations", "buyer2", uuid.Must(uuid.NewV7()).String(),
-		`{"orderId":"`+uuid.Must(uuid.NewV7()).String()+`","sku":"HTTP-1","quantity":1}`)
+	loserW := call(http.MethodPost, "/v1/reservations", "buyer2", uuid.NewV7().String(),
+		`{"orderId":"`+uuid.NewV7().String()+`","sku":"HTTP-1","quantity":1}`)
 	if loserW.Code != http.StatusConflict {
 		t.Fatalf("loser reserve = %d, want 409", loserW.Code)
 	}
@@ -791,7 +792,7 @@ func TestInventoryHTTPWorkflow(t *testing.T) {
 		t.Fatalf("outsider GET = %d, want 404", outsiderW.Code)
 	}
 
-	confirmKey := uuid.Must(uuid.NewV7()).String()
+	confirmKey := uuid.NewV7().String()
 	confirmW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/confirm", "buyer1", confirmKey,
 		`{"orderId":"`+order1+`","reason":"payment_settled","evidenceRef":"pay-http-1"}`)
 	if confirmW.Code != http.StatusOK {
@@ -804,7 +805,7 @@ func TestInventoryHTTPWorkflow(t *testing.T) {
 		t.Fatalf("confirm original-key replay = %d body=%s, want 200", replayConfirmW.Code, replayConfirmW.Body.String())
 	}
 
-	secondKeyConfirmW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/confirm", "buyer1", uuid.Must(uuid.NewV7()).String(),
+	secondKeyConfirmW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/confirm", "buyer1", uuid.NewV7().String(),
 		`{"orderId":"`+order1+`","reason":"payment_settled","evidenceRef":"pay-http-1"}`)
 	if secondKeyConfirmW.Code != http.StatusConflict {
 		t.Fatalf("confirm second key = %d body=%s, want 409", secondKeyConfirmW.Code, secondKeyConfirmW.Body.String())
@@ -822,7 +823,7 @@ func TestInventoryHTTPWorkflow(t *testing.T) {
 		t.Fatalf("unexpected loaded reservation: %+v", loaded)
 	}
 
-	lateReleaseW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/release", "buyer1", uuid.Must(uuid.NewV7()).String(),
+	lateReleaseW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/release", "buyer1", uuid.NewV7().String(),
 		`{"orderId":"`+order1+`","reason":"payment_declined","evidenceRef":"pay-http-1"}`)
 	if lateReleaseW.Code != http.StatusConflict {
 		t.Fatalf("late release = %d, want 409", lateReleaseW.Code)

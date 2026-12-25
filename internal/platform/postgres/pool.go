@@ -15,6 +15,7 @@ import (
 
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/secretfile"
+	"example.com/backend/internal/platform/tlsroots"
 )
 
 type Config struct {
@@ -145,13 +146,17 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 			return nil, ErrConfig
 		}
 	}
-	if cfg.CAFile == "system" || !regularFile(cfg.CAFile) {
+	if cfg.CAFile == "system" {
+		return nil, ErrConfig
+	}
+	roots, err := tlsroots.LoadFile(cfg.CAFile)
+	if err != nil {
 		return nil, ErrConfig
 	}
 	params := url.Values{
 		"sslmode":      {"verify-full"},
-		"sslrootcert":  {cfg.CAFile},
 		"sslcertmode":  {"disable"},
+		"sslrootcert":  {""},
 		"passfile":     {""},
 		"require_auth": {"scram-sha-256"},
 	}
@@ -169,7 +174,11 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 	conn := pool.ConnConfig
 	if conn.Host != host || conn.Port != port || conn.Database != owner || conn.User != user ||
 		len(conn.Fallbacks) != 0 || conn.TLSConfig == nil || conn.TLSConfig.InsecureSkipVerify ||
-		conn.TLSConfig.ServerName != conn.Host || conn.TLSConfig.RootCAs == nil || conn.SSLCertMode != "disable" {
+		conn.TLSConfig.ServerName != conn.Host || conn.SSLCertMode != "disable" {
+		return nil, ErrConfig
+	}
+	conn.TLSConfig.RootCAs = roots
+	if conn.TLSConfig.RootCAs == nil {
 		return nil, ErrConfig
 	}
 	password, err := secretfile.Read(cfg.PasswordFile)
@@ -185,11 +194,6 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 	pool.MinConns = 0
 	pool.MinIdleConns = 0
 	return pool, nil
-}
-
-func regularFile(name string) bool {
-	info, err := os.Stat(name)
-	return err == nil && info.Mode().IsRegular()
 }
 
 func checkTarget(database, user string, migrator bool) func(context.Context, *pgx.Conn) error {

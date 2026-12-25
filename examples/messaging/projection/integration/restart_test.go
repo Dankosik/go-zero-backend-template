@@ -5,7 +5,7 @@ package projection_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"os"
 	"os/exec"
 	"sync"
@@ -27,9 +27,9 @@ import (
 )
 
 type subscriber struct {
-	Database   postgres.Config
-	Broker     jetstream.Config
-	Generation string
+	Database   postgres.Config  `json:"database"`
+	Broker     jetstream.Config `json:"broker"`
+	Generation string           `json:"generation"`
 }
 
 func connect(t *testing.T, cfg jetstream.Config) *jetstream.Client {
@@ -126,12 +126,8 @@ func TestProjectionRepairAfterRestart(t *testing.T) {
 	observer, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
 	check(t, err)
 	defer observer.Close(ctx)
-	eventually(t, func() bool {
-		var repaired bool
-		check(t, observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM app.projection
-			WHERE entity=$1 AND revision=2 AND quantity=7)`, entity).Scan(&repaired))
-		return repaired
-	})
+	pgtest.AwaitSQL(t, observer, 10*time.Second, 25*time.Millisecond,
+		`SELECT EXISTS (SELECT FROM app.projection WHERE entity=$1 AND revision=2 AND quantity=7)`, entity)
 	var duplicate uint64
 	eventually(t, func() bool {
 		duplicate = send(two)
@@ -166,11 +162,11 @@ func verifyPublications(t *testing.T, cluster *pgtest.Cluster, server *broker.Se
 	for _, m := range source {
 		expected[event.ExtractID(m)] = m
 	}
-	eventually(t, func() bool {
-		var count int
-		check(t, pool.QueryRow(ctx, `SELECT count(*) FROM app.river_job WHERE state='completed'`).Scan(&count))
-		return count == len(source)
-	})
+	admin, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
+	check(t, err)
+	defer admin.Close(ctx)
+	pgtest.AwaitSQL(t, admin, 10*time.Second, 25*time.Millisecond,
+		`SELECT count(*) = $1 FROM app.river_job WHERE state='completed'`, len(source))
 	stream, err := connect(t, server.Config(broker.ProjectionRecovery)).JS.Stream(ctx, "PROJECTIONS")
 	check(t, err)
 	if stream.CachedInfo().State.Msgs != uint64(len(source)) {

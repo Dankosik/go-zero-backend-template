@@ -156,10 +156,7 @@ func (p Peer) ValidateServer(c Server) error {
 	if err != nil {
 		return err
 	}
-	ip, _ := netip.ParseAddr(host)
-	if port == listen.Port() && (ip == listen.Addr() ||
-		listen.Addr().IsUnspecified() && (ip.IsLoopback() || host == "localhost") ||
-		listen.Addr().IsLoopback() && host == "localhost") {
+	if endpoint.SameTarget(listen, host, port) {
 		return errors.New("peer must use a distinct address")
 	}
 	return p.validateTimeout(c.TimeoutMillis)

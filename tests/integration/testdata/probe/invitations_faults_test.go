@@ -16,8 +16,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"example.com/backend/tests/fixtures/probe"
@@ -36,7 +38,7 @@ func (c *invitationsClient) refusedAcquire(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
 	defer cancel()
-	c.request(ctx, invitationsPath, uuid.NewString(), invitationEmail).expect(t, 503, "dependency_unavailable")
+	c.request(ctx, invitationsPath, uuid.New().String(), invitationEmail).expect(t, 503, "dependency_unavailable")
 }
 
 const blockedInsert = `SELECT count(*)=1 FROM pg_stat_activity WHERE usename='invitations_app'
@@ -53,7 +55,7 @@ func TestInvitationsSaturation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	done := c.submit(t, ctx, uuid.NewString())
+	done := c.submit(t, ctx, uuid.New().String())
 	held(t, observer, "invitations_app", 1)
 	c.refusedAcquire(t)
 	assertSQL(t, observer, blockedInsert, blocker.PgConn().PID())
@@ -115,7 +117,7 @@ func TestInvitationsTerm(t *testing.T) {
 	pid := appPID(t)
 	observer, blocker := invitationAdmin(t), invitationAdmin(t)
 	execSQL(t, blocker, "BEGIN; LOCK TABLE app.invitations IN SHARE MODE")
-	first, late := uuid.NewString(), uuid.NewString()
+	first, late := uuid.New().String(), uuid.New().String()
 	done := c.submit(t, t.Context(), first)
 	held(t, observer, "invitations_app", 1)
 	anonymous := invitationsClient{http: c.http}
@@ -163,7 +165,7 @@ func TestInvitationsDelayedRead(t *testing.T) {
 	ctx := t.Context()
 	done := make(chan reply, 1)
 	var workers sync.WaitGroup
-	workers.Go(func() { done <- c.request(ctx, invitationsPath+"/"+uuid.NewString(), "", "") })
+	workers.Go(func() { done <- c.request(ctx, invitationsPath+"/"+uuid.New().String(), "", "") })
 	defer workers.Wait()
 	held(t, observer, "invitations_app", 1)
 	f.hold.Store(true)
@@ -251,14 +253,14 @@ func TestInvitationsMarkers(t *testing.T) {
 	}
 	defer app.Close(ctx)
 	const email = probe.Marker + "@example.test"
-	key := uuid.NewString()
+	key := uuid.New().String()
 	_, err = app.Exec(ctx, `INSERT INTO app.invitations(id,team_id,created_by,email)
 		VALUES(gen_random_uuid(),$1,$2,$3)`, team, author, email)
-	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "P0001" || pg.Detail != email || pg.Message != "discarded invitation fixture" {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.RaiseException || pg.Detail != email || pg.Message != "discarded invitation fixture" {
 		t.Fatal("driver did not receive the marked error")
 	}
 	c.request(ctx, invitationsPath, key, email).expect(t, 500, "internal")
-	timed := uuid.NewString()
+	timed := uuid.New().String()
 	c.request(ctx, invitationsPath, timed, "timeout@example.test").expect(t, 504, "timeout")
 	assertSQL(t, admin, `SELECT is_called AND last_value=2 AND NOT EXISTS(SELECT FROM app.request_receipt WHERE idempotency_key IN ($1,$2))
 		AND NOT EXISTS(SELECT FROM app.invitations WHERE email IN ($3,'timeout@example.test'))
@@ -346,12 +348,13 @@ func TestInvitationsCollectorOutage(t *testing.T) {
 	assertSQL(t, admin, `SELECT (SELECT count(*)=$1 FROM app.invitations) AND (SELECT count(*)=$2 FROM app.request_receipt)`, beforeInv+1, beforeRec+1)
 	checkDecision(t, admin, collectorOutageKey, created.ID)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for blockedCount.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-	}
-	if blockedCount.Load() < 2 {
-		t.Fatalf("expected continued blocked export attempts during writes, got %d", blockedCount.Load())
+	if _, err := backoff.Retry(ctx, func() (struct{}, error) {
+		if blockedCount.Load() >= 2 {
+			return struct{}{}, nil
+		}
+		return struct{}{}, fmt.Errorf("expected continued blocked export attempts during writes, got %d", blockedCount.Load())
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(2*time.Second)); err != nil {
+		t.Fatal(err)
 	}
 
 	pid := appPID(t)
@@ -359,12 +362,12 @@ func TestInvitationsCollectorOutage(t *testing.T) {
 	if syscall.Kill(pid, syscall.SIGTERM) != nil {
 		t.Fatal("could not signal Invitations during collector outage")
 	}
-	exitDeadline := time.Now().Add(4 * time.Second)
-	for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
-
-		if time.Now().After(exitDeadline) {
-			t.Fatalf("process did not exit within 4s while collector remained blocked (%v)", time.Since(stopStart))
+	if _, err := backoff.Retry(ctx, func() (struct{}, error) {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return struct{}{}, nil
 		}
-		time.Sleep(25 * time.Millisecond)
+		return struct{}{}, fmt.Errorf("process did not exit within 4s while collector remained blocked (%v)", time.Since(stopStart))
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(4*time.Second)); err != nil {
+		t.Fatal(err)
 	}
 }

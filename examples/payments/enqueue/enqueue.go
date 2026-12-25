@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -104,11 +104,7 @@ func StartTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec 
 	}
 	paymentID := spec.PaymentID
 	if paymentID == "" {
-		id, err := uuid.NewV7()
-		if err != nil {
-			return "", err
-		}
-		paymentID = id.String()
+		paymentID = uuid.NewV7().String()
 	}
 	var tokenArg *string
 	if spec.PaymentToken != "" {

@@ -47,7 +47,7 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		if rel == "postgres" {
 			skip = map[string]bool{"migrate": true}
 		}
-		copyTreeSkip(t, filepath.Join(root, "internal", "platform", rel), filepath.Join(dir, "internal", "platform", rel), skip)
+		adoptiontest.CopyTreeSkipTests(t, filepath.Join(root, "internal", "platform", rel), filepath.Join(dir, "internal", "platform", rel), skip)
 	}
 	for _, rel := range []string{"jobs/repair", "mail/recover"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", rel), os.DirFS(filepath.Join(root, "internal", "platform", rel))))
@@ -69,13 +69,7 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		check(t, os.CopyFS(filepath.Join(dir, rel), os.DirFS(filepath.Join(root, rel))))
 	}
 	for _, rel := range []string{"examples/payments/enqueue", "examples/payments/worker"} {
-		copyTreeSkip(t, filepath.Join(root, rel), filepath.Join(dir, rel), nil)
-	}
-	for _, testFile := range []string{
-		"examples/payments/enqueue/enqueue_test.go",
-		"examples/payments/worker/worker_test.go",
-	} {
-		_ = os.Remove(filepath.Join(dir, testFile))
+		adoptiontest.CopyTreeSkipTests(t, filepath.Join(root, rel), filepath.Join(dir, rel), nil)
 	}
 
 	rewriteProduct(t, dir)

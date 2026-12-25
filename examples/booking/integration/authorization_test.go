@@ -4,17 +4,17 @@ package booking_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -77,7 +77,7 @@ func newOffice(t *testing.T) office {
 	check(t, err)
 	t.Cleanup(apiPool.Close)
 	_, err = apiPool.Exec(ctx, "UPDATE office_staff SET rooms = '{R1,R2,R3}'")
-	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
 		t.Fatal("expected the API role to lack permission to change room access")
 	}
 	api, err := booking.NewAPI(booking.APIConfig{
@@ -127,7 +127,10 @@ func (o office) read(t *testing.T, user, path string, status int) *httptest.Resp
 		t.Fatal("expected a private read")
 	}
 	if status == 200 && path != operation {
-		var got struct{ ID, Room string }
+		var got struct {
+			ID   string `json:"id"`
+			Room string `json:"room"`
+		}
 		check(t, json.Unmarshal(w.Body.Bytes(), &got))
 		if got.Room != "R1" || path != reservations+"/"+got.ID {
 			t.Fatal("wrong reservation in response")
@@ -143,9 +146,13 @@ func refusal(t *testing.T, w *httptest.ResponseRecorder, location string) {
 	if w.Code == 422 {
 		title = "The operation key is bound to another request"
 	}
-	var got map[string]any
-	check(t, json.Unmarshal(w.Body.Bytes(), &got))
-	if code == "" || !reflect.DeepEqual(got, map[string]any{"status": float64(w.Code), "code": code, "title": title}) ||
+	var got struct {
+		Status int    `json:"status"`
+		Code   string `json:"code"`
+		Title  string `json:"title"`
+	}
+	if code == "" || json.Unmarshal(w.Body.Bytes(), &got, json.RejectUnknownMembers(true)) != nil ||
+		got.Status != w.Code || got.Code != code || got.Title != title ||
 		w.Header().Get("Content-Type") != "application/problem+json" || w.Header().Get("Location") != "" ||
 		w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("expected only the public problem")
@@ -165,9 +172,11 @@ func (o office) reserve(t *testing.T) string {
 
 func createdLocation(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
-	var result struct{ ID uuid.UUID }
+	var result struct {
+		ID uuid.UUID `json:"id"`
+	}
 	check(t, json.Unmarshal(w.Body.Bytes(), &result))
-	if result.ID == uuid.Nil || w.Header().Get("Location") != reservations+"/"+result.ID.String() {
+	if result.ID == uuid.Nil() || w.Header().Get("Location") != reservations+"/"+result.ID.String() {
 		t.Fatal("missing reservation identity")
 	}
 	return w.Header().Get("Location")
@@ -192,7 +201,7 @@ func TestBookingAuthorization(t *testing.T) {
 		location := o.reserve(t)
 		for _, column := range []string{"rooms", "manages"} {
 			_, err := o.owner.Exec(t.Context(), "UPDATE office_staff SET "+column+" = ARRAY['R1', NULL]")
-			if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "23514" {
+			if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.CheckViolation {
 				t.Errorf("expected a check violation for a NULL in %s, got %v", column, err)
 			}
 		}
@@ -220,7 +229,7 @@ func TestBookingAuthorization(t *testing.T) {
 		location := o.reserve(t)
 		refusal(t, o.book(t, "visitor", "R1", requestKey, 403), location)
 		refusal(t, o.read(t, "visitor", location, 404), location)
-		refusal(t, o.book(t, "employee", "R1", uuid.NewString(), 409), location)
+		refusal(t, o.book(t, "employee", "R1", uuid.New().String(), 409), location)
 		o.oneReservation(t, location)
 	})
 	t.Run("Scope", func(t *testing.T) {
@@ -353,7 +362,9 @@ func TestBookingContention(t *testing.T) {
 			_, err = tx.Exec(ctx, lock)
 			check(t, err)
 			w := o.waitingPost(t, tx, "R1", 500, nil)
-			var problem struct{ Code string }
+			var problem struct {
+				Code string `json:"code"`
+			}
 			check(t, json.Unmarshal(w.Body.Bytes(), &problem))
 			if problem.Code != tc.code || w.Header().Get("Location") != "" {
 				t.Fatalf("canceled POST gave %q, want %q without Location", problem.Code, tc.code)
@@ -382,7 +393,7 @@ func TestBookingContention(t *testing.T) {
 		check(t, err)
 		callCtx, stop := context.WithTimeout(ctx, 1100*time.Millisecond)
 		start := time.Now()
-		_, busyErr := bookingsvc.Reserve(callCtx, oneSlot, member, uuid.NewString(), "R1", nil)
+		_, busyErr := bookingsvc.Reserve(callCtx, oneSlot, member, uuid.New().String(), "R1", nil)
 		elapsed := time.Since(start)
 		stop()
 		if !errors.Is(busyErr, postgres.ErrAcquireTimeout) || errors.Is(busyErr, context.DeadlineExceeded) || elapsed >= 500*time.Millisecond {
@@ -390,7 +401,7 @@ func TestBookingContention(t *testing.T) {
 			t.Fatalf("busy pool Reserve returned %v in %v, want ErrAcquireTimeout under 500ms", busyErr, elapsed)
 		}
 		shortCtx, stopShort := context.WithTimeout(ctx, 625*time.Millisecond)
-		_, parentErr := bookingsvc.Reserve(shortCtx, oneSlot, member, uuid.NewString(), "R1", nil)
+		_, parentErr := bookingsvc.Reserve(shortCtx, oneSlot, member, uuid.New().String(), "R1", nil)
 		stopShort()
 		if !errors.Is(parentErr, context.DeadlineExceeded) || errors.Is(parentErr, postgres.ErrAcquireTimeout) {
 			held.Release()
@@ -398,7 +409,7 @@ func TestBookingContention(t *testing.T) {
 		}
 		cancelCtx, stopCancel := context.WithCancel(ctx)
 		time.AfterFunc(15*time.Millisecond, stopCancel)
-		_, cancelErr := bookingsvc.Reserve(cancelCtx, oneSlot, member, uuid.NewString(), "R1", nil)
+		_, cancelErr := bookingsvc.Reserve(cancelCtx, oneSlot, member, uuid.New().String(), "R1", nil)
 		stopCancel()
 		if !errors.Is(cancelErr, context.Canceled) {
 			held.Release()

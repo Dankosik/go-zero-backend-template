@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -57,7 +58,12 @@ func TestAuditCommitRejection(t *testing.T) {
 		WHEN (current_setting('test.sqlstate', true) <> '') EXECUTE FUNCTION app.reject_commit()`)
 	check(t, err)
 	d := delivery(t, 1)
-	for _, code := range []string{"40001", "40P01", "40003", "08007"} {
+	for _, code := range []string{
+		pgerrcode.SerializationFailure,
+		pgerrcode.DeadlockDetected,
+		pgerrcode.StatementCompletionUnknown,
+		pgerrcode.TransactionResolutionUnknown,
+	} {
 		t.Run(code, func(t *testing.T) {
 			calls := 0
 			err := inbox.Process(ctx, pool, d, func(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
@@ -67,7 +73,7 @@ func TestAuditCommitRejection(t *testing.T) {
 				}
 				return consumer.Apply(ctx, tx, d)
 			})
-			unknown := code == "40003" || code == "08007"
+			unknown := code == pgerrcode.StatementCompletionUnknown || code == pgerrcode.TransactionResolutionUnknown
 			pg, ok := errors.AsType[*pgconn.PgError](err)
 			if calls != 1 || errors.Is(err, inbox.ErrUncertain) != unknown || errors.Is(err, postgres.ErrCommitAborted) == unknown ||
 				!ok || pg.Code != code {

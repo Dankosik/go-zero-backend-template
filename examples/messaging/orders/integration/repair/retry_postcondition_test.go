@@ -7,8 +7,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/messaging/orders/integration"
@@ -32,7 +32,7 @@ func TestPublicationRepairRetryRollsBackFailedPostcondition(t *testing.T) {
 	app, err := postgres.NewPool(ctx, "orders", c.Config("orders_app"))
 	check(t, err)
 	defer app.Close()
-	check(t, rehearsal.Save(ctx, app, uuid.NewString()))
+	check(t, rehearsal.Save(ctx, app, uuid.New().String()))
 
 	admin, err := pgx.Connect(ctx, c.AdminDSN("orders"))
 	check(t, err)

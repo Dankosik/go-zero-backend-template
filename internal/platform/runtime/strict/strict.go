@@ -5,19 +5,18 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 const CanonicalUUIDLen = 36
 
 func ParseUUID(raw string) (uuid.UUID, bool) {
 	if len(raw) != CanonicalUUIDLen {
-		return uuid.Nil, false
+		return uuid.Nil(), false
 	}
 	id, err := uuid.Parse(raw)
-	if err != nil || id == uuid.Nil || id.String() != raw {
-		return uuid.Nil, false
+	if err != nil || id == uuid.Nil() || id.String() != raw {
+		return uuid.Nil(), false
 	}
 	return id, true
 }

@@ -5,7 +5,8 @@ package broker
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -15,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/cenkalti/backoff/v7"
 
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/fixtures/mtls"
@@ -219,24 +222,38 @@ func (s *Server) Restart(t testing.TB) {
 	s.done = done
 	go func() { done <- cmd.Wait() }()
 	path := filepath.Join(s.dir, fmt.Sprintf("nats-server_%d.ports", cmd.Process.Pid))
-	deadline := time.After(8 * time.Second)
-	for {
-		var ports struct{ Nats, Monitoring []string }
+	type natsPorts struct {
+		Nats       []string `json:"nats"`
+		Monitoring []string `json:"monitoring"`
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	pending := errors.New("broker ports file not ready")
+	var exited bool
+	var exitErr error
+	ports, err := backoff.Retry(ctx, func() (natsPorts, error) {
+		var ports natsPorts
 		if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &ports) == nil && len(ports.Nats) == 1 {
-			s.address = ports.Nats[0]
-			if len(ports.Monitoring) == 1 {
-				s.MonitorURL = ports.Monitoring[0]
-			}
-			return
+			return ports, nil
 		}
 		select {
-		case err := <-done:
-			s.cmd = nil
-			t.Fatalf("broker startup: %v %s", err, startup.Bytes())
-		case <-deadline:
-			t.Fatal("broker did not report a port")
-		case <-time.After(10 * time.Millisecond):
+		case exitErr = <-done:
+			exited = true
+			return natsPorts{}, backoff.Permanent(errors.New("broker exited"))
+		default:
+			return natsPorts{}, pending
 		}
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if exited {
+		s.cmd = nil
+		t.Fatalf("broker startup: %v %s", exitErr, startup.Bytes())
+	}
+	if err != nil {
+		t.Fatal("broker did not report a port")
+	}
+	s.address = ports.Nats[0]
+	if len(ports.Monitoring) == 1 {
+		s.MonitorURL = ports.Monitoring[0]
 	}
 }
 

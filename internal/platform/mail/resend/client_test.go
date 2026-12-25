@@ -3,7 +3,7 @@ package resend_test
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -319,7 +319,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 			t.Errorf("missing required headers: %+v", r.Header)
 		}
 		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.UnmarshalRead(r.Body, &body); err != nil {
 			t.Errorf("decode body: %v", err)
 		}
 		if body["text"] != "Plain text" || body["html"] != "<p>HTML text</p>" {
@@ -706,7 +706,7 @@ func TestResendRejectsUnusableMessageIDs(t *testing.T) {
 				} else {
 					gets.Add(1)
 				}
-				_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+				_ = json.MarshalWrite(w, map[string]string{"id": id})
 			}))
 			t.Cleanup(srv.Close)
 			client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), "test-key", 1000)

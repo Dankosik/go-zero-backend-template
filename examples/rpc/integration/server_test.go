@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"fmt"
 	"net"
@@ -190,9 +190,13 @@ func checkLogs(t *testing.T, tc scenario, logs []byte) {
 	var got []string
 	for line := range bytes.Lines(logs) {
 		var event struct {
-			Content, Method, Code, Trace, Span string
-			Kind                               string `json:"caller_kind"`
-			Reason                             string `json:"access_reason"`
+			Content string `json:"content"`
+			Method  string `json:"method"`
+			Code    string `json:"code"`
+			Trace   string `json:"trace"`
+			Span    string `json:"span"`
+			Kind    string `json:"caller_kind"`
+			Reason  string `json:"access_reason"`
 		}
 		if json.Unmarshal(line, &event) == nil && event.Content == "rpc" {
 			if (event.Kind != "service" && event.Kind != "delegated") || len(event.Trace) != 32 || len(event.Span) != 16 {

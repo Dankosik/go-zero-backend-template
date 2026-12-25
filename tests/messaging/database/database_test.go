@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -61,7 +62,7 @@ func assert(t *testing.T, c *pgx.Conn, statement string) {
 
 func deny(t *testing.T, c *pgx.Conn, statement string) {
 	t.Helper()
-	if _, err := c.Exec(t.Context(), statement); state(err) != "42501" {
+	if _, err := c.Exec(t.Context(), statement); state(err) != pgerrcode.InsufficientPrivilege {
 		t.Fatalf("expected insufficient privilege for %s, got %s", statement, state(err))
 	}
 }
@@ -124,7 +125,7 @@ func TestWorkerRoles(t *testing.T) {
 	if _, err := postgres.NewWorkerPool(ctx, "orders", cross); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatal("application login accepted as worker")
 	}
-	if _, err := pgx.Connect(ctx, strings.Replace(c.DSN("audit_worker"), "/audit?", "/orders?", 1)); state(err) != "42501" {
+	if _, err := pgx.Connect(ctx, strings.Replace(c.DSN("audit_worker"), "/audit?", "/orders?", 1)); state(err) != pgerrcode.InsufficientPrivilege {
 		t.Fatal("worker able to connect across services")
 	}
 	openPool(t, c, "audit_worker")
@@ -159,9 +160,9 @@ func TestRiverPrivileges(t *testing.T) {
 		"UPDATE(kind) ON app.river_job",
 	} {
 		sql(t, owner, "REVOKE "+privilege+" FROM orders_app")
-		want := "42501"
+		want := pgerrcode.InsufficientPrivilege
 		if strings.HasPrefix(privilege, "EXECUTE") {
-			want = "42P10"
+			want = pgerrcode.InvalidColumnReference
 		}
 		if err := insert(); state(err) != want {
 			t.Fatalf("expected denied enqueue after revoking %s, got %s", privilege, state(err))

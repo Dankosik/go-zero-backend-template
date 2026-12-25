@@ -5,7 +5,8 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"os/exec"
@@ -13,8 +14,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nats-io/nats.go"
@@ -79,7 +81,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	defer mailWorkerPool.Close()
 
 	_, err = invAppPool.Exec(ctx, "SELECT 1 FROM app.publication_repair LIMIT 0")
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != "42501" {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != pgerrcode.InsufficientPrivilege {
 		t.Fatalf("invitations_app reading app.publication_repair = %v, want 42501", err)
 	}
 	check(t, eventsrepair.CheckAccess(ctx, invWorkerPool))
@@ -143,8 +145,8 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 
 	enqueueEvent, err := producer.New()
 	check(t, err)
-	teamID := uuid.Must(uuid.NewV7()).String()
-	creatorID := uuid.Must(uuid.NewV7()).String()
+	teamID := uuid.NewV7().String()
+	creatorID := uuid.NewV7().String()
 
 	type savedObligation struct {
 		invID   string
@@ -154,7 +156,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	}
 	saveObligation := func(t *testing.T, email string) savedObligation {
 		t.Helper()
-		invID := uuid.Must(uuid.NewV7()).String()
+		invID := uuid.NewV7().String()
 		check(t, pgx.BeginFunc(ctx, invAppPool, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, `INSERT INTO app.invitations (team_id, id, created_by, email) VALUES ($1,$2,$3,$4)`,
 				teamID, invID, creatorID, email); err != nil {
@@ -234,7 +236,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		}
 		var rep eventsrepair.Report
 		check(t, json.Unmarshal(stdout.Bytes(), &rep))
-		var fields map[string]json.RawMessage
+		var fields map[string]jsontext.Value
 		check(t, json.Unmarshal(stdout.Bytes(), &fields))
 		if fields["eligible_for_retry"] == nil || fields["stream_created_at"] == nil {
 			t.Fatalf("missing repair decision or stream creation time in %s", stdout.String())
@@ -262,14 +264,14 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	})
 
 	denied := eventsrepair.Approval{
-		ID: uuid.Must(uuid.NewV7()).String(), JobID: missingOb.jobID, EventID: missingOb.eventID,
+		ID: uuid.NewV7().String(), JobID: missingOb.jobID, EventID: missingOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "intruder", Action: eventsrepair.ActionInspect, Reason: "unauthorized actor",
 	}
 	invokeRepair(t, cfgPath, denied, recovery.ErrApproval.Error())
 
 	unauthNatsCfg := writeRepairConfig(t, "repair-unauth-nats.json", broker.Publisher, "ops-invitations", approvalPath)
 	validInspectMissing := eventsrepair.Approval{
-		ID: uuid.Must(uuid.NewV7()).String(), JobID: missingOb.jobID, EventID: missingOb.eventID,
+		ID: uuid.NewV7().String(), JobID: missingOb.jobID, EventID: missingOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "diagnose exhausted relay",
 	}
 	invokeRepair(t, unauthNatsCfg, validInspectMissing, outboxrepair.ErrHistory.Error())
@@ -295,7 +297,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	check(t, err)
 
 	repAcceptedInspect := invokeRepair(t, cfgPath, eventsrepair.Approval{
-		ID: uuid.Must(uuid.NewV7()).String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
+		ID: uuid.NewV7().String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "check lost puback",
 	}, "")
 	if repAcceptedInspect.AcceptedSeq != 1 || repAcceptedInspect.EligibleForRetry || !repAcceptedInspect.HistoryComplete ||
@@ -310,19 +312,19 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		"SELECT args FROM app.river_job",
 	} {
 		_, err := diag.Exec(ctx, query)
-		if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != "42501" {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != pgerrcode.InsufficientPrivilege {
 			t.Fatalf("diagnostic access to %q = %v, want 42501", query, err)
 		}
 	}
 	expect(t, diag, `SELECT job_state='discarded' AND attempt=1 FROM diagnostics.outbox_invitations
 		WHERE job_id=$1 AND event_id=$2`, acceptedOb.jobID, acceptedOb.eventID)
 	invokeRepair(t, cfgPath, eventsrepair.Approval{
-		ID: uuid.Must(uuid.NewV7()).String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
+		ID: uuid.NewV7().String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
 		Reason: "must refuse already accepted", DependentOutcome: "mail subscriber pending",
 	}, outboxrepair.ErrIneligible.Error())
 	repAcceptedDispose := invokeRepair(t, cfgPath, eventsrepair.Approval{
-		ID: uuid.Must(uuid.NewV7()).String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
+		ID: uuid.NewV7().String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionDispose,
 		Reason: "broker already holds sequence 1", DependentOutcome: "mail subscriber owns sequence 1",
 	}, "")
@@ -332,7 +334,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	expect(t, diag, `SELECT count(*)=1 AND bool_and(job_id=$1 AND event_id=$2)
 		FROM diagnostics.outbox_invitations`, missingOb.jobID, missingOb.eventID)
 	invokeRepair(t, cfgPath, eventsrepair.Approval{
-		ID: uuid.Must(uuid.NewV7()).String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
+		ID: uuid.NewV7().String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionDispose,
 		Reason: "duplicate dispose", DependentOutcome: "already disposed",
 	}, outboxrepair.ErrIneligible.Error())
@@ -359,7 +361,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	interruptedTx, err := interruptedConn.Begin(ctx)
 	check(t, err)
 	_, err = eventsrepair.Record(ctx, interruptedTx, eventsrepair.Approval{
-		ID: uuid.Must(uuid.NewV7()).String(), JobID: missingOb.jobID, EventID: missingOb.eventID,
+		ID: uuid.NewV7().String(), JobID: missingOb.jobID, EventID: missingOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
 		Reason: "interrupted before commit", DependentOutcome: "mail subscriber pending",
 	}, missingEvidence)
@@ -369,7 +371,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		FROM app.river_job WHERE id=$1`, missingOb.jobID)
 
 	retryApproval := eventsrepair.Approval{
-		ID: uuid.Must(uuid.NewV7()).String(), JobID: missingOb.jobID, EventID: missingOb.eventID,
+		ID: uuid.NewV7().String(), JobID: missingOb.jobID, EventID: missingOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
 		Reason: "verified absent from intact stream", DependentOutcome: "mail subscriber idle and duplicate-safe",
 	}
@@ -446,7 +448,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 					return
 				}
 				grew = true
-				extraMsg, err := producer.Created(uuid.Must(uuid.NewV7()).String(), uuid.Must(uuid.NewV7()).String(), time.Now().UTC())
+				extraMsg, err := producer.Created(uuid.NewV7().String(), uuid.NewV7().String(), time.Now().UTC())
 				check(t, err)
 				_, err = publisher.Publish(ctx, contract.Stream, &nats.Msg{
 					Subject: extraMsg.Subject, Header: extraMsg.Header, Data: extraMsg.Data,
@@ -469,14 +471,14 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			WHERE id=$1`, confirmedOb.jobID)
 		check(t, err)
 		rep := invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: confirmedOb.jobID, EventID: confirmedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: confirmedOb.jobID, EventID: confirmedOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "inspect confirmed metadata",
 		}, "")
 		if !rep.ConfirmedMetadata || rep.EligibleForRetry || rep.NextAction != eventsrepair.NextDisposeAndReconcile {
 			t.Fatalf("unexpected confirmed metadata inspect report: %+v", rep)
 		}
 		invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: confirmedOb.jobID, EventID: confirmedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: confirmedOb.jobID, EventID: confirmedOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
 			Reason: "must refuse confirmed metadata", DependentOutcome: "unknown",
 		}, outboxrepair.ErrIneligible.Error())
@@ -493,7 +495,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		check(t, adminStream.Purge(ctx, js.WithPurgeKeep(1)))
 
 		prefixRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
+			ID: uuid.NewV7().String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "inspect after prefix purge",
 		}, "")
 		if prefixRep.FirstSeq <= 1 || prefixRep.AcceptedSeq != 0 || prefixRep.HistoryComplete ||
@@ -501,14 +503,14 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			t.Fatalf("unexpected prefix-purged inspect report: %+v", prefixRep)
 		}
 		invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
+			ID: uuid.NewV7().String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
 			Reason: "must refuse retry on incomplete history", DependentOutcome: "unverified",
 		}, outboxrepair.ErrHistory.Error())
 
 		check(t, adminStream.Purge(ctx))
 		emptyPurgeRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
+			ID: uuid.NewV7().String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "inspect after full purge",
 		}, "")
 		if emptyPurgeRep.FirstSeq <= emptyPurgeRep.LastSeq || emptyPurgeRep.HistoryComplete ||
@@ -516,14 +518,14 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			t.Fatalf("unexpected full-purged inspect report: %+v", emptyPurgeRep)
 		}
 		invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
+			ID: uuid.NewV7().String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
 			Reason: "must refuse retry after full purge", DependentOutcome: "unverified",
 		}, outboxrepair.ErrHistory.Error())
 		expect(t, invAdmin, `SELECT state='discarded' AND NOT EXISTS (SELECT FROM app.publication_repair WHERE job_id=$1 AND action='retry')
 			FROM app.river_job WHERE id=$1`, purgeOb.jobID)
 		dispRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
+			ID: uuid.NewV7().String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionDispose,
 			Reason: "escalated and verified via mail archive", DependentOutcome: "manual investigation closed",
 		}, "")
@@ -545,7 +547,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		check(t, err)
 
 		recreatedRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: recreatedOb.jobID, EventID: recreatedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: recreatedOb.jobID, EventID: recreatedOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "inspect after stream recreation",
 		}, "")
 		if recreatedRep.FirstSeq != 0 || recreatedRep.LastSeq != 0 || recreatedRep.HistoryComplete ||
@@ -553,7 +555,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			t.Fatalf("recreated stream must report incomplete history: %+v", recreatedRep)
 		}
 		invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: recreatedOb.jobID, EventID: recreatedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: recreatedOb.jobID, EventID: recreatedOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
 			Reason: "must refuse retry on recreated stream", DependentOutcome: "unverified",
 		}, outboxrepair.ErrHistory.Error())
@@ -565,14 +567,14 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			WHERE id=$1`, rescuedOb.jobID)
 		check(t, err)
 		rescuedRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: rescuedOb.jobID, EventID: rescuedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: rescuedOb.jobID, EventID: rescuedOb.eventID,
 			State: "discarded", Attempt: 2, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "rescued multi-attempt across recreated stream",
 		}, "")
 		if rescuedRep.HistoryComplete || rescuedRep.EligibleForRetry || rescuedRep.NextAction != eventsrepair.NextEscalateIncompleteHistory {
 			t.Fatalf("rescued job across recreated stream must report incomplete history: %+v", rescuedRep)
 		}
 		invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: rescuedOb.jobID, EventID: rescuedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: rescuedOb.jobID, EventID: rescuedOb.eventID,
 			State: "discarded", Attempt: 2, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
 			Reason: "must refuse rescued job across recreated stream", DependentOutcome: "unverified",
 		}, outboxrepair.ErrHistory.Error())
@@ -582,14 +584,14 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			WHERE id=$1`, softStoppedOb.jobID)
 		check(t, err)
 		softRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: softStoppedOb.jobID, EventID: softStoppedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: softStoppedOb.jobID, EventID: softStoppedOb.eventID,
 			State: "cancelled", Attempt: 0, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "soft-stopped attempt across recreated stream",
 		}, "")
 		if softRep.HistoryComplete || softRep.EligibleForRetry || softRep.NextAction != eventsrepair.NextEscalateIncompleteHistory {
 			t.Fatalf("soft-stopped job across recreated stream must report incomplete history: %+v", softRep)
 		}
 		invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: softStoppedOb.jobID, EventID: softStoppedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: softStoppedOb.jobID, EventID: softStoppedOb.eventID,
 			State: "cancelled", Attempt: 0, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
 			Reason: "must refuse soft-stopped job across recreated stream", DependentOutcome: "unverified",
 		}, outboxrepair.ErrHistory.Error())
@@ -599,14 +601,14 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			WHERE id=$1`, neverAttemptedOb.jobID)
 		check(t, err)
 		neverRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: neverAttemptedOb.jobID, EventID: neverAttemptedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: neverAttemptedOb.jobID, EventID: neverAttemptedOb.eventID,
 			State: "cancelled", Attempt: 0, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "cancelled before any attempt",
 		}, "")
 		if !neverRep.HistoryComplete || !neverRep.EligibleForRetry || neverRep.NextAction != eventsrepair.NextRetryOrDispose {
 			t.Fatalf("never-attempted cancelled job should remain eligible on clean stream: %+v", neverRep)
 		}
 		dispose := eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: neverAttemptedOb.jobID, EventID: neverAttemptedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: neverAttemptedOb.jobID, EventID: neverAttemptedOb.eventID,
 			State: "cancelled", Attempt: 0, Actor: "ops-invitations", Action: eventsrepair.ActionDispose,
 			Reason: "invitation revoked", DependentOutcome: "no mail required",
 		}
@@ -616,17 +618,17 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		}
 		expect(t, invAdmin, `SELECT state='cancelled' AND EXISTS (SELECT FROM app.publication_repair
 			WHERE job_id=$1 AND approval_id=$2 AND action='dispose') FROM app.river_job WHERE id=$1`, dispose.JobID, dispose.ID)
-		dispose.ID, dispose.Action = uuid.Must(uuid.NewV7()).String(), eventsrepair.ActionRetry
+		dispose.ID, dispose.Action = uuid.NewV7().String(), eventsrepair.ActionRetry
 		invokeRepair(t, cfgPath, dispose, outboxrepair.ErrIneligible.Error())
 
-		conflictMsg, err := producer.Created(recreatedOb.eventID, uuid.Must(uuid.NewV7()).String(), time.Now().UTC())
+		conflictMsg, err := producer.Created(recreatedOb.eventID, uuid.NewV7().String(), time.Now().UTC())
 		check(t, err)
 		_, err = publisher.Publish(ctx, contract.Stream, &nats.Msg{
 			Subject: conflictMsg.Subject, Header: conflictMsg.Header, Data: conflictMsg.Data,
 		})
 		check(t, err)
 		invokeRepair(t, cfgPath, eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: recreatedOb.jobID, EventID: recreatedOb.eventID,
+			ID: uuid.NewV7().String(), JobID: recreatedOb.jobID, EventID: recreatedOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "conflicting stream content under event_id",
 		}, outboxrepair.ErrHistory.Error())
 	})
@@ -638,7 +640,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		dbErrEvidence, err := outboxrepair.Inspect(ctx, recClient.JS, dbErrOb.pub)
 		check(t, err)
 		a := eventsrepair.Approval{
-			ID: uuid.Must(uuid.NewV7()).String(), JobID: dbErrOb.jobID, EventID: dbErrOb.eventID,
+			ID: uuid.NewV7().String(), JobID: dbErrOb.jobID, EventID: dbErrOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionDispose,
 			Reason: "db error classification", DependentOutcome: "none",
 		}
@@ -678,7 +680,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			check(t, err)
 			check(t, os.WriteFile(approvalPath, raw, 0o600))
 			_, err = eventsrepair.Run(ctx, cfgPath)
-			requireSQLState(t, err, "42P01")
+			requireSQLState(t, err, pgerrcode.UndefinedTable)
 			invokeRepair(t, cfgPath, a, "publication_repair_unavailable")
 		})
 
@@ -692,7 +694,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			check(t, err)
 			defer func() { check(t, tx.Rollback(ctx)) }()
 			_, err = eventsrepair.Record(ctx, tx, a, dbErrEvidence)
-			requireSQLState(t, err, "55P03")
+			requireSQLState(t, err, pgerrcode.LockNotAvailable)
 		})
 
 		t.Run("closed_transaction", func(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -16,10 +16,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -52,13 +52,13 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 	if _, err := invitationsrpc.NewHandler("", svc.Invitations{}); err == nil {
 		t.Fatal("accepted empty team ID")
 	}
-	if _, err := invitationsrpc.NewHandler(uuid.NewString(), svc.Invitations{}); err == nil {
+	if _, err := invitationsrpc.NewHandler(uuid.New().String(), svc.Invitations{}); err == nil {
 		t.Fatal("accepted nil database pool")
 	}
 	for _, timeout := range []int64{500, svc.WriteReserve.Milliseconds()} {
 		if _, err := invitationsrpc.NewServer(t.Context(), invitationsrpc.ServerConfig{
 			Server: local.Server{ListenOn: "127.0.0.1:8443", TimeoutMillis: timeout, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
-			TeamID: uuid.NewString(),
+			TeamID: uuid.New().String(),
 		}, nil, svc.Invitations{}); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
 			t.Fatalf("timeout=%d: got %v, want TimeoutMillis rejection", timeout, err)
 		}
@@ -102,17 +102,17 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/realms/test/protocol/openid-connect/certs":
-			_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
+			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
 		case "/realms/test/protocol/openid-connect/token":
 			if err := r.ParseForm(); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			nowSec := time.Now().Unix()
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"access_token": sign(jwt.MapClaims{
 					"iss": issuerURL, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
-					"sub": "admin", "sid": "s1", "jti": uuid.NewString(),
+					"sub": "admin", "sid": "s1", "jti": uuid.New().String(),
 					"scope": r.PostForm.Get("scope"), "iat": nowSec, "exp": nowSec + 30,
 				}),
 				"token_type":        "Bearer",
@@ -206,12 +206,12 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 	nowSec := time.Now().Unix()
 	fullTok := sign(jwt.MapClaims{
 		"iss": issuerURL, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
-		"sub": "admin", "sid": "s1", "jti": uuid.NewString(),
+		"sub": "admin", "sid": "s1", "jti": uuid.New().String(),
 		"scope": "invitations.get invitations.create", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
 	readTok := sign(jwt.MapClaims{
 		"iss": issuerURL, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
-		"sub": "admin", "sid": "s1", "jti": uuid.NewString(),
+		"sub": "admin", "sid": "s1", "jti": uuid.New().String(),
 		"scope": "invitations.get", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
 
@@ -227,7 +227,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		return w
 	}
 
-	key := `"` + uuid.NewString() + `"`
+	key := `"` + uuid.New().String() + `"`
 	badBody := strings.NewReader("{")
 	badReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/invitations", badBody)
 	badReq.Header.Set("Authorization", "Bearer "+readTok)
@@ -242,7 +242,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		t.Fatalf("bad key HTTP %d, want 400", w.Code)
 	}
 
-	createdID := uuid.NewString()
+	createdID := uuid.New().String()
 	rpcReply, rpcErr = &invitationsv1.CreateInvitationResponse{Id: new(createdID)}, nil
 	w := call(fullTok, key, `{"email":"alex@example.test"}`)
 	if w.Code != http.StatusCreated || w.Header().Get("Location") != "/v1/invitations/"+createdID {
@@ -254,7 +254,10 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		getReq.Header.Set("Authorization", "Bearer "+tok)
 		getW := httptest.NewRecorder()
 		router.Serve(getW, getReq)
-		var got struct{ ID, Email string }
+		var got struct {
+			ID    string `json:"id"`
+			Email string `json:"email"`
+		}
 		if getW.Code != http.StatusOK || getW.Header().Get("Cache-Control") != "no-store" ||
 			json.Unmarshal(getW.Body.Bytes(), &got) != nil || got.ID != createdID || got.Email != "alex@example.test" {
 			t.Fatalf("GET Location HTTP %d body=%s", getW.Code, getW.Body.String())
@@ -280,7 +283,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		wantHTTP int
 		wantCode string
 	}{
-		{"bad_reply", &invitationsv1.GetInvitationResponse{Id: new(uuid.NewString()), Email: new("alex@example.test")}, nil, nil, 502, "invalid_reply"},
+		{"bad_reply", &invitationsv1.GetInvitationResponse{Id: new(uuid.New().String()), Email: new("alex@example.test")}, nil, nil, 502, "invalid_reply"},
 		{"not_found", nil, status.Error(codes.NotFound, "NotFound"), nil, 404, "not_found"},
 		{"denied", nil, status.Error(codes.PermissionDenied, "PermissionDenied"), nil, 403, "forbidden"},
 		{"exhausted_busy", nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), metadata.Pairs("write-outcome", "uncommitted"), 503, "dependency_unavailable"},
@@ -294,8 +297,8 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 			gw := httptest.NewRecorder()
 			router.Serve(gw, r)
 			var p struct {
-				Status int
-				Code   string
+				Status int    `json:"status"`
+				Code   string `json:"code"`
 			}
 			if gw.Code != tc.wantHTTP || json.Unmarshal(gw.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
 				t.Fatalf("get/%s: got %d %s, want %d %s", tc.name, gw.Code, p.Code, tc.wantHTTP, tc.wantCode)
@@ -332,8 +335,8 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 			defer func() { nowFn = time.Now }()
 			w := call(fullTok, key, `{"email":"alex@example.test"}`)
 			var p struct {
-				Status int
-				Code   string
+				Status int    `json:"status"`
+				Code   string `json:"code"`
 			}
 			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
 				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)

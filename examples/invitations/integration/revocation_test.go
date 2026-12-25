@@ -7,8 +7,9 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/invitations/internal/svc"
@@ -43,8 +44,8 @@ func TestMembershipRevocation(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer observer.Release()
-			member := svc.Actor{TenantID: uuid.NewString(), PrincipalID: uuid.NewString()}
-			key := uuid.NewString()
+			member := svc.Actor{TenantID: uuid.New().String(), PrincipalID: uuid.New().String()}
+			key := uuid.New().String()
 			if _, err := observer.Exec(ctx, `INSERT INTO app.team_members
 				(team_id,account_id,active,can_invite,can_read_invitations)
 				VALUES ($1,$2,true,true,true)`, member.TenantID, member.PrincipalID); err != nil {
@@ -132,7 +133,7 @@ func TestMembershipRevocation(t *testing.T) {
 }
 
 func waitForMembershipLock(ctx context.Context, observer *pgx.Conn, holder, waiter uint32) error {
-	for {
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
 		var writing bool
 		err := observer.QueryRow(ctx, `SELECT EXISTS (
 			SELECT FROM pg_locks l WHERE l.pid=a.pid AND mode='RowExclusiveLock'
@@ -140,15 +141,15 @@ func waitForMembershipLock(ctx context.Context, observer *pgx.Conn, holder, wait
 			FROM pg_stat_activity a WHERE ($2::integer=0 OR a.pid=$2) AND $1::integer=ANY(pg_blocking_pids(a.pid))`,
 			holder, waiter).Scan(&writing)
 		if errors.Is(err, pgx.ErrNoRows) {
-			time.Sleep(time.Millisecond)
-			continue
+			return struct{}{}, err
 		}
 		if err != nil {
-			return err
+			return struct{}{}, backoff.Permanent(err)
 		}
 		if writing {
-			return errors.New("started writing the receipt or invitation before the membership lock")
+			return struct{}{}, backoff.Permanent(errors.New("started writing the receipt or invitation before the membership lock"))
 		}
-		return nil
-	}
+		return struct{}{}, nil
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	return err
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -138,7 +139,7 @@ func TestRetainedRiverHistory(t *testing.T) {
 					_, err := client.JobRetryTx(ctx, tx, id)
 					return err
 				})
-				if e, ok := errors.AsType[*pgconn.PgError](err); !ok || e.Code != "42501" {
+				if e, ok := errors.AsType[*pgconn.PgError](err); !ok || e.Code != pgerrcode.InsufficientPrivilege {
 					t.Fatalf("application retry: expected insufficient privilege, got %v", err)
 				}
 				check(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {

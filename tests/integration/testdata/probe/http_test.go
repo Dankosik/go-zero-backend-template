@@ -5,12 +5,14 @@ package probe_test
 import (
 	"context"
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/tests/fixtures/probe"
@@ -88,17 +90,18 @@ func held(t *testing.T, admin *pgx.Conn, who string, n int) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	peak := 0
-	for {
+	if _, err := backoff.Retry(ctx, func() (struct{}, error) {
 		var count int
-		err := admin.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE usename=$1 AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0`, who).Scan(&count)
-		if err != nil || ctx.Err() != nil {
-			t.Fatalf("expected %d observed lock waiters, peak %d", n, peak)
+		if err := admin.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE usename=$1 AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0`, who).Scan(&count); err != nil {
+			return struct{}{}, backoff.Permanent(err)
 		}
 		peak = max(peak, count)
 		if count >= n {
-			return
+			return struct{}{}, nil
 		}
-		time.Sleep(time.Millisecond)
+		return struct{}{}, errors.New("lock waiters not yet observed")
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatalf("expected %d observed lock waiters, peak %d", n, peak)
 	}
 }
 

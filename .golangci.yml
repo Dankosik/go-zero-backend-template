@@ -107,6 +107,8 @@ linters:
               desc: "use modern cryptographic primitives"
             - pkg: crypto/rc4
               desc: "use modern cryptographic primitives"
+            - pkg: github.com/google/uuid
+              desc: "use standard library uuid"
     errcheck:
       check-type-assertions: true
     exhaustive:
@@ -143,8 +145,8 @@ linters:
         - pattern: '^netip\.MustParse(Addr|AddrPort|Prefix)$'
           pkg: '^net/netip$'
           msg: "use netip.Parse* and return an error instead of panicking"
-        - pattern: '^uuid\.Must(Parse|ParseBytes)?$'
-          pkg: '^github\.com/google/uuid$'
+        - pattern: '^uuid\.MustParse$'
+          pkg: '^uuid$'
           msg: "use uuid.Parse or strict.ParseUUID and return an error instead of panicking"
     gocognit:
       min-complexity: 32

@@ -14,8 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	_ "github.com/jackc/pgx/v5/stdlib"
 
@@ -397,7 +397,7 @@ func TestMailAndReceiptPostconditions(t *testing.T) {
 				}
 				inserter, err := jobenqueue.NewInserter()
 				check(t, err)
-				source := uuid.NewString()
+				source := uuid.New().String()
 				sendBy := time.Now().UTC().Add(time.Hour)
 				for _, notice := range []struct {
 					kind    string
@@ -490,12 +490,12 @@ AND NOT has_table_privilege('clinic_worker', 'app.bookings', 'DELETE,TRUNCATE');
 		appPool := openPool(t, c, "clinic_app")
 		inserter, err := jobenqueue.NewInserter()
 		check(t, err)
-		bookingID := uuid.Must(uuid.NewV7())
+		bookingID := uuid.NewV7()
 		scope := idempotency.Scope{
-			TenantID:    uuid.Must(uuid.NewV7()).String(),
-			PrincipalID: uuid.Must(uuid.NewV7()).String(),
+			TenantID:    uuid.NewV7().String(),
+			PrincipalID: uuid.NewV7().String(),
 			Operation:   "clinic.book",
-			Key:         uuid.Must(uuid.NewV7()).String(),
+			Key:         uuid.NewV7().String(),
 		}
 		var deliveryID string
 		check(t, pgx.BeginFunc(ctx, appPool, func(tx pgx.Tx) error {
@@ -1127,14 +1127,14 @@ AND NOT has_any_column_privilege('orders_worker', 'app.bookings', 'SELECT,INSERT
 
 	inserter, err := jobenqueue.NewInserter()
 	check(t, err)
-	clinicID := uuid.Must(uuid.NewV7())
-	pendingBooking := uuid.Must(uuid.NewV7())
-	uncertainBooking := uuid.Must(uuid.NewV7())
+	clinicID := uuid.NewV7()
+	pendingBooking := uuid.NewV7()
+	uncertainBooking := uuid.NewV7()
 	receiptScope := idempotency.Scope{
 		TenantID:    clinicID.String(),
-		PrincipalID: uuid.Must(uuid.NewV7()).String(),
+		PrincipalID: uuid.NewV7().String(),
 		Operation:   "bookings.create",
-		Key:         uuid.Must(uuid.NewV7()).String(),
+		Key:         uuid.NewV7().String(),
 	}
 	var pendingDeliveryID, uncertainDeliveryID string
 	check(t, pgx.BeginFunc(ctx, appPool, func(tx pgx.Tx) error {

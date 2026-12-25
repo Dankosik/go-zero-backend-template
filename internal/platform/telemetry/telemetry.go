@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -174,10 +175,12 @@ func (r *Runtime) Shutdown(timeout time.Duration) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	var metricsDone chan error
+	var wg sync.WaitGroup
+	var metricErr error
 	if r.meterProvider != nil {
-		metricsDone = make(chan error, 1)
-		go func() { metricsDone <- r.meterProvider.Shutdown(ctx) }()
+		wg.Go(func() {
+			metricErr = r.meterProvider.Shutdown(ctx)
+		})
 	}
 	var err error
 	if r.tracerProvider != nil {
@@ -186,9 +189,8 @@ func (r *Runtime) Shutdown(timeout time.Duration) error {
 			err = errors.Join(err, r.traceExporter.Shutdown(ctx))
 		}
 	}
-	if metricsDone != nil {
-		err = errors.Join(<-metricsDone, err)
-	}
+	wg.Wait()
+	err = errors.Join(metricErr, err)
 	if r.transport != nil {
 		r.transport.CloseIdleConnections()
 	}

@@ -7,7 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -66,7 +66,7 @@ func (k signingKey) sign(t *testing.T, typ string, c jwt.MapClaims) string {
 type keySource struct {
 	cfg      identity.Config
 	cert     *x509.Certificate
-	handler  atomic.Value
+	handler  atomic.Pointer[http.HandlerFunc]
 	requests atomic.Int32
 	clock    atomic.Int64
 }
@@ -82,13 +82,13 @@ func newKeySource(t *testing.T) *keySource {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		handler, ok := s.handler.Load().(http.HandlerFunc)
-		if !ok {
+		handler := s.handler.Load()
+		if handler == nil || *handler == nil {
 			t.Error("missing JWKS test handler")
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		handler(w, r)
+		(*handler)(w, r)
 	}))
 	t.Cleanup(server.Close)
 	roots := x509.NewCertPool()
@@ -102,11 +102,11 @@ func newKeySource(t *testing.T) *keySource {
 	return s
 }
 
-func (s *keySource) handle(h http.HandlerFunc) { s.handler.Store(h) }
+func (s *keySource) handle(h http.HandlerFunc) { s.handler.Store(&h) }
 
 func (s *keySource) publish(entries ...jwkset.JWKMarshal) {
 	s.handle(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: entries})
+		_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: entries})
 	})
 }
 
@@ -329,7 +329,7 @@ func TestJWKSRejectsRedirectAndOversizeBody(t *testing.T) {
 	key := newSigningKey(t, "signing")
 	s.handle(func(w http.ResponseWriter, _ *http.Request) {
 		_ = http.NewResponseController(w).Flush()
-		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
+		_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
 		_, _ = w.Write([]byte(strings.Repeat(" ", int(s.cfg.MaxBytes))))
 	})
 	s.clock.Add(60)
@@ -392,7 +392,7 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 		case <-r.Context().Done():
 			return
 		}
-		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
+		_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
 	})
 	s.clock.Add(60)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -552,7 +552,7 @@ func TestTrustRequiresTLS13(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
-		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{newSigningKey(t, "k").public}})
+		_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{newSigningKey(t, "k").public}})
 	}))
 	srv.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
 	srv.StartTLS()
@@ -762,7 +762,7 @@ func TestTrustIgnoresAmbientProxy(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
+		_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
 	}))
 	srv.TLS = &tls.Config{
 		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},

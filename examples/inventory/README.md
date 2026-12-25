@@ -45,7 +45,7 @@ Follow the [copy workflow](../../docs/development/README.md#use-a-pattern-in-a-p
 
 App + migrator only (for payment events, use [the Saga recipe](#inventory-and-payments-saga) in a fresh directory):
 
-* **Copy & build:** `LICENSE`, `go.mod`, `go.sum`, `deploy/postgres.sql`; `examples/inventory/{verify.sql,cmd,internal,migrations}` -> `services/inventory/`; `internal/platform/{endpoint,idempotency,runtime,secretfile,postgres,web}`. Rename module (`example.org/inventory`), rewrite imports, tidy/verify/test, build `./services/inventory/cmd/migrate`, check `(cd services/inventory && "$bin/migrate" --plan)`.
+* **Copy & build:** `LICENSE`, `go.mod`, `go.sum`, `deploy/postgres.sql`; `examples/inventory/{verify.sql,cmd,internal,migrations}` -> `services/inventory/`; `internal/platform/{endpoint,idempotency,postgres,runtime,secretfile,tlsroots,web}`. Rename module (`example.org/inventory`), rewrite imports, tidy/verify/test, build `./services/inventory/cmd/migrate`, check `(cd services/inventory && "$bin/migrate" --plan)`.
 * **Own & provision:** supply `stock.Authorizer`, `handler.Authenticate`, seeding, `web.NewProtected`. Provision via [`deploy/postgres.sql`](../../deploy/postgres.sql) (`-v owner=inventory -v roles=app`), run `migrate` as `inventory_migrator` (`DATA_ADDRESS`, `DATA_CA_FILE`, `DATA_PASSWORD_FILE`) from `services/inventory`, then grant `CONNECT` on `inventory` to `inventory_app`.
 
 ### Inventory and Payments Saga

@@ -26,6 +26,26 @@ func Main(owner string, h mailrecover.Handler) {
 	})
 }
 
+func NewVerifier(opClient *resend.Client) func(context.Context, string, string) (mailrecover.VerifiedMessage, error) {
+	if opClient == nil {
+		return nil
+	}
+	return func(ctx context.Context, deliveryID, providerMessageID string) (mailrecover.VerifiedMessage, error) {
+		defer opClient.CloseIdleConnections()
+		status, err := opClient.VerifyDelivery(ctx, deliveryID, providerMessageID)
+		if err != nil {
+			return mailrecover.VerifiedMessage{}, err
+		}
+		return mailrecover.VerifiedMessage{
+			ProviderName:      opClient.ProviderName(),
+			ProviderMessageID: status.ID,
+			DedupeScope:       opClient.DedupeScope(),
+			DeliveryIDTag:     deliveryID,
+			AcceptedAt:        status.AcceptedTime(),
+		}, nil
+	}
+}
+
 func (c *Config) Handler(h mailrecover.Handler) (mailrecover.Handler, error) {
 	if c.Mail != nil {
 		transport, err := resend.New(*c.Mail)
@@ -39,20 +59,7 @@ func (c *Config) Handler(h mailrecover.Handler) (mailrecover.Handler, error) {
 		if err != nil {
 			return mailrecover.Handler{}, err
 		}
-		h.Verify = func(ctx context.Context, deliveryID, providerMessageID string) (mailrecover.VerifiedMessage, error) {
-			defer opClient.CloseIdleConnections()
-			status, err := opClient.VerifyDelivery(ctx, deliveryID, providerMessageID)
-			if err != nil {
-				return mailrecover.VerifiedMessage{}, err
-			}
-			return mailrecover.VerifiedMessage{
-				ProviderName:      opClient.ProviderName(),
-				ProviderMessageID: status.ID,
-				DedupeScope:       opClient.DedupeScope(),
-				DeliveryIDTag:     deliveryID,
-				AcceptedAt:        status.AcceptedTime(),
-			}, nil
-		}
+		h.Verify = NewVerifier(opClient)
 	}
 	return h, nil
 }

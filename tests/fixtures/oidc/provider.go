@@ -3,11 +3,9 @@ package identitytest
 import (
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"maps"
 	"net/http"
@@ -21,7 +19,7 @@ import (
 
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
+	"golang.org/x/oauth2"
 )
 
 const Secret = "client-secret-canary"
@@ -121,7 +119,7 @@ func (p *Provider) RetireSigningKey(t testing.TB) {
 	}
 	kid := "test"
 	if p.key.Load() != nil {
-		kid = uuid.NewString()
+		kid = rand.Text()
 	}
 	jwk, err := jwkset.NewJWKFromKey(&private.PublicKey, jwkset.JWKOptions{
 		Metadata: jwkset.JWKMetadataOptions{KID: kid, USE: "sig", ALG: "RS256"},
@@ -208,7 +206,7 @@ func (p *Provider) Authorize(t testing.TB, location, subject, sid string) string
 		q.Get("nonce") == "" || q.Get("state") == "" || q.Get("redirect_uri") == "" {
 		t.Fatal("invalid authorization request")
 	}
-	code := uuid.NewString()
+	code := rand.Text()
 	p.mu.Lock()
 	p.codes[code] = grant{
 		subject: subject, accessSubject: subject, sid: sid, accessSID: sid, nonce: q.Get("nonce"),
@@ -261,7 +259,7 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == endpoint+"/certs" && r.Method == http.MethodGet {
-		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{p.key.Load().public}})
+		_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{p.key.Load().public}})
 		return
 	}
 	if r.Method != http.MethodPost || r.ParseForm() != nil {
@@ -317,8 +315,7 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		code := r.PostForm.Get("code")
 		g, valid = p.codes[code]
 		delete(p.codes, code)
-		sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
-		valid = valid && g.challenge == base64.RawURLEncoding.EncodeToString(sum[:]) && g.redirect == r.PostForm.Get("redirect_uri")
+		valid = valid && g.challenge == oauth2.S256ChallengeFromVerifier(r.PostForm.Get("code_verifier")) && g.redirect == r.PostForm.Get("redirect_uri")
 	}
 	if !valid {
 		w.WriteHeader(http.StatusBadRequest)
@@ -331,13 +328,13 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.latest = Tokens{
 		Access:  p.sign("at+jwt", accessClaims),
-		Refresh: uuid.NewString(), Type: "Bearer", Expires: 300,
+		Refresh: rand.Text(), Type: "Bearer", Expires: 300,
 	}
 	if !refresh {
 		p.latest.ID = p.sign("JWT", map[string]any{"sub": g.subject, "sid": g.sid, "nonce": g.nonce})
 	}
 	p.refreshTokens[p.latest.Refresh] = g
-	_ = json.NewEncoder(w).Encode(p.latest)
+	_ = json.MarshalWrite(w, p.latest)
 }
 
 func (p *Provider) Access(t testing.TB, subject, sid, audience string) string {
@@ -364,7 +361,7 @@ func (p *Provider) sign(typ string, overrides map[string]any) string {
 	now := p.Now()
 	claims := map[string]any{
 		"iss": p.Issuer, "aud": p.client, "sub": "employee", "sid": "device-a",
-		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(), "jti": uuid.NewString(),
+		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(), "jti": rand.Text(),
 	}
 	switch typ {
 	case "at+jwt":
@@ -417,22 +414,22 @@ func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
 	}
 	raw := r.PostForm.Get("subject_token")
 	key := p.key.Load()
+	now := p.Now()
 	claims := jwt.MapClaims{}
-	parser := jwt.NewParser(jwt.WithValidMethods([]string{"RS256"}), jwt.WithoutClaimsValidation())
+	parser := jwt.NewParser(
+		jwt.WithValidMethods([]string{"RS256"}),
+		jwt.WithTimeFunc(func() time.Time { return now }),
+		jwt.WithIssuer(p.Issuer),
+		jwt.WithExpirationRequired(),
+	)
 	tok, err := parser.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
 		if token.Header["typ"] != "at+jwt" {
 			return nil, errors.New("wrong typ")
 		}
 		return &key.private.PublicKey, nil
 	})
-	if err != nil || !tok.Valid || claims["iss"] != p.Issuer {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
-		return
-	}
-	now := p.Now()
 	exp, expErr := claims.GetExpirationTime()
-	if expErr != nil || exp == nil || !now.Before(exp.Time) {
+	if err != nil || !tok.Valid || expErr != nil || exp == nil {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
 		return
@@ -479,10 +476,15 @@ func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
 	} else {
 		outClaims["sid"] = sid
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"access_token":      p.sign("at+jwt", outClaims),
-		"token_type":        "Bearer",
-		"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
-		"expires_in":        max(1, int(exExp.Sub(now).Seconds())),
+	_ = json.MarshalWrite(w, struct {
+		AccessToken     string `json:"access_token"`
+		TokenType       string `json:"token_type"`
+		IssuedTokenType string `json:"issued_token_type"`
+		ExpiresIn       int    `json:"expires_in"`
+	}{
+		AccessToken:     p.sign("at+jwt", outClaims),
+		TokenType:       "Bearer",
+		IssuedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+		ExpiresIn:       max(1, int(exExp.Sub(now).Seconds())),
 	})
 }

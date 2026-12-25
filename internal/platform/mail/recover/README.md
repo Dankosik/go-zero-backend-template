@@ -27,7 +27,7 @@ Classify uncertainty from status and timestamps, never `last_error_code` alone (
 ## Verification modes and recovery paths
 
 * **`confirm_accepted`:** `require_provider_check: true` enforces Resend POST/GET ID rules plus matching message ID, `delivery_id` tag, and `dedupe_scope` (`provider_retrieved`). Independent proof in `evidence_ref` records `operator_asserted` without HTTP (does not prove lookup support; requires independent evidence).
-* **1. Mail job retry (`retry` / `retry_idempotent`):** Re-enables River job via [jobs/repair.RetryTx](../../jobs/repair/retry.go) under same `delivery_id`/`Idempotency-Key` (savepoint rollback, shared River client). Checks local eligibility in tx or remote source pre-tx; worker rechecks eligibility and `send_by` before send.
+* **1. Mail job retry (`retry` / `retry_idempotent`):** Re-enables River job via [jobs/repair.RetryTx](../../jobs/repair/retry.go) under same `delivery_id`/`Idempotency-Key` (savepoint rollback). Checks local eligibility in tx or remote source pre-tx; worker rechecks eligibility and `send_by` before send.
 * **2. Inbox redrive (`internal/platform/inbox/redrive`):** Only for failures *before* committing `app.inbox` + `app.mail_deliveries` + `app.river_job`; once committed, redrive hits `inbox.ApplyTx` and `UNIQUE (delivery_key)` without resetting mail.
 * **3. Reissue (`reissue`):** Freezes prior obligation, cancels open River job, writes `app.mail_delivery_recovery` (`UNIQUE (delivery_id) WHERE action IN ('dispose', 'reissue')`), and atomically inserts new `app.mail_deliveries` (`delivery_key = 'reissue:' || decision_id`) + `mail_send_v1`.
 

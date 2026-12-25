@@ -5,6 +5,7 @@ package booking_test
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,8 +13,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -204,14 +206,19 @@ func TestBookingTrustConfigAndDelegation(t *testing.T) {
 	}
 
 	goodConn := dial(t, dir, "portal.test", "server.test")
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(25 * time.Millisecond) {
-		resp, err := health.NewHealthClient(goodConn).Check(ctx, &health.HealthCheckRequest{}, grpc.WaitForReady(true))
-		if err == nil && resp.GetStatus() == health.HealthCheckResponse_SERVING {
-			break
+	readyCtx, stopReady := context.WithTimeout(ctx, 5*time.Second)
+	defer stopReady()
+	if _, err := backoff.Retry(readyCtx, func() (struct{}, error) {
+		resp, err := health.NewHealthClient(goodConn).Check(readyCtx, &health.HealthCheckRequest{}, grpc.WaitForReady(true))
+		if err != nil {
+			return struct{}{}, err
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("booking RPC server never served health: %v", err)
+		if resp.GetStatus() != health.HealthCheckResponse_SERVING {
+			return struct{}{}, errors.New("not serving")
 		}
+		return struct{}{}, nil
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatalf("booking RPC server never served health: %v", err)
 	}
 
 	countReservations := func(tb *testing.T) int {
@@ -255,7 +262,7 @@ func TestBookingTrustConfigAndDelegation(t *testing.T) {
 	}
 
 	req := &bookingv1.CreateReservationRequest{
-		RequestKey: new(uuid.NewString()),
+		RequestKey: new(uuid.New().String()),
 		Room:       new("R1"),
 	}
 

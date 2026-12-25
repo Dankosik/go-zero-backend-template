@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
+
+	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
 )
 
@@ -134,19 +137,8 @@ func TestCancelEdit(t *testing.T) {
 	if r := <-done; r.status != 0 || !errors.Is(r.err, context.Canceled) {
 		t.Fatal("canceled request unexpectedly completed")
 	}
-	wait, stop := context.WithTimeout(t.Context(), time.Second)
-	defer stop()
-	for {
-		var active bool
-		err := observer.QueryRow(wait, "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_app' AND xact_start IS NOT NULL)").Scan(&active)
-		if err != nil {
-			t.Fatal("canceled operation left an active transaction")
-		}
-		if !active {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, observer, time.Second, time.Millisecond,
+		"SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_app' AND xact_start IS NOT NULL)")
 	execSQL(t, blocker, "ROLLBACK")
 	assertSQL(t, observer, "SELECT title='initial' AND revision=1 AND NOT EXISTS(SELECT FROM app.edit WHERE note_id=50) FROM app.note WHERE space_id=1 AND id=50")
 	request(t.Context(), api, rename, body).expect(t, 200, `{"revision":2}`)
@@ -166,7 +158,11 @@ func TestDeferred(t *testing.T) {
 		status int
 		code   string
 	}{
-		{"23514", 500, "internal"}, {"40001", 503, "unavailable"}, {"40P01", 503, "unavailable"}, {"40003", 500, "outcome_unknown"}, {"08007", 500, "outcome_unknown"},
+		{pgerrcode.CheckViolation, 500, "internal"},
+		{pgerrcode.SerializationFailure, 503, "unavailable"},
+		{pgerrcode.DeadlockDetected, 503, "unavailable"},
+		{pgerrcode.StatementCompletionUnknown, 500, "outcome_unknown"},
+		{pgerrcode.TransactionResolutionUnknown, 500, "outcome_unknown"},
 	} {
 		request(t.Context(), api, rename, change(20, 1, 20, tc.state)).expect(t, tc.status, tc.code)
 		assertSQL(t, admin, `SELECT title='before' AND revision=1 AND NOT EXISTS(SELECT FROM app.edit WHERE note_id=20) FROM app.note WHERE space_id=1 AND id=20`)

@@ -5,15 +5,15 @@ package booking_test
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
@@ -79,7 +79,7 @@ func TestBooking(t *testing.T) {
 		{site.Serve, operation},
 		{api.Serve, reservations},
 	} {
-		w := expect(t, tc.serve, httptest.NewRequest(http.MethodDelete, tc.path, http.NoBody), http.StatusMethodNotAllowed)
+		w := expect(t, tc.serve, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, tc.path, http.NoBody), http.StatusMethodNotAllowed)
 		if w.Result().Header.Get("Cache-Control") != "no-store" {
 			t.Error("method rejection allowed caching")
 		}
@@ -215,7 +215,7 @@ func TestBookingReadiness(t *testing.T) {
 		expect(t, o.serve, get(t, "/readyz", nil), status)
 	}
 	probe(200)
-	r := httptest.NewRequest(http.MethodPost, reservations, expiredUpload{})
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reservations, expiredUpload{})
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Idempotency-Key", `"`+requestKey+`"`)
 	r.Header.Set("Authorization", "Bearer "+o.provider.SignAccess(t, map[string]any{
@@ -320,7 +320,7 @@ func account(t *testing.T, serve http.HandlerFunc, cookie *http.Cookie) uuid.UUI
 		AccountID uuid.UUID `json:"accountId"`
 	}
 	check(t, json.Unmarshal(w.Body.Bytes(), &session))
-	if session.AccountID == uuid.Nil {
+	if session.AccountID == uuid.Nil() {
 		t.Fatal("no customer ID in session")
 	}
 	return session.AccountID

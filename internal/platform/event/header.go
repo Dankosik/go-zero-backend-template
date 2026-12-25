@@ -2,7 +2,7 @@ package event
 
 import (
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"net/url"
 	"strings"
 
@@ -142,7 +142,7 @@ func MarshalHeader(header map[string][]string) ([]byte, error) {
 		}
 		wire[base64.StdEncoding.EncodeToString([]byte(name))] = raw
 	}
-	return json.Marshal(wire)
+	return json.Marshal(wire, json.Deterministic(true), json.FormatNilSliceAsNull(true), json.FormatNilMapAsNull(true))
 }
 
 func UnmarshalHeader(raw []byte) (map[string][]string, error) {

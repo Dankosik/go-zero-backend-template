@@ -4,34 +4,27 @@ package probe_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/pressly/goose/v3/lock"
+
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 func waitForSQL(t *testing.T, observer *pgx.Conn, condition string, args ...any) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	for {
-		var ok bool
-		if err := observer.QueryRow(ctx, condition, args...).Scan(&ok); err != nil {
-			t.Fatalf("expected database transition: %s", sqlState(err))
-		}
-		if ok {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, observer, 20*time.Second, 2*time.Millisecond, condition, args...)
 }
 
 func lockedMigrator(t *testing.T, observer, blocker *pgx.Conn, relation string) int {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	for {
+	pid, err := backoff.Retry(ctx, func() (int, error) {
 		var pid int
 		err := observer.QueryRow(ctx, `SELECT COALESCE((
     SELECT a.pid FROM pg_stat_activity a
@@ -44,13 +37,17 @@ func lockedMigrator(t *testing.T, observer, blocker *pgx.Conn, relation string) 
       AND ($3<>'app.note' OR a.query ILIKE '%ALTER TABLE app.note%')
     ), 0)`, lock.DefaultLockID, blocker.PgConn().PID(), relation).Scan(&pid)
 		if err != nil {
-			t.Fatalf("no release lock observed while waiting on %s: %s", relation, sqlState(err))
+			return 0, backoff.Permanent(err)
 		}
 		if pid != 0 {
-			return pid
+			return pid, nil
 		}
-		time.Sleep(2 * time.Millisecond)
+		return 0, errors.New("migrator lock not yet observed")
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(2*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("no release lock observed while waiting on %s: %s", relation, sqlState(err))
 	}
+	return pid
 }
 
 func ddlWaiter(t *testing.T, terminate bool) {

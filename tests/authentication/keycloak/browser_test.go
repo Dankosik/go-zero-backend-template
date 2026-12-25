@@ -5,7 +5,8 @@ package keycloak_test
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -33,16 +34,18 @@ func open(t *testing.T, k *realm, account string) chrome {
 			t.Errorf("browser exit: %v", err)
 		}
 	})
-	send, recv := json.NewEncoder(input), json.NewDecoder(output)
-	check(t, send.Encode(object{"origin": k.origin, "provider": k.URL, "pin": k.pin, "password": k.password, "account": account}))
-	var ready struct{ Version string }
-	check(t, recv.Decode(&ready))
+	send, recv := jsontext.NewEncoder(input), jsontext.NewDecoder(output)
+	check(t, json.MarshalEncode(send, object{"origin": k.origin, "provider": k.URL, "pin": k.pin, "password": k.password, "account": account}))
+	var ready struct {
+		Version string `json:"version"`
+	}
+	check(t, json.UnmarshalDecode(recv, &ready))
 	t.Log("Chrome", ready.Version)
 	return func(device, action, arg string) map[string]string {
 		t.Helper()
-		check(t, send.Encode([]string{device, action, arg}))
+		check(t, json.MarshalEncode(send, []string{device, action, arg}))
 		var reply map[string]string
-		check(t, recv.Decode(&reply))
+		check(t, json.UnmarshalDecode(recv, &reply))
 		if failure := reply["failure"]; failure != "" {
 			t.Fatalf("Chrome %s: %s", action, failure)
 		}
@@ -83,7 +86,7 @@ func (k *realm) refresh(t *testing.T, client string, token *pair, valid bool) *p
 	check(t, err)
 	defer res.Body.Close()
 	var p pair
-	check(t, json.NewDecoder(res.Body).Decode(&p))
+	check(t, json.UnmarshalRead(res.Body, &p))
 	if valid {
 		if res.StatusCode != http.StatusOK || p.Access == "" || p.Refresh == "" || p.Refresh == token.Refresh {
 			t.Fatalf("expected refresh rotation, HTTP %d", res.StatusCode)

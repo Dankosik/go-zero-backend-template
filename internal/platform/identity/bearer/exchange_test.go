@@ -3,7 +3,7 @@ package identity_test
 import (
 	"context"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -43,7 +43,7 @@ func newExchangeProvider(t *testing.T) *exchangeProvider {
 	p.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/realms/test/protocol/openid-connect/certs":
-			_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{p.key.public}})
+			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{p.key.public}})
 		case "/realms/test/protocol/openid-connect/token":
 			p.tokenRequests.Add(1)
 			p.mu.Lock()
@@ -218,7 +218,7 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = json.MarshalWrite(w, map[string]any{
 			"access_token":      exchangedRaw,
 			"token_type":        "Bearer",
 			"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
@@ -383,7 +383,7 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	for name, reply := range badReplies {
 		t.Run(name, func(t *testing.T) {
 			p.onToken(func(w http.ResponseWriter, _ *http.Request) {
-				_ = json.NewEncoder(w).Encode(reply())
+				_ = json.MarshalWrite(w, reply())
 			})
 			if _, err := ex.Exchange(ctx, req); !errors.Is(err, identity.ErrInvalidReply) {
 				t.Fatalf("%s = %v, want ErrInvalidReply", name, err)

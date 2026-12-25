@@ -6,8 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"net"
@@ -17,45 +16,29 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 
+	mailwkr "example.com/backend/examples/invitations/events/mail/worker"
 	"example.com/backend/examples/invitations/internal/app"
+	"example.com/backend/examples/invitations/rpc/mailserver"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/recover/resendcmd"
-	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/tlsroots"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
-
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
 
 func TestInvitationCheckedInYAMLConfigs(t *testing.T) {
 	apiCfg, err := app.LoadConfig([]string{"-f", "../cmd/api/invitations.yaml"})
@@ -73,29 +56,13 @@ func TestInvitationCheckedInYAMLConfigs(t *testing.T) {
 		t.Fatalf("unexpected jobs worker.yaml config: %+v", workerCfg)
 	}
 
-	var sourceCfg struct {
-		Postgres postgres.Config
-		RPC      struct {
-			Server       local.Server
-			TLS          peer.TLS
-			AllowedPeers []string
-		}
-	}
+	var sourceCfg mailserver.Config
 	check(t, local.LoadWithOptional("../events/cmd/mail-source/source.yaml", &sourceCfg))
 	if sourceCfg.Postgres.User != "invitations_app" || len(sourceCfg.RPC.AllowedPeers) != 1 {
 		t.Fatalf("unexpected mail-source source.yaml config: %+v", sourceCfg)
 	}
 
-	var splitWorkerCfg struct {
-		Postgres postgres.Config
-		Source   struct {
-			Target        string
-			ServerName    string
-			TimeoutMillis int64
-		}
-		WorkloadTLS peer.TLS
-		Mail        resend.Config
-	}
+	var splitWorkerCfg mailwkr.Config
 	check(t, local.LoadWithOptional("../events/mail/cmd/worker/worker.yaml", &splitWorkerCfg))
 	if splitWorkerCfg.Postgres.User != "mail_worker" || splitWorkerCfg.Source.ServerName != "invitations-mail.backend.internal" {
 		t.Fatalf("unexpected split mail worker.yaml config: %+v", splitWorkerCfg)
@@ -322,7 +289,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	})
 
 	apiCfgPath := writeJSON(t, "invitations.yaml", validAPICfg)
-	apiLogs := &lockedBuffer{}
+	apiLogs := &probe.SyncBuffer{}
 	apiCmd := exec.CommandContext(ctx, apiBin, "-f", apiCfgPath)
 	apiCmd.Stdout, apiCmd.Stderr = apiLogs, apiLogs
 	check(t, apiCmd.Start())
@@ -353,12 +320,8 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 		}
 	})
 
-	caPEM, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	roots, err := tlsroots.LoadFile(filepath.Join(dir, "ca.pem"))
 	check(t, err)
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(caPEM) {
-		t.Fatal("invalid server CA")
-	}
 	client := &http.Client{
 		Timeout: 3 * time.Second,
 		Transport: &http.Transport{
@@ -368,17 +331,21 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	defer client.CloseIdleConnections()
 
 	apiBase := "https://" + apiAddr
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+	readyCtx, stopReady := context.WithTimeout(ctx, 10*time.Second)
+	_, err = backoff.Retry(readyCtx, func() (struct{}, error) {
 		resp, err := client.Get(apiBase + "/readyz")
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
-			}
+		if err != nil {
+			return struct{}{}, err
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("API never became ready:\n%s", apiLogs.String())
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return struct{}{}, errors.New("not ready")
 		}
+		return struct{}{}, nil
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	stopReady()
+	if err != nil {
+		t.Fatalf("API never became ready:\n%s", apiLogs.String())
 	}
 
 	probeStatus := func(tb *testing.T, path string) int {
@@ -426,7 +393,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 			}
 		}
 	}
-	key := uuid.NewString()
+	key := uuid.New().String()
 	code, _, body := postInvitation(t, validTok, key, "alice@example.test")
 	if code != http.StatusForbidden {
 		t.Fatalf("unlinked account: got %d (%s), want 403", code, body)
@@ -449,7 +416,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 		{"wrong_typ_jwt", wrongTypTok, http.StatusUnauthorized, "Bearer"},
 		{"missing_scope", readOnlyTok, http.StatusForbidden, ""},
 	} {
-		code, hdr, body := postInvitation(t, tc.token, uuid.NewString(), "denied@example.test")
+		code, hdr, body := postInvitation(t, tc.token, uuid.New().String(), "denied@example.test")
 		if code != tc.wantStatus {
 			t.Fatalf("%s: got %d (%s), want %d", tc.name, code, body, tc.wantStatus)
 		}
@@ -492,7 +459,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	}
 
 	inspectApproval := mailrecover.Approval{
-		ID:         uuid.NewString(),
+		ID:         uuid.New().String(),
 		DeliveryID: delivery1,
 		Action:     mailrecover.ActionInspect,
 		Actor:      "oncall-1",
@@ -520,12 +487,12 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	workerCfgPath := writeJSON(t, "worker.yaml", validWorkerCfg)
 	type runningWorker struct {
 		cmd  *exec.Cmd
-		logs *lockedBuffer
+		logs *probe.SyncBuffer
 		done chan error
 	}
 	startWorker := func(tb *testing.T) *runningWorker {
 		tb.Helper()
-		logs := &lockedBuffer{}
+		logs := &probe.SyncBuffer{}
 		cmd := exec.CommandContext(ctx, workerBin, "-f", workerCfgPath)
 		cmd.Stdout, cmd.Stderr = logs, logs
 		check(tb, cmd.Start())
@@ -559,16 +526,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	}
 	waitDB := func(tb *testing.T, query string, args ...any) {
 		tb.Helper()
-		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-			var ok bool
-			check(tb, admin.QueryRow(ctx, query, args...).Scan(&ok))
-			if ok {
-				return
-			}
-			if time.Now().After(deadline) {
-				tb.Fatalf("timed out waiting for DB condition: %s", query)
-			}
-		}
+		pgtest.AwaitSQL(tb, admin, 20*time.Second, 50*time.Millisecond, query, args...)
 	}
 
 	worker1 := startWorker(t)
@@ -584,7 +542,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	rotatedKey := mailSrv.RotateAPIKey(t)
 	check(t, os.WriteFile(workerKeyPath, []byte(rotatedKey+"\n"), 0o600))
 
-	code, _, body = postInvitation(t, validTok, uuid.NewString(), "bob@example.test")
+	code, _, body = postInvitation(t, validTok, uuid.New().String(), "bob@example.test")
 	if code != http.StatusCreated {
 		t.Fatalf("second create: got %d (%s), want 201", code, body)
 	}
@@ -607,7 +565,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	}
 	stopWorker(t, worker2, rotatedKey)
 
-	code, _, body = postInvitation(t, validTok, uuid.NewString(), "carol@example.test")
+	code, _, body = postInvitation(t, validTok, uuid.New().String(), "carol@example.test")
 	if code != http.StatusCreated {
 		t.Fatalf("third create: got %d (%s), want 201", code, body)
 	}
@@ -638,7 +596,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 		Operator:     "oncall-1",
 		OperatorMail: &opMailCfg,
 	}, mailrecover.Approval{
-		ID:                   uuid.NewString(),
+		ID:                   uuid.New().String(),
 		DeliveryID:           delivery3,
 		Action:               mailrecover.ActionConfirmAccepted,
 		Actor:                "oncall-1",

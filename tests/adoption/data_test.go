@@ -236,13 +236,7 @@ func (l *lab) disconnect(t *testing.T, name string) {
 	t.Helper()
 	app := l.prepareReplica(t, "8084", true)
 	probe := l.startProbe(t, name)
-	end := time.Now().Add(10 * time.Second)
-	for !strings.Contains(docker(t, "logs", probe), "database endpoint ready") {
-		if time.Now().After(end) {
-			t.Fatal("database probe unavailable")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	waitLog(t, probe, "database endpoint ready")
 	docker(t, "start", app)
 	result(t, probe, name)
 	stop(t, app)

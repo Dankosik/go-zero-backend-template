@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"os"
@@ -34,15 +34,18 @@ func (stopBeforeSave) TraceQueryStart(ctx context.Context, _ *pgx.Conn, query pg
 func (stopBeforeSave) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 type refreshProcess struct {
-	Issuer, Schema, Cookie string
-	Certificate, Key       []byte
-	Now                    time.Time
+	Issuer      string    `json:"issuer"`
+	Schema      string    `json:"schema"`
+	Cookie      string    `json:"cookie"`
+	Certificate []byte    `json:"certificate"`
+	Key         []byte    `json:"key"`
+	Now         time.Time `json:"now"`
 }
 
 func TestRefreshProcessLoss(t *testing.T) {
 	if os.Getenv("P15_STOP_BEFORE_SAVE") == "1" {
 		var input refreshProcess
-		if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil {
+		if err := json.UnmarshalRead(os.Stdin, &input); err != nil {
 			t.Fatal(err)
 		}
 		cert, err := x509.ParseCertificate(input.Certificate)
@@ -69,7 +72,7 @@ func TestRefreshProcessLoss(t *testing.T) {
 	cookie := f.login(t, a, "device-a")
 	f.provider.Advance(6 * time.Minute)
 	pair := rotatedPair(t, f.provider)
-	f.provider.Refresh(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(pair) })
+	f.provider.Refresh(func(w http.ResponseWriter, _ *http.Request) { _ = json.MarshalWrite(w, pair) })
 	resp, err := a.trust.Client().Get(f.provider.Issuer + "/protocol/openid-connect/certs")
 	if err != nil {
 		t.Fatal(err)

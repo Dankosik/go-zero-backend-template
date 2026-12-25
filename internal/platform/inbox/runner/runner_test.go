@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -168,8 +169,8 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		t *testing.T,
 		s Subscriber,
 		done <-chan struct{},
-		file string,
-		extraArgs int,
+		defaultCfg string,
+		args []string,
 		runFn func(context.Context, context.CancelFunc, Config) error,
 	) (code int, stopped, wrapped bool, stderr string) {
 		t.Helper()
@@ -180,8 +181,8 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 			func() { stopped = true; cancel() },
 			done,
 			func() { wrapped = true },
-			file,
-			extraArgs,
+			defaultCfg,
+			args,
 			func(runCtx context.Context, cfg Config) error { return runFn(runCtx, cancel, cfg) },
 			&buf,
 		)
@@ -189,18 +190,16 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name      string
-		spec      Subscriber
-		file      string
-		extraArgs int
-		wantLine  string
+		name     string
+		spec     Subscriber
+		file     string
+		wantLine string
 	}{
-		{"invalid_spec", Subscriber{}, cfgPath, 0, "subscriber failed " + ErrConfig.Error() + "\n"},
-		{"missing_config", spec, filepath.Join(t.TempDir(), "missing.yaml"), 0, "orders subscriber failed " + ErrConfig.Error() + "\n"},
-		{"extra_args", spec, cfgPath, 1, "orders subscriber failed " + ErrConfig.Error() + "\n"},
+		{"invalid_spec", Subscriber{}, cfgPath, "subscriber failed " + ErrConfig.Error() + "\n"},
+		{"missing_config", spec, filepath.Join(t.TempDir(), "missing.yaml"), "orders subscriber failed " + ErrConfig.Error() + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			code, stopped, wrapped, stderr := runExec(t, tc.spec, nil, tc.file, tc.extraArgs, func(context.Context, context.CancelFunc, Config) error {
+			code, stopped, wrapped, stderr := runExec(t, tc.spec, nil, tc.file, nil, func(context.Context, context.CancelFunc, Config) error {
 				t.Fatal("runFn must not run")
 				return nil
 			})
@@ -209,6 +208,49 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("invalid_flags_and_extra_args_redacted", func(t *testing.T) {
+		const secretMarker = "SECRET_SUBSCRIBER_FLAG_CANARY"
+		for _, tc := range []struct {
+			name       string
+			defaultCfg string
+			args       []string
+		}{
+			{"unknown_flag", cfgPath, []string{"--" + secretMarker + "=leak"}},
+			{"help_flag", cfgPath, []string{"-h"}},
+			{"duplicate_f", cfgPath, []string{"-f", cfgPath, "-f", secretMarker}},
+			{"blank_f", cfgPath, []string{"-f", "   "}},
+			{"trailing_arg", cfgPath, []string{"-f", cfgPath, secretMarker}},
+			{"blank_default", "   ", nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code, stopped, wrapped, stderr := runExec(t, spec, nil, tc.defaultCfg, tc.args, func(context.Context, context.CancelFunc, Config) error {
+					t.Fatal("runFn must not run on invalid flags")
+					return nil
+				})
+				want := "orders subscriber failed " + ErrConfig.Error() + "\n"
+				if code != 1 || !stopped || wrapped || stderr != want {
+					t.Fatalf("%s got code=%d stopped=%v wrapped=%v stderr=%q want=%q", tc.name, code, stopped, wrapped, stderr, want)
+				}
+				for _, forbidden := range []string{secretMarker, "flag provided", "Usage of"} {
+					if strings.Contains(stderr, forbidden) {
+						t.Fatalf("%s stderr leaked %q: %q", tc.name, forbidden, stderr)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("flag_f_overrides_invalid_default_config", func(t *testing.T) {
+		var loaded Config
+		code, stopped, wrapped, stderr := runExec(t, spec, nil, filepath.Join(t.TempDir(), "missing.yaml"), []string{"-f", cfgPath}, func(_ context.Context, _ context.CancelFunc, cfg Config) error {
+			loaded = cfg
+			return nil
+		})
+		if code != 0 || !stopped || wrapped || stderr != "" || loaded.LogicalConsumer != "orders.created" {
+			t.Fatalf("flag -f override got code=%d stopped=%v wrapped=%v stderr=%q loaded=%+v", code, stopped, wrapped, stderr, loaded)
+		}
+	})
 
 	for _, tc := range []struct {
 		name       string
@@ -228,7 +270,7 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		{"unexpected_error_redacted", errors.New("raw sql secret"), "orders_subscriber_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, 0, func(context.Context, context.CancelFunc, Config) error {
+			code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, nil, func(context.Context, context.CancelFunc, Config) error {
 				return tc.runErr
 			})
 			wantLine := "orders subscriber failed " + tc.wantReason + "\n"
@@ -239,7 +281,7 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 	}
 
 	t.Run("startup_cancellation_distinct_from_clean_drain", func(t *testing.T) {
-		code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, 0, func(_ context.Context, cancel context.CancelFunc, _ Config) error {
+		code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, nil, func(_ context.Context, cancel context.CancelFunc, _ Config) error {
 			cancel()
 			return context.Canceled
 		})
@@ -251,7 +293,7 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 
 	t.Run("clean_stop_during_processing_exits_zero_after_wrapup", func(t *testing.T) {
 		var loaded Config
-		code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, 0, func(_ context.Context, cancel context.CancelFunc, cfg Config) error {
+		code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, nil, func(_ context.Context, cancel context.CancelFunc, cfg Config) error {
 			loaded = cfg
 			cancel()
 			return nil
@@ -267,7 +309,7 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 	t.Run("already_done_exits_cleanly_and_stops", func(t *testing.T) {
 		done := make(chan struct{})
 		close(done)
-		code, stopped, wrapped, stderr := runExec(t, spec, done, cfgPath, 0, func(context.Context, context.CancelFunc, Config) error {
+		code, stopped, wrapped, stderr := runExec(t, spec, done, cfgPath, nil, func(context.Context, context.CancelFunc, Config) error {
 			t.Fatal("runFn must not run when proc already done")
 			return nil
 		})

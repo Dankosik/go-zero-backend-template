@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/payments/events/contract"
@@ -18,11 +18,11 @@ import (
 
 func validSucceededOutcome() payworker.Outcome {
 	return payworker.Outcome{
-		EventID:          uuid.Must(uuid.NewV7()).String(),
-		TenantID:         uuid.Must(uuid.NewV7()).String(),
-		PaymentID:        uuid.Must(uuid.NewV7()).String(),
-		ReservationID:    uuid.Must(uuid.NewV7()).String(),
-		OrderID:          uuid.Must(uuid.NewV7()).String(),
+		EventID:          uuid.NewV7().String(),
+		TenantID:         uuid.NewV7().String(),
+		PaymentID:        uuid.NewV7().String(),
+		ReservationID:    uuid.NewV7().String(),
+		OrderID:          uuid.NewV7().String(),
 		Status:           provider.StatusSucceeded,
 		ProviderName:     "simpay",
 		ProviderChargeID: "chg_000001",
@@ -33,11 +33,11 @@ func validSucceededOutcome() payworker.Outcome {
 
 func validDeclinedOutcome() payworker.Outcome {
 	return payworker.Outcome{
-		EventID:          uuid.Must(uuid.NewV7()).String(),
-		TenantID:         uuid.Must(uuid.NewV7()).String(),
-		PaymentID:        uuid.Must(uuid.NewV7()).String(),
-		ReservationID:    uuid.Must(uuid.NewV7()).String(),
-		OrderID:          uuid.Must(uuid.NewV7()).String(),
+		EventID:          uuid.NewV7().String(),
+		TenantID:         uuid.NewV7().String(),
+		PaymentID:        uuid.NewV7().String(),
+		ReservationID:    uuid.NewV7().String(),
+		OrderID:          uuid.NewV7().String(),
 		Status:           provider.StatusDeclined,
 		ProviderName:     "simpay",
 		ProviderChargeID: "chg_000002",
@@ -87,11 +87,11 @@ func TestEncodeRoundTrip(t *testing.T) {
 			{
 				name: "pre_send_rejected",
 				in: payworker.Outcome{
-					EventID:        uuid.Must(uuid.NewV7()).String(),
-					TenantID:       uuid.Must(uuid.NewV7()).String(),
-					PaymentID:      uuid.Must(uuid.NewV7()).String(),
-					ReservationID:  uuid.Must(uuid.NewV7()).String(),
-					OrderID:        uuid.Must(uuid.NewV7()).String(),
+					EventID:        uuid.NewV7().String(),
+					TenantID:       uuid.NewV7().String(),
+					PaymentID:      uuid.NewV7().String(),
+					ReservationID:  uuid.NewV7().String(),
+					OrderID:        uuid.NewV7().String(),
 					Status:         provider.StatusDeclined,
 					DeclineCode:    "expired_before_dispatch",
 					EvidenceSource: payworker.EvidencePreSendRejected,
@@ -101,11 +101,11 @@ func TestEncodeRoundTrip(t *testing.T) {
 			{
 				name: "operator_asserted",
 				in: payworker.Outcome{
-					EventID:        uuid.Must(uuid.NewV7()).String(),
-					TenantID:       uuid.Must(uuid.NewV7()).String(),
-					PaymentID:      uuid.Must(uuid.NewV7()).String(),
-					ReservationID:  uuid.Must(uuid.NewV7()).String(),
-					OrderID:        uuid.Must(uuid.NewV7()).String(),
+					EventID:        uuid.NewV7().String(),
+					TenantID:       uuid.NewV7().String(),
+					PaymentID:      uuid.NewV7().String(),
+					ReservationID:  uuid.NewV7().String(),
+					OrderID:        uuid.NewV7().String(),
 					Status:         provider.StatusDeclined,
 					DeclineCode:    "cancelled_before_payment",
 					EvidenceSource: payworker.EvidenceOperatorAsserted,
@@ -149,10 +149,10 @@ func TestEncodeRejectsInvalidOutcomes(t *testing.T) {
 	}{
 		{"missing_order_id", func(o *payworker.Outcome) { o.OrderID = "" }, validSucceededOutcome},
 		{"invalid_tenant_id", func(o *payworker.Outcome) { o.TenantID = "not-a-uuid" }, validSucceededOutcome},
-		{"invalid_payment_id", func(o *payworker.Outcome) { o.PaymentID = uuid.Nil.String() }, validSucceededOutcome},
-		{"nil_uuid_reservation", func(o *payworker.Outcome) { o.ReservationID = uuid.Nil.String() }, validSucceededOutcome},
+		{"invalid_payment_id", func(o *payworker.Outcome) { o.PaymentID = uuid.Nil().String() }, validSucceededOutcome},
+		{"nil_uuid_reservation", func(o *payworker.Outcome) { o.ReservationID = uuid.Nil().String() }, validSucceededOutcome},
 		{"uppercase_uuid_event", func(o *payworker.Outcome) { o.EventID = "019FF8C0-7248-795E-8260-53BEC31E66A1" }, validSucceededOutcome},
-		{"non_v7_event_id", func(o *payworker.Outcome) { o.EventID = uuid.New().String() }, validSucceededOutcome},
+		{"non_v7_event_id", func(o *payworker.Outcome) { o.EventID = uuid.NewV4().String() }, validSucceededOutcome},
 		{"zero_decided_at", func(o *payworker.Outcome) { o.DecidedAt = time.Time{} }, validSucceededOutcome},
 		{"processing_status", func(o *payworker.Outcome) { o.Status = provider.StatusProcessing }, validSucceededOutcome},
 		{"succeeded_missing_charge_id", func(o *payworker.Outcome) { o.ProviderChargeID = "" }, validSucceededOutcome},

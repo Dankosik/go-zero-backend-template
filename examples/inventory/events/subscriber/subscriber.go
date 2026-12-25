@@ -2,10 +2,11 @@ package subscriber
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"strings"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/proto"
@@ -80,14 +81,19 @@ type Outcome struct {
 
 func ServicePrincipal(logicalConsumer string) uuid.UUID {
 	if strings.TrimSpace(logicalConsumer) == "" {
-		return uuid.Nil
+		return uuid.Nil()
 	}
-	return uuid.NewSHA1(uuid.NameSpaceURL, []byte("urn:example:inventory:subscriber:"+logicalConsumer))
+	sum := sha256.Sum256([]byte("urn:example:inventory:subscriber:" + logicalConsumer))
+	var id uuid.UUID
+	copy(id[:], sum[:16])
+	id[6] = (id[6] & 0x0f) | 0x80
+	id[8] = (id[8] & 0x3f) | 0x80
+	return id
 }
 
 func AuthorizePrincipal(principal uuid.UUID) stock.Authorizer {
 	return func(_ context.Context, _ idempotency.RowQuerier, actor stock.Actor, action stock.Action, _ stock.Reservation) error {
-		if principal == uuid.Nil || !actor.Valid() || actor.PrincipalID != principal {
+		if principal == uuid.Nil() || !actor.Valid() || actor.PrincipalID != principal {
 			return stock.ErrForbidden
 		}
 		if action != stock.ActionConfirm && action != stock.ActionRelease {
@@ -165,7 +171,7 @@ func Decode(msg event.Message) (event.Identity, Outcome, error) {
 }
 
 func NewApply(sagaPrincipal uuid.UUID, authorize stock.Authorizer) (inbox.Apply, error) {
-	if sagaPrincipal == uuid.Nil || authorize == nil {
+	if sagaPrincipal == uuid.Nil() || authorize == nil {
 		return nil, ErrConfig
 	}
 	return inbox.Handle(Decode, func(ctx context.Context, tx pgx.Tx, _ inbox.Delivery, _ event.Identity, fact Outcome) error {
@@ -202,7 +208,7 @@ func NewApply(sagaPrincipal uuid.UUID, authorize stock.Authorizer) (inbox.Apply,
 }
 
 func NewMatch(sagaPrincipal uuid.UUID) (func(context.Context, pgx.Tx, inbox.Delivery) (bool, error), error) {
-	if sagaPrincipal == uuid.Nil {
+	if sagaPrincipal == uuid.Nil() {
 		return nil, ErrConfig
 	}
 	return func(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {

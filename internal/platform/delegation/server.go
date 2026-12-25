@@ -3,6 +3,7 @@ package delegation
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 
 	"google.golang.org/grpc"
@@ -64,7 +65,6 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 	if len(cfg.Peers) == 0 {
 		return nil, errors.New("delegation server requires at least one peer policy")
 	}
-	allowedPeers := make([]string, 0, len(cfg.Peers))
 	peers := make(map[string]frozenPeer, len(cfg.Peers))
 	clientToPeer := make(map[string]string)
 	needsTrust := false
@@ -101,13 +101,12 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 		} else if policy.ClientID != "" {
 			return nil, errors.New("service-only peer policy must not configure a delegation client ID")
 		}
-		allowedPeers = append(allowedPeers, peerDNS)
 		peers[peerDNS] = frozenPeer{clientID: policy.ClientID, methods: methods}
 	}
 	if needsTrust && (trust == nil || trust.Issuer() == "") {
 		return nil, errors.New("delegation server with RequiresUser methods requires an initialized trust source")
 	}
-	slices.Sort(allowedPeers)
+	allowedPeers := slices.Sorted(maps.Keys(peers))
 	return &Server{
 		trust:        trust,
 		audience:     cfg.Audience,

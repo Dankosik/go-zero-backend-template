@@ -1,10 +1,11 @@
 package resend
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
-	jsonv2 "encoding/json/v2"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -49,17 +50,11 @@ type Config struct {
 }
 
 func (c Config) WorkerLimit() int {
-	if c.MaxWorkers == 0 {
-		return defaultMaxWorkers
-	}
-	return c.MaxWorkers
+	return cmp.Or(c.MaxWorkers, defaultMaxWorkers)
 }
 
 func (c Config) Timeout() time.Duration {
-	if c.RequestTimeoutMillis == 0 {
-		return defaultTimeout
-	}
-	return time.Duration(c.RequestTimeoutMillis) * time.Millisecond
+	return cmp.Or(time.Duration(c.RequestTimeoutMillis)*time.Millisecond, defaultTimeout)
 }
 
 type Client struct {
@@ -178,10 +173,7 @@ func (c *Client) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, e
 		strings.ContainsFunc(req.IdempotencyKey, unicode.IsControl) {
 		return mailworker.Outbound{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
 	}
-	replyTo := req.ReplyTo
-	if replyTo == "" {
-		replyTo = c.replyTo
-	}
+	replyTo := cmp.Or(req.ReplyTo, c.replyTo)
 	payload := sendPayload{
 		From:    c.from,
 		To:      []string{req.To},
@@ -195,7 +187,7 @@ func (c *Client) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, e
 			{Name: "template", Value: req.TemplateTag},
 		},
 	}
-	body, err := json.Marshal(payload)
+	body, err := json.Marshal(payload, json.Deterministic(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
 	if err != nil {
 		return mailworker.Outbound{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
 	}
@@ -247,7 +239,7 @@ func (c *Client) sendBody(ctx context.Context, idemKey string, body []byte) (mai
 
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
 		var ok sendResponse
-		if err := jsonv2.Unmarshal(resp.Body, &ok); err != nil || !validMessageID(ok.ID) {
+		if err := json.Unmarshal(resp.Body, &ok); err != nil || !validMessageID(ok.ID) {
 			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeInvalidReply}
 		}
 		return mailworker.SendResult{
@@ -268,7 +260,7 @@ func classifyHTTPFailure(status int, raw []byte) error {
 		return &mailworker.SendError{Kind: mailworker.OutcomeRetryableConfig}
 	case http.StatusConflict:
 		var parsed apiError
-		if err := jsonv2.Unmarshal(raw, &parsed); err == nil && parsed.Name == "concurrent_idempotent_requests" {
+		if err := json.Unmarshal(raw, &parsed); err == nil && parsed.Name == "concurrent_idempotent_requests" {
 			return &mailworker.SendError{Kind: mailworker.OutcomeConcurrent}
 		}
 		return &mailworker.SendError{Kind: mailworker.OutcomeConflict}
@@ -334,7 +326,7 @@ func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, err
 		return EmailStatus{}, classifyHTTPFailure(resp.StatusCode, raw)
 	}
 	var status EmailStatus
-	if err := jsonv2.Unmarshal(raw, &status); err != nil || status.ID != emailID {
+	if err := json.Unmarshal(raw, &status); err != nil || status.ID != emailID {
 		return EmailStatus{}, mailworker.ErrInvalidReply
 	}
 	return status, nil

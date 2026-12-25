@@ -9,7 +9,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -169,12 +171,13 @@ func awaitWorkerSessionsClosed(t *testing.T, db *pgx.Conn) {
 
 func awaitPoolIdle(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for pool.Stat().AcquiredConns() != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("pool retained %d acquired conns", pool.Stat().AcquiredConns())
+	if _, err := backoff.Retry(t.Context(), func() (struct{}, error) {
+		if pool.Stat().AcquiredConns() == 0 {
+			return struct{}{}, nil
 		}
-		time.Sleep(10 * time.Millisecond)
+		return struct{}{}, fmt.Errorf("pool retained %d acquired conns", pool.Stat().AcquiredConns())
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(2*time.Second)); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -708,7 +711,7 @@ type otlpCollector struct {
 func (c *otlpCollector) add(path string, body []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	copied := append([]byte(nil), body...)
+	copied := bytes.Clone(body)
 	switch path {
 	case "/v1/traces":
 		c.traces = append(c.traces, copied)
@@ -720,8 +723,8 @@ func (c *otlpCollector) add(path string, body []byte) {
 func (c *otlpCollector) snapshot() (traces, metrics [][]byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	traces = append([][]byte(nil), c.traces...)
-	metrics = append([][]byte(nil), c.metrics...)
+	traces = slices.Clone(c.traces)
+	metrics = slices.Clone(c.metrics)
 	return traces, metrics
 }
 
@@ -795,13 +798,9 @@ func startBlackholeOTLPCollector(t *testing.T) (endpoint, caFile string, blocked
 }
 
 func cleanPGEnv(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, entry := range env {
-		if !strings.HasPrefix(entry, "PG") {
-			out = append(out, entry)
-		}
-	}
-	return out
+	return slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
+		return strings.HasPrefix(entry, "PG")
+	})
 }
 
 func writeWorkerTelemetryYAML(t *testing.T, pg postgres.Config, tel *telemetry.Config, extra string) string {
@@ -980,12 +979,13 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 
 	awaitCollectorMetric := func(t *testing.T, captured *otlpCollector, name string) {
 		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for !captured.hasMetric(name) {
-			if time.Now().After(deadline) {
-				t.Fatalf("collector did not receive metric %q before timeout", name)
+		if _, err := backoff.Retry(t.Context(), func() (struct{}, error) {
+			if captured.hasMetric(name) {
+				return struct{}{}, nil
 			}
-			time.Sleep(25 * time.Millisecond)
+			return struct{}{}, fmt.Errorf("collector did not receive metric %q before timeout", name)
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(5*time.Second)); err != nil {
+			t.Fatal(err)
 		}
 	}
 

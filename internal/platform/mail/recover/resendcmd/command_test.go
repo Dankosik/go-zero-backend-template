@@ -145,6 +145,37 @@ func TestConfigHandlerVerifyClosesIdleConnectionAndPreservesErrors(t *testing.T)
 		}
 	})
 
+	t.Run("new_verifier_nil_returns_nil_and_client_verifies", func(t *testing.T) {
+		if resendcmd.NewVerifier(nil) != nil {
+			t.Fatal("NewVerifier(nil) must return nil")
+		}
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer "+opSecret {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"email-nv-1","last_event":"delivered","created_at":"2026-12-22T00:00:00Z","tags":[{"name":"delivery_id","value":"` + deliveryID + `"}]}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		opClient, err := resend.New(resend.Config{
+			BaseURL:    srv.URL,
+			AccountID:  "acct-main",
+			APIKeyFile: writeSecret(t, opSecret),
+			CAFile:     writeCA(t, srv),
+			From:       "Invitations <no-reply@example.test>",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify := resendcmd.NewVerifier(opClient)
+		msg, err := verify(t.Context(), deliveryID, "email-nv-1")
+		if err != nil || msg.ProviderName != "resend" || msg.ProviderMessageID != "email-nv-1" ||
+			msg.DeliveryIDTag != deliveryID || msg.DedupeScope != opClient.DedupeScope() || msg.AcceptedAt.IsZero() {
+			t.Fatalf("NewVerifier = (%+v, %v)", msg, err)
+		}
+	})
+
 	t.Run("invalid_mail_or_operator_mail_rejected_without_leaking_secrets", func(t *testing.T) {
 		badOpKey := writeSecret(t, opSecret+"\nsecond-line")
 		cfgOp := resendcmd.Config{

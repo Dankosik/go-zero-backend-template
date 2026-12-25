@@ -17,9 +17,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/google/renameio/v2"
-	"github.com/google/uuid"
 
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/fixtures/broker"
@@ -156,7 +156,7 @@ func TestMessagingPressure(t *testing.T) {
 			t.Fatalf("missing overlap or storage evidence %+v", s)
 		}
 	}
-	key := uuid.NewString()
+	key := uuid.New().String()
 	first := request(ctx, addrs[0], key, draftBody)
 	first.expect(t, 201, "draftId")
 	relay := l.startRelay(t, nil)
@@ -179,7 +179,7 @@ func TestMessagingPressure(t *testing.T) {
 			group.Go(func() { replay = request(ctx, addrs[i%2], key, draftBody) })
 			group.Go(func() { nearby = standalone(ctx, neighbor) })
 			if blocked {
-				group.Go(func() { rejected = request(ctx, addrs[(i+1)%2], uuid.NewString(), draftBody) })
+				group.Go(func() { rejected = request(ctx, addrs[(i+1)%2], uuid.New().String(), draftBody) })
 			}
 			group.Wait()
 			cancel()
@@ -229,14 +229,14 @@ func TestMessagingPressure(t *testing.T) {
 	if burst.Limit != 0 || burst.ProbeErrors != before.ProbeErrors || burst.LSNBytes-before.LSNBytes < segment || burst.AllocatedBytes != before.AllocatedBytes || burst.Pending != 0 {
 		t.Fatalf("expected independent WAL pressure, got %+v", burst)
 	}
-	request(ctx, addrs[0], uuid.NewString(), draftBody).expect(t, 503, "dependency_unavailable")
+	request(ctx, addrs[0], uuid.New().String(), draftBody).expect(t, 503, "dependency_unavailable")
 	feed = true
 	refresh()
 	for i := range addrs {
 		wait(i, "open")
 	}
 	for i := range backlog {
-		request(ctx, addrs[i%2], uuid.NewString(), draftBody).expect(t, 201, "draftId")
+		request(ctx, addrs[i%2], uuid.New().String(), draftBody).expect(t, 201, "draftId")
 		await(t, "new obligation sampled", func() bool { return state(i%2).Pending == i+1 })
 	}
 	shut := wait(0, "backlog")
@@ -267,7 +267,7 @@ func TestMessagingPressure(t *testing.T) {
 		live := state(0)
 		return live.Reason == "recovering" && live.Limit == 1
 	})
-	request(ctx, addrs[0], uuid.NewString(), draftBody).expect(t, 201, "draftId")
+	request(ctx, addrs[0], uuid.New().String(), draftBody).expect(t, 201, "draftId")
 	var drained pressureReport
 	await(t, "useful completions after recovery", func() bool {
 		drained = state(0)
@@ -312,7 +312,7 @@ func TestMessagingPressure(t *testing.T) {
 	t.Run("diagnostic_write_failure", func(t *testing.T) {
 		check(t, os.Rename(filepath.Dir(paths[0]), filepath.Join(t.TempDir(), "offline")))
 		replicas[0].await(t, "pressure_status_unavailable")
-		id := uuid.NewString()
+		id := uuid.New().String()
 		saved := request(t.Context(), addrs[0], id, draftBody)
 		saved.expect(t, 201, "draftId")
 		assertSQL(t, l.admin(t, "orders"), `SELECT count(*)=1 FROM app.draft_request r

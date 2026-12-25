@@ -5,13 +5,15 @@ package authentication_test
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/tests/fixtures/oidc"
@@ -42,7 +44,7 @@ func testRefreshSingleSenderAndLogout(t *testing.T) {
 				arrived <- struct{}{}
 				select {
 				case <-release:
-					_ = json.NewEncoder(w).Encode(rotated)
+					_ = json.MarshalWrite(w, rotated)
 				case <-r.Context().Done():
 				}
 			})
@@ -98,7 +100,7 @@ func testRefreshConcurrentClaimRace(t *testing.T) {
 		arrived <- struct{}{}
 		select {
 		case <-release:
-			_ = json.NewEncoder(w).Encode(rotated)
+			_ = json.MarshalWrite(w, rotated)
 		case <-r.Context().Done():
 		}
 	})
@@ -120,20 +122,22 @@ func testRefreshConcurrentClaimRace(t *testing.T) {
 			results <- send(s, get(session, cookie).WithContext(ctx)).Code
 		}()
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		var waiting int
-		if err := lockTx.QueryRow(ctx, `SELECT count(*) FROM pg_locks
+	waitCtx, waitCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer waitCancel()
+	pending := errors.New("waiting for two refresh claim waiters")
+	var waiting int
+	_, err = backoff.Retry(waitCtx, func() (struct{}, error) {
+		if err := lockTx.QueryRow(waitCtx, `SELECT count(*) FROM pg_locks
 			WHERE relation = 'identity_sessions'::regclass AND mode = 'RowExclusiveLock' AND NOT granted`).Scan(&waiting); err != nil {
-			t.Fatal(err)
+			return struct{}{}, backoff.Permanent(err)
 		}
 		if waiting == 2 {
-			break
+			return struct{}{}, nil
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("expected two replicas racing on refresh claim, saw %d waiters", waiting)
-		}
-		time.Sleep(5 * time.Millisecond)
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("expected two replicas racing on refresh claim, saw %d waiters: %v", waiting, err)
 	}
 	if err := lockTx.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -199,7 +203,7 @@ func testRefreshBeforeSend(t *testing.T) {
 		if r.PostForm.Get("refresh_token") != f.provider.Latest().Refresh {
 			t.Error("pre-send failure lost the token")
 		}
-		_ = json.NewEncoder(w).Encode(rotated)
+		_ = json.MarshalWrite(w, rotated)
 	})
 	f.check(t, b, cookie, true, 200)
 	if f.provider.Refreshes() != 1 {
@@ -219,7 +223,7 @@ func testRefreshSurvivesCallerCancellationAfterClaim(t *testing.T) {
 		arrived <- struct{}{}
 		select {
 		case <-release:
-			_ = json.NewEncoder(w).Encode(rotated)
+			_ = json.MarshalWrite(w, rotated)
 		case <-r.Context().Done():
 			t.Error("provider refresh canceled when browser disconnected")
 		}
@@ -268,12 +272,12 @@ func testRefreshFallbackRechecksTrust(t *testing.T) {
 			} else {
 				p.Refresh(func(w http.ResponseWriter, _ *http.Request) {
 					loseTrust()
-					_ = json.NewEncoder(w).Encode(pair)
+					_ = json.MarshalWrite(w, pair)
 				})
 			}
 			f.check(t, s, cookie, true, 503)
 			p.Down(false)
-			p.Refresh(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(pair) })
+			p.Refresh(func(w http.ResponseWriter, _ *http.Request) { _ = json.MarshalWrite(w, pair) })
 			b := f.replica(t)
 			f.check(t, b, cookie, false, 200)
 			if p.Refreshes() != 1 {
@@ -306,7 +310,7 @@ func testRefreshAfterSigningKeyRetirement(t *testing.T) {
 	f.provider.Down(false)
 	pair := rotatedPair(t, f.provider)
 	f.provider.Refresh(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(pair)
+		_ = json.MarshalWrite(w, pair)
 	})
 	f.check(t, b, cookie, true, 200)
 	delete(f.cfg.Keys, "v1")
@@ -402,7 +406,7 @@ func testRefreshRejectsChangedGrants(t *testing.T) {
 				pair.Refresh = f.provider.Latest().Refresh
 			}
 			before := p.Refreshes()
-			p.Refresh(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(pair) })
+			p.Refresh(func(w http.ResponseWriter, _ *http.Request) { _ = json.MarshalWrite(w, pair) })
 			f.check(t, s, cookie, true, want)
 			f.check(t, s, cookie, false, 401)
 			if p.Refreshes() != before+1 {
@@ -458,7 +462,7 @@ func testRefreshLeaseCoversInBudgetExchangeAndFinish(t *testing.T) {
 			t.Error(err)
 		}
 		time.Sleep(200 * time.Millisecond)
-		_ = json.NewEncoder(w).Encode(rotated)
+		_ = json.MarshalWrite(w, rotated)
 	})
 	f.check(t, s, cookie, false, 200)
 	if lease <= 2*f.cfg.RefreshTimeout {

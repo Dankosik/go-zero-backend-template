@@ -4,14 +4,14 @@ package e2e_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -73,10 +73,7 @@ func TestPublicationDecisions(t *testing.T) {
 					return err
 				}
 				for binding := range routes {
-					id, err := uuid.NewV7()
-					if err != nil {
-						return err
-					}
+					id := uuid.NewV7()
 					msg, err := binding.Encode(id.String(), "1", 1, time.Now(), []byte{10, 1, 65})
 					if err != nil {
 						return err

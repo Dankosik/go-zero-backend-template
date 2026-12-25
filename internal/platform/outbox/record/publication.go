@@ -79,7 +79,7 @@ func newWithIdentity(destination string, msg event.Message, id event.Identity) (
 
 func validDestination(name string) bool {
 	return name != "" && utf8.ValidString(name) && !strings.ContainsAny(name, ".*>/\\") &&
-		strings.IndexFunc(name, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
+		!strings.ContainsFunc(name, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
 }
 
 func producerHeaders(h map[string][]string, id string) bool {

@@ -5,15 +5,15 @@ package e2e_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"os"
 	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 
@@ -120,7 +120,7 @@ func TestRecoveryCommands(t *testing.T) {
 	app, err := postgres.NewPool(ctx, "orders", pg.Config("orders_app"))
 	check(t, err)
 	defer app.Close()
-	check(t, rehearsal.Save(ctx, app, uuid.NewString()))
+	check(t, rehearsal.Save(ctx, app, uuid.New().String()))
 	var id int64
 	var pub outbox.PublishEventV1
 	check(t, orders.QueryRow(ctx, `UPDATE app.river_job SET state='discarded',finalized_at=now() WHERE kind=$1 RETURNING id,args`, outbox.Kind).Scan(&id, &pub))
@@ -138,7 +138,7 @@ func TestRecoveryCommands(t *testing.T) {
 		t.Fatal("missing scan result")
 	}
 
-	a := redrive.Approval{ID: uuid.NewString(), Consumer: auditName, Actor: marker, Reason: marker, Action: "inspect"}
+	a := redrive.Approval{ID: uuid.New().String(), Consumer: auditName, Actor: marker, Reason: marker, Action: "inspect"}
 	check(t, audit.QueryRow(ctx, "SELECT quarantine_id::text FROM app.inbox_quarantine").Scan(&a.CaseID))
 	cfg = map[string]any{"Postgres": pg.Config("audit_worker"), "Approval": map[string]any{
 		"ID": a.ID, "Consumer": a.Consumer, "CaseID": a.CaseID, "Action": a.Action, "Actor": a.Actor, "Reason": a.Reason,
@@ -152,20 +152,20 @@ func TestRecoveryCommands(t *testing.T) {
 		t.Fatal("missing inspection result")
 	}
 	invoke("audit-redrive", cfg, "recovery_denied", nil)
-	a.ID, a.Action, a.Budget = uuid.NewString(), "redrive", 1
+	a.ID, a.Action, a.Budget = uuid.New().String(), "redrive", 1
 	cfg["Approval"] = a
 	invoke("audit-redrive", cfg, "inbox commit uncertain", loseReply(audit, "audit_worker", "inbox_recovery", cfg, true))
 	assertSQL(t, audit, `SELECT result='started' AND finished_at IS NULL AND NOT EXISTS(TABLE app.inbox)
 		AND NOT EXISTS(TABLE app.audit_entry) FROM app.inbox_recovery WHERE decision_id=$1`, a.ID)
 
-	decision := map[string]any{"approval_id": uuid.NewString(), "job_id": id, "event_id": pub.EventID, "state": "discarded", "attempt": 0, "actor": marker, "action": "inspect", "reason": marker}
+	decision := map[string]any{"approval_id": uuid.New().String(), "job_id": id, "event_id": pub.EventID, "state": "discarded", "attempt": 0, "actor": marker, "action": "inspect", "reason": marker}
 	cfg = map[string]any{"Postgres": pg.Config("orders_worker"), "JetStream": s.Config(broker.Recovery), "Operator": marker, "ApprovalFile": config(t, decision)}
 	if out := invoke("orders-repair", cfg, "", nil); string(out) != "publication review recorded first=1 last=1 accepted_sequence=1\n" {
 		t.Fatalf("unexpected repair summary %q", out)
 	}
 	const uncertain = "publication repair unconfirmed"
 	invoke("orders-repair", cfg, uncertain, nil)
-	decision["approval_id"] = uuid.NewString()
+	decision["approval_id"] = uuid.New().String()
 	cfg["ApprovalFile"] = config(t, decision)
 	release := barrier(t, orders, "publication_repair", false)
 	invoke("orders-repair", cfg, uncertain, func(p *os.Process) {

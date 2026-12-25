@@ -48,21 +48,21 @@ func CanInviteEmail(email string) bool {
 
 	i.issueSecondToken(t)
 
-	configFor := func(listenOn, dbAddress, caFile, issuerCA, certFile, keyFile string) string {
-		return strings.NewReplacer(
-			"MaxConns: 1", "MaxConns: 2",
-			"ListenOn: 127.0.0.1:8443", "ListenOn: "+listenOn,
-			invitationDB, dbAddress,
-			"CAFile: /config/ca.crt", "CAFile: "+caFile,
-			"CAFile: /config/issuer.crt", "CAFile: "+issuerCA,
-			"CertFile: /config/server.crt", "CertFile: "+certFile,
-			"KeyFile: /config/server.key", "KeyFile: "+keyFile,
-		).Replace(i.config)
+	configFor := func(listenOn, dbAddress, caFile, issuerCA, certFile, keyFile string) []byte {
+		cfg := parseInvitationsConfig(t, i.config)
+		cfg.ListenOn = listenOn
+		cfg.Postgres.MaxConns = 2
+		cfg.Postgres.Address = dbAddress
+		cfg.Postgres.CAFile = caFile
+		cfg.Identity.CAFile = issuerCA
+		cfg.TLS.CertFile = certFile
+		cfg.TLS.KeyFile = keyFile
+		return marshalInvitationsConfig(t, cfg)
 	}
 
-	serveBinary := func(binary, cfgName, cfgBody string) string {
+	serveBinary := func(binary, cfgName string, cfgBody []byte) string {
 		t.Helper()
-		write(t, i.scratch+"/invitations_app/"+cfgName, []byte(cfgBody))
+		write(t, i.scratch+"/invitations_app/"+cfgName, cfgBody)
 		return i.start(t, "65532:65532", "/app", []string{
 			"--pid", "container:" + i.network,
 			"--mount", bind(binary, "/app"),
@@ -80,7 +80,9 @@ func CanInviteEmail(email string) bool {
 	t.Run("invalidV2Trust", func(t *testing.T) {
 		writeExpiredCert(t, i.scratch+"/invitations_app/expired.crt", i.scratch+"/invitations_app/expired.key")
 		for _, tc := range []struct {
-			name, cfg, cause string
+			name  string
+			cfg   []byte
+			cause string
 		}{
 			{
 				"expiredCert",

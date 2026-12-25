@@ -4,9 +4,10 @@ package jobs_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -264,13 +265,8 @@ func (at *attemptTelemetry) assertAttemptSequence(t *testing.T, want ...struct{ 
 		wantCounts[w.outcome]++
 	}
 	counts := at.metricCounts(t)
-	if len(counts) != len(wantCounts) {
+	if !maps.Equal(counts, wantCounts) {
 		t.Fatalf("jobs_attempts_total = %v, want %v", counts, wantCounts)
-	}
-	for outcome, wantCount := range wantCounts {
-		if counts[outcome] != wantCount {
-			t.Fatalf("jobs_attempts_total = %v, want %v", counts, wantCounts)
-		}
 	}
 	var attemptSpans []sdktrace.ReadOnlySpan
 	for _, s := range at.spanRecorder.Ended() {

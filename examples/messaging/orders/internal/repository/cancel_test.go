@@ -6,8 +6,7 @@ import (
 	"math"
 	"strings"
 	"testing"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/internal/platform/idempotency"
@@ -33,13 +32,13 @@ func TestCancelGuardsFailClosed(t *testing.T) {
 		want error
 	}{
 		{"nil_can_order", func(r *repository.CancelRequest) { r.CanOrder = nil }, repository.ErrForbidden},
-		{"nil_tenant", func(r *repository.CancelRequest) { r.TenantID = uuid.Nil.String() }, repository.ErrForbidden},
+		{"nil_tenant", func(r *repository.CancelRequest) { r.TenantID = uuid.Nil().String() }, repository.ErrForbidden},
 		{"noncanonical_tenant", func(r *repository.CancelRequest) { r.TenantID = strings.ToUpper(r.TenantID) }, repository.ErrForbidden},
 		{"nil_principal", func(r *repository.CancelRequest) { r.PrincipalID = "" }, repository.ErrForbidden},
 		{"noncanonical_principal", func(r *repository.CancelRequest) { r.PrincipalID = strings.ToUpper(r.PrincipalID) }, repository.ErrForbidden},
-		{"nil_key", func(r *repository.CancelRequest) { r.Key = uuid.Nil.String() }, repository.ErrInvalidInput},
+		{"nil_key", func(r *repository.CancelRequest) { r.Key = uuid.Nil().String() }, repository.ErrInvalidInput},
 		{"noncanonical_key", func(r *repository.CancelRequest) { r.Key = strings.ToUpper(r.Key) }, repository.ErrInvalidInput},
-		{"nil_draft_id", func(r *repository.CancelRequest) { r.Intent.DraftID = uuid.Nil.String() }, repository.ErrInvalidInput},
+		{"nil_draft_id", func(r *repository.CancelRequest) { r.Intent.DraftID = uuid.Nil().String() }, repository.ErrInvalidInput},
 		{"noncanonical_draft_id", func(r *repository.CancelRequest) { r.Intent.DraftID = strings.ToUpper(r.Intent.DraftID) }, repository.ErrInvalidInput},
 		{"zero_revision", func(r *repository.CancelRequest) { r.Intent.ExpectedRevision = 0 }, repository.ErrInvalidInput},
 		{"negative_revision", func(r *repository.CancelRequest) { r.Intent.ExpectedRevision = -1 }, repository.ErrInvalidInput},
@@ -102,7 +101,7 @@ func TestCancelIntentAndScope(t *testing.T) {
 		{"zero_revision", repository.CancelIntent{DraftID: draftID, ExpectedRevision: 0}, false},
 		{"negative_revision", repository.CancelIntent{DraftID: draftID, ExpectedRevision: -1}, false},
 		{"max_int64_revision", repository.CancelIntent{DraftID: draftID, ExpectedRevision: math.MaxInt64}, false},
-		{"nil_draft_id", repository.CancelIntent{DraftID: uuid.Nil.String(), ExpectedRevision: 1}, false},
+		{"nil_draft_id", repository.CancelIntent{DraftID: uuid.Nil().String(), ExpectedRevision: 1}, false},
 		{"noncanonical_draft_id", repository.CancelIntent{DraftID: strings.ToUpper(draftID), ExpectedRevision: 1}, false},
 		{"empty_draft_id", repository.CancelIntent{DraftID: "", ExpectedRevision: 1}, false},
 	} {

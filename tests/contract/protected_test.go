@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -16,12 +16,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
@@ -38,23 +38,6 @@ import (
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/probe"
 )
-
-type safeBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *safeBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *safeBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
 
 func testAuth(ready func(context.Context) bool, authenticate func(*http.Request) (*http.Request, error)) web.Auth {
 	var mw rest.Middleware
@@ -344,9 +327,10 @@ func TestProtectedRoutingFailures(t *testing.T) {
 			t.Fatalf("unexpected verifier panic response: %d header=%v", reply.Code, reply.Result().Header)
 		}
 		var event struct {
-			Status     int
-			Code, Span string
-			Panic      bool
+			Status int    `json:"status"`
+			Code   string `json:"code"`
+			Span   string `json:"span"`
+			Panic  bool   `json:"panic"`
 		}
 		spans := recorder.Ended()[spanStart:]
 		if json.Unmarshal(logs.Bytes()[start:], &event) != nil || event.Status != 500 || event.Code != "internal" || !event.Panic || len(spans) != 1 || event.Span != spans[0].SpanContext().SpanID().String() {
@@ -473,18 +457,17 @@ func runProtectedDrainChild(t *testing.T) {
 			switch body.Name {
 			case "hold", "cancel":
 				_ = os.WriteFile(enteredFile, []byte(body.Name), 0o600)
-				for {
+				waiting := errors.New("waiting for release")
+				if _, err := backoff.Retry(r.Context(), func() (struct{}, error) {
 					if _, err := os.Stat(releaseFile); err == nil {
-						break
+						return struct{}{}, nil
 					}
-					select {
-					case <-r.Context().Done():
-						if errors.Is(r.Context().Err(), context.Canceled) {
-							_ = os.WriteFile(canceledFile, []byte("1"), 0o600)
-						}
-						return
-					case <-time.After(10 * time.Millisecond):
+					return struct{}{}, waiting
+				}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+					if errors.Is(r.Context().Err(), context.Canceled) {
+						_ = os.WriteFile(canceledFile, []byte("1"), 0o600)
 					}
+					return
 				}
 			case "timeout":
 				<-r.Context().Done()
@@ -522,7 +505,7 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 		"TEST_PROTECTED_LISTEN="+listenOn,
 		"TEST_PROTECTED_ISSUER="+provider.Issuer,
 	)
-	var childOut safeBuffer
+	var childOut probe.SyncBuffer
 	cmd.Stdout, cmd.Stderr = &childOut, &childOut
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -550,17 +533,21 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 	defer client.CloseIdleConnections()
 
 	baseURL := "https://" + listenOn
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	readyCtx, cancelReady := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelReady()
+	notReady := errors.New("protected server not ready")
+	if _, err := backoff.Retry(readyCtx, func() (struct{}, error) {
 		resp, err := client.Get(baseURL + "/readyz")
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
-			}
+		if err != nil {
+			return struct{}{}, err
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("protected server did not become ready: %s", childOut.String())
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return struct{}{}, nil
 		}
+		return struct{}{}, notReady
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatalf("protected server did not become ready: %s", childOut.String())
 	}
 
 	readTok := provider.SignAccess(t, map[string]any{"sub": "reader", "scope": "items.read"})
@@ -630,16 +617,23 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 	releaseFile := filepath.Join(dir, "release")
 	canceledFile := filepath.Join(dir, "canceled")
 
+	awaitFile := func(path string, timeout time.Duration, failure func() string) {
+		t.Helper()
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), timeout)
+		defer cancelWait()
+		missing := errors.New("marker file missing")
+		if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
+			if _, err := os.Stat(path); err == nil {
+				return struct{}{}, nil
+			}
+			return struct{}{}, missing
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			t.Fatal(failure())
+		}
+	}
 	waitEntered := func() {
 		t.Helper()
-		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			if _, err := os.Stat(enteredFile); err == nil {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("handler did not enter: %s", childOut.String())
-			}
-		}
+		awaitFile(enteredFile, 3*time.Second, func() string { return "handler did not enter: " + childOut.String() })
 	}
 
 	cancelCtx, cancelReq := context.WithCancel(t.Context())
@@ -663,21 +657,16 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled request returned %v, want context.Canceled", err)
 	}
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, err := os.Stat(canceledFile); err == nil {
-			break
+	awaitFile(canceledFile, 2*time.Second, func() string { return "handler did not observe client cancellation" })
+	reopenCtx, cancelReopen := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelReopen()
+	if _, err := backoff.Retry(reopenCtx, func() (struct{}, error) {
+		if readyCode, _, _, readyErr := sendReq(reopenCtx, http.MethodGet, "/readyz", "", "", ""); readyErr == nil && readyCode == http.StatusOK {
+			return struct{}{}, nil
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("handler did not observe client cancellation")
-		}
-	}
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if readyCode, _, _, readyErr := sendReq(t.Context(), http.MethodGet, "/readyz", "", "", ""); readyErr == nil && readyCode == http.StatusOK {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("admission slot did not reopen after client cancellation: %s", childOut.String())
-		}
+		return struct{}{}, notReady
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatalf("admission slot did not reopen after client cancellation: %s", childOut.String())
 	}
 	_ = os.Remove(enteredFile)
 

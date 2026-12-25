@@ -3,12 +3,12 @@ package projection
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"math"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -178,10 +178,7 @@ func (s *Store) advance(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id eve
 }
 
 func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id event.Identity) error {
-	next, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
+	next := uuid.NewV7()
 	msg, err := applied.Encode(next.String(), id.Entity, id.Revision, time.Now(), d.Message.Data)
 	if err != nil {
 		return err

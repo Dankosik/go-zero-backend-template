@@ -76,8 +76,7 @@ func TestReasonErrorsImplementJobReason(t *testing.T) {
 		payenqueue.ErrSourceUnavailable,
 	}
 	for _, err := range sentinels {
-		var re jobs.ReasonError
-		ok := errors.As(err, &re)
+		re, ok := errors.AsType[jobs.ReasonError](err)
 		if !ok || re.JobReason() == "" || re.JobReason() != err.Error() {
 			t.Fatalf("sentinel %v does not satisfy jobs.ReasonError cleanly", err)
 		}

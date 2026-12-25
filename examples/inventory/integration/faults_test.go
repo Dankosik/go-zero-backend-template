@@ -4,15 +4,16 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/zeromicro/go-zero/rest"
 
@@ -20,6 +21,7 @@ import (
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 func installCommitBarrier(t *testing.T, admin *pgx.Conn, table string, lockID int64) {
@@ -28,7 +30,7 @@ func installCommitBarrier(t *testing.T, admin *pgx.Conn, table string, lockID in
 	if _, err := admin.Exec(ctx, `CREATE FUNCTION app.inventory_commit_barrier() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
 	PERFORM set_config('lock_timeout', '3s', true);
-	PERFORM pg_advisory_xact_lock(`+itoa(lockID)+`);
+	PERFORM pg_advisory_xact_lock(`+strconv.FormatInt(lockID, 10)+`);
 	RETURN NEW;
 END;
 $$;
@@ -48,36 +50,13 @@ CREATE CONSTRAINT TRIGGER inventory_commit_barrier
 	})
 }
 
-func itoa(v int64) string {
-	var buf [20]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return string(buf[i:])
-}
-
 func waitCommitBlocked(t *testing.T, admin *pgx.Conn, blockerPID uint32) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for {
-		var waiting bool
-		err := admin.QueryRow(ctx, `SELECT EXISTS (
-			SELECT FROM pg_stat_activity
-			WHERE usename = 'inventory_app' AND state = 'active'
-			  AND lower(query) = 'commit' AND $1 = ANY(pg_blocking_pids(pid))
-		)`, blockerPID).Scan(&waiting)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, admin, 5*time.Second, 5*time.Millisecond, `SELECT EXISTS (
+		SELECT FROM pg_stat_activity
+		WHERE usename = 'inventory_app' AND state = 'active'
+		  AND lower(query) = 'commit' AND $1 = ANY(pg_blocking_pids(pid))
+	)`, blockerPID)
 }
 
 func mountStore(t *testing.T, store stock.Store, actor stock.Actor) http.HandlerFunc {
@@ -99,9 +78,9 @@ func mountStore(t *testing.T, store stock.Store, actor stock.Actor) http.Handler
 func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 	w := newWarehouse(t)
 	ctx := t.Context()
-	tenant := uuid.Must(uuid.NewV7())
-	actor := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
-	buyer2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	tenant := uuid.NewV7()
+	actor := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
+	buyer2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
 	recoveryStore := stock.Store{DB: w.app, Authorize: allowAuthorizer}
 
 	t.Run("reserve_commit_reply_lost", func(t *testing.T) {
@@ -125,8 +104,8 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		installCommitBarrier(t, operator, "stock_reservation", 9101)
 
 		serveGated := mountStore(t, stock.Store{DB: gatedPool, Authorize: allowAuthorizer}, actor)
-		orderID := uuid.Must(uuid.NewV7())
-		key := uuid.Must(uuid.NewV7())
+		orderID := uuid.NewV7()
+		key := uuid.NewV7()
 		body := `{"orderId":"` + orderID.String() + `","sku":"` + sku + `","quantity":1}`
 		rec := httptest.NewRecorder()
 		done := make(chan struct{})
@@ -180,8 +159,8 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 	t.Run("release_commit_reply_lost_and_recaptured", func(t *testing.T) {
 		sku := "LOSS-REL-1"
 		w.seed(t, tenant, sku, 1)
-		order1 := uuid.Must(uuid.NewV7())
-		h1, _, err := recoveryStore.Reserve(ctx, actor, stock.ReserveRequest{OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		order1 := uuid.NewV7()
+		h1, _, err := recoveryStore.Reserve(ctx, actor, stock.ReserveRequest{OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -204,7 +183,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		installCommitBarrier(t, operator, "stock_reservation_decision", 9102)
 
 		serveGated := mountStore(t, stock.Store{DB: gatedPool, Authorize: allowAuthorizer}, actor)
-		relKey := uuid.Must(uuid.NewV7())
+		relKey := uuid.NewV7()
 		path := "/v1/reservations/" + h1.ID.String() + "/release"
 		body := `{"orderId":"` + order1.String() + `","reason":"payment_declined","evidenceRef":"pay-loss-1"}`
 		rec := httptest.NewRecorder()
@@ -234,7 +213,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 			t.Fatalf("lost release commit = %d body=%s, want 500 outcome_unknown", rec.Code, rec.Body.String())
 		}
 
-		h2, _, err := recoveryStore.Reserve(ctx, buyer2, stock.ReserveRequest{OrderID: uuid.Must(uuid.NewV7()), SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		h2, _, err := recoveryStore.Reserve(ctx, buyer2, stock.ReserveRequest{OrderID: uuid.NewV7(), SKU: sku, Quantity: 1, Key: uuid.NewV7()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +255,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		reqCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
 		defer cancel()
 		_, _, err = recoveryStore.Reserve(reqCtx, actor, stock.ReserveRequest{
-			OrderID: uuid.Must(uuid.NewV7()), SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+			OrderID: uuid.NewV7(), SKU: sku, Quantity: 1, Key: uuid.NewV7(),
 		})
 		if !errors.Is(err, stock.ErrDependencyTimeout) && !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("blocked reserve returned %v, want timeout", err)

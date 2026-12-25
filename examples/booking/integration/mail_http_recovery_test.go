@@ -6,21 +6,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
-	"encoding/pem"
-	"fmt"
-	"io"
+	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/zeromicro/go-zero/rest"
 
@@ -34,135 +30,9 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
-
-type bookingCrashRecord struct {
-	id   string
-	body []byte
-}
-
-type bookingCrashProvider struct {
-	srv        *httptest.Server
-	caFile     string
-	apiKey     string
-	apiKeyFile string
-	accountID  string
-	mu         sync.Mutex
-	postsByKey map[string]int
-	accepted   map[string]bookingCrashRecord
-	seq        int
-	hold       map[string]struct {
-		accepted chan struct{}
-		release  chan struct{}
-	}
-}
-
-func startBookingCrashProvider(t *testing.T) *bookingCrashProvider {
-	t.Helper()
-	p := &bookingCrashProvider{
-		apiKey:     "booking-worker-secret-" + uuid.NewString(),
-		accountID:  "booking-crash-acct",
-		postsByKey: make(map[string]int),
-		accepted:   make(map[string]bookingCrashRecord),
-		hold: make(map[string]struct {
-			accepted chan struct{}
-			release  chan struct{}
-		}),
-	}
-	p.srv = httptest.NewTLSServer(http.HandlerFunc(p.handle))
-	t.Cleanup(p.srv.Close)
-
-	dir := t.TempDir()
-	p.caFile = filepath.Join(dir, "ca.crt")
-	p.apiKeyFile = filepath.Join(dir, "api_key")
-	check(t, os.WriteFile(p.caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.srv.Certificate().Raw}), 0o600))
-	check(t, os.WriteFile(p.apiKeyFile, []byte(p.apiKey+"\n"), 0o600))
-	return p
-}
-
-func (p *bookingCrashProvider) config(from string) resend.Config {
-	return resend.Config{
-		BaseURL:              p.srv.URL,
-		AccountID:            p.accountID,
-		APIKeyFile:           p.apiKeyFile,
-		CAFile:               p.caFile,
-		From:                 from,
-		RequestTimeoutMillis: 2000,
-		MaxWorkers:           1,
-	}
-}
-
-func (p *bookingCrashProvider) holdNextAccept(key string) (<-chan struct{}, func()) {
-	acc := make(chan struct{})
-	rel := make(chan struct{})
-	var once sync.Once
-	p.mu.Lock()
-	p.hold[key] = struct {
-		accepted chan struct{}
-		release  chan struct{}
-	}{accepted: acc, release: rel}
-	p.mu.Unlock()
-	return acc, func() { once.Do(func() { close(rel) }) }
-}
-
-func (p *bookingCrashProvider) counts(key string) (networkPosts, uniqueAccepted int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	networkPosts = p.postsByKey[key]
-	if _, ok := p.accepted[key]; ok {
-		uniqueAccepted = 1
-	}
-	return networkPosts, uniqueAccepted
-}
-
-func (p *bookingCrashProvider) handle(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer "+p.apiKey {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	if r.Method != http.MethodPost || r.URL.Path != "/emails" {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	key := r.Header.Get("Idempotency-Key")
-	p.mu.Lock()
-	p.postsByKey[key]++
-	if existing, ok := p.accepted[key]; ok {
-		p.mu.Unlock()
-		if !bytes.Equal(existing.body, raw) {
-			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`{"statusCode":409,"name":"invalid_idempotent_request"}`))
-			return
-		}
-		w.Header().Set("Idempotent-Replayed", "true")
-		_, _ = fmt.Fprintf(w, `{"id":%q}`, existing.id)
-		return
-	}
-	p.seq++
-	id := fmt.Sprintf("booking-msg-%04d", p.seq)
-	p.accepted[key] = bookingCrashRecord{id: id, body: raw}
-	h, hasHold := p.hold[key]
-	if hasHold {
-		delete(p.hold, key)
-	}
-	p.mu.Unlock()
-
-	if hasHold {
-		close(h.accepted)
-		select {
-		case <-h.release:
-		case <-r.Context().Done():
-		}
-		panic(http.ErrAbortHandler)
-	}
-	_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
-}
 
 func TestBookingMailRestartAfterLostReply(t *testing.T) {
 	cluster := pgtest.Start(t)
@@ -221,12 +91,14 @@ func TestBookingMailRestartAfterLostReply(t *testing.T) {
 		tb.Helper()
 		r := httptest.NewRequestWithContext(ctx, http.MethodPost, reservations, bytes.NewBufferString(`{"room":"`+room+`"}`))
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+		r.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 		r.Header.Set("Authorization", "Bearer "+p.SignAccess(tb, map[string]any{
 			"sub": "employee", "scope": "booking.read booking.write",
 		}))
 		w := expect(tb, server.Serve, r, http.StatusCreated)
-		var out struct{ ID string }
+		var out struct {
+			ID string `json:"id"`
+		}
 		check(tb, json.Unmarshal(w.Body.Bytes(), &out))
 		var deliveryID string
 		check(tb, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", out.ID).Scan(&deliveryID))
@@ -240,8 +112,9 @@ func TestBookingMailRestartAfterLostReply(t *testing.T) {
 		t.Fatalf("build booking worker: %v\n%s", err, out)
 	}
 
-	prov := startBookingCrashProvider(t)
-	mailCfg := prov.config("Booking <no-reply@example.test>")
+	prov := mailtest.Start(t)
+	mailCfg := prov.Config("Booking <no-reply@example.test>")
+	mailCfg.MaxWorkers = 1
 	client, err := resend.New(mailCfg)
 	check(t, err)
 	t.Cleanup(client.CloseIdleConnections)
@@ -336,7 +209,7 @@ func TestBookingMailRestartAfterLostReply(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resID, delID := bookRoom(t, tc.room)
-			acceptedCh, releaseResp := prov.holdNextAccept(delID)
+			acceptedCh, releaseResp := prov.HoldNextAccept(delID)
 			defer releaseResp()
 
 			proc1 := startWorker(t)
@@ -353,14 +226,11 @@ func TestBookingMailRestartAfterLostReply(t *testing.T) {
 			<-proc1.done
 			releaseResp()
 
-			posts, accepted := prov.counts(delID)
-			if posts != 1 || accepted != 1 {
-				t.Fatalf("after crash counts posts=%d accepted=%d, want 1 and 1", posts, accepted)
+			first, ok := prov.ByKey(delID)
+			if prov.CallsFor(delID) != 1 || !ok {
+				t.Fatalf("after crash counts posts=%d accepted=%v, want 1 and true", prov.CallsFor(delID), ok)
 			}
-			prov.mu.Lock()
-			first := prov.accepted[delID]
-			prov.mu.Unlock()
-			wantHash := sha256.Sum256(append([]byte(delID+"\x00"), first.body...))
+			wantHash := sha256.Sum256(append([]byte(delID+"\x00"), first.RawBody...))
 			var savedHash []byte
 			check(t, admin.QueryRow(ctx, "SELECT request_sha256 FROM app.mail_deliveries WHERE delivery_id=$1", delID).Scan(&savedHash))
 			if !bytes.Equal(savedHash, wantHash[:]) {
@@ -394,9 +264,9 @@ func TestBookingMailRestartAfterLostReply(t *testing.T) {
 				t.Fatalf("booking worker graceful shutdown failed: %v stderr=%q", proc2.waitErr, proc2.stderr.String())
 			}
 
-			postsAfter, acceptedAfter := prov.counts(delID)
-			if postsAfter != tc.wantPosts || acceptedAfter != 1 {
-				t.Fatalf("after restart counts posts=%d accepted=%d, want %d and 1", postsAfter, acceptedAfter, tc.wantPosts)
+			_, okAfter := prov.ByKey(delID)
+			if prov.CallsFor(delID) != tc.wantPosts || !okAfter {
+				t.Fatalf("after restart counts posts=%d accepted=%v, want %d and true", prov.CallsFor(delID), okAfter, tc.wantPosts)
 			}
 			finalRep, err := mailrecover.Inspect(ctx, workerPool, delID, inspectHandler)
 			check(t, err)
@@ -404,7 +274,7 @@ func TestBookingMailRestartAfterLostReply(t *testing.T) {
 				t.Fatalf("unexpected final booking Inspect: %+v", finalRep)
 			}
 			if tc.wantReplay {
-				if finalRep.ProviderMessageID != first.id || finalRep.ProviderReplayed == nil || !*finalRep.ProviderReplayed || finalRep.AttemptCount != 2 {
+				if finalRep.ProviderMessageID != first.ID || finalRep.ProviderReplayed == nil || !*finalRep.ProviderReplayed || finalRep.AttemptCount != 2 {
 					t.Fatalf("expected replayed booking acceptance: %+v", finalRep)
 				}
 			} else if finalRep.LastErrorCode != tc.wantErrCode || finalRep.AttemptCount != 1 {

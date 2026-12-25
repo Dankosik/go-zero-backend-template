@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -91,7 +92,7 @@ type collectorCapture struct {
 func (c *collectorCapture) add(path string, body []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	copied := append([]byte(nil), body...)
+	copied := bytes.Clone(body)
 	switch path {
 	case "/v1/traces":
 		c.traces = append(c.traces, copied)
@@ -103,7 +104,7 @@ func (c *collectorCapture) add(path string, body []byte) {
 func (c *collectorCapture) snapshot() (traces, metrics [][]byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([][]byte(nil), c.traces...), append([][]byte(nil), c.metrics...)
+	return slices.Clone(c.traces), slices.Clone(c.metrics)
 }
 
 func TestConfigValidation(t *testing.T) {

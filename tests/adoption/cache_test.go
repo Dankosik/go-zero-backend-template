@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgerrcode"
 	"go.yaml.in/yaml/v2"
 
 	"example.com/backend/tests/fixtures/adoptiontest"
@@ -141,7 +142,7 @@ func TestCache(t *testing.T) {
 		app := l.serve(t)
 		l.probe(t, "TestMarkers")
 		output := stop(t, app)
-		if strings.Contains(output, "discarded request fixture") || strings.Contains(output, "P0001") {
+		if strings.Contains(output, "discarded request fixture") || strings.Contains(output, pgerrcode.RaiseException) {
 			t.Fatal("driver error text leaked into application output")
 		}
 		server, err := exec.CommandContext(t.Context(), "docker", "logs", l.pg).CombinedOutput()

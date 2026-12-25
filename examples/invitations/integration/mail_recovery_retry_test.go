@@ -7,14 +7,15 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
+	"example.com/backend/internal/platform/mail/recover/resendcmd"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/postgres"
@@ -54,7 +55,7 @@ func TestInvitationMailRecoveryRiverRetry(t *testing.T) {
 
 	createInvitation := func(tb *testing.T, email string) string {
 		tb.Helper()
-		invID := uuid.NewString()
+		invID := uuid.New().String()
 		tx, err := appPool.Begin(ctx)
 		check(tb, err)
 		_, err = tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
@@ -87,7 +88,7 @@ func TestInvitationMailRecoveryRiverRetry(t *testing.T) {
 	handler := mailrecover.Handler{
 		Prepare:            prepare.Prepare,
 		Transport:          workerClient,
-		Verify:             resendVerify(opClient),
+		Verify:             resendcmd.NewVerifier(opClient),
 		CheckAccess:        prepare.CheckSourceAccess,
 		DispatchSettleWait: 10 * time.Millisecond,
 	}
@@ -124,7 +125,7 @@ func TestInvitationMailRecoveryRiverRetry(t *testing.T) {
 
 				callsBefore := mailSrv.Calls()
 				_, err = mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-					ID: uuid.NewString(), DeliveryID: delID, Action: mailrecover.ActionRetry,
+					ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionRetry,
 					Actor: "ops-inv", Reason: "must fail on " + mode,
 					ExpectedStatus: "retryable", ExpectedAttempt: 1,
 					ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
@@ -160,7 +161,7 @@ func TestInvitationMailRecoveryRiverRetry(t *testing.T) {
 		<-started
 
 		_, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delRun, Action: mailrecover.ActionRetry,
+			ID: uuid.New().String(), DeliveryID: delRun, Action: mailrecover.ActionRetry,
 			Actor: "ops-inv", Reason: "must reject running job",
 			ExpectedStatus: "pending", ExpectedAttempt: 0,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
@@ -188,7 +189,7 @@ func TestInvitationMailRecoveryRiverRetry(t *testing.T) {
 
 		callsBefore := mailSrv.Calls()
 		_, err = mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delBad, Action: mailrecover.ActionRetry,
+			ID: uuid.New().String(), DeliveryID: delBad, Action: mailrecover.ActionRetry,
 			Actor: "ops-inv", Reason: "stale attempt rejected",
 			ExpectedStatus: "retryable", ExpectedAttempt: 2,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
@@ -198,7 +199,7 @@ func TestInvitationMailRecoveryRiverRetry(t *testing.T) {
 		}
 
 		_, err = mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delBad, Action: mailrecover.ActionRetry,
+			ID: uuid.New().String(), DeliveryID: delBad, Action: mailrecover.ActionRetry,
 			Actor: "ops-inv", Reason: "attempt exceeds max_attempts",
 			ExpectedStatus: "retryable", ExpectedAttempt: 2,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
@@ -235,7 +236,7 @@ func TestInvitationMailRecoveryRiverRetry(t *testing.T) {
 			go func(op string) {
 				<-start
 				rep, runErr := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-					ID: uuid.NewString(), DeliveryID: delRace, Action: mailrecover.ActionRetry,
+					ID: uuid.New().String(), DeliveryID: delRace, Action: mailrecover.ActionRetry,
 					Actor: op, Reason: "concurrent operator retry",
 					ExpectedStatus: "retryable", ExpectedAttempt: 1,
 					ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
@@ -282,7 +283,7 @@ func TestInvitationMailRecoveryRiverRetry(t *testing.T) {
 			WHERE d.delivery_id=$1`, delID)
 
 		approval := mailrecover.Approval{
-			ID: uuid.NewString(), DeliveryID: delID, Action: mailrecover.ActionRetryIdempotent,
+			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionRetryIdempotent,
 			Actor: "ops-inv", Reason: "replay within idempotency window",
 			ExpectedStatus: "uncertain", ExpectedAttempt: 1,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,

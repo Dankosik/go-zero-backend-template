@@ -5,7 +5,7 @@ package handler_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net"
 	"net/http"
@@ -16,8 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
@@ -116,17 +116,8 @@ func mount(t *testing.T, cluster *pgtest.Cluster, target, access string) (*svc.S
 
 func pending(t *testing.T, db *pgx.Conn, wait string, count int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	for {
-		var blocked bool
-		check(t, db.QueryRow(ctx, `SELECT count(*)=$2 FROM pg_catalog.pg_locks
-            WHERE NOT granted AND locktype=$1`, wait, count).Scan(&blocked))
-		if blocked {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, db, time.Second, time.Millisecond, `SELECT count(*)=$2 FROM pg_catalog.pg_locks
+        WHERE NOT granted AND locktype=$1`, wait, count)
 }
 
 func checkDrafts(t *testing.T, cluster *pgtest.Cluster, want int) {
@@ -201,7 +192,7 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 	check(t, err)
 	for _, path := range []string{"initial", "catalog failure", "conflicting insert"} {
 		t.Run(path, func(t *testing.T) {
-			k := `"` + uuid.NewString() + `"`
+			k := `"` + uuid.New().String() + `"`
 			revoked.Store(true)
 			ctx := t.Context()
 			before := catalog.calls.Load()
@@ -346,8 +337,8 @@ func TestOrdersReplay(t *testing.T) {
 	checkDrafts(t, cluster, 0)
 
 	bad := repository.Request{
-		TenantID: uuid.NewString(), PrincipalID: uuid.NewString(), Key: uuid.NewString(),
-		Intent: repository.Intent{ProductID: uuid.Nil.String(), Quantity: 1, AmountMinor: 100, Currency: "USD", OfferRevision: 7},
+		TenantID: uuid.New().String(), PrincipalID: uuid.New().String(), Key: uuid.New().String(),
+		Intent: repository.Intent{ProductID: uuid.Nil().String(), Quantity: 1, AmountMinor: 100, Currency: "USD", OfferRevision: 7},
 	}
 	if _, err := service.Drafts.Store.Save(ctx, bad, func() bool { return true }); err == nil {
 		t.Fatal("event encoding with zero product ID unexpectedly succeeded")
@@ -406,7 +397,7 @@ func TestOrdersReplay(t *testing.T) {
 	}
 	before, err := os.ReadFile(dir + "/calls")
 	check(t, err)
-	problem(t, post(ctx, b, strings.Replace(body, product, uuid.NewString(), 1), key), 403, "forbidden")
+	problem(t, post(ctx, b, strings.Replace(body, product, uuid.New().String(), 1), key), 403, "forbidden")
 	unread := strings.NewReader(body)
 	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/drafts", unread)
 	unauthorized := httptest.NewRecorder()
@@ -432,7 +423,7 @@ func TestOrdersReplay(t *testing.T) {
 	check(t, catalog.Process.Kill())
 	_ = catalog.Wait()
 	start := time.Now()
-	problem(t, post(ctx, b, body, `"`+uuid.NewString()+`"`), 503, "dependency_unavailable")
+	problem(t, post(ctx, b, body, `"`+uuid.New().String()+`"`), 503, "dependency_unavailable")
 	if time.Since(start) > time.Second {
 		t.Fatal("new work exceeded dependency budget")
 	}
@@ -442,8 +433,8 @@ func TestOrdersReplay(t *testing.T) {
 	checkDrafts(t, cluster, 1)
 
 	for _, scope := range []repository.Request{
-		{TenantID: "10000000-0000-4000-8000-000000000001", PrincipalID: uuid.NewString()},
-		{TenantID: uuid.NewString(), PrincipalID: "20000000-0000-4000-8000-000000000001"},
+		{TenantID: "10000000-0000-4000-8000-000000000001", PrincipalID: uuid.New().String()},
+		{TenantID: uuid.New().String(), PrincipalID: "20000000-0000-4000-8000-000000000001"},
 	} {
 		scope.Key, scope.Intent = strings.Trim(key, `"`), draft.Intent
 		if _, err := service.Drafts.Store.Lookup(ctx, scope); !errors.Is(err, pgx.ErrNoRows) {

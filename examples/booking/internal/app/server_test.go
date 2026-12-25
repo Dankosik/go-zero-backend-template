@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -150,7 +151,7 @@ func TestFailureClassification(t *testing.T) {
 		{postgres.ErrConfig, "startup", "postgres_config"},
 		{postgres.ErrTarget, "startup", "postgres_target"},
 		{fmt.Errorf("wrapped: %w", postgres.ErrTarget), "startup", "postgres_target"},
-		{fmt.Errorf("%w: %w", postgres.ErrTarget, &pgconn.PgError{Code: "42501"}), "startup", "postgres_target"},
+		{fmt.Errorf("%w: %w", postgres.ErrTarget, &pgconn.PgError{Code: pgerrcode.InsufficientPrivilege}), "startup", "postgres_target"},
 		{identity.ErrConfig, "startup", "identity_config"},
 		{identity.ErrUnavailable, "startup", "trust_unavailable"},
 		{web.ErrTrust, "startup", "trust_unavailable"},
@@ -158,8 +159,8 @@ func TestFailureClassification(t *testing.T) {
 		{web.ErrServe, "serve", "serve_failed"},
 		{context.Canceled, "startup", "startup_canceled"},
 		{context.DeadlineExceeded, "startup", "startup_timeout"},
-		{&pgconn.PgError{Code: "57014"}, "startup", "postgres_timeout"},
-		{&pgconn.PgError{Code: "57P01"}, "startup", "postgres_unavailable"},
+		{&pgconn.PgError{Code: pgerrcode.QueryCanceled}, "startup", "postgres_timeout"},
+		{&pgconn.PgError{Code: pgerrcode.AdminShutdown}, "startup", "postgres_unavailable"},
 		{io.EOF, "startup", "postgres_unavailable"},
 		{errors.New("unexpected"), "lifecycle", "unexpected_error"},
 	} {

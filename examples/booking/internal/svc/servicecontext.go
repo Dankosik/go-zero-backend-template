@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -66,7 +66,7 @@ func CustomerID(parent context.Context, pool *pgxpool.Pool, issuer, subject stri
 	db := bookingDB(pool)
 	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
-		return uuid.Nil, err
+		return uuid.Nil(), err
 	}
 	defer conn.Release()
 	start := time.Now()
@@ -74,7 +74,7 @@ func CustomerID(parent context.Context, pool *pgxpool.Pool, issuer, subject stri
 	err = conn.QueryRow(ctx, "SELECT account_id FROM customers WHERE issuer = $1 AND subject = $2", issuer, subject).Scan(&id)
 	conn.Release()
 	if err := db.Observe(ctx, "read", start, err); err != nil {
-		return uuid.Nil, err
+		return uuid.Nil(), err
 	}
 	return id, nil
 }

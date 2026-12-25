@@ -9,8 +9,8 @@ import (
 	"errors"
 	"net/http"
 	"path"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/internal/platform/identity/bearer"
@@ -47,7 +47,7 @@ type accountKey struct{}
 
 func AccountID(ctx context.Context) (uuid.UUID, bool) {
 	id, ok := ctx.Value(accountKey{}).(uuid.UUID)
-	return id, ok && id != uuid.Nil
+	return id, ok && id != uuid.Nil()
 }
 
 func (s *Server) Register(server *rest.Server) {
@@ -127,43 +127,43 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, touch bool) (
 	cookie, err := sessionCookie(r)
 	if err != nil || cookie == "" {
 		reject(w, r, "session", http.StatusUnauthorized)
-		return uuid.Nil, "", false
+		return uuid.Nil(), "", false
 	}
 	var digest string
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		if !s.sameOrigin(r) {
 			reject(w, r, "csrf", http.StatusForbidden)
-			return uuid.Nil, "", false
+			return uuid.Nil(), "", false
 		}
 		digest = csrfDigest(cookie)
 		if subtle.ConstantTimeCompare([]byte(one(r.Header.Values("X-Csrf-Token"))), []byte(digest)) != 1 {
 			reject(w, r, "csrf", http.StatusForbidden)
-			return uuid.Nil, "", false
+			return uuid.Nil(), "", false
 		}
 	}
 	id, access, err := s.load(r.Context(), cookie, touch)
 	if err != nil {
 		if isCanceled(r.Context(), err) {
-			return uuid.Nil, "", false
+			return uuid.Nil(), "", false
 		}
 		action := "session"
 		if errors.Is(err, ErrForbidden) {
 			action = "scope"
 		}
 		reject(w, r, action, status(err, http.StatusUnauthorized))
-		return uuid.Nil, "", false
+		return uuid.Nil(), "", false
 	}
 	current, err := s.resolveAccount(r.Context(), AccountQuery{Issuer: access.Issuer, Subject: access.Subject})
 	if err != nil {
 		if isCanceled(r.Context(), err) {
-			return uuid.Nil, "", false
+			return uuid.Nil(), "", false
 		}
 		reject(w, r, "account", status(err, http.StatusForbidden))
-		return uuid.Nil, "", false
+		return uuid.Nil(), "", false
 	}
 	if current != id {
 		reject(w, r, "account", http.StatusForbidden)
-		return uuid.Nil, "", false
+		return uuid.Nil(), "", false
 	}
 	var csrf string
 	if !touch {
@@ -180,12 +180,12 @@ func (s *Server) resolveAccount(ctx context.Context, q AccountQuery) (uuid.UUID,
 	id, err := s.accounts(ctx, q)
 	if err != nil {
 		if errors.Is(err, ErrForbidden) {
-			return uuid.Nil, ErrForbidden
+			return uuid.Nil(), ErrForbidden
 		}
-		return uuid.Nil, dbErr(ctx)
+		return uuid.Nil(), dbErr(ctx)
 	}
-	if id == uuid.Nil {
-		return uuid.Nil, ErrForbidden
+	if id == uuid.Nil() {
+		return uuid.Nil(), ErrForbidden
 	}
 	return id, nil
 }

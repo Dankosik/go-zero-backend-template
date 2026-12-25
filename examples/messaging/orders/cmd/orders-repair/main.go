@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -13,13 +16,35 @@ import (
 	"example.com/backend/internal/platform/runtime/safelog"
 )
 
+var errInvalidConfigFlag = errors.New("invalid configuration flag")
+
+func parseConfigFlag(args []string) (string, error) {
+	flags := flag.NewFlagSet("orders-repair", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	var file string
+	flags.Func("f", "operator configuration", func(value string) error {
+		if file != "" || strings.TrimSpace(value) == "" {
+			return errInvalidConfigFlag
+		}
+		file = value
+		return nil
+	})
+	if flags.Parse(args) != nil || flags.NArg() != 0 || file == "" {
+		return "", errInvalidConfigFlag
+	}
+	return file, nil
+}
+
 func main() {
 	safelog.InstallStderr()
-	file := flag.String("f", "", "operator configuration")
-	flag.Parse()
+	file, err := parseConfigFlag(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "publication repair unconfirmed, check authorization and decision history")
+		os.Exit(1)
+	}
 	parent, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-	evidence, err := repaircmd.Run(ctx, *file)
+	evidence, err := repaircmd.Run(ctx, file)
 	cancel()
 	stop()
 	if err != nil {

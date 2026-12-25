@@ -5,7 +5,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -17,16 +19,39 @@ import (
 	"example.com/backend/internal/platform/runtime"
 )
 
+const defaultConfigFile = "examples/invitations/events/cmd/mail-source/source.yaml"
+
 var (
 	errConfig   = errors.New("configuration_invalid")
 	errPostgres = errors.New("postgres_startup_failed")
 	errStartup  = errors.New("rpc_startup_failed")
 )
 
+func parseConfigFlag(args []string) (string, error) {
+	flags := flag.NewFlagSet("mail-source", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	file := defaultConfigFile
+	var sawFile bool
+	flags.Func("f", "mail source configuration", func(value string) error {
+		if sawFile || strings.TrimSpace(value) == "" {
+			return errConfig
+		}
+		sawFile = true
+		file = value
+		return nil
+	})
+	if flags.Parse(args) != nil || flags.NArg() != 0 || strings.TrimSpace(file) == "" {
+		return "", errConfig
+	}
+	return file, nil
+}
+
 func main() {
-	file := flag.String("f", "examples/invitations/events/cmd/mail-source/source.yaml", "mail source configuration")
-	flag.Parse()
-	if err := run(*file); err != nil {
+	file, err := parseConfigFlag(os.Args[1:])
+	if err == nil {
+		err = run(file)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "invitations mail source failed", failureCause(err))
 		os.Exit(1)
 	}

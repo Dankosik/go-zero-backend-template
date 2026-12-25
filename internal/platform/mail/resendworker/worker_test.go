@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -212,13 +213,9 @@ func TestLocalRunValidationStartupAccessAndConfig(t *testing.T) {
 }
 
 func cleanPGEnv(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, entry := range env {
-		if !strings.HasPrefix(entry, "PG") {
-			out = append(out, entry)
-		}
-	}
-	return out
+	return slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
+		return strings.HasPrefix(entry, "PG")
+	})
 }
 
 func TestMainDefaultConfigFlagFAndMissingCallbacks(t *testing.T) {

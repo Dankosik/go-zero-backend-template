@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
@@ -40,10 +40,10 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := handler.CountHandler(&svc.ServiceContext{
-				Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil, tc.err },
+				Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil(), tc.err },
 			})
 			w := httptest.NewRecorder()
-			h(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", http.NoBody))
+			h(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/count", http.NoBody))
 			var problem struct {
 				Status int    `json:"status"`
 				Code   string `json:"code"`
@@ -59,7 +59,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		h := handler.CountHandler(&svc.ServiceContext{
-			Customer: func(ctx context.Context) (uuid.UUID, error) { return uuid.Nil, ctx.Err() },
+			Customer: func(ctx context.Context) (uuid.UUID, error) { return uuid.Nil(), ctx.Err() },
 		})
 		w := httptest.NewRecorder()
 		h(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/reservations/count", nil))
@@ -94,14 +94,14 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 			t.Fatal(err)
 		}
 		handler.RegisterHandlers(server.Routes, &svc.ServiceContext{
-			Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil, errors.New("db down") },
+			Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil(), errors.New("db down") },
 		})
 		routes, err := rest.NewServerless(server.Routes)
 		if err != nil {
 			t.Fatal(err)
 		}
 		w := httptest.NewRecorder()
-		routes.Serve(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", strings.NewReader("{}")))
+		routes.Serve(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/count", strings.NewReader("{}")))
 		var problem struct {
 			Status int    `json:"status"`
 			Code   string `json:"code"`
@@ -131,7 +131,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 			Customer: func(context.Context) (uuid.UUID, error) { return uuid.New(), nil },
 		})
 		w := httptest.NewRecorder()
-		h(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", http.NoBody))
+		h(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/count", http.NoBody))
 		var problem struct {
 			Status int    `json:"status"`
 			Code   string `json:"code"`
@@ -228,7 +228,7 @@ func TestCreateReservationHandlerFailsClosedWithoutCaller(t *testing.T) {
 		MaxBytes: 4096,
 		Customer: func(context.Context) (uuid.UUID, error) {
 			customerCalls++
-			return uuid.Nil, pgx.ErrNoRows
+			return uuid.Nil(), pgx.ErrNoRows
 		},
 	})
 	routes, err := rest.NewServerless(server.Routes)
@@ -251,7 +251,7 @@ func TestCreateReservationHandlerFailsClosedWithoutCaller(t *testing.T) {
 	}
 
 	body := strings.NewReader(`{"room":"R1"}`)
-	r := httptest.NewRequest(http.MethodPost, "/v1/reservations", body)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/reservations", body)
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Idempotency-Key", `"30000000-0000-4000-8000-000000000001"`)
 	w := httptest.NewRecorder()
@@ -273,7 +273,7 @@ func TestCreateReservationHandlerFailsClosedWithoutCaller(t *testing.T) {
 
 	recorder.Reset()
 	wCount := httptest.NewRecorder()
-	routes.Serve(wCount, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", http.NoBody))
+	routes.Serve(wCount, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/count", http.NoBody))
 	if wCount.Code != http.StatusForbidden || customerCalls != 1 ||
 		spanAttr("access.caller_kind") != "user" || spanAttr("access.reason") != "action_denied" {
 		t.Fatalf("count without customer got status=%d customerCalls=%d kind=%q reason=%q, want 403 user action_denied",

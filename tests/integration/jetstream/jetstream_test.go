@@ -4,7 +4,7 @@ package jetstream_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
 
@@ -225,8 +226,7 @@ func TestStreamCapacity(t *testing.T) {
 		}
 	}
 	_, err = pub.JS.PublishMsg(ctx, message("over"), js.WithExpectStream(stream), js.WithRetryAttempts(0))
-	var status *js.APIError
-	if !errors.As(err, &status) || !strings.Contains(status.Description, "maximum messages exceeded") {
+	if status, ok := errors.AsType[*js.APIError](err); !ok || !strings.Contains(status.Description, "maximum messages exceeded") {
 		t.Fatal("expected capacity rejection", err)
 	}
 	if _, err := pub.Publish(ctx, stream, message("over")); !errors.Is(err, jetstream.ErrUnconfirmed) {
@@ -304,21 +304,23 @@ func TestConsumerDrift(t *testing.T) {
 	}
 	timeout, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
-	for {
-		alert, err := alerts.GetMsg(timeout, 1)
-		if errors.Is(err, js.ErrMsgNotFound) && timeout.Err() == nil {
-			time.Sleep(50 * time.Millisecond)
-			continue
+	alert, err := backoff.Retry(timeout, func() (*js.RawStreamMsg, error) {
+		msg, err := alerts.GetMsg(timeout, 1)
+		if errors.Is(err, js.ErrMsgNotFound) {
+			return nil, err
 		}
-		var event struct {
-			Stream   string
-			Consumer string
-			Sequence uint64 `json:"stream_seq"`
+		if err != nil {
+			return nil, backoff.Permanent(err)
 		}
-		if err != nil || json.Unmarshal(alert.Data, &event) != nil || event.Stream != stream || event.Consumer != durable || event.Sequence != 1 {
-			t.Fatal("advisory not retained", event, err)
-		}
-		break
+		return msg, nil
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	var event struct {
+		Stream   string `json:"stream"`
+		Consumer string `json:"consumer"`
+		Sequence uint64 `json:"stream_seq"`
+	}
+	if err != nil || json.Unmarshal(alert.Data, &event) != nil || event.Stream != stream || event.Consumer != durable || event.Sequence != 1 {
+		t.Fatal("advisory not retained", event, err)
 	}
 }
 
@@ -350,9 +352,12 @@ func TestDrain(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		done := make(chan error, 1)
 		go func() { done <- pub.Drain(ctx) }()
-		for !pub.Conn.IsDraining() && ctx.Err() == nil {
-			time.Sleep(time.Millisecond)
-		}
+		_, _ = backoff.Retry(ctx, func() (struct{}, error) {
+			if pub.Conn.IsDraining() {
+				return struct{}{}, nil
+			}
+			return struct{}{}, errors.New("connection not draining yet")
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Millisecond)), backoff.WithMaxElapsedTime(0))
 		if !pub.Conn.IsDraining() {
 			cancel()
 			close(gate)

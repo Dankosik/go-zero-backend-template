@@ -5,14 +5,14 @@ package repair_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"os/exec"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
@@ -107,10 +107,10 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	defer db.Close(ctx)
 	save := func() repaircmd.Approval {
 		t.Helper()
-		key := uuid.NewString()
+		key := uuid.New().String()
 		check(t, rehearsal.Save(ctx, app, key))
 		a := repaircmd.Approval{
-			ID: uuid.NewString(), State: "discarded", Attempt: 1, Actor: "dispatch",
+			ID: uuid.New().String(), State: "discarded", Attempt: 1, Actor: "dispatch",
 			Action: "inspect", Reason: "final claim interrupted",
 		}
 		check(t, db.QueryRow(ctx, `SELECT publication_job_id, event_id::text FROM app.draft_request
@@ -199,9 +199,9 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	if !visible {
 		t.Fatal("expected discarded Orders publication after inspect")
 	}
-	accepted.ID, accepted.Action, accepted.DependentOutcome = uuid.NewString(), "retry", "subscriber pending"
+	accepted.ID, accepted.Action, accepted.DependentOutcome = uuid.New().String(), "retry", "subscriber pending"
 	invoke(accepted, "")
-	accepted.ID, accepted.Action, accepted.DependentOutcome = uuid.NewString(), "dispose", "subscriber recovery owns sequence 1"
+	accepted.ID, accepted.Action, accepted.DependentOutcome = uuid.New().String(), "dispose", "subscriber recovery owns sequence 1"
 	invoke(accepted, "accepted_sequence=1")
 	cancelled.Action, cancelled.DependentOutcome = "dispose", "owner accepted missing delivery"
 	invoke(cancelled, "accepted_sequence=0")
@@ -210,12 +210,12 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	if !visible {
 		t.Fatal("expected only the undisposed order in the backlog")
 	}
-	cancelled.ID, cancelled.Action = uuid.NewString(), "retry"
+	cancelled.ID, cancelled.Action = uuid.New().String(), "retry"
 	invoke(cancelled, "")
 	before.Action, before.DependentOutcome = "retry", "subscriber pending and duplicate safe"
 	invoke(before, "")
 	interrupted := before
-	interrupted.ID = uuid.NewString()
+	interrupted.ID = uuid.New().String()
 	evidence := checkRetryEvidence(t, ctx, db, cfg.JetStream, before, accepted, cancelled)
 	conn, err := pgx.Connect(ctx, c.DSN("orders_worker"))
 	check(t, err)
@@ -226,7 +226,7 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	check(t, conn.Close(ctx))
 	waitFor(t, db, `SELECT state='discarded' AND NOT EXISTS
 		(SELECT FROM app.publication_repair WHERE action='retry') FROM app.river_job WHERE id=$1`, before.JobID)
-	before.ID = uuid.NewString()
+	before.ID = uuid.New().String()
 	invoke(before, "accepted_sequence=0")
 	waitFor(t, db, `SELECT j.state='completed' AND j.attempt=2 AND j.args->>'event_id'=$2
 		AND j.metadata->'publication'->>'stream'='ORDERS' AND j.metadata->'publication'->>'sequence'='2'
@@ -235,7 +235,7 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	if visible {
 		t.Fatal("completed or disposed order still in the backlog")
 	}
-	before.ID = uuid.NewString()
+	before.ID = uuid.New().String()
 	invoke(before, "")
 	waitFor(t, db, `SELECT count(*)=5 AND count(*) FILTER (WHERE action='retry')=1
 		AND count(*) FILTER (WHERE action='dispose' AND dependent_outcome<>'' AND j.state=r.prior_state::app.river_job_state)=2

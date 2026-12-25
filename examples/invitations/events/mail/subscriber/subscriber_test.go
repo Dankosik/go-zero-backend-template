@@ -5,18 +5,15 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/events/contract"
 )
 
 func TestDecodeInvitationCreated(t *testing.T) {
-	eventID, err := uuid.NewV7()
-	if err != nil {
-		t.Fatal(err)
-	}
+	eventID := uuid.NewV7()
 	const invID = "019ff8c0-7248-795e-8260-53bec31e66a1"
 	at := time.Date(2026, 12, 22, 4, 15, 30, 123456000, time.UTC)
 	msg, err := contract.EncodeCreated(eventID.String(), invID, at)

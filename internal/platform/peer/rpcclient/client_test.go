@@ -763,10 +763,10 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 		t.Cleanup(func() {
 			otel.SetTracerProvider(prevTP)
 			otel.SetMeterProvider(prevMP)
-			if err := tp.Shutdown(context.Background()); err != nil {
+			if err := tp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
 				t.Error(err)
 			}
-			if err := mp.Shutdown(context.Background()); err != nil {
+			if err := mp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
 				t.Error(err)
 			}
 		})

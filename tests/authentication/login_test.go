@@ -12,8 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
@@ -104,7 +104,7 @@ func testNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
 		close(started)
 		select {
 		case <-ctx.Done():
-			return uuid.Nil, ctx.Err()
+			return uuid.Nil(), ctx.Err()
 		case <-resume:
 			return uuid.New(), nil
 		}

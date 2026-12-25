@@ -5,7 +5,7 @@ package integration_test
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,8 +15,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -121,7 +122,7 @@ func TestInvitationRequiresNewMail(t *testing.T) {
 	defer app.Close()
 
 	provider, trust, profile := invitationIssuer(t)
-	team, account := uuid.NewString(), uuid.NewString()
+	team, account := uuid.New().String(), uuid.New().String()
 	_, err = admin.Exec(ctx, "INSERT INTO app.invitation_accounts VALUES ($1,'admin',$2)", provider.Issuer, account)
 	check(t, err)
 	_, err = admin.Exec(ctx, `INSERT INTO app.team_members (team_id,account_id,active,can_invite,can_read_invitations)
@@ -155,10 +156,10 @@ func TestInvitationRequiresNewMail(t *testing.T) {
 			JOIN app.river_job j ON j.args->>'delivery_id' = d.delivery_id::text`, want)
 	}
 
-	create(t, api, invite(uuid.NewString(), payload))
+	create(t, api, invite(uuid.New().String(), payload))
 	_, err = admin.Exec(ctx, "CREATE UNIQUE INDEX one_notice_per_kind ON app.mail_deliveries (source_kind)")
 	check(t, err)
-	next := uuid.NewString()
+	next := uuid.New().String()
 	send(t, api, invite(next, changed), http.StatusInternalServerError, "internal")
 	checkState(1)
 	_, err = admin.Exec(ctx, "DROP INDEX app.one_notice_per_kind")
@@ -219,10 +220,6 @@ func TestInvitationDispatch(t *testing.T) {
 		check(tb, admin.QueryRow(ctx, query, args...).Scan(&ok))
 		return ok
 	}
-	matches := func(query string, args ...any) bool {
-		t.Helper()
-		return matchesAt(t, query, args...)
-	}
 	assert := func(query string, args ...any) {
 		t.Helper()
 		if !matchesAt(t, query, args...) {
@@ -274,9 +271,7 @@ func TestInvitationDispatch(t *testing.T) {
 			stop()
 			check(tb, <-done)
 		}()
-		for !matchesAt(tb, cond, args...) {
-			time.Sleep(15 * time.Millisecond)
-		}
+		pgtest.AwaitSQL(tb, admin, 15*time.Second, 15*time.Millisecond, cond, args...)
 	}
 	runUntil := func(transport mailworker.Transport, cond string, args ...any) {
 		t.Helper()
@@ -606,7 +601,7 @@ func TestInvitationDispatch(t *testing.T) {
 		SET status='dispatching', active_attempt_id=$2, attempt_count=1,
 			first_attempted_at=now()-interval '2 minutes', last_attempted_at=now()-interval '2 minutes',
 			dedupe_scope=$3, request_sha256=$4
-		WHERE delivery_id=$1`, crashedDelivery, uuid.NewString(), client.DedupeScope(), crashedOut.RequestSHA256[:])
+		WHERE delivery_id=$1`, crashedDelivery, uuid.New().String(), client.DedupeScope(), crashedOut.RequestSHA256[:])
 	runUntil(client, `SELECT status='accepted' AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$1`, crashedDelivery)
 
 	driftDelivery := createInvitation(driftID, "drift@example.test")
@@ -665,13 +660,11 @@ func TestInvitationDispatch(t *testing.T) {
 	fenceDone := make(chan error, 1)
 	go func() { fenceDone <- mailWorker.Run(runFence, pool, client, 2, 2*time.Second) }()
 	<-started
-	newAttempt := uuid.NewString()
+	newAttempt := uuid.New().String()
 	exec(`UPDATE app.mail_deliveries SET active_attempt_id=$2 WHERE delivery_id=$1`, fencedDelivery, newAttempt)
 	close(release)
-	for !matches(`SELECT state IN ('available','retryable') AND attempt=1 AND cardinality(errors)=1 AND errors[1]->>'error'='mail_unconfirmed'
-		FROM app.river_job WHERE args->>'delivery_id'=$1`, fencedDelivery) {
-		time.Sleep(15 * time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, admin, 15*time.Second, 15*time.Millisecond, `SELECT state IN ('available','retryable') AND attempt=1 AND cardinality(errors)=1 AND errors[1]->>'error'='mail_unconfirmed'
+		FROM app.river_job WHERE args->>'delivery_id'=$1`, fencedDelivery)
 	stopFence()
 	check(t, <-fenceDone)
 	assert(`SELECT status='dispatching' AND active_attempt_id=$2 AND provider_message_id IS NULL AND attempt_count=1
@@ -860,9 +853,7 @@ func TestInvitationDispatch(t *testing.T) {
 			stop()
 			check(t, <-done)
 		}()
-		for !matches(cond, args...) {
-			time.Sleep(15 * time.Millisecond)
-		}
+		pgtest.AwaitSQL(t, admin, 15*time.Second, 15*time.Millisecond, cond, args...)
 	}
 
 	lockConn, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
@@ -888,7 +879,7 @@ func TestInvitationDispatch(t *testing.T) {
 		hookErrMu.Unlock()
 		check(t, err)
 	}
-	testInvitation := uuid.NewString()
+	testInvitation := uuid.New().String()
 	testDelivery := createInvitation(testInvitation, "race@example.test")
 	runHooked(&queryHook{startMatch: "dedupe_scope, request_sha256", onStart: func() {
 		_, err := lockConn.Exec(ctx, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", testInvitation)
@@ -900,17 +891,18 @@ func TestInvitationDispatch(t *testing.T) {
 		t.Fatal("provider accepted invitation revoked before delivery row lock")
 	}
 	waitUntilClock := func(query string, arg any) {
-		for {
+		pending := errors.New("clock not reached")
+		_, err := backoff.Retry(ctx, func() (struct{}, error) {
 			var passed bool
 			if err := lockConn.QueryRow(ctx, query, arg).Scan(&passed); err != nil {
-				recordHookErr(err)
-				return
+				return struct{}{}, backoff.Permanent(err)
 			}
-			if passed {
-				return
+			if !passed {
+				return struct{}{}, pending
 			}
-			time.Sleep(10 * time.Millisecond)
-		}
+			return struct{}{}, nil
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+		recordHookErr(err)
 	}
 
 	lockExpirePreDel := createInvitation(lockExpirePreID, "lock-expire-pre@example.test")
@@ -1037,16 +1029,19 @@ func TestInvitationDispatch(t *testing.T) {
 			lockReleaseDone <- err
 			return
 		}
-		for {
+		pending := errors.New("clock not reached")
+		if _, err := backoff.Retry(ctx, func() (struct{}, error) {
 			var passed bool
 			if err := lockTx.QueryRow(ctx, "SELECT clock_timestamp() >= send_by + interval '5 milliseconds' FROM app.mail_deliveries WHERE delivery_id=$1", lockRowExpDel).Scan(&passed); err != nil {
-				lockReleaseDone <- err
-				return
+				return struct{}{}, backoff.Permanent(err)
 			}
-			if passed {
-				break
+			if !passed {
+				return struct{}{}, pending
 			}
-			time.Sleep(5 * time.Millisecond)
+			return struct{}{}, nil
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			lockReleaseDone <- err
+			return
 		}
 		lockReleaseDone <- lockTx.Commit(ctx)
 	}()
@@ -1100,7 +1095,7 @@ func TestInvitationDispatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const marker = "mail_private_marker"
-			id := createInvitationAt(t, ctx, uuid.NewString(), "transport@example.test")
+			id := createInvitationAt(t, ctx, uuid.New().String(), "transport@example.test")
 			holdRetryAt(t, 1, id)
 			transport := brokenOutboundTransport{out: mailworker.Outbound{
 				RequestSHA256: sha256.Sum256([]byte("transport")),
@@ -1195,9 +1190,7 @@ func TestInvitationDispatch(t *testing.T) {
 			}
 		}()
 
-		for !matchesAt(t, `SELECT attempt >= 1 AND state <> 'running' FROM app.river_job WHERE args->>'delivery_id'=$1`, delayedDel) {
-			time.Sleep(15 * time.Millisecond)
-		}
+		pgtest.AwaitSQL(t, admin, 15*time.Second, 15*time.Millisecond, `SELECT attempt >= 1 AND state <> 'running' FROM app.river_job WHERE args->>'delivery_id'=$1`, delayedDel)
 		time.Sleep(3500 * time.Millisecond)
 
 		var heldOK bool

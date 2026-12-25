@@ -12,8 +12,11 @@ import (
 
 func (k *realm) rotation(t *testing.T, run chrome, apps []replica, first *pair, logout string, expires time.Time) {
 	var keys struct {
-		Active map[string]string
-		Keys   []struct{ Kid, ProviderID string }
+		Active map[string]string `json:"active"`
+		Keys   []struct {
+			Kid        string `json:"kid"`
+			ProviderID string `json:"providerId"`
+		} `json:"keys"`
 	}
 	k.api(t, "GET", "/p15/keys", nil, &keys)
 	old := ""

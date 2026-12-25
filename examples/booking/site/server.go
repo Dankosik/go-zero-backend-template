@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
@@ -24,12 +24,12 @@ func customers(pool *pgxpool.Pool) browser.Accounts {
 			_, err := pool.Exec(ctx, `INSERT INTO customers (issuer, subject) VALUES ($1, $2)
 				ON CONFLICT (issuer, subject) DO NOTHING`, q.Issuer, q.Subject)
 			if err != nil {
-				return uuid.Nil, err
+				return uuid.Nil(), err
 			}
 		}
 		id, err := svc.CustomerID(ctx, pool, q.Issuer, q.Subject)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return uuid.Nil, browser.ErrForbidden
+			return uuid.Nil(), browser.ErrForbidden
 		}
 		return id, err
 	}
@@ -58,7 +58,7 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 	service := &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
 		id, ok := browser.AccountID(ctx)
 		if !ok {
-			return uuid.Nil, identity.ErrInvalid
+			return uuid.Nil(), identity.ErrInvalid
 		}
 		return id, nil
 	}}

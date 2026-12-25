@@ -3,12 +3,12 @@ package payrecover
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -393,10 +393,7 @@ func primaryJobSnapshot(primary *jobRow) (*int64, string, int) {
 }
 
 func applyPaymentAction(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, verified provider.VerifiedCharge, h Handler) (string, error) {
-	settleWait := h.DispatchSettleWait
-	if settleWait == 0 {
-		settleWait = defaultDispatchSettleWait
-	}
+	settleWait := cmp.Or(h.DispatchSettleWait, defaultDispatchSettleWait)
 	switch a.Action {
 	case ActionRequeueInquiry:
 		return VerificationNone, applyRequeueInquiry(ctx, tx, p, jobs, primary, prior, a, h, settleWait)
@@ -598,10 +595,7 @@ func applyConfirmSucceeded(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []
 	if err != nil {
 		return VerificationNone, err
 	}
-	eventID, err := uuid.NewV7()
-	if err != nil {
-		return VerificationNone, ErrUnavailable
-	}
+	eventID := uuid.NewV7()
 	var decidedAt time.Time
 	err = tx.QueryRow(ctx, `UPDATE app.payments
 		SET status = 'succeeded',
@@ -666,18 +660,13 @@ func applyConfirmDeclined(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []j
 	if err != nil {
 		return VerificationNone, err
 	}
-	eventID, err := uuid.NewV7()
-	if err != nil {
-		return VerificationNone, ErrUnavailable
-	}
+	eventID := uuid.NewV7()
 	var provNameArg, provChargeArg *string
 	if a.ProviderName != "" {
-		v := a.ProviderName
-		provNameArg = &v
+		provNameArg = new(a.ProviderName)
 	}
 	if a.ProviderChargeID != "" {
-		v := a.ProviderChargeID
-		provChargeArg = &v
+		provChargeArg = new(a.ProviderChargeID)
 	}
 	var (
 		resolvedProvName   string

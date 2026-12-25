@@ -4,13 +4,14 @@ package e2e_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -52,20 +53,22 @@ func TestReceiptReplay(t *testing.T) {
 	execSQL(t, observer, "GRANT SELECT ON app.request_receipt TO calc_app")
 	check(t, idempotency.CheckReplay(ctx, peer))
 
-	scope := idempotency.Scope{TenantID: uuid.NewString(), PrincipalID: uuid.NewString(), Operation: "reserve", Key: key}
+	scope := idempotency.Scope{TenantID: uuid.New().String(), PrincipalID: uuid.New().String(), Operation: "reserve", Key: key}
 	match := func(quantity int) idempotency.Match {
-		return func(version int, raw json.RawMessage) (bool, error) {
+		return func(version int, raw jsontext.Value) (bool, error) {
 			if version != 2 {
 				return false, errors.New("unknown comparison version")
 			}
-			var intent struct{ Quantity int }
+			var intent struct {
+				Quantity int `json:"quantity"`
+			}
 			err := json.Unmarshal(raw, &intent)
 			return intent.Quantity == quantity, err
 		}
 	}
 	candidate := idempotency.Receipt{
-		ComparisonVersion: 2, Intent: json.RawMessage(`{"quantity":1}`),
-		ResponseVersion: 3, HTTPStatus: 201, Response: json.RawMessage(`"accepted"`),
+		ComparisonVersion: 2, Intent: jsontext.Value(`{"quantity":1}`),
+		ResponseVersion: 3, HTTPStatus: 201, Response: jsontext.Value(`"accepted"`),
 	}
 	begin := func() pgx.Tx {
 		tx, err := writer.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -102,9 +105,9 @@ func TestReceiptReplay(t *testing.T) {
 			defer func() { _ = postgres.Rollback(ctx, tx) }()
 			attempt := candidate
 			if quantity == 2 {
-				attempt.Intent = json.RawMessage(`{"quantity":2}`)
+				attempt.Intent = jsontext.Value(`{"quantity":2}`)
 			}
-			attempt.Response = json.RawMessage(`"other"`)
+			attempt.Response = jsontext.Value(`"other"`)
 			saved, inserted, err := idempotency.SaveTx(ctx, tx, scope, attempt)
 			if err == nil && !inserted {
 				saved, err = saved.Match(match(quantity))
@@ -154,8 +157,8 @@ func TestReceiptReplay(t *testing.T) {
 		t.Fatal("independent replica did not recover the stored result")
 	}
 	for _, other := range []idempotency.Scope{
-		{TenantID: uuid.NewString(), PrincipalID: scope.PrincipalID, Operation: scope.Operation, Key: scope.Key},
-		{TenantID: scope.TenantID, PrincipalID: uuid.NewString(), Operation: scope.Operation, Key: scope.Key},
+		{TenantID: uuid.New().String(), PrincipalID: scope.PrincipalID, Operation: scope.Operation, Key: scope.Key},
+		{TenantID: scope.TenantID, PrincipalID: uuid.New().String(), Operation: scope.Operation, Key: scope.Key},
 		{TenantID: scope.TenantID, PrincipalID: scope.PrincipalID, Operation: "release", Key: scope.Key},
 		{TenantID: scope.TenantID, PrincipalID: scope.PrincipalID, Operation: scope.Operation, Key: nextKey},
 	} {
@@ -164,4 +167,79 @@ func TestReceiptReplay(t *testing.T) {
 		}
 	}
 	assertSQL(t, observer, once)
+
+	for _, tc := range []struct {
+		name string
+		mode pgx.QueryExecMode
+	}{
+		{"exec", pgx.QueryExecModeExec},
+		{"simple_protocol", pgx.QueryExecModeSimpleProtocol},
+	} {
+		t.Run("query_exec_mode/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			subCtx, subStop := context.WithTimeout(t.Context(), 15*time.Second)
+			defer subStop()
+			cfg, err := pgx.ParseConfig(pg.DSN("calc_app"))
+			check(t, err)
+			cfg.DefaultQueryExecMode = tc.mode
+			conn, err := pgx.ConnectConfig(subCtx, cfg)
+			check(t, err)
+			defer conn.Close(subCtx)
+
+			modeScope := idempotency.Scope{
+				TenantID:    uuid.New().String(),
+				PrincipalID: uuid.New().String(),
+				Operation:   "reserve",
+				Key:         uuid.New().String(),
+			}
+			want := idempotency.Receipt{
+				ComparisonVersion: 2,
+				Intent:            jsontext.Value(`{"quantity":7}`),
+				ResponseVersion:   3,
+				HTTPStatus:        201,
+				Response:          jsontext.Value(`{"status":"accepted"}`),
+			}
+			tx, err := conn.BeginTx(subCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+			check(t, err)
+			defer func() { _ = postgres.Rollback(subCtx, tx) }()
+			saved, inserted, err := idempotency.SaveTx(subCtx, tx, modeScope, want)
+			check(t, err)
+			if !inserted || saved.HTTPStatus != 201 {
+				t.Fatalf("SaveTx got inserted=%t receipt=%+v", inserted, saved)
+			}
+			check(t, postgres.Commit(subCtx, tx))
+
+			got, err := idempotency.Lookup(subCtx, conn, modeScope)
+			check(t, err)
+			got, err = got.Match(match(7))
+			check(t, err)
+			var resp struct {
+				Status string `json:"status"`
+			}
+			check(t, json.Unmarshal(got.Response, &resp))
+			if got.ResponseVersion != 3 || got.HTTPStatus != 201 || resp.Status != "accepted" {
+				t.Fatalf("Lookup returned %+v (status=%q)", got, resp.Status)
+			}
+
+			tx2, err := conn.BeginTx(subCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+			check(t, err)
+			defer func() { _ = postgres.Rollback(subCtx, tx2) }()
+			attempt := want
+			attempt.Response = jsontext.Value(`{"status":"other"}`)
+			replayed, inserted, err := idempotency.SaveTx(subCtx, tx2, modeScope, attempt)
+			check(t, err)
+			if inserted {
+				t.Fatal("duplicate SaveTx unexpectedly inserted")
+			}
+			replayed, err = replayed.Match(match(7))
+			check(t, err)
+			var replayedResp struct {
+				Status string `json:"status"`
+			}
+			check(t, json.Unmarshal(replayed.Response, &replayedResp))
+			if replayedResp.Status != "accepted" {
+				t.Fatalf("replay returned %q, want accepted", replayedResp.Status)
+			}
+		})
+	}
 }

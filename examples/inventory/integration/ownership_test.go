@@ -7,8 +7,7 @@ import (
 	"errors"
 	"testing"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
@@ -19,8 +18,8 @@ func TestInventoryConnectionOwnership(t *testing.T) {
 	w := newWarehouse(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	tenant := uuid.Must(uuid.NewV7())
-	actor := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	tenant := uuid.NewV7()
+	actor := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
 
 	cfg := w.cluster.Config("inventory_app")
 	cfg.MaxConns = 1
@@ -32,14 +31,14 @@ func TestInventoryConnectionOwnership(t *testing.T) {
 	store := stock.Store{DB: oneSlot, Authorize: allowAuthorizer}
 
 	w.seed(t, tenant, "OWN-1", 1)
-	orderID := uuid.Must(uuid.NewV7())
-	resKey := uuid.Must(uuid.NewV7())
+	orderID := uuid.NewV7()
+	resKey := uuid.NewV7()
 
 	beforeReserve := oneSlot.Stat().AcquireCount()
 	res, out, err := store.Reserve(ctx, actor, stock.ReserveRequest{
 		OrderID: orderID, SKU: "OWN-1", Quantity: 1, Key: resKey,
 	})
-	if err != nil || out != idempotency.OutcomeCreated || res.ID == uuid.Nil {
+	if err != nil || out != idempotency.OutcomeCreated || res.ID == uuid.Nil() {
 		t.Fatalf("Reserve failed: (%+v, %q, %v)", res, out, err)
 	}
 	if delta := oneSlot.Stat().AcquireCount() - beforeReserve; delta != 1 {
@@ -50,7 +49,7 @@ func TestInventoryConnectionOwnership(t *testing.T) {
 	dec, err := store.Release(ctx, actor, stock.DecisionRequest{
 		ReservationID: res.ID,
 		OrderID:       orderID,
-		Key:           uuid.Must(uuid.NewV7()),
+		Key:           uuid.NewV7(),
 		Reason:        stock.ReasonPaymentDeclined,
 		EvidenceRef:   "pay-own-1",
 	})
@@ -67,7 +66,7 @@ func TestInventoryConnectionOwnership(t *testing.T) {
 	}
 	start := time.Now()
 	_, _, busyErr := store.Reserve(ctx, actor, stock.ReserveRequest{
-		OrderID: uuid.Must(uuid.NewV7()), SKU: "OWN-1", Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+		OrderID: uuid.NewV7(), SKU: "OWN-1", Quantity: 1, Key: uuid.NewV7(),
 	})
 	elapsed := time.Since(start)
 	held.Release()

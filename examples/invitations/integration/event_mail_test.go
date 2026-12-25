@@ -5,19 +5,19 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
@@ -114,8 +114,8 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	defer mailWorkerPool.Close()
 
 	issuer := identitytest.New(t, "team-web", "team-api", "invitations.get invitations.create")
-	teamID := uuid.NewString()
-	accountID := uuid.NewString()
+	teamID := uuid.New().String()
+	accountID := uuid.New().String()
 	_, err = invAdmin.Exec(ctx, "INSERT INTO app.invitation_accounts VALUES ($1,'admin',$2)", issuer.Issuer, accountID)
 	check(t, err)
 	_, err = invAdmin.Exec(ctx, `INSERT INTO app.team_members (team_id,account_id,active,can_invite,can_read_invitations)
@@ -156,7 +156,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		var created struct {
 			ID string `json:"id"`
 		}
-		if resp.StatusCode != http.StatusCreated || json.NewDecoder(resp.Body).Decode(&created) != nil ||
+		if resp.StatusCode != http.StatusCreated || json.UnmarshalRead(resp.Body, &created) != nil ||
 			resp.Header.Get("Location") != "/v1/invitations/"+created.ID {
 			t.Fatalf("POST /v1/invitations status=%d loc=%q id=%q", resp.StatusCode, resp.Header.Get("Location"), created.ID)
 		}
@@ -230,19 +230,19 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	defer intruderConn.Close()
 	sourceClient := invmailv1.NewInvitationsMailServiceClient(workerConn)
 	if _, err := invmailv1.NewInvitationsMailServiceClient(intruderConn).GetInvitationMailData(ctx, &invmailv1.GetInvitationMailDataRequest{
-		InvitationId: new(uuid.NewString()),
+		InvitationId: new(uuid.New().String()),
 	}); err == nil {
 		t.Fatal("disallowed mTLS peer accessed GetInvitationMailData")
 	}
 	authCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer forbidden"))
 	if _, err := sourceClient.GetInvitationMailData(authCtx, &invmailv1.GetInvitationMailDataRequest{
-		InvitationId: new(uuid.NewString()),
+		InvitationId: new(uuid.New().String()),
 	}); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("bearer metadata on ServiceOnly RPC got %v, want Unauthenticated", err)
 	}
 	extraCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("x-extra", "forbidden"))
 	if _, err := sourceClient.GetInvitationMailData(extraCtx, &invmailv1.GetInvitationMailDataRequest{
-		InvitationId: new(uuid.NewString()),
+		InvitationId: new(uuid.New().String()),
 	}); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("unexpected metadata on ServiceOnly RPC got %v, want Unauthenticated", err)
 	}
@@ -278,7 +278,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		CheckAccess: mailsub.CheckAccess,
 		Apply:       func(string) (inbox.Apply, error) { return mailsub.NewApply() },
 	}
-	generation := uuid.NewString()
+	generation := uuid.New().String()
 	mailRunnerConfig := func() runner.Config {
 		return runner.Config{
 			Postgres:        cluster.Config("mail_worker"),
@@ -342,7 +342,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	}
 
 	const happyEmail = "happy@example.test"
-	happyKey := uuid.NewString()
+	happyKey := uuid.New().String()
 	happyID := postInvitation(happyKey, happyEmail)
 	if replayed := postInvitation(happyKey, happyEmail); replayed != happyID {
 		t.Fatalf("replay returned %q, want %q", replayed, happyID)
@@ -384,9 +384,8 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		return nil
 	}))
 
-	unappliedEvt, err := uuid.NewV7()
-	check(t, err)
-	unappliedInv := uuid.NewString()
+	unappliedEvt := uuid.NewV7()
+	unappliedInv := uuid.New().String()
 	unappliedMsg, err := contract.Created.Encode(unappliedEvt.String(), unappliedInv, 1, time.Now(), append([]byte{10, byte(len(unappliedInv))}, unappliedInv...))
 	check(t, err)
 	check(t, pgx.BeginFunc(ctx, mailWorkerPool, func(tx pgx.Tx) error {
@@ -403,10 +402,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		}); !errors.Is(err, event.ErrInvalid) {
 			t.Fatalf("mailsub.Match invalid = %v, want event.ErrInvalid", err)
 		}
-		mismatchHdr := make(nats.Header, len(rawHappy.Header))
-		for k, vals := range rawHappy.Header {
-			mismatchHdr[k] = slices.Clone(vals)
-		}
+		mismatchHdr := nats.Header(http.Header(rawHappy.Header).Clone())
 		mismatchHdr["ce-subject"] = []string{unappliedInv}
 		if _, err := mailsub.Match(ctx, tx, inbox.Delivery{
 			LogicalConsumer: "mail.invitation_created", Stream: contract.Stream, Generation: generation, Sequence: 1,
@@ -493,7 +489,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 
 	brokerSrv.Stop(t)
 	const outageEmail = "outage@example.test"
-	outageID := postInvitation(uuid.NewString(), outageEmail)
+	outageID := postInvitation(uuid.New().String(), outageEmail)
 	var outageEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, outageID).Scan(&outageEventID))
@@ -515,7 +511,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	}
 
 	const lostAckEmail = "lost-ack@example.test"
-	lostAckID := postInvitation(uuid.NewString(), lostAckEmail)
+	lostAckID := postInvitation(uuid.New().String(), lostAckEmail)
 	var lostAckEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, lostAckID).Scan(&lostAckEventID))
@@ -570,7 +566,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	}
 
 	const preCommitEmail = "pre-commit@example.test"
-	preCommitID := postInvitation(uuid.NewString(), preCommitEmail)
+	preCommitID := postInvitation(uuid.New().String(), preCommitEmail)
 	var preCommitEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, preCommitID).Scan(&preCommitEventID))
@@ -610,7 +606,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, preCommitDelID)
 
 	const postCommitEmail = "post-commit@example.test"
-	postCommitID := postInvitation(uuid.NewString(), postCommitEmail)
+	postCommitID := postInvitation(uuid.New().String(), postCommitEmail)
 	var postCommitEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, postCommitID).Scan(&postCommitEventID))
@@ -659,8 +655,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	expectOneMail(postCommitEventID, postCommitID, postCommitDelID, postMD.Sequence.Stream)
 	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, postCommitDelID)
 
-	dupEventUUID, err := uuid.NewV7()
-	check(t, err)
+	dupEventUUID := uuid.NewV7()
 	dupBytes := append([]byte{10, byte(len(postCommitID))}, postCommitID...)
 	dupEncoded, err := contract.Created.Encode(dupEventUUID.String(), postCommitID, 1, time.Now(), dupBytes)
 	check(t, err)
@@ -673,14 +668,13 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND args->>'delivery_id'=$2)
 		AND NOT EXISTS(TABLE app.inbox_quarantine)`, postCommitID, postCommitDelID)
 
-	specConflictInvID := uuid.NewString()
+	specConflictInvID := uuid.New().String()
 	_, err = mailAdmin.Exec(ctx, `INSERT INTO app.mail_deliveries
 		(delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
 		VALUES ($1, $2, 'other_kind', $3, 'invitation', 1, now() + interval '1 hour')`,
-		uuid.Must(uuid.NewV7()), "invitation:"+specConflictInvID, specConflictInvID)
+		uuid.NewV7(), "invitation:"+specConflictInvID, specConflictInvID)
 	check(t, err)
-	specConflictEvt, err := uuid.NewV7()
-	check(t, err)
+	specConflictEvt := uuid.NewV7()
 	specConflictBytes := append([]byte{10, byte(len(specConflictInvID))}, specConflictInvID...)
 	specConflictMsg, err := contract.Created.Encode(specConflictEvt.String(), specConflictInvID, 1, time.Now(), specConflictBytes)
 	check(t, err)
@@ -692,12 +686,9 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		WHERE event_id=$1 AND failure_code='conflict' AND stream_sequence=$2`, specConflictEvt.String(), specAck.Sequence)
 	expect(t, mailAdmin, `SELECT NOT EXISTS(SELECT FROM app.inbox WHERE event_id=$1)`, specConflictEvt.String())
 
-	otherID := uuid.NewString()
+	otherID := uuid.New().String()
 	conflictBytes := append([]byte{10, byte(len(otherID))}, otherID...)
-	conflictHeaders := make(nats.Header, len(rawHappy.Header))
-	for k, vals := range rawHappy.Header {
-		conflictHeaders[k] = slices.Clone(vals)
-	}
+	conflictHeaders := nats.Header(http.Header(rawHappy.Header).Clone())
 	conflictHeaders["ce-subject"] = []string{otherID}
 	conflictAck, err := publisher2.Publish(ctx, contract.Stream, &nats.Msg{
 		Subject: rawHappy.Subject, Header: conflictHeaders, Data: conflictBytes,
@@ -712,7 +703,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	expect(t, mailAdmin, `SELECT count(*)=1 AND bool_and(source_id=$1) FROM app.mail_deliveries WHERE delivery_id=$2`, happyID, happyDelID)
 
 	const rpcDownEmail = "rpc-down@example.test"
-	rpcDownID := postInvitation(uuid.NewString(), rpcDownEmail)
+	rpcDownID := postInvitation(uuid.New().String(), rpcDownEmail)
 	var rpcDownEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, rpcDownID).Scan(&rpcDownEventID))
@@ -744,7 +735,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		t.Fatal("expected a retryable source failure without a send attempt")
 	}
 	approval := mailrecover.Approval{
-		ID: uuid.NewString(), DeliveryID: rpcDownDelID, Action: mailrecover.ActionRetry,
+		ID: uuid.New().String(), DeliveryID: rpcDownDelID, Action: mailrecover.ActionRetry,
 		Actor: "operator", Reason: "source restored", Budget: 1,
 		ExpectedStatus: current.Status, ExpectedJobState: current.JobState, ExpectedJobAttempt: current.JobAttempt,
 	}
@@ -791,7 +782,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	}
 
 	const revokedPreEmail = "revoked-pre@example.test"
-	revokedPreID := postInvitation(uuid.NewString(), revokedPreEmail)
+	revokedPreID := postInvitation(uuid.New().String(), revokedPreEmail)
 	var revokedPreEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, revokedPreID).Scan(&revokedPreEventID))
@@ -817,9 +808,8 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		t.Fatalf("revoked invitation contacted mail provider (%d calls)", mailSrv.Calls()-callsBeforeRevokedPre)
 	}
 
-	missingEvtID, err := uuid.NewV7()
-	check(t, err)
-	missingInvID := uuid.NewString()
+	missingEvtID := uuid.NewV7()
+	missingInvID := uuid.New().String()
 	missingMsg, err := contract.Created.Encode(missingEvtID.String(), missingInvID, 1, time.Now(),
 		append([]byte{10, byte(len(missingInvID))}, missingInvID...))
 	check(t, err)
@@ -840,7 +830,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	}
 
 	const uncRPCDownEmail = "unc-rpc-down@example.test"
-	uncRPCDownID := postInvitation(uuid.NewString(), uncRPCDownEmail)
+	uncRPCDownID := postInvitation(uuid.New().String(), uncRPCDownEmail)
 	var uncRPCDownEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, uncRPCDownID).Scan(&uncRPCDownEventID))
@@ -873,7 +863,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		FROM app.mail_deliveries WHERE delivery_id=$1`, uncRPCDownDelID)
 
 	const revokedPostEmail = "revoked-post@example.test"
-	revokedPostID := postInvitation(uuid.NewString(), revokedPostEmail)
+	revokedPostID := postInvitation(uuid.New().String(), revokedPostEmail)
 	var revokedPostEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, revokedPostID).Scan(&revokedPostEventID))
@@ -913,7 +903,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	check(t, os.WriteFile(subCfgPath, subCfgRaw, 0o600))
 
 	const cmdSubEmail = "cmd-sub@example.test"
-	cmdSubID := postInvitation(uuid.NewString(), cmdSubEmail)
+	cmdSubID := postInvitation(uuid.New().String(), cmdSubEmail)
 	var cmdSubEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, cmdSubID).Scan(&cmdSubEventID))
@@ -975,22 +965,23 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 
 func awaitSQL(t *testing.T, ctx context.Context, conn *pgx.Conn, query string, args ...any) {
 	t.Helper()
-	awaitCond(t, ctx, query, func() bool {
-		var ok bool
-		if err := conn.QueryRow(ctx, query, args...).Scan(&ok); err != nil {
-			t.Fatalf("query %s: %v", query, err)
-		}
-		return ok
-	})
+	timeout := 15 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, max(time.Until(deadline), time.Millisecond))
+	}
+	pgtest.AwaitSQL(t, conn, timeout, 25*time.Millisecond, query, args...)
 }
 
 func awaitCond(t *testing.T, ctx context.Context, desc string, checkFn func() bool) {
 	t.Helper()
-	for !checkFn() {
-		if ctx.Err() != nil {
-			t.Fatalf("timed out waiting for %s: %v", desc, ctx.Err())
+	pending := errors.New("condition not yet satisfied")
+	if _, err := backoff.Retry(ctx, func() (struct{}, error) {
+		if checkFn() {
+			return struct{}{}, nil
 		}
-		time.Sleep(25 * time.Millisecond)
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatalf("timed out waiting for %s: %v", desc, err)
 	}
 }
 

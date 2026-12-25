@@ -87,7 +87,8 @@ func TestBinaryProfile(t *testing.T) {
 	}
 	for _, invalid := range []string{
 		strings.ToUpper(eventID), "019ff8c0-7248-495e-8260-53bec31e66a1",
-		"019ff8c0-7248-795e-6260-53bec31e66a1", "urn:uuid:" + eventID, strings.ReplaceAll(eventID, "-", ""),
+		"019ff8c0-7248-795e-6260-53bec31e66a1", "019ff8c0-7248-795e-c260-53bec31e66a1",
+		"urn:uuid:" + eventID, strings.ReplaceAll(eventID, "-", ""),
 	} {
 		if _, err := b.Encode(invalid, entity, 1, at, message.Data); !errors.Is(err, event.ErrInvalid) {
 			t.Errorf("id %q returned %v", invalid, err)
@@ -220,6 +221,10 @@ func TestHeaderEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const wantWire = `{"Q2UtaWQ=":["Zmlyc3Q=","c2Vjb25k","Zmlyc3Q="],"Y2UtSUQ=":["b3RoZXI="],"YmFk/w==":["AIA=","","DQo="],"ZW1wdHk=":[],"bmls":null}`
+	if string(raw) != wantWire {
+		t.Fatalf("wire evidence = %s, want %s", raw, wantWire)
+	}
 	restored, err := event.UnmarshalHeader(raw)
 	if err != nil || !reflect.DeepEqual(restored, header) {
 		t.Fatalf("restored %#v, error %v", restored, err)
@@ -228,9 +233,29 @@ func TestHeaderEvidence(t *testing.T) {
 	if err != nil || !bytes.Equal(again, raw) {
 		t.Fatalf("unstable evidence %q vs %q, error %v", raw, again, err)
 	}
-	for _, invalid := range []string{`{"!":[]}`, `{"YQ==":[null]}`, `{"YQ==":["!"]}`, `false`} {
-		if _, err := event.UnmarshalHeader([]byte(invalid)); err == nil {
-			t.Fatalf("accepted corrupted headers %q", invalid)
+	nullWire, err := event.MarshalHeader(nil)
+	if err != nil || string(nullWire) != "null" {
+		t.Fatalf("nil header = (%q, %v), want null", nullWire, err)
+	}
+	if restoredNil, err := event.UnmarshalHeader(nullWire); err != nil || restoredNil != nil {
+		t.Fatalf("unmarshal null = (%#v, %v), want nil", restoredNil, err)
+	}
+	emptyWire, err := event.MarshalHeader(map[string][]string{})
+	if err != nil || string(emptyWire) != "{}" {
+		t.Fatalf("empty header = (%q, %v), want {}", emptyWire, err)
+	}
+	if restoredEmpty, err := event.UnmarshalHeader(emptyWire); err != nil || restoredEmpty == nil || len(restoredEmpty) != 0 {
+		t.Fatalf("unmarshal {} = (%#v, %v), want empty non-nil map", restoredEmpty, err)
+	}
+	for _, invalid := range []string{
+		`{"!":[]}`,
+		`{"YQ==":[null]}`,
+		`{"YQ==":["!"]}`,
+		`{"YQ==":["YQ=="],"YQ==":["Yg=="]}`,
+		`false`,
+	} {
+		if _, err := event.UnmarshalHeader([]byte(invalid)); !errors.Is(err, event.ErrInvalid) {
+			t.Fatalf("corrupted headers %q returned %v, want ErrInvalid", invalid, err)
 		}
 	}
 }

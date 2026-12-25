@@ -2,6 +2,7 @@ package mailworker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -9,8 +10,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -137,17 +138,11 @@ type Worker struct {
 }
 
 func (w *Worker) prepareTimeout() time.Duration {
-	if w.PrepareTimeout == 0 {
-		return defaultPrepareTimeout
-	}
-	return w.PrepareTimeout
+	return cmp.Or(w.PrepareTimeout, defaultPrepareTimeout)
 }
 
 func (w *Worker) sendTimeout() time.Duration {
-	if w.SendTimeout == 0 {
-		return defaultSendTimeout
-	}
-	return w.SendTimeout
+	return cmp.Or(w.SendTimeout, defaultSendTimeout)
 }
 
 func ValidateTimeouts(prepare, send time.Duration) error {
@@ -157,12 +152,8 @@ func ValidateTimeouts(prepare, send time.Duration) error {
 	if send < 0 || send > maxSendTimeout {
 		return jobs.ErrRegistry
 	}
-	if prepare == 0 {
-		prepare = defaultPrepareTimeout
-	}
-	if send == 0 {
-		send = defaultSendTimeout
-	}
+	prepare = cmp.Or(prepare, defaultPrepareTimeout)
+	send = cmp.Or(send, defaultSendTimeout)
 	if prepare+send > maxWorkTimeout {
 		return jobs.ErrRegistry
 	}
@@ -321,11 +312,7 @@ func (w *Worker) prepareOutbound(d Delivery, prepared Prepared, err error) prepa
 		return preparedOutcome{retryErr: safePrepareRetryError(prepared.RetryErr)}
 	}
 	if !prepared.Eligible {
-		reason := strings.TrimSpace(prepared.CancelReason)
-		if reason == "" {
-			reason = "ineligible"
-		}
-		return preparedOutcome{cancelReason: reason}
+		return preparedOutcome{cancelReason: cmp.Or(strings.TrimSpace(prepared.CancelReason), "ineligible")}
 	}
 	req, err := BuildRequest(d, prepared)
 	if err != nil {
@@ -534,10 +521,7 @@ func verifyUncertainMailReplay(ctx context.Context, tx pgx.Tx, deliveryID uuid.U
 }
 
 func (w *Worker) claimMailAttemptTx(ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args], deliveryID uuid.UUID, outbound Outbound, currentScope string, hadUncertain bool, effectiveUncertain time.Time) (claimResult, error) {
-	attemptID, err := uuid.NewV7()
-	if err != nil {
-		return claimResult{}, err
-	}
+	attemptID := uuid.NewV7()
 	var uncertainArg *time.Time
 	var windowDeadline *time.Time
 	if hadUncertain {

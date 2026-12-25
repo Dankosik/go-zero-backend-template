@@ -5,11 +5,9 @@ package consumer_test
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/url"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,92 +21,9 @@ import (
 	"example.com/backend/internal/platform/inbox/runner"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/fixtures/broker"
+	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
-
-type countingTCPProxy struct {
-	ln     net.Listener
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	active atomic.Int64
-	total  atomic.Int64
-	mu     sync.Mutex
-	closed bool
-	conns  []net.Conn
-}
-
-func startCountingTCPProxy(t *testing.T, target string) *countingTCPProxy {
-	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	check(t, err)
-	pCtx, pCancel := context.WithCancel(context.Background())
-	p := &countingTCPProxy{ln: ln, cancel: pCancel}
-	p.wg.Go(func() {
-		for {
-			client, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			upstream, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(pCtx, "tcp4", target)
-			if err != nil {
-				_ = client.Close()
-				continue
-			}
-			p.mu.Lock()
-			if p.closed {
-				p.mu.Unlock()
-				_ = client.Close()
-				_ = upstream.Close()
-				return
-			}
-			p.conns = append(p.conns, client, upstream)
-			p.total.Add(1)
-			p.active.Add(1)
-			p.mu.Unlock()
-			p.wg.Go(func() {
-				var done sync.WaitGroup
-				done.Add(2)
-				go func() {
-					defer done.Done()
-					_, _ = io.Copy(upstream, client)
-					_ = upstream.Close()
-					_ = client.Close()
-				}()
-				go func() {
-					defer done.Done()
-					_, _ = io.Copy(client, upstream)
-					_ = client.Close()
-					_ = upstream.Close()
-				}()
-				done.Wait()
-				p.active.Add(-1)
-			})
-		}
-	})
-	t.Cleanup(p.Close)
-	return p
-}
-
-func (p *countingTCPProxy) Addr() string {
-	return p.ln.Addr().String()
-}
-
-func (p *countingTCPProxy) Stats() (int64, int64) {
-	return p.active.Load(), p.total.Load()
-}
-
-func (p *countingTCPProxy) Close() {
-	p.cancel()
-	_ = p.ln.Close()
-	p.mu.Lock()
-	p.closed = true
-	conns := p.conns
-	p.conns = nil
-	p.mu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
-	}
-	p.wg.Wait()
-}
 
 func TestSubscriberRunnerLifecycle(t *testing.T) {
 	cluster, _, admin := database(t)
@@ -129,7 +44,7 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 	rawSubCfg := b.Config(broker.Subscriber)
 	parsedBrokerURL, err := url.Parse(rawSubCfg.URL)
 	check(t, err)
-	natsProxy := startCountingTCPProxy(t, parsedBrokerURL.Host)
+	natsProxy := probe.StartCountingProxy(t, parsedBrokerURL.Host)
 
 	type publication struct {
 		id              string
@@ -440,7 +355,7 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 				SELECT pg_advisory_unlock_all()`)
 		}()
 
-		dropProxy := startCountingTCPProxy(t, parsedBrokerURL.Host)
+		dropProxy := probe.StartCountingProxy(t, parsedBrokerURL.Host)
 		proxyCfg := baseCfg
 		proxyCfg.JetStream.URL = "tls://" + dropProxy.Addr()
 
@@ -485,20 +400,10 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 			go func() {
 				done <- inbox.CheckAccess(qCtx, pool, "SELECT pg_sleep(5) IS NOT NULL")
 			}()
-			for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-				var running bool
-				check(t, admin.QueryRow(ctx, `SELECT EXISTS(
-					SELECT FROM pg_stat_activity
-					WHERE datname = 'audit' AND usename = 'audit_worker' AND state = 'active' AND query LIKE '%pg_sleep(5)%'
-				)`).Scan(&running))
-				if running {
-					break
-				}
-				if time.Now().After(deadline) {
-					qCancel()
-					t.Fatal("timed out waiting for pg_sleep query")
-				}
-			}
+			pgtest.AwaitSQL(t, admin, 3*time.Second, 10*time.Millisecond, `SELECT EXISTS(
+				SELECT FROM pg_stat_activity
+				WHERE datname = 'audit' AND usename = 'audit_worker' AND state = 'active' AND query LIKE '%pg_sleep(5)%'
+			)`)
 			qCancel()
 			if err := <-done; !errors.Is(err, context.Canceled) {
 				t.Fatalf("mid-query canceled CheckAccess = %v, want context.Canceled", err)

@@ -5,16 +5,18 @@ package adoption_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.yaml.in/yaml/v2"
@@ -226,13 +228,8 @@ func assertMigrationPlan(t *testing.T, dir, bin string, wantRoles []string) {
 	if err := json.Unmarshal([]byte(raw), &plan); err != nil {
 		t.Fatalf("%s --plan invalid JSON %q: %v", bin, raw, err)
 	}
-	if len(plan.Roles) != len(wantRoles) || plan.River == nil || plan.River.Line != "main" || plan.River.Target < 1 {
+	if !slices.Equal(plan.Roles, wantRoles) || plan.River == nil || plan.River.Line != "main" || plan.River.Target < 1 {
 		t.Fatalf("%s --plan = %s, want roles=%v and main river target", bin, raw, wantRoles)
-	}
-	for i := range wantRoles {
-		if plan.Roles[i] != wantRoles[i] {
-			t.Fatalf("%s --plan roles = %v, want %v", bin, plan.Roles, wantRoles)
-		}
 	}
 }
 
@@ -309,7 +306,7 @@ func assertDeniedSQL(t *testing.T, ctx context.Context, dsn string, statements .
 	defer func() { check(t, conn.Close(ctx)) }()
 	for _, stmt := range statements {
 		_, err := conn.Exec(ctx, stmt)
-		if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+		if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
 			t.Fatalf("statement %q: got %v, want insufficient privilege 42501", stmt, err)
 		}
 	}
@@ -325,7 +322,7 @@ func assertCrossDBDenied(t *testing.T, ctx context.Context, dsn, peer string) {
 		check(t, conn.Close(ctx))
 		t.Fatalf("%s connected to %s", cfg.User, peer)
 	}
-	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
 		t.Fatalf("%s connecting to %s: got %v, want insufficient privilege 42501", cfg.User, peer, err)
 	}
 }
@@ -378,7 +375,7 @@ func verifyAdoptedPublicationRepair(t *testing.T, cluster *pgtest.Cluster, serve
 	check(t, err)
 	tx, err := appConn.Begin(ctx)
 	check(t, err)
-	check(t, enqueue(ctx, tx, uuid.Must(uuid.NewV7()).String()))
+	check(t, enqueue(ctx, tx, uuid.NewV7().String()))
 	check(t, tx.Commit(ctx))
 	check(t, appConn.Close(ctx))
 
@@ -408,7 +405,7 @@ func verifyAdoptedPublicationRepair(t *testing.T, cluster *pgtest.Cluster, serve
 
 	writeApproval := func(action, outcome string) {
 		raw, err := json.Marshal(eventsrepair.Approval{
-			ID:               uuid.Must(uuid.NewV7()).String(),
+			ID:               uuid.NewV7().String(),
 			JobID:            jobID,
 			EventID:          eventID,
 			State:            "discarded",

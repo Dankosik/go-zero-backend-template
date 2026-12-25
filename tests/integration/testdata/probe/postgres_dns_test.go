@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
+
 	"example.com/backend/internal/platform/postgres"
 )
 
@@ -54,7 +56,7 @@ func TestDNSLogin(t *testing.T) {
 	}
 	wrong = cfg
 	wrong.PasswordFile = "/run/login/wrong.password"
-	if code := sqlState(connect(wrong)); code != "28P01" {
+	if code := sqlState(connect(wrong)); code != pgerrcode.InvalidPassword {
 		t.Fatalf("expected rejected credentials, got %s", code)
 	}
 	wrong = cfg

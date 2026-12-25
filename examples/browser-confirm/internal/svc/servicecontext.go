@@ -3,8 +3,8 @@ package svc
 import (
 	"context"
 	"errors"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -36,7 +36,7 @@ func Employees(pool *pgxpool.Pool) browser.Accounts {
 		var id uuid.UUID
 		err := pool.QueryRow(ctx, "SELECT account_id FROM employees WHERE issuer = $1 AND subject = $2", q.Issuer, q.Subject).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return uuid.Nil, browser.ErrForbidden
+			return uuid.Nil(), browser.ErrForbidden
 		}
 		return id, err
 	}

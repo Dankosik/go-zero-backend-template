@@ -8,8 +8,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/tests/fixtures/broker"
@@ -55,7 +54,7 @@ func TestMessagingProcesses(t *testing.T) {
 
 	l.peer.stop(t)
 	request(ctx, addr, key, draftBody).expect(t, 201, first.body)
-	third := uuid.NewString()
+	third := uuid.New().String()
 	request(ctx, addr, third, draftBody).expect(t, 503, "dependency_unavailable")
 	hold := t.TempDir() + "/hold"
 	peer := l.start(t, "catalog", map[string]string{"CATALOG_ADDR": l.catalog, "CATALOG_CALLS": l.calls, "CATALOG_HOLD": hold})
@@ -72,7 +71,7 @@ func TestMessagingProcesses(t *testing.T) {
 	check(t, os.WriteFile(hold, nil, 0o600))
 	before, err := os.Stat(l.calls)
 	check(t, err)
-	fourth := uuid.NewString()
+	fourth := uuid.New().String()
 	result := make(chan reply, 1)
 	go func() { result <- request(ctx, addr, fourth, draftBody) }()
 	await(t, "in-flight Catalog lookup", func() bool {

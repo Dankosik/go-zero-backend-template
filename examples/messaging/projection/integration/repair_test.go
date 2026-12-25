@@ -4,11 +4,12 @@ package projection_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -16,6 +17,7 @@ import (
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/fixtures/broker"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 func TestProjectionRepairEvidence(t *testing.T) {
@@ -136,11 +138,7 @@ func TestProjectionRepairRetry(t *testing.T) {
 	go func() { done <- store.Run(run, consumer, logical, "test") }()
 	await := func(query string) {
 		t.Helper()
-		eventually(t, func() bool {
-			var ready bool
-			check(t, admin.QueryRow(ctx, query).Scan(&ready))
-			return ready
-		})
+		pgtest.AwaitSQL(t, admin, 10*time.Second, 25*time.Millisecond, query)
 	}
 	await(`SELECT EXISTS (SELECT FROM pg_stat_activity
 		WHERE usename='projection_worker' AND state='idle' AND lower(query)='rollback')`)
@@ -166,7 +164,7 @@ func TestProjectionRepairRetry(t *testing.T) {
 	fatal, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
 	err = store.Run(fatal, consumer, logical, "test")
-	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
 		t.Fatalf("expected permission error, got %v", err)
 	}
 }

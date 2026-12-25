@@ -9,8 +9,8 @@ import (
 	"os"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
@@ -125,14 +125,7 @@ func TestInvitationDelivery(t *testing.T) {
 			})
 		}()
 		defer func() { stop(); check(t, <-done) }()
-		for {
-			var ready bool
-			check(t, admin.QueryRow(ctx, "SELECT state=$1 FROM app.river_job", state).Scan(&ready))
-			if ready {
-				return
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
+		pgtest.AwaitSQL(t, admin, 15*time.Second, 25*time.Millisecond, "SELECT state=$1 FROM app.river_job", state)
 	}
 	runUntil("retryable")
 	var denied int
@@ -254,8 +247,7 @@ func verifyAudit(t *testing.T, ctx context.Context, db *pgtest.Cluster, server *
 	expect(t, admin, "SELECT count(*)=1 FROM app.inbox_quarantine WHERE event_id=$1 AND failure_code='conflict' AND stream_sequence=$2 AND original_payload=$3", id, ack.Sequence, data)
 	expect(t, admin, oneEffect, id, invitation)
 
-	unsupportedID, err := uuid.NewV7()
-	check(t, err)
+	unsupportedID := uuid.NewV7()
 	v2 := contract.Created
 	v2.Type = "example.invitations.created.v2"
 	v2Msg, err := v2.Encode(unsupportedID.String(), other, 1, time.Now(), data)

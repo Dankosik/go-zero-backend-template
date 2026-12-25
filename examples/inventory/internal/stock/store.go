@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -46,7 +46,7 @@ type Actor struct {
 }
 
 func (a Actor) Valid() bool {
-	return a.TenantID != uuid.Nil && a.PrincipalID != uuid.Nil
+	return a.TenantID != uuid.Nil() && a.PrincipalID != uuid.Nil()
 }
 
 type Action string
@@ -151,14 +151,14 @@ func validText(s string, maxLen int) bool {
 }
 
 func validateReserveRequest(req ReserveRequest) error {
-	if req.OrderID == uuid.Nil || req.Key == uuid.Nil || !validText(req.SKU, maxSKULength) || req.Quantity <= 0 {
+	if req.OrderID == uuid.Nil() || req.Key == uuid.Nil() || !validText(req.SKU, maxSKULength) || req.Quantity <= 0 {
 		return ErrInvalidInput
 	}
 	return nil
 }
 
 func validateDecisionRequest(outcome Outcome, req DecisionRequest) error {
-	if req.ReservationID == uuid.Nil || req.OrderID == uuid.Nil || req.Key == uuid.Nil ||
+	if req.ReservationID == uuid.Nil() || req.OrderID == uuid.Nil() || req.Key == uuid.Nil() ||
 		!ValidReason(outcome, req.Reason) || !validText(req.EvidenceRef, maxEvidenceLength) {
 		return ErrInvalidInput
 	}
@@ -177,7 +177,7 @@ func (s Store) Get(parent context.Context, actor Actor, reservationID uuid.UUID)
 	if !actor.Valid() || s.Authorize == nil {
 		return Reservation{}, ErrForbidden
 	}
-	if reservationID == uuid.Nil {
+	if reservationID == uuid.Nil() {
 		return Reservation{}, ErrInvalidInput
 	}
 	if s.DB == nil {

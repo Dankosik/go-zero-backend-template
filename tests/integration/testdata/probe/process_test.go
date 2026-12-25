@@ -19,10 +19,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
 
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
 )
 
@@ -43,7 +45,7 @@ CREATE TRIGGER mark BEFORE INSERT ON app.edit FOR EACH ROW EXECUTE FUNCTION app.
 	control := session(t, "notes_app")
 	_, err := control.Exec(ctx, `INSERT INTO app.edit(space_id,actor,op,note_id,expected,title)
  VALUES(1,7,'000000ff-4c17-41d9-bc14-c391a1c99901',207,1,$1)`, probe.Marker)
-	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "P0001" || pg.Detail != probe.Marker || pg.Message != "discarded request fixture" {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.RaiseException || pg.Detail != probe.Marker || pg.Message != "discarded request fixture" {
 		t.Fatal("the driver did not receive the marked server error")
 	}
 	request(ctx, api, rename, change(207, 1, 207, probe.Marker)).expect(t, 500, "internal")
@@ -146,8 +148,8 @@ func TestNewLogins(t *testing.T) {
 		}
 		wrong := cfg
 		wrong.PasswordFile = "/run/probe/old_" + role
-		if code := sqlState(login(wrong)); code != "28P01" {
-			t.Fatalf("old database credential: expected 28P01, got %s", code)
+		if code := sqlState(login(wrong)); code != pgerrcode.InvalidPassword {
+			t.Fatalf("old database credential: expected %s, got %s", pgerrcode.InvalidPassword, code)
 		}
 		wrong = cfg
 		wrong.CAFile = "/run/probe/old_ca.crt"
@@ -299,19 +301,8 @@ func TestKill(t *testing.T) {
 		t.Fatal("killed process incorrectly acknowledged write")
 	}
 	execSQL(t, blocker, "ROLLBACK")
-	bound, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	for {
-		var active bool
-		err := observer.QueryRow(bound, "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_app')").Scan(&active)
-		if err != nil {
-			t.Fatal("application session survived process death")
-		}
-		if !active {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, observer, 3*time.Second, 5*time.Millisecond,
+		"SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_app')")
 	assertSQL(t, observer, `SELECT revision=1 AND NOT EXISTS(SELECT FROM app.edit WHERE note_id=205)
  FROM app.note WHERE space_id=1 AND id=205`)
 }

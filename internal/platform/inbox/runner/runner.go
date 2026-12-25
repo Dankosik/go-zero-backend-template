@@ -60,9 +60,11 @@ type Subscriber struct {
 }
 
 func (s Subscriber) Main(defaultConfig string) {
-	file := flag.String("f", defaultConfig, "subscriber configuration")
-	flag.Parse()
-	os.Exit(s.runMain(*file, flag.NArg(), os.Stderr))
+	var args []string
+	if len(os.Args) > 1 {
+		args = os.Args[1:]
+	}
+	os.Exit(s.runMain(defaultConfig, args, os.Stderr))
 }
 
 func (s Subscriber) Run(ctx context.Context, cfg Config) (err error) {
@@ -180,12 +182,12 @@ func (s Subscriber) reason(err error) string {
 	}
 }
 
-func (s Subscriber) runMain(file string, extraArgs int, stderr io.Writer) int {
+func (s Subscriber) runMain(defaultConfig string, args []string, stderr io.Writer) int {
 	ctx, stop := local.WorkerContext(shutdownWait)
 	wrapped := proc.AddWrapUpListener(func() {
 		logx.Info(s.stoppingEvent())
 	})
-	return s.execute(ctx, stop, proc.Done(), wrapped, file, extraArgs, s.Run, stderr)
+	return s.execute(ctx, stop, proc.Done(), wrapped, defaultConfig, args, s.Run, stderr)
 }
 
 func (s Subscriber) execute(
@@ -193,8 +195,8 @@ func (s Subscriber) execute(
 	stop context.CancelFunc,
 	done <-chan struct{},
 	wrapped func(),
-	file string,
-	extraArgs int,
+	defaultConfig string,
+	args []string,
 	runFn func(context.Context, Config) error,
 	stderr io.Writer,
 ) int {
@@ -213,7 +215,8 @@ func (s Subscriber) execute(
 		return 0
 	default:
 	}
-	if extraArgs != 0 {
+	file, err := s.parseConfigFlag(defaultConfig, args)
+	if err != nil {
 		_, _ = fmt.Fprintln(stderr, s.commandLabel(), "failed", ErrConfig)
 		return 1
 	}
@@ -222,7 +225,7 @@ func (s Subscriber) execute(
 		_, _ = fmt.Fprintln(stderr, s.commandLabel(), "failed", ErrConfig)
 		return 1
 	}
-	err := runFn(ctx, cfg)
+	err = runFn(ctx, cfg)
 	if ctx.Err() != nil && wrapped != nil {
 		wrapped()
 	}
@@ -232,6 +235,25 @@ func (s Subscriber) execute(
 	}
 	logx.Info(s.drainedEvent())
 	return 0
+}
+
+func (s Subscriber) parseConfigFlag(defaultConfig string, args []string) (string, error) {
+	flags := flag.NewFlagSet(s.ServiceName, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	file := defaultConfig
+	var sawFile bool
+	flags.Func("f", "subscriber configuration", func(value string) error {
+		if sawFile || strings.TrimSpace(value) == "" {
+			return ErrConfig
+		}
+		sawFile = true
+		file = value
+		return nil
+	})
+	if flags.Parse(args) != nil || flags.NArg() != 0 || strings.TrimSpace(file) == "" {
+		return "", ErrConfig
+	}
+	return file, nil
 }
 
 func (s Subscriber) validate() error {

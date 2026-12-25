@@ -4,14 +4,14 @@ package redrive_test
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"os/exec"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/proto"
@@ -47,10 +47,9 @@ func provision(t *testing.T, owner string) (*pgtest.Cluster, *pgxpool.Pool) {
 
 func delivery(t *testing.T, seq uint64) inbox.Delivery {
 	t.Helper()
-	id, err := uuid.NewV7()
-	check(t, err)
+	id := uuid.NewV7()
 	msg, err := drafted.Encode(id.String(), time.Now(), &v1.OrderDrafted{
-		DraftId: uuid.NewString(), ProductId: uuid.NewString(), Quantity: proto.Int32(3),
+		DraftId: uuid.New().String(), ProductId: uuid.New().String(), Quantity: proto.Int32(3),
 		AmountMinor: proto.Int64(500), Currency: "USD", OfferRevision: proto.Int64(1),
 	})
 	check(t, err)
@@ -62,7 +61,7 @@ func capture(t *testing.T, pool *pgxpool.Pool, d inbox.Delivery, reason inbox.Re
 	ctx := t.Context()
 	check(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return inbox.CaptureTx(ctx, tx, d, reason) }))
 	a := redrive.Approval{
-		ID: uuid.NewString(), Consumer: d.LogicalConsumer, Actor: "oncall",
+		ID: uuid.New().String(), Consumer: d.LogicalConsumer, Actor: "oncall",
 		Reason: "decoder repaired", Action: "redrive", Budget: 2,
 	}
 	check(t, pool.QueryRow(ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
@@ -90,7 +89,7 @@ func TestRedriveDisposition(t *testing.T) {
 			t.Fatalf("replayed unsafe case: %v", err)
 		}
 	}
-	a.ID, a.Action, a.Budget = uuid.NewString(), "inspect", 0
+	a.ID, a.Action, a.Budget = uuid.New().String(), "inspect", 0
 	wrong := a
 	wrong.Consumer = "unrelated"
 	if _, err := redrive.Run(ctx, pool, wrong, audit); !errors.Is(err, redrive.ErrDenied) {
@@ -109,7 +108,7 @@ func TestRedriveDisposition(t *testing.T) {
 	if report.Starts != 0 || report.State != "investigating" || report.EventID != "" {
 		t.Fatalf("unexpected case: %+v", report)
 	}
-	a.ID, a.Action, a.Dependents, a.Reason = uuid.NewString(), "discard", "none pending", "producer confirmed rejection"
+	a.ID, a.Action, a.Dependents, a.Reason = uuid.New().String(), "discard", "none pending", "producer confirmed rejection"
 	report, err = redrive.Run(ctx, pool, a, audit)
 	check(t, err)
 	if report.State != "resolved_discarded" {
@@ -194,7 +193,7 @@ func TestRedriveContinuation(t *testing.T) {
 	if _, err := redrive.Run(ctx, pool, a, h); !errors.Is(err, redrive.ErrDenied) {
 		t.Fatalf("approval reused: %v", err)
 	}
-	a.ID = uuid.NewString()
+	a.ID = uuid.New().String()
 	report, err := redrive.Run(ctx, pool, a, h)
 	check(t, err)
 	if report.State != "resolved_redriven" || report.Starts != 2 {
@@ -223,7 +222,7 @@ func TestRedriveContinuation(t *testing.T) {
 	}
 	_, err = admin.Exec(ctx, "DELETE FROM app.river_job")
 	check(t, err)
-	open.ID, open.AttemptID, open.Action, open.Budget = uuid.NewString(), open.ID, "reconcile", 0
+	open.ID, open.AttemptID, open.Action, open.Budget = uuid.New().String(), open.ID, "reconcile", 0
 	if _, err := redrive.Run(ctx, pool, open, h); !errors.Is(err, inbox.ErrUncertain) {
 		t.Fatalf("reconcile with a missing continuation: %v", err)
 	}
@@ -233,7 +232,7 @@ func TestRedriveContinuation(t *testing.T) {
 		AND (SELECT count(*)=1 FROM app.inbox)
 		AND NOT EXISTS (SELECT FROM app.river_job)
 		FROM app.inbox_quarantine WHERE quarantine_id=$2`, open.AttemptID, open.CaseID, open.ID)
-	a.ID, a.AttemptID, a.Action, a.Budget = uuid.NewString(), a.ID, "reconcile", 0
+	a.ID, a.AttemptID, a.Action, a.Budget = uuid.New().String(), a.ID, "reconcile", 0
 	if _, err := redrive.Run(ctx, pool, a, h); !errors.Is(err, inbox.ErrUncertain) {
 		t.Fatalf("reconcile a closed case with a missing continuation: %v", err)
 	}

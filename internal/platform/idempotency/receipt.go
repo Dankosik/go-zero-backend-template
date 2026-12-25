@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"strings"
 
@@ -46,13 +46,13 @@ func (s Scope) Ref() string {
 
 type Receipt struct {
 	ComparisonVersion int
-	Intent            json.RawMessage
+	Intent            jsontext.Value
 	ResponseVersion   int
 	HTTPStatus        int
-	Response          json.RawMessage
+	Response          jsontext.Value
 }
 
-type Match func(version int, intent json.RawMessage) (bool, error)
+type Match func(version int, intent jsontext.Value) (bool, error)
 
 type RowQuerier interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
@@ -70,7 +70,7 @@ func CheckReplay(ctx context.Context, pool *pgxpool.Pool) error {
 func Lookup(ctx context.Context, db RowQuerier, scope Scope) (Receipt, error) {
 	var saved Receipt
 	err := db.QueryRow(ctx, lookupSQL, scope.TenantID, scope.PrincipalID, scope.Operation, scope.Key).
-		Scan(&saved.ComparisonVersion, &saved.Intent, &saved.ResponseVersion, &saved.HTTPStatus, &saved.Response)
+		Scan(&saved.ComparisonVersion, (*[]byte)(&saved.Intent), &saved.ResponseVersion, &saved.HTTPStatus, (*[]byte)(&saved.Response))
 	if err != nil {
 		return Receipt{}, err
 	}
@@ -88,6 +88,13 @@ func (saved Receipt) Match(match Match) (Receipt, error) {
 	return saved, nil
 }
 
+func jsonTextParam(v jsontext.Value) *string {
+	if v == nil {
+		return nil
+	}
+	return new(string(v))
+}
+
 func SaveTx(ctx context.Context, tx pgx.Tx, scope Scope, candidate Receipt) (receipt Receipt, inserted bool, err error) {
 	tag, err := tx.Exec(ctx, `INSERT INTO app.request_receipt
 		(tenant_id, principal_id, operation, idempotency_key, comparison_version,
@@ -95,7 +102,7 @@ func SaveTx(ctx context.Context, tx pgx.Tx, scope Scope, candidate Receipt) (rec
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 		ON CONFLICT (tenant_id, principal_id, operation, idempotency_key) DO NOTHING`,
 		scope.TenantID, scope.PrincipalID, scope.Operation, scope.Key, candidate.ComparisonVersion,
-		candidate.Intent, candidate.ResponseVersion, candidate.HTTPStatus, candidate.Response)
+		jsonTextParam(candidate.Intent), candidate.ResponseVersion, candidate.HTTPStatus, jsonTextParam(candidate.Response))
 	if err != nil {
 		return Receipt{}, false, err
 	}

@@ -2,7 +2,7 @@ package expiryworker
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"time"
 

@@ -1,13 +1,11 @@
 package adoptiontest
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -87,17 +85,9 @@ func VerifyGoTestResult(stdout, stderr []byte, runErr error, required ...Require
 		parseErr      error
 	)
 
-	reader := bufio.NewReader(bytes.NewReader(stdout))
-	for {
-		line, err := reader.ReadBytes('\n')
-		if errors.Is(err, io.EOF) {
-			if len(line) > 0 {
-				parseErr = fmt.Errorf("truncated go test JSON output: %q", string(line))
-			}
-			break
-		}
-		if err != nil {
-			parseErr = fmt.Errorf("read go test JSON output: %w", err)
+	for line := range bytes.Lines(stdout) {
+		if !bytes.HasSuffix(line, []byte{'\n'}) {
+			parseErr = fmt.Errorf("truncated go test JSON output: %q", string(line))
 			break
 		}
 		trimmed := bytes.TrimSpace(line)
@@ -244,12 +234,7 @@ func VerifyGoTestResult(stdout, stderr []byte, runErr error, required ...Require
 		problems = append(problems, fmt.Sprintf("skipped packages: %v", skippedPkgs))
 	}
 	if len(activePkgs) > 0 {
-		keys := make([]string, 0, len(activePkgs))
-		for pkg := range activePkgs {
-			keys = append(keys, pkg)
-		}
-		slices.Sort(keys)
-		problems = append(problems, fmt.Sprintf("unfinished packages: %v", keys))
+		problems = append(problems, fmt.Sprintf("unfinished packages: %v", slices.Sorted(maps.Keys(activePkgs))))
 	}
 	if len(activeTests) > 0 {
 		keys := make([]string, 0, len(activeTests))
