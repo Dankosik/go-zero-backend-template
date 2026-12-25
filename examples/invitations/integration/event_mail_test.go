@@ -691,9 +691,47 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		t.Fatalf("mail-subscriber binary lifecycle order mismatch:\n%s", subLogs)
 	}
 	cmdSubDelID := deliveryIDFor(cmdSubID)
-	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, cmdSubDelID)
+	workerBin := filepath.Join(certDir, "mail-worker")
+	build = exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", workerBin, "../events/mail/cmd/worker")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build mail worker: %v\n%s", err, out)
+	}
+	workerCfgRaw, err := json.Marshal(map[string]any{
+		"Postgres": cluster.Config("mail_worker"),
+		"Source": map[string]any{
+			"Target":        rpcAddr,
+			"ServerName":    "invitations-mail.test",
+			"TimeoutMillis": 1500,
+		},
+		"WorkloadTLS": peer.TLS{
+			CAFile:   filepath.Join(certDir, "ca.pem"),
+			CertFile: filepath.Join(certDir, "mail-worker.test.pem"),
+			KeyFile:  filepath.Join(certDir, "mail-worker.test.key"),
+		},
+		"Mail": mailSrv.Config("Invitations <no-reply@example.test>"),
+	})
+	check(t, err)
+	workerCfgPath := filepath.Join(certDir, "mail-worker.yaml")
+	check(t, os.WriteFile(workerCfgPath, workerCfgRaw, 0o600))
+	workerProc := &childProc{cmd: exec.Command(workerBin, "-f", workerCfgPath)}
+	workerProc.cmd.Stdout, workerProc.cmd.Stderr = &workerProc.logs, &workerProc.logs
+	check(t, workerProc.cmd.Start())
+	t.Cleanup(func() {
+		if workerProc.cmd != nil {
+			workerProc.stop(t)
+		}
+	})
+	awaitSQL(t, ctx, mailAdmin, `SELECT d.status='accepted' AND d.provider_name='resend' AND d.provider_message_id IS NOT NULL
+		AND d.attempt_count=1 AND j.state='completed'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, cmdSubDelID)
+	workerLogs := workerProc.stop(t)
+	if strings.Contains(workerLogs, cmdSubEmail) {
+		t.Fatalf("mail-worker binary logs leaked recipient email:\n%s", workerLogs)
+	}
+	expect(t, mailAdmin, `SELECT NOT EXISTS (SELECT FROM app.river_leader)`)
 	if sent, ok := mailSrv.ByKey(cmdSubDelID); !ok || len(sent.To) != 1 || sent.To[0] != cmdSubEmail {
-		t.Fatalf("mail-subscriber binary email missing: ok=%v msg=%+v", ok, sent)
+		t.Fatalf("mail-worker binary email missing: ok=%v msg=%+v", ok, sent)
 	}
 }
 

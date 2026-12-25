@@ -38,7 +38,7 @@ Narrow failures with the lightest layer; prove state in the authoritative layer 
 
 ### Verify the dashboard and alerts
 
-Load [`prometheus-rules.yaml`](observability/prometheus-rules.yaml) into the Prometheus queried by Grafana (first observations start at `1`, so rate/increase graphs can stay `0` while an alert fires; check alert state and telemetry absence separately). With `promtool` 3.5.5 on `PATH`:
+Load [`prometheus-rules.yaml`](observability/prometheus-rules.yaml) into the Prometheus queried by Grafana (first observations start at `1`, so rate/increase graphs can stay `0` while an alert fires; check alert state and telemetry absence separately). With `promtool` 3.13.7 on `PATH`:
 
 ```sh
 promtool check rules docs/operations/observability/prometheus-rules.yaml

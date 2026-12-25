@@ -3,12 +3,34 @@ package expiry_test
 import (
 	"bytes"
 	"encoding/json/v2"
+	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"example.com/backend/examples/messaging/orders/internal/expiry"
 	"example.com/backend/tests/fixtures/retained"
 )
+
+func TestScheduleRejectsInvalidInput(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name     string
+		check    expiry.DraftExpiryCheck
+		deadline time.Time
+	}{
+		{"empty_tenant", expiry.DraftExpiryCheck{DraftID: "d", Revision: 1}, now},
+		{"empty_draft", expiry.DraftExpiryCheck{TenantID: "t", Revision: 1}, now},
+		{"zero_revision", expiry.DraftExpiryCheck{TenantID: "t", DraftID: "d", Revision: 0}, now},
+		{"zero_deadline", expiry.DraftExpiryCheck{TenantID: "t", DraftID: "d", Revision: 1}, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := expiry.Schedule(t.Context(), nil, nil, tc.check, tc.deadline); !errors.Is(err, expiry.ErrSchedule) {
+				t.Fatalf("got %v, want ErrSchedule", err)
+			}
+		})
+	}
+}
 
 func TestRetainedExpiryArguments(t *testing.T) {
 	retained.Cases{

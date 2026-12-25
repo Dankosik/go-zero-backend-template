@@ -295,6 +295,33 @@ func TestAdmissionCorrelatesTraceAndOpRef(t *testing.T) {
 	if len(spans) != 1 || len(spans[0].Links()) != 1 || spans[0].Links()[0].SpanContext.TraceID().String() != parentTrace {
 		t.Fatalf("expected retry span linked to %s, got %+v", parentTrace, spans)
 	}
+
+	log.Reset()
+	recorder.Reset()
+	boundaryJob := &rivertype.JobRow{ID: 43, Queue: "default", Kind: "invitation_dispatch_v1", Attempt: 1, MaxAttempts: 3, CreatedAt: now, ScheduledAt: now.Add(time.Second), Metadata: meta}
+	if err := a.work(t.Context(), boundaryJob, nil, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	boundarySpans := recorder.Ended()
+	if len(boundarySpans) != 1 || boundarySpans[0].SpanContext().TraceID().String() != parentTrace || len(boundarySpans[0].Links()) != 0 {
+		t.Fatalf("expected 1s boundary attempt-1 job to remain child span of %s, got %+v", parentTrace, boundarySpans)
+	}
+
+	log.Reset()
+	recorder.Reset()
+	delayedJob := &rivertype.JobRow{ID: 44, Queue: "default", Kind: "invitation_dispatch_v1", Attempt: 1, MaxAttempts: 3, CreatedAt: now, ScheduledAt: now.Add(time.Second + time.Millisecond), Metadata: meta}
+	if err := a.work(t.Context(), delayedJob, nil, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	delayedSpans := recorder.Ended()
+	if len(delayedSpans) != 1 ||
+		delayedSpans[0].SpanContext().TraceID().String() == parentTrace ||
+		delayedSpans[0].Parent().IsValid() ||
+		len(delayedSpans[0].Links()) != 1 ||
+		delayedSpans[0].Links()[0].SpanContext.TraceID().String() != parentTrace ||
+		delayedSpans[0].Links()[0].SpanContext.SpanID().String() != parentSpan {
+		t.Fatalf("expected delayed attempt-1 span linked to %s/%s without parent, got %+v", parentTrace, parentSpan, delayedSpans)
+	}
 }
 
 type testBoundedArgs struct{}
@@ -312,6 +339,10 @@ func (w *testBoundedWorker) Middleware(job *rivertype.JobRow) []rivertype.Worker
 		return w.mw(job)
 	}
 	return nil
+}
+
+func (*testBoundedWorker) Timeout(*river.Job[testBoundedArgs]) time.Duration {
+	return -1
 }
 
 func (*testBoundedWorker) NextRetry(*river.Job[testBoundedArgs]) time.Time {
@@ -339,6 +370,9 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 					},
 				},
 				admission: &admission{done: parent.Done()},
+			}
+			if got := bw.Timeout(&river.Job[testBoundedArgs]{}); got != inheritClientTimeout {
+				t.Fatalf("boundedWorker.Timeout() = %v, want %v", got, inheritClientTimeout)
 			}
 			if !bw.NextRetry(&river.Job[testBoundedArgs]{}).IsZero() {
 				t.Fatal("boundedWorker did not override custom NextRetry")
@@ -900,6 +934,71 @@ func TestBoundedWorkerMiddlewareReconciliation(t *testing.T) {
 					t.Fatalf("%s got %v, want JobCancel(mail_conflict)", tc.name, err)
 				}
 				assertAttemptLog(t, log, "cancelled", "mail_conflict", privateMarker)
+			})
+		}
+	})
+
+	t.Run("middleware_cannot_downgrade_work_failure_to_interrupted", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			workErr     error
+			wantErr     error
+			wantOutcome string
+			wantReason  string
+		}{
+			{
+				name:        "safe_reason",
+				workErr:     fmt.Errorf("boom %s: %w", privateMarker, testReasonError("payment_unconfirmed")),
+				wantErr:     safeTokenError("payment_unconfirmed"),
+				wantOutcome: "failed",
+				wantReason:  "payment_unconfirmed",
+			},
+			{
+				name:        "private_error",
+				workErr:     fmt.Errorf("boom %s", privateMarker),
+				wantErr:     errFailed,
+				wantOutcome: "failed",
+				wantReason:  "job_failed",
+			},
+			{
+				name:        "genuine_work_interruption_preserved",
+				workErr:     context.Canceled,
+				wantErr:     context.Canceled,
+				wantOutcome: "interrupted",
+				wantReason:  "context canceled",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				log := logtest.NewCollector(t)
+				local.InstallSafeLogger()
+				ctx, cancel := context.WithCancel(t.Context())
+				bw := boundedWorker[testBoundedArgs]{
+					Worker: &testBoundedWorker{
+						mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+							return []rivertype.WorkerMiddleware{
+								river.WorkerMiddlewareFunc(func(mwCtx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+									_ = next(mwCtx)
+									cancel()
+									return mwCtx.Err()
+								}),
+							}
+						},
+						work: func(context.Context, *river.Job[testBoundedArgs]) error {
+							if errors.Is(tc.workErr, context.Canceled) {
+								cancel()
+							}
+							return tc.workErr
+						},
+					},
+					admission: &admission{done: t.Context().Done()},
+				}
+				err := bw.Middleware(&rivertype.JobRow{})[0].Work(ctx, &rivertype.JobRow{}, func(nextCtx context.Context) error {
+					return bw.Work(nextCtx, &river.Job[testBoundedArgs]{})
+				})
+				if !errors.Is(err, tc.wantErr) || strings.Contains(fmt.Sprintf("%#v", err), privateMarker) {
+					t.Fatalf("%s got %v, want %v", tc.name, err, tc.wantErr)
+				}
+				assertAttemptLog(t, log, tc.wantOutcome, tc.wantReason, privateMarker)
 			})
 		}
 	})

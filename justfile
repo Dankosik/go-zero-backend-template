@@ -39,6 +39,8 @@ lint-static: lint-docs
     taplo check
     taplo fmt --check
     hadolint --failure-threshold style --disable-ignore-pragma build/Dockerfile
+    promtool check rules docs/operations/observability/prometheus-rules.yaml
+    promtool test rules docs/operations/observability/prometheus-rules-test.yaml
     go run ./dev/checkconfigs
     git ls-files --cached --others --exclude-standard -z -- '*.sql' ':!deploy/postgres.sql' ':!*grants.sql' | xargs -0 sqruff lint --
     buf lint

@@ -183,6 +183,7 @@ func TestBrokerlessExpiryRecovery(t *testing.T) {
 		run  func(*testing.T)
 	}{
 		{"rollback_and_restart", l.restart},
+		{"extend_boundaries", l.extendBoundaries},
 		{"extension", func(t *testing.T) { l.obsolete(t, false) }},
 		{"cancellation", func(t *testing.T) { l.obsolete(t, true) }},
 		{"early_wakeup", l.early},
@@ -236,6 +237,45 @@ func (l *lab) restart(t *testing.T) {
 	check(t, second.Process.Signal(syscall.SIGTERM))
 	check(t, second.Wait())
 	l.assert(t, `SELECT status='expired' AND revision=5 AND expires_at=$1 FROM app.order_draft`, deadline)
+}
+
+func (l *lab) extendBoundaries(t *testing.T) {
+	ctx := t.Context()
+	l.save(t, time.Now().Add(-2*time.Minute), true)
+	attempt := func(chk expiry.DraftExpiryCheck, deadline time.Time) error {
+		tx, err := l.app.Begin(ctx)
+		check(t, err)
+		defer rollback(t, tx)
+		if err := expiry.Extend(ctx, tx, l.client, chk, deadline); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	wrongRev := l.args
+	wrongRev.Revision--
+	if err := attempt(wrongRev, time.Now().Add(5*time.Minute)); !errors.Is(err, expiry.ErrChange) {
+		t.Fatalf("stale revision extend got %v, want ErrChange", err)
+	}
+	if err := attempt(l.args, time.Now().Add(-time.Minute)); !errors.Is(err, expiry.ErrChange) {
+		t.Fatalf("past deadline extend got %v, want ErrChange", err)
+	}
+	l.assert(t, `SELECT revision=4 AND status='draft' AND (SELECT count(*)=1 FROM app.river_job) FROM app.order_draft`)
+
+	nextDeadline := time.Now().Add(10 * time.Minute).UTC().Truncate(time.Microsecond)
+	check(t, attempt(l.args, nextDeadline))
+	l.assert(t, `SELECT count(*)=1 FROM app.order_draft d JOIN app.river_job j ON d.expires_at=j.scheduled_at
+		WHERE d.status='draft' AND d.revision=5 AND j.args->>'revision'='5' AND (SELECT count(*)=2 FROM app.river_job)`)
+
+	rev5 := l.args
+	rev5.Revision = 5
+	if err := attempt(rev5, time.Now().Add(5*time.Minute)); !errors.Is(err, expiry.ErrChange) {
+		t.Fatalf("non-increasing deadline extend got %v, want ErrChange", err)
+	}
+	l.exec(t, `UPDATE app.order_draft SET status='cancelled' WHERE draft_id=$1`, l.args.DraftID)
+	if err := attempt(rev5, time.Now().Add(20*time.Minute)); !errors.Is(err, expiry.ErrChange) {
+		t.Fatalf("cancelled draft extend got %v, want ErrChange", err)
+	}
+	l.assert(t, `SELECT revision=5 AND status='cancelled' AND (SELECT count(*)=2 FROM app.river_job) FROM app.order_draft`)
 }
 
 func (l *lab) start(t *testing.T, worker river.Worker[expiry.DraftExpiryCheck]) context.CancelFunc {

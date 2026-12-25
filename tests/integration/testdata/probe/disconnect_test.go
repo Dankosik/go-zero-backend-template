@@ -106,7 +106,7 @@ func TestDelayedRead(t *testing.T) {
 		t.Fatal("delayed SQL result escaped request deadline")
 	}
 	f.observed(t)
-	r.expect(t, 503, "unavailable")
+	r.expect(t, 504, "timeout")
 	assertSQL(t, admin, "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_app' AND state='active')")
 	get(t.Context(), faultAPI, "/livez").expect(t, 200, "")
 }

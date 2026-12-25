@@ -41,6 +41,178 @@ func TestDraftRequiresBuyerScope(t *testing.T) {
 	}
 }
 
+func TestCreateDraftValidation(t *testing.T) {
+	const productID = "00000000-0000-4000-8000-000000000001"
+	const validKey = `"30000000-0000-4000-8000-000000000001"`
+	const validBody = `{"productId":"` + productID + `","quantity":1,"amountMinor":100,"currency":"USD","offerRevision":7}`
+	validBuyer := handler.Buyer{
+		TenantID:    uuid.MustParse("10000000-0000-4000-8000-000000000001"),
+		PrincipalID: uuid.MustParse("20000000-0000-4000-8000-000000000009"),
+		CanOrder:    func(id uuid.UUID) bool { return id.String() == productID },
+	}
+	server, err := rest.NewServer(rest.RestConf{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.Register(server, nil, 4096, func(*http.Request) handler.Buyer { return validBuyer })
+	router, err := rest.NewServerless(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		keys   []string
+		ctype  string
+		body   string
+		unread bool
+		status int
+		code   string
+	}{
+		{
+			name:   "missing_key",
+			ctype:  "application/json",
+			body:   validBody,
+			unread: true,
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "unquoted_key",
+			keys:   []string{strings.Trim(validKey, `"`)},
+			ctype:  "application/json",
+			body:   validBody,
+			unread: true,
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "wrong_media_type",
+			keys:   []string{validKey},
+			ctype:  "text/plain",
+			body:   validBody,
+			status: http.StatusUnsupportedMediaType,
+			code:   "unsupported_media_type",
+		},
+		{
+			name:   "oversized_body",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   validBody + strings.Repeat(" ", 4096),
+			status: http.StatusRequestEntityTooLarge,
+			code:   "too_large",
+		},
+		{
+			name:   "invalid_product_id",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, productID, "not-a-uuid", 1),
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "nil_product_id",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, productID, "00000000-0000-0000-0000-000000000000", 1),
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "noncanonical_product_id",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, productID, "00000000-0000-4000-8000-00000000000A", 1),
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "zero_quantity",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, `"quantity":1`, `"quantity":0`, 1),
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "negative_quantity",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, `"quantity":1`, `"quantity":-1`, 1),
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "missing_amount",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, `"amountMinor":100,`, "", 1),
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "null_amount",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, `"amountMinor":100`, `"amountMinor":null`, 1),
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "negative_amount",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, `"amountMinor":100`, `"amountMinor":-1`, 1),
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "non_usd_currency",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, `"currency":"USD"`, `"currency":"EUR"`, 1),
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "zero_offer_revision",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, `"offerRevision":7`, `"offerRevision":0`, 1),
+			status: http.StatusBadRequest,
+			code:   "invalid_request",
+		},
+		{
+			name:   "unauthorized_product",
+			keys:   []string{validKey},
+			ctype:  "application/json",
+			body:   strings.Replace(validBody, productID, "00000000-0000-4000-8000-000000000002", 1),
+			status: http.StatusForbidden,
+			code:   "forbidden",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := strings.NewReader(tc.body)
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/drafts", reader)
+			r.Header.Set("Content-Type", tc.ctype)
+			for _, k := range tc.keys {
+				r.Header.Add("Idempotency-Key", k)
+			}
+			w := httptest.NewRecorder()
+			router.Serve(w, r)
+			var p struct {
+				Code string `json:"code"`
+			}
+			if w.Code != tc.status || w.Header().Get("Content-Type") != "application/problem+json" ||
+				json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.code {
+				t.Fatalf("got %d %s, want %d %s", w.Code, w.Body.String(), tc.status, tc.code)
+			}
+			if tc.unread && reader.Len() != len(tc.body) {
+				t.Fatal("rejected request read body")
+			}
+		})
+	}
+}
+
 func TestCancelAccessAndValidation(t *testing.T) {
 	const draftID = "20000000-0000-4000-8000-0000000000ab"
 	const validKey = `"30000000-0000-4000-8000-000000000001"`

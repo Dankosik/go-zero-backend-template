@@ -27,6 +27,15 @@ func decodeNote[T any](s *ServiceContext, w http.ResponseWriter, r *http.Request
 }
 
 func (s *ServiceContext) read(display bool) http.HandlerFunc {
+	if display {
+		return s.readWith(true, func(ctx context.Context, id int64) (Note, error) {
+			return s.Preview.Show(ctx, id, s.allowed)
+		})
+	}
+	return s.readWith(false, s.Notes.Get)
+}
+
+func (s *ServiceContext) readWith(display bool, fetch func(context.Context, int64) (Note, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID int64 `json:"id"`
@@ -38,20 +47,18 @@ func (s *ServiceContext) read(display bool) http.HandlerFunc {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		var note Note
-		var err error
-		if display {
-			note, err = s.Preview.Show(r.Context(), req.ID, s.allowed)
-		} else {
-			note, err = s.Notes.Get(r.Context(), req.ID)
-		}
+		note, err := fetch(r.Context(), req.ID)
 		switch {
 		case errors.Is(err, ErrPermission):
 			web.Problem(w, http.StatusForbidden)
 		case errors.Is(err, ErrNotFound):
 			web.Problem(w, http.StatusNotFound)
-		case err != nil:
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ErrTimeout):
+			web.Problem(w, http.StatusGatewayTimeout)
+		case errors.Is(err, ErrUnavailable):
 			web.Problem(w, http.StatusServiceUnavailable)
+		case err != nil:
+			web.Error(w, err)
 		case display:
 			web.JSON(w, http.StatusOK, struct {
 				Title    string `json:"title"`
@@ -64,40 +71,46 @@ func (s *ServiceContext) read(display bool) http.HandlerFunc {
 }
 
 func (s *ServiceContext) rename(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ID       int64  `json:"id"`
-		Expected int64  `json:"expected"`
-		Title    string `json:"title"`
-		Op       string `json:"op"`
-	}
-	if !decodeNote(s, w, r, &req) {
-		return
-	}
-	op, ok := strict.ParseUUID(req.Op)
-	if req.ID < 1 || req.Expected < 1 || req.Expected == math.MaxInt64 || !validTitle(req.Title) || !ok {
-		web.Problem(w, http.StatusBadRequest)
-		return
-	}
-	result, err := s.Notes.Rename(r.Context(), Edit{
-		Actor: s.Actor, ID: req.ID, Expected: req.Expected, Op: op, Title: req.Title,
-	})
-	switch {
-	case errors.Is(err, ErrConflict):
-		web.Problem(w, http.StatusConflict)
-	case errors.Is(err, ErrUnavailable):
-		web.Problem(w, http.StatusServiceUnavailable)
-	case errors.Is(err, ErrOutcomeUnknown):
-		web.OutcomeUnknown(w)
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ErrTimeout):
-		web.Problem(w, http.StatusGatewayTimeout)
-	case err != nil:
-		web.Error(w, err)
-	default:
-		if s.Preview != nil {
-			s.Preview.Invalidate(r.Context(), req.ID, result)
+	s.renameWith(s.Notes.Rename)(w, r)
+}
+
+func (s *ServiceContext) renameWith(apply func(context.Context, Edit) (EditResult, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID       int64  `json:"id"`
+			Expected int64  `json:"expected"`
+			Title    string `json:"title"`
+			Op       string `json:"op"`
 		}
-		web.JSON(w, http.StatusOK, struct {
-			Revision int64 `json:"revision"`
-		}{Revision: result.Revision}, "")
+		if !decodeNote(s, w, r, &req) {
+			return
+		}
+		op, ok := strict.ParseUUID(req.Op)
+		if req.ID < 1 || req.Expected < 1 || req.Expected == math.MaxInt64 || !validTitle(req.Title) || !ok {
+			web.Problem(w, http.StatusBadRequest)
+			return
+		}
+		result, err := apply(r.Context(), Edit{
+			Actor: s.Actor, ID: req.ID, Expected: req.Expected, Op: op, Title: req.Title,
+		})
+		switch {
+		case errors.Is(err, ErrConflict):
+			web.Problem(w, http.StatusConflict)
+		case errors.Is(err, ErrUnavailable):
+			web.Problem(w, http.StatusServiceUnavailable)
+		case errors.Is(err, ErrOutcomeUnknown):
+			web.OutcomeUnknown(w)
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ErrTimeout):
+			web.Problem(w, http.StatusGatewayTimeout)
+		case err != nil:
+			web.Error(w, err)
+		default:
+			if s.Preview != nil {
+				s.Preview.Invalidate(r.Context(), req.ID, result)
+			}
+			web.JSON(w, http.StatusOK, struct {
+				Revision int64 `json:"revision"`
+			}{Revision: result.Revision}, "")
+		}
 	}
 }

@@ -100,6 +100,7 @@ type controlledCatalog struct {
 	catalogv1.UnimplementedCatalogServiceServer
 	calls atomic.Int32
 	next  chan func(context.Context) error
+	reply atomic.Pointer[catalogv1.GetOfferResponse]
 	stop  func()
 }
 
@@ -111,6 +112,9 @@ func (c *controlledCatalog) GetOffer(ctx context.Context, req *catalogv1.GetOffe
 			return nil, err
 		}
 	default:
+	}
+	if r := c.reply.Load(); r != nil {
+		return r, nil
 	}
 	return &catalogv1.GetOfferResponse{ProductId: req.GetProductId(), AmountMinor: new(int64(100)), Currency: "USD", OfferRevision: new(int64(7))}, nil
 }
@@ -233,6 +237,18 @@ func TestOrdersCatalogDeadline(t *testing.T) {
 		t.Fatal("expected one unavailable Catalog lookup")
 	}
 	checkDrafts(t, cluster, 0)
+
+	for _, malformed := range []*catalogv1.GetOfferResponse{
+		{ProductId: "other", AmountMinor: new(int64(100)), Currency: "USD", OfferRevision: new(int64(7))},
+		{ProductId: product, Currency: "USD", OfferRevision: new(int64(7))},
+		{ProductId: product, AmountMinor: new(int64(100)), Currency: "EUR", OfferRevision: new(int64(7))},
+	} {
+		catalog.reply.Store(malformed)
+		problem(t, post(t.Context(), a, body, key), 502, "invalid_reply")
+	}
+	catalog.reply.Store(nil)
+	checkDrafts(t, cluster, 0)
+	before = catalog.calls.Load() - 2
 
 	entered := make(chan struct{})
 	catalog.next <- func(ctx context.Context) error {
@@ -379,6 +395,47 @@ func TestOrdersReplay(t *testing.T) {
 	}
 	if replay := post(ctx, b, body, key); replay.Code != 201 || !bytes.Equal(original.Body.Bytes(), replay.Body.Bytes()) {
 		t.Fatal("offline replay did not recover the saved reply")
+	}
+	rawKey := strings.Trim(key, `"`)
+	for _, corrupt := range []struct {
+		name    string
+		payload string
+		alter   string
+		restore string
+	}{
+		{
+			name:    "comparison_version",
+			payload: body,
+			alter:   `UPDATE app.draft_request SET comparison_version=2 WHERE idempotency_key=$1`,
+			restore: `UPDATE app.draft_request SET comparison_version=1 WHERE idempotency_key=$1`,
+		},
+		{
+			name:    "response_version",
+			payload: body,
+			alter:   `UPDATE app.draft_request SET response_version=2 WHERE idempotency_key=$1`,
+			restore: `UPDATE app.draft_request SET response_version=1 WHERE idempotency_key=$1`,
+		},
+		{
+			name:    "corrupt_saved_product",
+			payload: changed,
+			alter:   `UPDATE app.draft_request SET intent=jsonb_set(intent, '{productId}', '"not-a-uuid"') WHERE idempotency_key=$1`,
+			restore: `UPDATE app.draft_request SET intent=jsonb_set(intent, '{productId}', to_jsonb($2::text)) WHERE idempotency_key=$1`,
+		},
+	} {
+		t.Run("draft_request_"+corrupt.name, func(t *testing.T) {
+			_, err := db.Exec(ctx, corrupt.alter, rawKey)
+			check(t, err)
+			problem(t, post(ctx, b, corrupt.payload, key), 500, "outcome_unknown")
+			if strings.Contains(corrupt.restore, "$2") {
+				_, err = db.Exec(ctx, corrupt.restore, rawKey, product)
+			} else {
+				_, err = db.Exec(ctx, corrupt.restore, rawKey)
+			}
+			check(t, err)
+		})
+	}
+	if replay := post(ctx, b, body, key); replay.Code != 201 || !bytes.Equal(original.Body.Bytes(), replay.Body.Bytes()) {
+		t.Fatal("replay failed after restoring draft_request")
 	}
 	checkDrafts(t, cluster, 1)
 

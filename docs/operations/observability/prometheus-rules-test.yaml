@@ -221,7 +221,7 @@ tests:
             exp_annotations:
               summary: "Replica readiness failing in invitations (a2)"
               description: "GET /readyz returned 503 on invitations instance a2. Check whether the replica is draining, lost JWKS trust, or failed its PostgreSQL primary/privilege probe. Tune for-duration to exclude expected rollout drain."
-              runbook_section: "docs/operations/README.md#probes-failures-and-recovery"
+              runbook_section: "docs/operations/README.md#runtime-settings-and-probes"
       - eval_time: 11m
         alertname: BackendHTTPAdmissionRejected
         exp_alerts: []
@@ -340,6 +340,8 @@ tests:
     input_series:
       - series: 'db_commit_outcomes_total{job="invitations", instance="a1", db_outcome="outcome_unknown"}'
         values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
+      - series: 'db_pool_acquire_canceled_total{job="invitations", instance="a1", db_pool_role="app"}'
+        values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
       - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="500", error_type="outcome_unknown"}'
         values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
       - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="GET", http_route="/readyz", http_response_status_code="503", error_type="unavailable"}'
@@ -367,6 +369,8 @@ tests:
         eval_time: 3m
         exp_samples:
           - labels: '{alertname="BackendCommitOutcomeUnknown"}'
+            value: 1
+          - labels: '{alertname="BackendDBPoolAcquireRejected"}'
             value: 1
           - labels: '{alertname="BackendHTTPOutcomeUnknown"}'
             value: 1

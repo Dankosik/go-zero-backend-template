@@ -236,6 +236,23 @@ checksum_source = "mise-versions"
 url = "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_darwin_arm64"
 url_api = "https://api.github.com/repos/google/osv-scanner/releases/assets/726165290"
 
+[[tools.promtool]]
+version = "3.13.7"
+backend = "aqua:prometheus/prometheus"
+specifiers = ["3.13.7"]
+
+[tools.promtool."platforms.linux-x64"]
+checksum = "sha256:69b8fa6c5edd912da5f5ad1d8a89520c325cd859a0838b30bf98621e593dac89"
+checksum_source = "mise-versions"
+url = "https://github.com/prometheus/prometheus/releases/download/v3.13.7/prometheus-3.13.7.linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/prometheus/prometheus/releases/assets/856417158"
+
+[tools.promtool."platforms.macos-arm64"]
+checksum = "sha256:733f8142149191836043aad5b4c8a20f12f912b1d101cf9fe108c87b5843ef26"
+checksum_source = "mise-versions"
+url = "https://github.com/prometheus/prometheus/releases/download/v3.13.7/prometheus-3.13.7.darwin-arm64.tar.gz"
+url_api = "https://api.github.com/repos/prometheus/prometheus/releases/assets/856414713"
+
 [[tools.protoc]]
 version = "37.0"
 backend = "aqua:protocolbuffers/protobuf/protoc"

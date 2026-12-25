@@ -97,7 +97,7 @@ func serveWith[C any](ctx context.Context, owner, file string,
 	pg func(*C) postgres.Config,
 	tel func(*C) *telemetry.Config,
 	run func(context.Context, *pgxpool.Pool, C) error,
-) error {
+) (err error) {
 	if pg == nil || tel == nil || run == nil {
 		return ErrRegistry
 	}
@@ -122,20 +122,27 @@ func serveWith[C any](ctx context.Context, owner, file string,
 		}
 		return err
 	}
-	defer func() { _ = rt.Shutdown(500 * time.Millisecond) }() //nolint:contextcheck // detached telemetry flush during shutdown
+	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
+		if !errors.Is(err, ErrDrainTimeout) {
+			_ = rt.Shutdown(500 * time.Millisecond)
+		}
+	}()
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	pool, err := postgres.NewWorkerPool(startup, owner, pg(&c))
 	cancel()
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer func() {
+		if !errors.Is(err, ErrDrainTimeout) {
+			pool.Close()
+		}
+	}()
 	stopPoolMetrics := postgres.ObservePool(pool, "worker")
-	defer stopPoolMetrics()
-	err = run(ctx, pool, c)
-	if errors.Is(err, ErrDrainTimeout) {
-		fmt.Fprintln(os.Stderr, ErrDrainTimeout)
-		os.Exit(1) //nolint:gocritic // exitAfterDefer: exit immediately on drain timeout without closing resources still in use
-	}
-	return err
+	defer func() {
+		if !errors.Is(err, ErrDrainTimeout) {
+			stopPoolMetrics()
+		}
+	}()
+	return run(ctx, pool, c)
 }

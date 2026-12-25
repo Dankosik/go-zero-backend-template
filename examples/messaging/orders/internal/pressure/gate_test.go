@@ -143,3 +143,45 @@ func TestPressureOptionalProbeStillBoundsConcurrentMisses(t *testing.T) {
 	}
 	g.Release()
 }
+
+func TestPressureThrottledState(t *testing.T) {
+	now := time.Now().Add(-10 * time.Millisecond)
+	g, current := newFixture(now)
+	for range 3 {
+		now = now.Add(time.Millisecond)
+		current.ObservedAt = now
+		current.SampledAt = now
+		g.observe(now, current, "")
+	}
+	if g.status.Reason != "open" || g.status.Limit != 3 {
+		t.Fatalf("expected open gate at limit 3, got %+v", g.status)
+	}
+
+	now = now.Add(time.Millisecond)
+	current.ObservedAt = now
+	current.SampledAt = now
+	current.Pending = 5
+	state := g.observe(now, current, "")
+	if state.Reason != "throttled" || state.Limit != 1 || state.Remaining != 1 {
+		t.Fatalf("expected throttled state with limit=1 remaining=1, got %+v", state)
+	}
+	if !g.Allow() || !g.PermitCommit() {
+		t.Fatal("throttled gate refused its single permitted request")
+	}
+	if g.Allow() {
+		t.Fatal("throttled gate admitted a second concurrent request")
+	}
+	g.Release()
+	if g.Allow() {
+		t.Fatal("throttled gate exceeded per-sample remaining budget")
+	}
+
+	now = now.Add(time.Millisecond)
+	current.ObservedAt = now
+	current.SampledAt = now
+	current.Pending = 0
+	state = g.observe(now, current, "")
+	if state.Reason != "recovering" || state.Limit != 2 || state.Remaining != 2 {
+		t.Fatalf("expected recovery from throttled state, got %+v", state)
+	}
+}

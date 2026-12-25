@@ -164,7 +164,7 @@ groups:
             GET /readyz returned 503 on {{ $labels.job }} instance {{ $labels.instance }}.
             Check whether the replica is draining, lost JWKS trust, or failed its PostgreSQL
             primary/privilege probe. Tune for-duration to exclude expected rollout drain.
-          runbook_section: "docs/operations/README.md#probes-failures-and-recovery"
+          runbook_section: "docs/operations/README.md#runtime-settings-and-probes"
 
       - alert: BackendRPCOverload
         expr: >-
@@ -204,6 +204,8 @@ groups:
       - alert: BackendDBPoolAcquireRejected
         expr: >-
           (sum by (job) (increase(db_pool_acquire_canceled_total[5m])) > 0)
+          or
+          (sum by (job) (db_pool_acquire_canceled_total unless max_over_time(db_pool_acquire_canceled_total[1h] offset 5m)) > 0)
           or
           (sum by (job) (increase(db_operations_total{db_phase="acquire", db_outcome="unavailable", db_cause="deadline"}[5m])) > 0)
           or
