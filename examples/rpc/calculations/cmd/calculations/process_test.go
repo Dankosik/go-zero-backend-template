@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -51,11 +52,26 @@ func (c *control) Check(context.Context, *healthpb.HealthCheckRequest) (*healthp
 type hold struct {
 	entered chan context.Context
 	release chan error
+	done    chan struct{}
+	close   sync.Once
 }
 
-func (c *control) hold() *hold {
-	h := &hold{make(chan context.Context, 1), make(chan error, 1)}
+func (h *hold) unblock() {
+	h.close.Do(func() { close(h.done) })
+}
+
+func (c *control) hold(t *testing.T) *hold {
+	t.Helper()
+	h := &hold{
+		entered: make(chan context.Context, 1),
+		release: make(chan error, 1),
+		done:    make(chan struct{}),
+	}
 	c.next.Store(h)
+	t.Cleanup(func() {
+		c.next.CompareAndSwap(h, nil)
+		h.unblock()
+	})
 	return h
 }
 
@@ -68,6 +84,8 @@ func (c *control) begin(ctx context.Context) error {
 			return ctx.Err()
 		case err := <-h.release:
 			return err
+		case <-h.done:
+			return context.Canceled
 		}
 	}
 	return nil
@@ -275,223 +293,262 @@ func (r response) check(t *testing.T, status int, want string) {
 	}
 }
 
+type calcHarness struct {
+	rootT         *testing.T
+	addr          string
+	base          string
+	ratesAddr     string
+	catalogAddr   string
+	rates         *rates
+	catalog       *catalog
+	ratesServer   *grpc.Server
+	catalogServer *grpc.Server
+	cmd           *exec.Cmd
+	procLogs      *bytes.Buffer
+}
+
+func (h *calcHarness) startRates() *grpc.Server {
+	return serve(h.rootT, h.ratesAddr, func(g *grpc.Server) {
+		healthpb.RegisterHealthServer(g, &h.rates.control)
+		ratesv1.RegisterRatesServiceServer(g, h.rates)
+	})
+}
+
+func (h *calcHarness) startCatalog() *grpc.Server {
+	return serve(h.rootT, h.catalogAddr, func(g *grpc.Server) {
+		healthpb.RegisterHealthServer(g, &h.catalog.control)
+		catalogv1.RegisterCatalogServiceServer(g, h.catalog)
+	})
+}
+
+func (h *calcHarness) both(t *testing.T, status int, want string) {
+	t.Helper()
+	for _, path := range []string{"/final", "/preview"} {
+		post(t.Context(), h.base, path).check(t, status, want)
+	}
+}
+
+func (h *calcHarness) recovered(t *testing.T) {
+	t.Helper()
+	ready(t, h.base, 200)
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancelWait()
+	pendingErr := errors.New("dependency unavailable")
+	reply, _ := backoff.Retry(waitCtx, func() (response, error) {
+		reply := post(waitCtx, h.base, "/final")
+		if reply.status != 503 {
+			return reply, nil
+		}
+		reply.check(t, 503, "dependency_unavailable")
+		return reply, pendingErr
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	reply.check(t, 200, complete)
+	for _, path := range []string{"/final", "/preview"} {
+		beforeRate, beforeOffer := h.rates.calls.Load(), h.catalog.calls.Load()
+		post(t.Context(), h.base, path).check(t, 200, complete)
+		if h.rates.calls.Load() != beforeRate+1 || h.catalog.calls.Load() != beforeOffer+1 {
+			t.Fatalf("%s did not query each service exactly once", path)
+		}
+	}
+	if h.rates.checks.Load() == 0 || h.catalog.checks.Load() != 0 {
+		t.Fatalf("health checks: Rates %d Catalog %d", h.rates.checks.Load(), h.catalog.checks.Load())
+	}
+}
+
 func TestCalculations(t *testing.T) {
 	addr, ratesAddr, catalogAddr := address(t), address(t), address(t)
-	base := "http://" + addr
-	r, c := new(rates), new(catalog)
-	startRates := func() *grpc.Server {
-		return serve(t, ratesAddr, func(g *grpc.Server) {
-			healthpb.RegisterHealthServer(g, &r.control)
-			ratesv1.RegisterRatesServiceServer(g, r)
-		})
-	}
-	startCatalog := func() *grpc.Server {
-		return serve(t, catalogAddr, func(g *grpc.Server) {
-			healthpb.RegisterHealthServer(g, &c.control)
-			catalogv1.RegisterCatalogServiceServer(g, c)
-		})
-	}
 	cmd, procLogs := start(t, addr, ratesAddr, catalogAddr)
-	both := func(t *testing.T, status int, want string) {
-		t.Helper()
-		for _, path := range []string{"/final", "/preview"} {
-			post(t.Context(), base, path).check(t, status, want)
-		}
+	h := &calcHarness{
+		rootT:       t,
+		addr:        addr,
+		base:        "http://" + addr,
+		ratesAddr:   ratesAddr,
+		catalogAddr: catalogAddr,
+		rates:       new(rates),
+		catalog:     new(catalog),
+		cmd:         cmd,
+		procLogs:    procLogs,
 	}
-	recovered := func(t *testing.T) {
-		t.Helper()
-		ready(t, base, 200)
-		waitCtx, cancelWait := context.WithTimeout(t.Context(), 8*time.Second)
-		defer cancelWait()
-		pending := errors.New("dependency unavailable")
-		reply, _ := backoff.Retry(waitCtx, func() (response, error) {
-			reply := post(t.Context(), base, "/final")
-			if reply.status != 503 {
-				return reply, nil
-			}
-			reply.check(t, 503, "dependency_unavailable")
-			return reply, pending
-		}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0))
-		reply.check(t, 200, complete)
-		for _, path := range []string{"/final", "/preview"} {
-			beforeRate, beforeOffer := r.calls.Load(), c.calls.Load()
-			post(t.Context(), base, path).check(t, 200, complete)
-			if r.calls.Load() != beforeRate+1 || c.calls.Load() != beforeOffer+1 {
-				t.Fatalf("%s did not query each service exactly once", path)
-			}
-		}
-		if r.checks.Load() == 0 || c.checks.Load() != 0 {
-			t.Fatalf("health checks: Rates %d Catalog %d", r.checks.Load(), c.checks.Load())
-		}
-	}
-	ready(t, base, 503)
-	postBody(t.Context(), base, "/final", "{}").check(t, 400, "invalid_request")
-	postBody(t.Context(), base, "/final", `{"tier":"priority","product_id":""}`).check(t, 400, "invalid_request")
-	both(t, 503, "dependency_unavailable")
-	ratesServer, catalogServer := startRates(), startCatalog()
-	recovered(t)
-	postBody(t.Context(), base, "/final", `{"tier":"standard","product_id":"`+product+`"}`).check(t, 200, `{"amount_minor":12345,"rate_bps":100,"fee_minor":123}`)
 
-	if !t.Run("startupAndRecovery", func(t *testing.T) {
-		catalogServer.Stop()
-		ready(t, base, 200)
-		post(t.Context(), base, "/final").check(t, 503, "dependency_unavailable")
-		post(t.Context(), base, "/preview").check(t, 200, partial)
-		startCatalog()
-		recovered(t)
-
-		ratesServer.Stop()
-		ready(t, base, 503)
-		both(t, 503, "dependency_unavailable")
-		startRates()
-		recovered(t)
-	}) {
+	if !t.Run("initialStartup", h.testInitialStartup) {
 		return
 	}
+	if !t.Run("startupAndRecovery", h.testStartupAndRecovery) {
+		return
+	}
+	t.Run("invalidReplies", h.testInvalidReplies)
+	t.Run("deadlines", h.testDeadlines)
+	t.Run("cancellation", h.testCancellation)
+	t.Run("drain", h.testDrain)
+}
 
-	t.Run("invalidReplies", func(t *testing.T) {
-		t.Cleanup(func() {
-			r.reply.Store(nil)
-			c.reply.Store(nil)
-		})
-		for _, rate := range []*ratesv1.GetRateResponse{
-			{RateBps: new(int64(250))},
-			{Tier: new("standard"), RateBps: new(int64(250))},
-			{Tier: new(strings.Repeat("x", 4096)), RateBps: new(int64(250))},
-			{Tier: new("priority")},
-			{Tier: new("priority"), RateBps: new(int64(0))},
-			{Tier: new("priority"), RateBps: new(int64(10001))},
-		} {
-			r.reply.Store(rate)
-			both(t, 502, "invalid_reply")
-		}
-		r.reply.Store(nil)
-		for _, alter := range []func(*catalogv1.GetOfferResponse){
-			func(o *catalogv1.GetOfferResponse) { o.ProductId = "other" },
-			func(o *catalogv1.GetOfferResponse) { o.AmountMinor = nil },
-			func(o *catalogv1.GetOfferResponse) { o.AmountMinor = new(int64(-1)) },
-			func(o *catalogv1.GetOfferResponse) { o.AmountMinor = new(int64(1_000_000_001)) },
-			func(o *catalogv1.GetOfferResponse) { o.Currency = "EUR" },
-			func(o *catalogv1.GetOfferResponse) { o.Currency = strings.Repeat("X", 4096) },
-			func(o *catalogv1.GetOfferResponse) { o.OfferRevision = nil },
-			func(o *catalogv1.GetOfferResponse) { o.OfferRevision = new(int64(0)) },
-		} {
-			offer := &catalogv1.GetOfferResponse{ProductId: product, AmountMinor: new(int64(12345)), Currency: "USD", OfferRevision: new(int64(7))}
-			alter(offer)
-			c.reply.Store(offer)
-			both(t, 502, "invalid_reply")
-		}
-		c.reply.Store(&catalogv1.GetOfferResponse{ProductId: product, AmountMinor: new(int64(0)), Currency: "USD", OfferRevision: new(int64(7))})
-		both(t, 200, `{"amount_minor":0,"rate_bps":250,"fee_minor":0}`)
-		c.reply.Store(nil)
-		for _, refusal := range []struct {
-			code    codes.Code
-			status  int
-			problem string
-		}{
-			{codes.PermissionDenied, 403, "forbidden"},
-			{codes.FailedPrecondition, 409, "conflict"},
-			{codes.NotFound, 404, "not_found"},
-			{codes.Internal, 502, "invalid_reply"},
-		} {
-			c.hold().release <- status.Error(refusal.code, "rejected")
-			post(t.Context(), base, "/preview").check(t, refusal.status, refusal.problem)
-		}
-		r.hold().release <- status.Error(codes.Internal, "internal")
-		post(t.Context(), base, "/final").check(t, 502, "invalid_reply")
-		both(t, 200, complete)
+func (h *calcHarness) testInitialStartup(t *testing.T) {
+	ready(t, h.base, 503)
+	postBody(t.Context(), h.base, "/final", "{}").check(t, 400, "invalid_request")
+	postBody(t.Context(), h.base, "/final", `{"tier":"priority","product_id":""}`).check(t, 400, "invalid_request")
+	h.both(t, 503, "dependency_unavailable")
+	h.ratesServer, h.catalogServer = h.startRates(), h.startCatalog()
+	h.recovered(t)
+	postBody(t.Context(), h.base, "/final", `{"tier":"standard","product_id":"`+product+`"}`).check(t, 200, `{"amount_minor":12345,"rate_bps":100,"fee_minor":123}`)
+}
+
+func (h *calcHarness) testStartupAndRecovery(t *testing.T) {
+	h.catalogServer.Stop()
+	ready(t, h.base, 200)
+	post(t.Context(), h.base, "/final").check(t, 503, "dependency_unavailable")
+	post(t.Context(), h.base, "/preview").check(t, 200, partial)
+	h.catalogServer = h.startCatalog()
+	h.recovered(t)
+
+	h.ratesServer.Stop()
+	ready(t, h.base, 503)
+	h.both(t, 503, "dependency_unavailable")
+	h.ratesServer = h.startRates()
+	h.recovered(t)
+}
+
+func (h *calcHarness) testInvalidReplies(t *testing.T) {
+	t.Cleanup(func() {
+		h.rates.reply.Store(nil)
+		h.catalog.reply.Store(nil)
 	})
+	for _, rate := range []*ratesv1.GetRateResponse{
+		{RateBps: new(int64(250))},
+		{Tier: new("standard"), RateBps: new(int64(250))},
+		{Tier: new(strings.Repeat("x", 4096)), RateBps: new(int64(250))},
+		{Tier: new("priority")},
+		{Tier: new("priority"), RateBps: new(int64(0))},
+		{Tier: new("priority"), RateBps: new(int64(10001))},
+	} {
+		h.rates.reply.Store(rate)
+		h.both(t, 502, "invalid_reply")
+	}
+	h.rates.reply.Store(nil)
+	for _, alter := range []func(*catalogv1.GetOfferResponse){
+		func(o *catalogv1.GetOfferResponse) { o.ProductId = "other" },
+		func(o *catalogv1.GetOfferResponse) { o.AmountMinor = nil },
+		func(o *catalogv1.GetOfferResponse) { o.AmountMinor = new(int64(-1)) },
+		func(o *catalogv1.GetOfferResponse) { o.AmountMinor = new(int64(1_000_000_001)) },
+		func(o *catalogv1.GetOfferResponse) { o.Currency = "EUR" },
+		func(o *catalogv1.GetOfferResponse) { o.Currency = strings.Repeat("X", 4096) },
+		func(o *catalogv1.GetOfferResponse) { o.OfferRevision = nil },
+		func(o *catalogv1.GetOfferResponse) { o.OfferRevision = new(int64(0)) },
+	} {
+		offer := &catalogv1.GetOfferResponse{ProductId: product, AmountMinor: new(int64(12345)), Currency: "USD", OfferRevision: new(int64(7))}
+		alter(offer)
+		h.catalog.reply.Store(offer)
+		h.both(t, 502, "invalid_reply")
+	}
+	h.catalog.reply.Store(&catalogv1.GetOfferResponse{ProductId: product, AmountMinor: new(int64(0)), Currency: "USD", OfferRevision: new(int64(7))})
+	h.both(t, 200, `{"amount_minor":0,"rate_bps":250,"fee_minor":0}`)
+	h.catalog.reply.Store(nil)
+	for _, refusal := range []struct {
+		code    codes.Code
+		status  int
+		problem string
+	}{
+		{codes.PermissionDenied, 403, "forbidden"},
+		{codes.FailedPrecondition, 409, "conflict"},
+		{codes.NotFound, 404, "not_found"},
+		{codes.Internal, 502, "invalid_reply"},
+	} {
+		h.catalog.hold(t).release <- status.Error(refusal.code, "rejected")
+		post(t.Context(), h.base, "/preview").check(t, refusal.status, refusal.problem)
+	}
+	h.rates.hold(t).release <- status.Error(codes.Internal, "internal")
+	post(t.Context(), h.base, "/final").check(t, 502, "invalid_reply")
+	h.both(t, 200, complete)
+}
 
-	t.Run("deadlines", func(t *testing.T) {
-		c.hold()
-		post(t.Context(), base, "/final").check(t, 504, "timeout")
-		r.hold()
-		post(t.Context(), base, "/final").check(t, 504, "timeout")
-		r.hold()
-		post(t.Context(), base, "/preview").check(t, 504, "timeout")
+func (h *calcHarness) testDeadlines(t *testing.T) {
+	h.catalog.hold(t)
+	post(t.Context(), h.base, "/final").check(t, 504, "timeout")
+	h.rates.hold(t)
+	post(t.Context(), h.base, "/final").check(t, 504, "timeout")
+	h.rates.hold(t)
+	post(t.Context(), h.base, "/preview").check(t, 504, "timeout")
 
-		call := begin(t, base, "/preview", r, c)
-		if end, ok := call.offer.Deadline(); !ok || time.Until(end) > 170*time.Millisecond {
-			t.Fatalf("expected a short preview deadline on Catalog, got %v", end)
-		}
-		awaitEnd(t, call.offer)
-		if call.rate.Err() != nil {
-			t.Fatal("Catalog timeout canceled Rates")
-		}
-		call.rates.release <- nil
-		(<-call.result).check(t, 200, partial)
-	})
+	call := begin(t, h.base, "/preview", h.rates, h.catalog)
+	if end, ok := call.offer.Deadline(); !ok || time.Until(end) > 170*time.Millisecond {
+		t.Fatalf("expected a short preview deadline on Catalog, got %v", end)
+	}
+	awaitEnd(t, call.offer)
+	if call.rate.Err() != nil {
+		t.Fatal("Catalog timeout canceled Rates")
+	}
+	call.rates.release <- nil
+	(<-call.result).check(t, 200, partial)
+}
 
-	t.Run("cancellation", func(t *testing.T) {
-		call := begin(t, base, "/final", r, c)
-		call.rates.release <- status.Error(codes.Unavailable, "refused")
-		awaitEnd(t, call.offer)
-		if call.offer.Err() != context.Canceled {
-			t.Fatalf("Catalog after mandatory failure: %v", call.offer.Err())
-		}
-		(<-call.result).check(t, 503, "dependency_unavailable")
+func (h *calcHarness) testCancellation(t *testing.T) {
+	call := begin(t, h.base, "/final", h.rates, h.catalog)
+	call.rates.release <- status.Error(codes.Unavailable, "refused")
+	awaitEnd(t, call.offer)
+	if call.offer.Err() != context.Canceled {
+		t.Fatalf("Catalog after mandatory failure: %v", call.offer.Err())
+	}
+	(<-call.result).check(t, 503, "dependency_unavailable")
 
-		call = begin(t, base, "/final", r, c)
-		call.cancel()
-		awaitEnd(t, call.offer)
-		awaitEnd(t, call.rate)
-		if call.offer.Err() != context.Canceled || call.rate.Err() != context.Canceled {
-			t.Fatalf("RPC cancellation: Catalog %v Rates %v", call.offer.Err(), call.rate.Err())
-		}
-		if err := (<-call.result).err; !errors.Is(err, context.Canceled) {
-			t.Fatalf("HTTP cancellation: %v", err)
-		}
-		both(t, 200, complete)
-	})
+	call = begin(t, h.base, "/final", h.rates, h.catalog)
+	call.cancel()
+	awaitEnd(t, call.offer)
+	awaitEnd(t, call.rate)
+	if call.offer.Err() != context.Canceled || call.rate.Err() != context.Canceled {
+		t.Fatalf("RPC cancellation: Catalog %v Rates %v", call.offer.Err(), call.rate.Err())
+	}
+	if err := (<-call.result).err; !errors.Is(err, context.Canceled) {
+		t.Fatalf("HTTP cancellation: %v", err)
+	}
+	h.both(t, 200, complete)
+}
 
-	t.Run("drain", func(t *testing.T) {
-		call := begin(t, base, "/final", r, c)
-		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
+func (h *calcHarness) testDrain(t *testing.T) {
+	call := begin(t, h.base, "/final", h.rates, h.catalog)
+	if err := h.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	ready(t, h.base, 503)
+	post(t.Context(), h.base, "/final").check(t, 503, "unavailable")
+	closeCtx, cancelClose := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancelClose()
+	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+	stillOpen := errors.New("listener still open")
+	_, err := backoff.Retry(closeCtx, func() (struct{}, error) {
+		conn, err := dialer.DialContext(closeCtx, "tcp", h.addr)
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			return struct{}{}, nil
 		}
-		ready(t, base, 503)
-		post(t.Context(), base, "/final").check(t, 503, "unavailable")
-		closeCtx, cancelClose := context.WithTimeout(t.Context(), 1500*time.Millisecond)
-		defer cancelClose()
-		dialer := net.Dialer{Timeout: 100 * time.Millisecond}
-		stillOpen := errors.New("listener still open")
-		_, err := backoff.Retry(closeCtx, func() (struct{}, error) {
-			conn, err := dialer.DialContext(closeCtx, "tcp", addr)
-			if errors.Is(err, syscall.ECONNREFUSED) {
-				return struct{}{}, nil
-			}
-			if err != nil {
-				return struct{}{}, backoff.Permanent(err)
-			}
-			conn.Close()
-			return struct{}{}, stillOpen
-		}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
 		if err != nil {
-			if closeCtx.Err() != nil {
-				t.Fatal("listener did not close")
-			}
-			t.Fatal(err)
+			return struct{}{}, backoff.Permanent(err)
 		}
-		call.rates.release <- nil
-		call.catalog.release <- nil
-		(<-call.result).check(t, 200, complete)
-		if err := cmd.Wait(); err != nil {
-			t.Fatal(err)
+		conn.Close()
+		return struct{}{}, stillOpen
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		if closeCtx.Err() != nil {
+			t.Fatal("listener did not close")
 		}
-		output := procLogs.String()
-		for _, want := range []string{
-			`"content":"rpc client"`,
-			`"peer":"rates"`,
-			`"peer":"catalog"`,
-			`"rpc_method":"/rates.v1.RatesService/GetRate"`,
-			`"rpc_method":"/catalog.v1.CatalogService/GetOffer"`,
-			`"degraded":"catalog_missing"`,
-		} {
-			if !strings.Contains(output, want) {
-				t.Errorf("missing expected diagnostic %s in calculations logs", want)
-			}
+		t.Fatal(err)
+	}
+	call.rates.release <- nil
+	call.catalog.release <- nil
+	(<-call.result).check(t, 200, complete)
+	if err := h.cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	output := h.procLogs.String()
+	for _, want := range []string{
+		`"content":"rpc client"`,
+		`"peer":"rates"`,
+		`"peer":"catalog"`,
+		`"rpc_method":"/rates.v1.RatesService/GetRate"`,
+		`"rpc_method":"/catalog.v1.CatalogService/GetOffer"`,
+		`"degraded":"catalog_missing"`,
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("missing expected diagnostic %s in calculations logs", want)
 		}
-	})
+	}
 }
 
 type pending struct {
@@ -504,9 +561,17 @@ type pending struct {
 func begin(t *testing.T, base, path string, r *rates, c *catalog) pending {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	call := pending{rates: r.hold(), catalog: c.hold(), cancel: cancel, result: make(chan response, 1)}
-	go func() { call.result <- post(ctx, base, path) }()
+	call := pending{rates: r.hold(t), catalog: c.hold(t), cancel: cancel, result: make(chan response, 1)}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		call.result <- post(ctx, base, path)
+	})
+	t.Cleanup(func() {
+		cancel()
+		call.rates.unblock()
+		call.catalog.unblock()
+		wg.Wait()
+	})
 	wait := func(h *hold) context.Context {
 		select {
 		case peer := <-h.entered:

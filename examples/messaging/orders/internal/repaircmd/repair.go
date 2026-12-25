@@ -116,6 +116,12 @@ func Run(ctx context.Context, file string) (repair.Evidence, error) {
 }
 
 func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence repair.Evidence) error {
+	if tx == nil {
+		return repair.ErrIneligible
+	}
+	if err := a.validate(); err != nil {
+		return err
+	}
 	c, err := repair.Lock(ctx, tx, a.JobID)
 	if errors.Is(err, outbox.ErrInvalid) {
 		return repair.ErrIneligible

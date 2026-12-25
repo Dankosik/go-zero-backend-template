@@ -44,10 +44,11 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 	}
 	defer conn.Release()
 
-	if saved, found, err := s.lookupReservation(work, db, conn, actor, req); err != nil || found {
-		if err != nil {
-			return Reservation{}, "", err
-		}
+	saved, found, err := s.lookupReservation(work, db, conn, actor, req)
+	if err != nil {
+		return Reservation{}, "", err
+	}
+	if found {
 		return saved, idempotency.OutcomeReplayed, nil
 	}
 	result, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
@@ -96,6 +97,13 @@ func ReserveTx(ctx context.Context, tx pgx.Tx, actor Actor, req ReserveRequest, 
 			_ = postgres.Rollback(ctx, sp)
 		}
 	}()
+	rollbackSP := func() error {
+		if err := sp.Rollback(ctx); err != nil {
+			return err
+		}
+		spDone = true
+		return nil
+	}
 	var createdAt time.Time
 	err = sp.QueryRow(ctx, `INSERT INTO app.stock_reservation
 		(tenant_id, reservation_id, order_id, principal_id, request_key, sku, quantity)
@@ -104,8 +112,7 @@ func ReserveTx(ctx context.Context, tx pgx.Tx, actor Actor, req ReserveRequest, 
 		RETURNING created_at`,
 		actor.TenantID, id, req.OrderID, actor.PrincipalID, req.Key, req.SKU, req.Quantity).Scan(&createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		spDone = true
-		if rbErr := sp.Rollback(ctx); rbErr != nil {
+		if rbErr := rollbackSP(); rbErr != nil {
 			return Reservation{}, false, rbErr
 		}
 		saved, err := replayReservationByKey(ctx, tx, actor, req, authorize)
@@ -116,29 +123,25 @@ func ReserveTx(ctx context.Context, tx pgx.Tx, actor Actor, req ReserveRequest, 
 	}
 	if err != nil {
 		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == pgerrcode.ForeignKeyViolation {
-			spDone = true
-			if rbErr := sp.Rollback(ctx); rbErr != nil {
+			if rbErr := rollbackSP(); rbErr != nil {
 				return Reservation{}, false, rbErr
 			}
 			return Reservation{}, false, ErrUnavailable
 		}
 		return Reservation{}, false, err
 	}
-	var remaining int64
-	err = sp.QueryRow(ctx, `UPDATE app.stock_item
+	tag, err := sp.Exec(ctx, `UPDATE app.stock_item
 		SET available = available - $3
-		WHERE tenant_id = $1 AND sku = $2 AND available >= $3
-		RETURNING available`,
-		actor.TenantID, req.SKU, req.Quantity).Scan(&remaining)
-	if errors.Is(err, pgx.ErrNoRows) {
-		spDone = true
-		if rbErr := sp.Rollback(ctx); rbErr != nil {
+		WHERE tenant_id = $1 AND sku = $2 AND available >= $3`,
+		actor.TenantID, req.SKU, req.Quantity)
+	if err != nil {
+		return Reservation{}, false, err
+	}
+	if tag.RowsAffected() == 0 {
+		if rbErr := rollbackSP(); rbErr != nil {
 			return Reservation{}, false, rbErr
 		}
 		return Reservation{}, false, ErrUnavailable
-	}
-	if err != nil {
-		return Reservation{}, false, err
 	}
 	if err := sp.Commit(ctx); err != nil {
 		return Reservation{}, false, err

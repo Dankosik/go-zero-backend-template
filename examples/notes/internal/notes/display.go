@@ -47,11 +47,7 @@ func displaySlots(db *pgxpool.Pool) int {
 	if db == nil {
 		return defaultDisplaySlots
 	}
-	maxConns := db.Stat().MaxConns()
-	if maxConns <= 1 {
-		return 1
-	}
-	return min(defaultDisplaySlots, int(maxConns)/2)
+	return max(1, min(defaultDisplaySlots, int(db.Stat().MaxConns())/2))
 }
 
 func defaultDisplayPolicy(db *pgxpool.Pool, trustedClock bool) display.Policy {
@@ -128,4 +124,11 @@ func (p *Preview) Show(ctx context.Context, id int64, allowed func() bool) (Note
 		return Note{}, ErrNotFound
 	}
 	return Note{Title: got.Title, Revision: got.Revision}, nil
+}
+
+func (p *Preview) Invalidate(ctx context.Context, id int64, result EditResult) {
+	if p == nil || !result.Changed {
+		return
+	}
+	p.cache.Invalidate(ctx, displayKey(p.notes.SpaceID, id))
 }

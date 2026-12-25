@@ -11,8 +11,6 @@ import (
 	"example.com/backend/internal/platform/outbox/relay"
 )
 
-type Config = relay.Config
-
 func Relay(register func(*relay.Worker) *jobs.Registry) relay.Runner {
 	return relay.Runner{
 		Owner:       "orders",
