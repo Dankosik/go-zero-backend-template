@@ -303,7 +303,7 @@ func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request) {
 	if hasAct && act.HoldUntilDisconnect != nil {
 		close(act.HoldUntilDisconnect)
 		<-r.Context().Done()
-		return
+		panic(http.ErrAbortHandler)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if hasAct && act.RawReply != "" {
@@ -340,7 +340,7 @@ func (s *Server) handleInquiryByID(w http.ResponseWriter, r *http.Request) {
 			s.recordAudit(r.Context(), "status_inquiry", accountID, chargeID, "", "", http.StatusNotFound)
 			close(act.HoldUntilDisconnect)
 			<-r.Context().Done()
-			return
+			panic(http.ErrAbortHandler)
 		}
 		if hasAct && act.RawReply != "" {
 			s.recordAudit(r.Context(), "status_inquiry", accountID, chargeID, "", "", http.StatusOK)
@@ -367,7 +367,7 @@ func (s *Server) handleInquiryByID(w http.ResponseWriter, r *http.Request) {
 	if hasAct && act.HoldUntilDisconnect != nil {
 		close(act.HoldUntilDisconnect)
 		<-r.Context().Done()
-		return
+		panic(http.ErrAbortHandler)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if hasAct && act.RawReply != "" {
@@ -429,7 +429,7 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-act.Block:
 		case <-r.Context().Done():
-			return
+			panic(http.ErrAbortHandler)
 		}
 	}
 	if hasAct && act.Status != 0 {
@@ -588,7 +588,7 @@ func finishChargeReply(w http.ResponseWriter, r *http.Request, wc wireCharge, re
 			<-r.Context().Done()
 		case <-r.Context().Done():
 		}
-		return
+		panic(http.ErrAbortHandler)
 	}
 	if hasAct && act.DelayAfterCommit > 0 {
 		timer := time.NewTimer(act.DelayAfterCommit)
@@ -596,11 +596,12 @@ func finishChargeReply(w http.ResponseWriter, r *http.Request, wc wireCharge, re
 		select {
 		case <-timer.C:
 		case <-r.Context().Done():
-			return
+			panic(http.ErrAbortHandler)
 		}
 	}
 	if hasAct && act.DropAfterCommit {
 		providerstub.AbortConn(w)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if replayed {
