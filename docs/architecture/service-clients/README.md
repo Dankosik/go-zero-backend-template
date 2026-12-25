@@ -1,44 +1,37 @@
 # P1.4 · Calling two services from one operation
 
-[Roadmap](../../roadmap.md#p1-create-a-protected-resource) · [Source ownership](../../decisions/003-distribution.md) · [Runtime decisions](../../decisions/foundation.md)
+[Roadmap](../../roadmap.md#p1-create-a-protected-resource) · [Source ownership](../../decisions/003-distribution.md) · [Runtime decisions](../../decisions/foundation.md) · [RPC example](../../../examples/rpc/README.md)
 
-[Calculations](../../../examples/rpc/calculations) opens one native gRPC connection per named peer through [`peer/rpcclient`](../../../internal/platform/peer/rpcclient/client.go). Its two operations choose which answers are required, how long to wait and what the caller may use if one answer is missing. [Reproduce the checks](../../../tests/foundation.md#named-service-clients) or [take the example into a product](../../../examples/rpc/README.md).
-
-Use RPC when another service owns the data, ships independently or controls access across a trust boundary. Within a monolith pass ordinary Go functions to the same operation. Whether the product takes the whole library or selected packages, choose the peer contracts, settings and tests for the calls it makes. The agent writes the business rules and wiring. Invitations needs no extra service for this exercise.
+[Calculations](../../../examples/rpc/calculations) opens one native gRPC connection per peer via [`peer/rpcclient`](../../../internal/platform/peer/rpcclient/client.go), choosing required replies, budgets and omissions ([checks](../../../tests/foundation.md#named-service-clients)). Use RPC across data, release or trust boundaries; pass Go functions directly in a monolith. Invitations needs no extra service here.
 
 ## Client responsibilities
 
-* [Quotes](../../../examples/rpc/quotes/internal/svc/servicecontext.go) creates a native connection with [rpcclient.ConnectLocal](../../../internal/platform/peer/rpcclient/client.go), builds a Rates client and checks unary health. The [adapter](../../../examples/rpc/quotes/internal/clients/rates.go) checks response presence and tier. The [operation](../../../examples/rpc/quotes/internal/logic/quotelogic.go) checks the range and calculates the fee. The free path returns before lookup. Even a zero paid amount requires Rates.
-* [Local settings](../../../internal/platform/runtime/config.go) restrict both sides to canonical loopback. The [server](../../../internal/platform/peer/server.go) enforces message and concurrency limits, caps handler duration, rejects streams and sanitizes errors. Keep the [process tests](../../../tests/contract/foundation_test.go) and [controlled failure tests](../../../tests/contract/peer_test.go).
-* [Orders](../../../examples/messaging/orders/internal/logic/draft.go) looks for an authorized saved decision before Catalog. The [mounted test](../../../examples/messaging/orders/integration/handler/draft_test.go) checks the [timeout and dependency problems](../messaging/draft.md#http-outcomes-for-orders) and a concurrent winner.
-
-P1.1 owns [strict YAML loading](../../../internal/platform/runtime/load.go), endpoint validation, mutual TLS constructors and shutdown. P1.5 owns end-user authentication. Keep the two identities separate.
+* **[Quotes](../../../examples/rpc/quotes/internal/svc/servicecontext.go):** [`rpcclient.ConnectLocal`](../../../internal/platform/peer/rpcclient/client.go) + unary health; [adapter](../../../examples/rpc/quotes/internal/clients/rates.go) checks presence/tier; [logic](../../../examples/rpc/quotes/internal/logic/quotelogic.go) checks bounds and fee. Free quotes skip RPC; zero paid amount still calls Rates.
+* **Transport & tests:** [Config](../../../internal/platform/runtime/config.go) and [peer server](../../../internal/platform/peer/server.go) bounds live in [runtime decisions](../../decisions/foundation.md#transport-decisions); keep [process](../../../tests/contract/foundation_test.go) and [failure](../../../tests/contract/peer_test.go) tests.
+* **[Orders](../../../examples/messaging/orders/internal/logic/draft.go):** Checks authorized saved decision before Catalog; [mounted test](../../../examples/messaging/orders/integration/handler/draft_test.go) covers [Orders HTTP outcomes](../messaging/contracts.md#http-outcomes-for-orders) and concurrent winners.
+* **Identities:** P1.1 owns [strict YAML](../../../internal/platform/runtime/load.go), endpoints, mTLS and shutdown; P1.5 owns user authentication. Keep workload and user identities separate.
 
 ## One operation, two policies
 
-The [two operations](../../../examples/rpc/calculations/cmd/calculations/main.go) use [Rates.GetRate](../../../examples/rpc/api/proto/rates/v1/rates.proto) and [Catalog.GetOffer](../../../examples/rpc/api/proto/catalog/v1/catalog.proto). The disposable product serves `POST /final` and `POST /preview` without changing the public [Quotes API](../../../docs/contracts/foundation.md#request-a-quote).
+[Calculations](../../../examples/rpc/calculations/cmd/calculations/main.go) calls [Rates.GetRate](../../../examples/rpc/api/proto/rates/v1/rates.proto) and [Catalog.GetOffer](../../../examples/rpc/api/proto/catalog/v1/catalog.proto) for `POST /final` and `POST /preview`, preserving [Quotes API](../../contracts/foundation.md#request-a-quote).
 
-| Input or failure | Final calculation | Preview |
+| Input or failure | Final | Preview |
 | --- | --- | --- |
-| Both answer for the requested tier and product | 200 with amount, rate and fee | Same complete result |
-| Rates unavailable | 503 `dependency_unavailable` | Same refusal |
-| Catalog unavailable | 503 `dependency_unavailable` | 200 with verified rate and `missing: "catalog"` |
-| Catalog exceeds its call budget | 504 `timeout` | Same partial result while the request is live |
-| Rates exceeds its call budget | 504 `timeout` | Same refusal |
-| Either service returns unusable data | 502 `invalid_reply` | Same refusal |
-| Both unavailable | 503 `dependency_unavailable` | Same refusal |
+| Both answer for tier and product | 200 amount, rate, fee | Same |
+| Rates unavailable | 503 `dependency_unavailable` | Same |
+| Catalog unavailable | 503 `dependency_unavailable` | 200 verified rate + `missing: "catalog"` |
+| Catalog exceeds call budget | 504 `timeout` | Same partial result while live |
+| Rates exceeds call budget | 504 `timeout` | Same |
+| Either returns unusable data | 502 `invalid_reply` | Same |
+| Both unavailable | 503 `dependency_unavailable` | Same |
 
-Only an explicit `Unavailable` or deadline permits a missing Catalog result. A sanitized `ResourceExhausted` can mean a busy peer or a reply over the receive limit. Calculations treats this ambiguous status as 502 on both routes. It cannot safely infer which occurred. Local admission and drain still return 503 `unavailable`. Quotes retains its existing public errors.
-
-For a priority rate of 250 basis points and an offer of 12,345 USD minor units the fee is 308. If Catalog is unavailable the entire preview response is `{"rate_bps":250,"missing":"catalog"}`. Omit amount and fee. Validate presence, matching tier and product ID, rate and amount bounds, currency and offer revision before calculation. The client must be able to distinguish a missing amount from a confirmed zero.
-
-Only independent display data can be omitted. An unverified connection supplies no data. If Catalog cannot authenticate and the transport reports unavailability, the preview may still show the independently verified rate. No missing price, discount, permission or identity can be inferred for a decision that needs it. Keep denials and business conflicts explicit. Never switch to a local calculation after RPC failure.
-
-Follow [P1.3 problems](../../../docs/contracts/foundation.md#http-problems). Reserve 408 for upload expiry, 503 `unavailable` for admission or drain on the new routes, and 500 `outcome_unknown` for an uncertain commit even when the deadline has passed. A disconnected caller may receive nothing. Existing Quotes also uses `unavailable` for Rates loss. Changing that published behavior requires a separate contract decision.
+* **Status mapping:** Only explicit `Unavailable` or deadline allows omitting Catalog. Sanitized `ResourceExhausted` is ambiguous (busy peer vs oversize reply) → 502 on both routes. Per [P1.3 problems](../../contracts/foundation.md#http-problems): 408 upload expiry, 503 `unavailable` admission/drain on new routes, 500 `outcome_unknown` uncertain commit even past deadline (disconnected callers may get nothing). Quotes keeps `unavailable` for Rates loss absent a contract decision.
+* **Validation & example:** Check presence, matching tier/product ID, rate/amount bounds, currency and offer revision before math. Priority 250 bps + 12,345 USD minor units → fee 308. Catalog-unavailable preview returns `{"rate_bps":250,"missing":"catalog"}` (omits amount/fee so missing ≠ confirmed zero).
+* **Partial-data rule:** Omit only independent display data; unverified connections supply nothing. If Catalog authentication fails and transport reports unavailability, preview may still return the independently verified rate. Never infer missing price, discount, permission or identity; keep denials/conflicts explicit; never fall back to local math after RPC failure.
 
 ## Wiring and ownership
 
-Give each consumer a typed `Peers` struct. Quotes needs only `Peers.Rates`. Orders needs only `Peers.Catalog`. The two-peer fixture selects both. This illustrative network configuration uses P1.1's runtime inputs. Actual names and mount paths come from the deployment owner.
+Give each consumer a typed `Peers` struct (`Peers.Rates`, `Peers.Catalog`, or both). Startup enforces [P1.1 strict validation](../../decisions/foundation.md#what-starts) (trust required even for optional network peers; unreachable valid peers start nonblocking; plaintext stays loopback-only).
 
 ```yaml
 Peers:
@@ -56,9 +49,7 @@ WorkloadTLS:
   KeyFile: /run/identity/service.key
 ```
 
-Validate required names, endpoint syntax, bounds, trust and key pairs before opening the listener. Reject missing, unknown or ambiguous peer fields, including case variants. Require trust even for an optional network client. An unreachable but correctly configured peer allows nonblocking startup. Keep plaintext confined to the explicit isolated loopback path.
-
-Use [Buf and the pinned plugins](../../../dev/README.md) for the two typed clients. The following illustrates the product's composition root. The runtime supplies validated inputs to the connection constructor. Keep the exact constructor signature aligned with P1.1.
+Generate clients via [Buf](../../../dev/README.md); `ServiceContext` closes connections in reverse order (joining errors) and adapters map replies to domain values so operations accept direct Go lookups (no registries, installers or extra generators per [ADR 003](../../decisions/003-distribution.md)):
 
 ```go
 caller := rpcclient.Caller{ListenOn: server.ListenOn, TimeoutMillis: server.TimeoutMillis, MaxBytes: server.MaxBytes}
@@ -78,18 +69,16 @@ return &ServiceContext{
 }, nil
 ```
 
-Here each named setting embeds the runtime's peer address and timeout. The context owns both connections and closes them in reverse order, joining errors. Consumer adapters translate wire responses into domain values. The same operation can take direct Go lookups with no transport imports. Avoid a client registry, an installer, a second generator or an ongoing dependency on this repository.
-
 ### Address changes and service identity
 
-* **Where to connect.** [rpcclient](../../../internal/platform/peer/rpcclient/client.go) dials through [grpc.NewClient](https://pkg.go.dev/google.golang.org/grpc@v1.86.0#NewClient) without importing `core/proc` or `zrpc`. For validated IPv4 and IPv6 literals it builds `passthrough:///host:port`; for DNS names it builds `dns:///host:port`. Prefer a stable service address or VIP and the default `pick_first` policy. Consider balancing over individual instances or existing platform discovery only when the deployment exposes them and needs it.
-* **Who must answer.** Use TLS 1.3, the mounted trust bundle, a workload key pair and [rpctls credentials](../../../internal/platform/peer/rpctls/tls.go) via `grpc.WithTransportCredentials`. Set [WithAuthority](https://pkg.go.dev/google.golang.org/grpc@v1.86.0#WithAuthority) from the same trusted expected name as TLS. Retain normal chain and hostname verification. Require the exact expected DNS SAN on the verified leaf through [VerifyConnection](https://pkg.go.dev/crypto/tls@go1.27.5#Config). A wildcard alone cannot establish that service identity.
-* **Who called.** Use `grpc.Creds` on the server and require a verified client certificate. Derive the service identity from the verified TLS connection. Apply the configured peer trust policy before business work. P1.6 owns method and resource authorization. A workload certificate cannot confer a user's rights.
-* **How to move.** [The DNS resolver](https://github.com/grpc/grpc-go/blob/v1.86.0/internal/resolver/dns/dns_resolver.go#L209-L240) waits for a new resolution request after success. Its [30-second minimum interval](https://github.com/grpc/grpc-go/blob/v1.86.0/internal/resolver/dns/dns_resolver.go#L50-L52) places no upper bound on recovery. DNS changes alone need not move an established connection. Bring up and verify the replacement before retiring the old endpoint. For a changed target or mounted identity, roll the same binary with updated inputs. Keep the old route and valid trust available during the transition. A fixed connection age or a recovery deadline needs workload evidence.
+* **Dialing:** [`rpcclient`](../../../internal/platform/peer/rpcclient/client.go) calls [`grpc.NewClient`](https://pkg.go.dev/google.golang.org/grpc@v1.86.0#NewClient) without `core/proc` or `zrpc`: `passthrough:///host:port` (validated IPv4/IPv6), `dns:///host:port` (DNS), default `pick_first`. Prefer a stable VIP/address; balance per instance or use discovery only when exposed and needed.
+* **Server identity:** TLS 1.3, mounted CA, workload key pair and [`rpctls`](../../../internal/platform/peer/rpctls/tls.go) (`grpc.WithTransportCredentials`), [`WithAuthority`](https://pkg.go.dev/google.golang.org/grpc@v1.86.0#WithAuthority) matching the expected TLS name. Keep chain/hostname checks and require exact non-wildcard DNS SAN via [`VerifyConnection`](https://pkg.go.dev/crypto/tls@go1.27.5#Config).
+* **Caller identity:** Require verified client certificates (`grpc.Creds`), derive identity from TLS, enforce peer trust before work (P1.6 owns method/resource authorization; workload certificates grant no user rights).
+* **Rotation:** [`dns_resolver.go#L209-L240`](https://github.com/grpc/grpc-go/blob/v1.86.0/internal/resolver/dns/dns_resolver.go#L209-L240) waits for a new resolution request after success; its [30s minimum interval](https://github.com/grpc/grpc-go/blob/v1.86.0/internal/resolver/dns/dns_resolver.go#L50-L52) sets no recovery upper bound, so DNS updates alone may not move live connections. Verify replacements before retiring old endpoints; roll target/identity updates with old routes and trust active. Fixed age or recovery deadlines need workload evidence.
 
 ## Time, cancellation and writes
 
-[HTTP ingress](../../../internal/platform/web/server.go) gives headers their own read limit. After headers, access checks, upload and execution share the earlier of the parent deadline and the HTTP processing limit. Extra socket write time does not extend the operation. For a bounded operation ending at D choose a single reserve R for the work after the reads.
+[HTTP ingress](../../../internal/platform/web/server.go) caps headers separately; access, upload and execution share `min(parent, HTTP timeout)` (write time never extends execution). For end time `D`, reserve `R` for completion:
 
 ```text
 RPC stage ends at D − R
@@ -97,34 +86,29 @@ each RPC ends at min(stage end, now + peer limit, any shorter operation cap)
 local completion uses the original request context ending at D
 ```
 
-Create a read stage with `rpcclient.WithReserve(ctx, R)`. Never dispatch on cancellation or an exhausted stage. Keep the default 50 ms caller reserve for ordinary calls outside a reserved stage. Inside the stage the interceptor applies the peer limit without subtracting the default again. A shorter preview limit uses `context.WithTimeout(stageCtx, limit)`. A cap alone must never claim that a reserve was applied. The remote handler can shorten its inherited deadline.
-
-Quotes uses 1,000 ms for HTTP, 400 ms for Rates and 500 ms on the Rates server. Orders reserves 900 ms for local completion. Calculations reserves 50 ms for its response and limits the optional Catalog read to 120 ms. These values describe examples. Products size the reserve for their own validation, local commit and response.
-
-Run the two independent reads together. On mandatory failure cancel unnecessary work, wait for both calls to return and retain the causal error. Parent cancellation ends both. An optional timeout cannot cancel the mandatory call. Hold the admission slot through completion. Make one application attempt. Keep `WithDisableRetry` and `WithDisableServiceConfig`. Leave the mixed path free of a default breaker. [Transparent transport retries](https://pkg.go.dev/google.golang.org/grpc@v1.86.0#WithDisableRetry) and reconnects remain possible. Any additional retry needs one owner, remaining time and a safe operation.
-
-For a protected write, check current access and compare the stored intent first. Only a genuine miss needs fresh business reads. Finish them before starting the local transaction. After a lookup failure, preserve Orders' second check for a concurrent winner while the parent is live. A matching authorized decision may be returned without repeating the write. A timeout after dispatch of a commit requires [reconciliation](../../../internal/platform/idempotency/README.md).
+* **Budgets:** Use `rpcclient.WithReserve(ctx, R)` for the read stage; never dispatch on cancellation or exhausted stage. Default 50 ms reserve applies only outside a reserved stage (never subtracted twice). Cap optional reads via `context.WithTimeout(stageCtx, limit)` (a cap implies no reserve). Peers may shorten deadlines.
+* **Examples** (products size their own): Quotes 1,000 ms HTTP / 400 ms Rates client / 500 ms Rates server; Orders 900 ms completion reserve; Calculations 50 ms response reserve + 120 ms Catalog cap.
+* **Concurrency & retries:** Run independent reads concurrently; mandatory failure cancels peers, joins both and keeps the causal error (parent cancel ends both; optional timeout never cancels mandatory). Hold admission slot until completion. One attempt (`WithDisableRetry`, `WithDisableServiceConfig`, no default breaker on mixed path); [transparent transport retries](https://pkg.go.dev/google.golang.org/grpc@v1.86.0#WithDisableRetry) and reconnects remain possible; extra retries need one owner, remaining time and a safe operation.
+* **Writes:** Check access and stored intent first; run business reads only on a miss, before the transaction. On lookup failure while live, repeat Orders' concurrent-winner check (return matching authorized decision without rewriting). Post-dispatch commit timeouts need [reconciliation](../../../internal/platform/idempotency/README.md).
 
 ## Readiness and recovery
 
-Liveness answers whether the process can respond. Readiness covers admission and the operations the deployment promises to route. Unary health cannot validate business data. Keep Quotes and Orders policies separate.
+Liveness checks responsiveness; readiness covers admission and routed operations (unary health cannot validate business data; keep Quotes and Orders policies separate).
 
 | Condition | Live | Ready | Observable work |
 | --- | --- | --- | --- |
-| Two-peer example with both available | 200 | 200 | Both calculations succeed |
-| Catalog down, Rates up | 200 | 200 | Preview still provides a rate, final refuses |
-| Rates down | 200 | 503 | Paid paths refuse, direct free Quotes still succeeds |
-| Orders with Catalog down and readable replay state | 200 | 200 | Authorized replay succeeds, fresh dependent work refuses |
-| Drain before listener closure | 200 | 503 | New work refuses, admitted calls can finish |
+| Two-peer example, both up | 200 | 200 | Both calculations succeed |
+| Catalog down, Rates up | 200 | 200 | Preview returns rate; final refuses |
+| Rates down | 200 | 503 | Paid refuses; direct free Quotes succeeds |
+| Orders, Catalog down, readable replay | 200 | 200 | Authorized replay succeeds; fresh work refuses |
+| Drain before listener close | 200 | 503 | New work refuses; admitted calls finish |
 
-A load balancer may remove an instance that fails readiness even when direct free requests still work. If the product promises routed local work during an outage, choose readiness accordingly and test through that routing layer. On TERM withdraw readiness, stop intake, join handlers within the shutdown budget and then release clients while logging still works.
+Load balancers may eject unready instances even when direct free requests work; match readiness to routed promises and test through that layer. On `TERM`, withdraw readiness, stop intake, join handlers, then close clients while logging works ([shutdown](../../decisions/foundation.md#shutdown)).
 
-Check that `Peers.Rates` and `Peers.Catalog` point to the intended listeners. Verify one peer at a time by interrupting it, observing both operations and restoring it. The [process test](../../../examples/rpc/calculations/cmd/calculations/process_test.go) uses controlled peers. Repeat with the actual deployment settings, identities and routing.
-
-Under [ADR 007](../../decisions/007-release.md) the backend supplies contracts, settings, build inputs, probes and recovery instructions. Infrastructure owns DNS, listeners exposed to the network, routing, certificates, secret mounts, rotation, monitoring and rollout. Keep CA overlap during planned rotation. Restore the last compatible image, settings, route and valid credentials together on failure. Never disable verification to recover. Preserve durable decisions and obligations.
+Interrupt and restore `Peers.Rates` and `Peers.Catalog` individually; repeat [process test](../../../examples/rpc/calculations/cmd/calculations/process_test.go) with real settings, identities and routing. Under [ADR 007](../../decisions/007-release.md), infrastructure owns DNS, routing, certificates, rotation and rollout: keep CA overlap during rotation, roll back image/settings/route/credentials together, never disable verification, preserve durable decisions and obligations.
 
 ## For the next session
 
-* **P1.6** is implemented in [internal/platform/delegation](../../../internal/platform/delegation/README.md) with two consumers ([Invitations RPC](../../../examples/invitations/rpc/README.md) and [Booking RPC](../../../examples/booking/rpc/README.md)). It authenticates each peer via multi-peer mTLS (`peer.Identity`), binds peer DNS names to Keycloak client IDs, exchanges verified user tokens via RFC 8693 without forwarding raw headers or cookies, and leaves resource authorization and replay checks with the data owner. Keep `ServiceOnly` callers free of `delegation` and `identity`.
-* **P1.7** keeps business lookups outside the transaction and skips them on authorized replay. Preserve the parent budget, the winning decision and unknown-commit precedence. Recheck rights before disclosure. Loss of access to the replay store affects readiness.
-* **P1.8** separates peer latency from local commit, cancellation, budget exhaustion, dependency refusal, bad data and partial success. Attribute DNS or TLS causes only with direct evidence. Use bounded peer and method names. Test redaction of addresses, keys, payloads and raw errors before export under [ADR 006](../../decisions/006-observability.md).
+* **P1.6:** Implemented in [`delegation`](../../../internal/platform/delegation/README.md) ([Invitations RPC](../../../examples/invitations/rpc/README.md), [Booking RPC](../../../examples/booking/rpc/README.md)); keep `ServiceOnly` callers free of `delegation` and `identity`.
+* **P1.7:** Keep business lookups outside transactions, skip on authorized replay; preserve parent budget, winning decision and `outcome_unknown` precedence; recheck rights before disclosure; replay-store loss affects readiness.
+* **P1.8:** Separate peer latency from commit, cancellation, budget exhaustion, dependency refusal, bad data and partial success; attribute DNS/TLS causes only with direct evidence; bound peer/method names; test redaction of addresses, keys, payloads and raw errors before export ([ADR 006](../../decisions/006-observability.md)).

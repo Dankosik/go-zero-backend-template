@@ -1,54 +1,45 @@
 # Ordered draft projection
 
-This disposable subscriber owns the projection database. Audit keeps its independent append-only history. Both services can consume the same draft without sharing receipts or database access.
+Disposable subscriber owning the projection DB independently of Audit (no shared receipts or DB access).
 
 ## Contract
 
-The `PROJECTION_ORDERS` durable reads `orders.*.v1` from `ORDERS`. The logical subscription is `projection.orders`. The fixture accepts two facts from `urn:example:orders`, both carrying the original [OrderDrafted](../api/events/orders/events/v1/order_drafted.proto) bytes.
+Durable `PROJECTION_ORDERS` consumes `orders.*.v1` from `ORDERS` (`projection.orders`, `urn:example:orders`) carrying [OrderDrafted](../api/events/orders/events/v1/order_drafted.proto) bytes:
 
 | Subject | Legal transition |
 | --- | --- |
-| `orders.drafted.v1` | Create the entity at revision 1. |
-| `orders.amended.v1` | Advance by one revision, keep the same product and change the quantity. |
+| `orders.drafted.v1` | Create entity at revision 1. |
+| `orders.amended.v1` | Advance by 1 revision, same product, changed quantity. |
 
-Each accepted transition produces one River publication job for `projection.applied.v1` on `PROJECTIONS`. The follow-up has its own UUIDv7, names the source event in `ce-causationid` and carries the same entity, revision and payload bytes. The relay checks the stored destination, subject and binding before publishing. Delivery may repeat. The receiver makes no assumption about publication order.
+Each accepted transition enqueues a River job publishing `projection.applied.v1` to `PROJECTIONS` (new UUIDv7, source event ID in `ce-causationid`, same entity/revision/payload bytes). Relay verifies destination, subject, and binding; delivery may repeat without ordering guarantees.
 
 ## Commit and recover
 
-Use `New` with a pool connected as `projection_worker`. The caller owns the pool and JetStream connections. `Run` operates the subscription and repairs ready gaps for that logical consumer until cancellation or a worker error. Supply the stream generation established during provisioning. Start the River relay separately with `Store.Authorize` and a publisher for the allowed destination.
+Call `New` with a `projection_worker` pool (caller owns pool and JetStream). `Run` runs the subscription and repairs ready gaps for the provisioned stream generation until cancel or error. Run River relay separately with `Store.Authorize` and allowed destination publisher.
 
-1. `Apply` runs inside the caller’s transaction. It reserves both the event ID and the entity revision in `app.projection_changes`. A replay must match the immutable identity, including the original timestamp spelling and payload digest. A different fact claiming either key is a conflict.
-2. A future revision retains the validated delivery, including the original source coordinates, headers and body. `app.pending_event` exposes the missing predecessor and time first received. Commit before acknowledging the delivery. Pending work has no applied Inbox receipt, projection mutation or publication.
-3. Recover a missing predecessor through the ordinary consumer or an authorized subscriber redrive using the producer’s original event. Do not invent a replacement from the current snapshot. If trustworthy history is unavailable, keep the gap and escalate to the producer.
-4. `Repair(ctx, logical)` locks one ready successor. It returns true after committing an application or marking the row as a conflict. A false result with no error means there was no available successor.
-5. The applied receipt, projection, mandatory `InsertTx` and closure of the pending record commit together. A delayed contradiction goes to quarantine with the original evidence. Its successors stay blocked for investigation. For recovery, `Match` requires the matching receipt, applied transition and retained job binding. River cleans up completed jobs after seven days. If the job is missing and the receipt and projection still match, redrive and reconciliation return an uncertain outcome. Investigate the missing evidence before closing the case.
+1. **`Apply` (caller tx):** reserves event ID and entity revision in `app.projection_changes`; replay must match immutable identity (timestamp spelling + payload digest); other facts conflict.
+2. **Future revisions:** persist full delivery (coordinates, headers, body) in `app.pending_event` (exposes missing predecessor and first-received time) pre-ACK, with no Inbox receipt, projection write, or publication.
+3. **Missing predecessors:** recover via normal consumer or authorized redrive with producer's original event—never synthesize from current snapshot; keep gap and escalate if history is untrusted.
+4. **`Repair(ctx, logical)`:** scans a partial index on pending changes with `SKIP LOCKED` for the oldest ready successor (event ID tie-break; concurrent workers may finish out of order); returns `true` on application/conflict, `false, nil` when none ready.
+5. **Closure & 7-day cleanup:** receipt, projection, mandatory `InsertTx`, and pending closure commit atomically; delayed contradictions quarantine original and block successors. `Match` requires matching receipt, transition, and retained job binding: River purges completed jobs after **7 days**, so a missing job with matching receipt/projection returns an **uncertain** outcome for investigation before closing.
 
-Preserve the projection, change journal, Inbox, quarantine, recovery decisions and River history together. Fence both workers before restoring. Keep the previous reader available while rollback may need to read these deliveries and job versions. This fixture has no automatic gap expiry or owner history fetch.
+Preserve projection, change journal, Inbox, quarantine, recovery decisions, and River history together; fence both workers pre-restore and keep prior readers while rollback may read retained records. No automatic gap expiry or owner history fetch.
 
-### Investigate a blocked revision
+## Repair behavior
 
-On `projection_repair_blocked`, inspect `app.projection_changes` for `status='conflict'` under the affected subscription. The original delivery stays on the locked row. Its later revisions stay pending. Other entities can advance.
-
-Repair checks the stored subscription, `ORDERS` stream, nonempty generation and positive sequence within the database range. The event envelope must match the journal’s event ID, entity and revision. With that evidence, repair saves the original in quarantine and marks the conflict in one transaction. An invalid payload gets `invalid`, an unsupported contract gets `incompatible` and a contradictory transition gets `conflict`. Check reader compatibility before handling an unsupported version.
-
-If the stored copy cannot be read or its identity or source coordinates cannot be established, the journal alone retains the evidence. Never assign the copy to another subscriber or borrow coordinates from a replay. Reconcile with the producer and subscription owner before restoring trusted history.
-
-If a redelivery has already put a different copy in quarantine at the same stream coordinates, preserve both copies. Repair marks the journal row as a conflict and leaves the existing quarantine evidence intact, even when both payloads decode successfully.
-
-### Retry a scan
-
-The fixture creates a partial index on pending changes alongside the change journal. Repair selects the oldest available successor and breaks receipt-time ties by event ID. Locked rows are skipped, so concurrent workers can still finish in a different order.
-
-`Run` scans on startup and immediately after progress. Idle scans and retryable failures wait one second unless cancelled. On `projection_repair_retry`, the worker starts a fresh bounded scan after a deadline, a closed connection, a transient PostgreSQL failure or an uncertain commit. If the commit succeeded, the row is already closed. Otherwise the original remains eligible. Other errors, including lost privileges, stop the subscriber.
+- **`projection_repair_blocked`:** inspect `app.projection_changes` (`status='conflict'`) for the subscription; original stays locked, later revisions stay pending, other entities advance. Repair verifies subscription, `ORDERS`, nonempty generation, positive in-range sequence, and envelope match to journal event ID/entity/revision, then atomically quarantines (`invalid`/`incompatible`/`conflict`; check reader compatibility for `incompatible`) and marks conflict.
+- **Journal-only fallback:** if stored copy is unreadable or lacks verifiable identity/coordinates, retain evidence in the journal alone (never reassign subscriber or borrow replay coordinates; reconcile with producer/owner).
+- **Dual-copy preservation:** if redelivery already quarantined a different copy at the same coordinates, mark journal `conflict` and keep both copies intact (even if both decode).
+- **`projection_repair_retry`:** `Run` scans on startup and immediately after progress; idle scans and retryable failures poll every `1s` unless cancelled. Retries with a fresh bounded scan after deadline, closed conn, transient PG error, or uncertain commit (closed rows skip; uncommitted stay eligible). Other errors (e.g., lost privileges) stop the subscriber.
 
 ## Rehearse locally
 
-Use the repository’s Go toolchain, Docker and pinned `nats` and `nats-server` binaries on PATH. From the repository root run
+With Go, Docker, and pinned `nats`/`nats-server` on `PATH`, run from the repository root:
 
 ```sh
 go test -count=1 -tags=integration ./examples/messaging/projection/integration
 ```
 
-`TestProjectionContinuation` removes the worker’s sequence privilege to force an enqueue rollback, restores it, retries and tests duplicate, contradictory and cross-subscription deliveries. `TestProjectionRepairAfterRestart` kills the subscriber after an acknowledged gap and an unrelated successful draft. The replacement consumes the predecessor, repairs the gap and handles a repeat at a fresh stream sequence. The test checks the resulting River jobs and reads the emitted events from a single-node JetStream server.
-
-`TestProjectionRepairEvidence` damages stored deliveries and verifies that another ready entity advances once. `TestProjectionRepairRetry` forces a row lock timeout, withholds a successful commit reply until the next scan and checks that the next revision advances once. It also checks cancellation and loss of read privileges.
+- `TestProjectionContinuation`: revoked/restored sequence privilege (enqueue rollback + retry), duplicate, contradictory, cross-subscription deliveries.
+- `TestProjectionRepairAfterRestart`: crash after ACKed gap + unrelated draft; replacement applies predecessor, repairs gap, handles fresh-sequence repeat; checks River jobs and JetStream emissions.
+- `TestProjectionRepairEvidence` / `TestProjectionRepairRetry`: damaged copies while another entity advances; row lock timeout, withheld commit reply until next scan, cancel, lost read privileges.

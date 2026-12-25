@@ -1,19 +1,25 @@
 # Worked examples
 
-Start with the [action and test index](../README.md#create-a-product) and [copy guide](../docs/development/README.md). Each example owns its business decisions and contracts. The [platform](../internal/platform/README.md) supplies the reusable mechanisms. Keep example-specific integration tests and [fixtures](../tests/fixtures/) in the test environment.
+Start with the [action and test index](../README.md#create-a-product) and [copy guide](../docs/development/README.md). Each example owns its business decisions and contracts; the [platform](../internal/platform/README.md) supplies reusable mechanisms.
 
-The package lists in the examples show how to take a subset. A product that already owns the [whole library](../docs/decisions/003-distribution.md) can import those packages directly. When adding a second service, reuse the product's copy and bring over the new service's contracts, settings, SQL and application code.
+Package lists show how to copy a subset. Products owning the [whole library](../docs/decisions/003-distribution.md) import directly; adding another service reuses that copy and adds only the new contracts, settings, SQL, and app code.
 
-| Start here | Decision to study |
+| Example | Decision to study |
 | --- | --- |
-| [Standalone](standalone/) | How to mount a single JSON operation and change its rule. [Run it locally](../README.md#first-request). |
-| [Invitations](invitations/README.md) | How to protect a durable write, recover the original result and optionally enqueue a job or publish an event. |
-| [Booking](booking/) | How another product maps a verified caller to its own reservation policy. |
-| [Inventory](inventory/) | How to reserve limited fungible stock, reject late release after confirmation and recover idempotent release after a lost reply. |
-| [Browser confirmation](browser-confirm/) | How an OIDC session protects a browser action. Each successful confirmation creates a new record. |
-| [Notes](notes/) | How a revision protects an edit and how a display read tolerates an optional cache outage. |
-| [RPC](rpc/README.md) | When to require a peer, when a partial preview is safe and where to authorize a method. |
-| [Messaging](messaging/) | How Orders, Audit and Projection handle delayed work, publication, duplicates and recovery. |
-| [Payments](payments/README.md) | How a payment API, River worker and recovery command reconcile a lost charge reply after restart without a second debit or premature reservation release. |
+| [Standalone](standalone/) | Mount one JSON operation and change its rule ([run locally](../README.md#first-request)). |
+| [Invitations](invitations/README.md) | Protect a durable write, replay the result, and optionally enqueue a job or publish an event. |
+| [Booking](booking/) | Map verified callers to a product-specific reservation policy. |
+| [Inventory](inventory/) | Reserve fungible stock, reject late release after confirmation, and recover release after a lost reply. |
+| [Browser confirmation](browser-confirm/) | Protect an append-only browser action with an OIDC session. |
+| [Notes](notes/) | Protect edits with a revision and tolerate an optional display-cache outage. |
+| [RPC](rpc/README.md) | Choose required vs optional peers, partial previews, and method grants. |
+| [Messaging](messaging/) | Handle delayed work, publication, duplicates, and recovery across Orders, Audit, and Projection. |
+| [Payments](payments/README.md) | Reconcile a lost charge reply across API, River worker, and recovery CLI without double debit or premature release. |
 
-Run an ordinary package test such as `go test -count=1 ./examples/invitations/...` from the repository root. See [integration prerequisites](../tests/README.md) for checks with external dependencies.
+## Shared rules for all examples
+
+* Keep `integration/` and [tests/fixtures/](../tests/fixtures/) outside production products.
+* Pass `-f` to local binaries (defaults target template paths); run adoption and test commands with `GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local` (plus local Docker socket for `-tags=integration`; see [integration prerequisites](../tests/README.md)).
+* Local synthetic fixtures prove no production SLA or live provider semantics.
+
+Run package tests from the repository root, e.g. `go test -count=1 ./examples/invitations/...`.

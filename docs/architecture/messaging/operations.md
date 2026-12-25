@@ -1,25 +1,18 @@
 # Capacity, lifecycle and diagnosis
 
-[Messaging guide](README.md) · [Recovery](recovery.md) · [Operator procedures](../../operations/README.md) · [ADR 006](../../decisions/006-observability.md)
+[Messaging guide](README.md) · [Recovery](recovery.md) · [Diagnostics](../../operations/diagnostics.md) · [ADR 006](../../decisions/006-observability.md)
 
 ## Size the promise before admitting work
 
-The product has no measured messaging load or production SLO. Define these inputs per queue and per subscription. Keep time units consistent and measure under concurrent live and recovery traffic.
+Measure inputs per queue and subscription in consistent time units under concurrent live and recovery load:
 
-| Symbol | Measurement or owner decision |
-| --- | --- |
-| λ | New obligations per second |
-| μ | Distinct useful obligations successfully completed per second |
-| B | Current outstanding work |
-| S | Measured stored bytes per record |
-| O | Tolerable outage duration |
-| D | Maximum detection delay |
-| R | Time to diagnose, decide and repair |
-| C | Time to drain accumulated work |
-| H | Supported recovery and replay horizon |
-| M | Margin for variability, uncertainty and operator action |
-
-For a steady mix of comparable items, use the following estimates.
+| Symbol | Meaning | Symbol | Meaning |
+| --- | --- | --- | --- |
+| `λ` | New obligations / s | `D` | Max detection delay |
+| `μ` | Distinct useful completions / s | `R` | Diagnose, decide, repair time |
+| `B` | Current outstanding work | `C` | Backlog catch-up time |
+| `S` | Measured stored bytes / record | `H` | Recovery & replay horizon |
+| `O` | Tolerable outage duration | `M` | Variability & operator margin |
 
 ```text
 backlog after full outage ≈ B₀ + λ × O
@@ -29,115 +22,95 @@ required μ ≥ λ + B / target_C
 raw backlog bytes ≥ backlog after outage × S
 ```
 
-Count completions and timely useful replies separately from attempts. If μ equals λ, there is no spare capacity to catch up. Measure the slowest queue or key, fairness to old items, retry amplification, latency distribution and performance of a neighboring service. For unequal work use measured work units. Repeat at failover capacity and during rolling surge.
-
-Measure actual PostgreSQL growth from JSONB, base64, River columns, indexes, errors, attempts, completed jobs, receipts, pending work, Inbox, quarantine, WAL and dead tuples. Include maintenance and temporary recovery headroom. Measure JetStream headers, record overhead, replication, retained history and free space per node. Confirm bounds by stopping delivery, measuring growth, restoring service under new arrivals and watching oldest age fall. Recalculate before promising a longer outage.
+Separate distinct useful completions from attempts (`μ = λ` leaves zero catch-up spare). Measure slowest queue/key, fairness, retry amplification, latency, neighbor replies, unequal work units, failover capacity, and rolling surge. Measure real PG growth (JSONB, base64, River cols/indexes/errors/attempts/completed, receipts, pending, Inbox, quarantine, WAL, dead tuples, maintenance/recovery headroom) and JetStream headers, replication, retained history, and node free space. Confirm empirically by halting delivery, measuring growth, restoring under arrivals, and watching oldest age fall.
 
 ## Retention is an end-to-end constraint
 
 | Data | Keep until |
 | --- | --- |
 | Outstanding River work | Confirmed resolution or accountable disposition |
-| Completed publication jobs | Broker repair no longer needs those original bytes, or a verified archive covers that period |
-| Stream history | Beyond supported lag, detection, repair and catch-up, with margin |
-| Quarantine and parked gaps | Evidence of closure and the applicable deletion policy |
-| Inbox | Later than every supported delayed, replayed, restored or operator-issued duplicate |
-| Request decisions | Beyond allowed client retry and outcome recovery, including skew and retries through intermediaries |
-| Old decoders | All dependent jobs, events, recovery copies and permitted restored histories are retired |
+| Completed publication jobs | Broker repair no longer needs original bytes (or verified archive covers it) |
+| Stream history | Beyond lag, detection, repair, and catch-up + margin |
+| Quarantine & parked gaps | Closure evidence & deletion policy |
+| Inbox | Later than every delayed, replayed, restored, or operator-issued duplicate |
+| Request decisions | Beyond allowed client retry & recovery window (incl. skew & intermediaries) |
+| Old decoders | All dependent jobs, events, quarantine copies, and allowed restores retire |
 
-Sequential delays add. A job may wait through a producer outage, a stream backlog, quarantine and then a manual replay. Taking only the maximum of individual intervals would permit forgetting the receipt too soon. Define the allowed end-to-end horizon before choosing TTLs. Route older or disputed histories to reconciliation. Reopen ADR 005 when completed River retention cannot protect an accepted broker loss.
-
-For final-attempt recovery require this conservative bound.
+**Sequential delays add** (producer outage + stream backlog + quarantine + manual replay)—taking max of intervals forgets receipts too soon. Reopen ADR 005 if completed River retention cannot cover broker loss. For final-attempt recovery require:
 
 ```text
 normal processing grace + reconciliation outage + scan interval
 + worst scan duration + capture time + M < actual available history
 ```
 
-Include detection and repair before capture wherever those can stall the scan. Estimate remaining retention for the oldest unverified message, not just nominal MaxAge. DiscardNew protects against replacement at capacity but cannot stop age expiry. Alert before either store loses the margin needed to recover. Verify alarms even when the primary handler is down.
+Include pre-capture detection/repair stalls; compute remaining retention for the oldest unverified message, not nominal `MaxAge` (`DiscardNew` does not halt age expiry). Alert before margin shrinks even when the main handler is down.
 
-## Bound concurrency through every shared resource
+## Connection budgets and pressure escalation
 
 ```text
 Σ across processes [(replicas + surge) × (pool maximum + dedicated sessions)]
     + migration sessions + operator reserve ≤ usable PostgreSQL connections
 ```
 
-Budget across all databases sharing a server. [riverpgxv5 Listener.Connect](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/river_pgx_v5_driver.go#L1179-L1218) hijacks a pooled connection. It still occupies a backend after leaving pool accounting. Measure dedicated sessions and reconnect overlap directly.
-
-Use one pool per process, database role and purpose. Reserve capacity for completion, maintenance, readiness and diagnosis. Bound transactions, batch bytes and prefetch. A network publish holds no open SQL transaction, so relay concurrency need not equal pool size. Align total MaxAckPending on each durable with usable consumer slots and database capacity. Ensure old and new replicas fit simultaneously.
-
-Separate queues still compete for CPU, WAL, disk and network. Protect local replay by limiting volatile peer concurrency and new work. Measure successful, timely neighbor replies when a queue is stalled and when it recovers. See the [Bulkhead analysis](../../patterns/research/bulkhead.md).
+Budget across all DBs sharing a server. [`riverpgxv5` `Listener.Connect` (`river_pgx_v5_driver.go#L1179-L1218`)](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/river_pgx_v5_driver.go#L1179-L1218) hijacks a pooled connection, occupying a backend outside pool accounting—measure dedicated sessions and reconnect overlap directly. Use one pool per process/role/purpose; reserve completion, maintenance, readiness, diagnostic slots; align total `MaxAckPending` with consumer slots & DB capacity (relay publish holds no SQL tx); fit old + new replicas during rollout. Separate queues share CPU, WAL, disk, and network; isolate replay from volatile peers ([Bulkhead](../../patterns/research/bulkhead.md)).
 
 | Pressure | Action |
 | --- | --- |
-| Normal | Admit within measured limits and monitor oldest age |
-| Shrinking headroom | Page the owner, throttle background recovery and lower priority traffic, reduce new obligations |
-| Unsafe capacity | Refuse new obligations before commit, preserve replay and repair where the store permits |
-| Recovery | Resume gradually, limit redrive to spare capacity, step back if waits or oldest age rise |
+| Normal | Admit within limits; monitor oldest age |
+| Shrinking headroom | Page owner, throttle recovery & low-priority load, reduce new obligations |
+| Unsafe capacity | Refuse new obligations pre-commit; preserve replay & repair |
+| Recovery | Ramp gradually, cap redrive to spare capacity, step back if waits/age rise |
 
-Approximate free-space signals seen by several replicas cannot enforce a strict shared quota. Begin with margin and bounded admission. If a hard count becomes contractual, acquire and release capacity atomically in PostgreSQL under the same business boundary. Add that coordination only for a demonstrated need.
-
-### Decide when to reopen
-
-Sample actual free storage, growth rate, WAL, queue age and bytes, unresolved count, useful drain rate and probe freshness outside the request path. Use separate close and reopen thresholds with hysteresis. Derive them from measured growth during detection and intervention plus room for concurrent commits and recovery. Preserve replay on the local read path. When capacity is unsafe, refuse new obligations before the mutation, with a bounded retry suggestion when justified.
-
-A stale probe must raise an alert. Only use its last estimate while a conservative bound on subsequent growth still leaves the recovery reserve. If safe headroom cannot be established, suspend new obligations and retain the repair path. Restore admission gradually after fresh independent signals show headroom and the backlog can drain. Exercise both overload and reopening.
-
-[pg_total_relation_size](https://www.postgresql.org/docs/18/functions-admin.html) can help diagnose table, index and TOAST growth. It misses WAL, sibling databases and filesystem headroom. [Ordinary vacuum](https://www.postgresql.org/docs/18/routine-vacuuming.html) often makes space reusable without returning it to the OS. An empty queue could remain blocked forever by a table-size threshold. Avoid per-request counts. Measure the oldest unresolved publication query on populated data before indexing. Distinguish unresolved cancellations and discarded work from approved dispositions, and future scheduled work from overdue tasks.
+Multi-replica probes cannot enforce a strict shared quota (use atomic PG quota accounting only if contractual). Sample storage, growth, WAL, queue age/bytes, unresolved counts, drain rate, and probe freshness outside request paths using hysteresis. Stale probes must alert and close new writes when conservative growth threatens reserve while preserving replay/repair. [`pg_total_relation_size`](https://www.postgresql.org/docs/18/functions-admin.html) misses WAL, sibling DBs, and filesystem headroom, and [ordinary vacuum](https://www.postgresql.org/docs/18/routine-vacuuming.html) retains allocated pages—table-size thresholds can deadlock an empty queue forever. Avoid per-request counts; benchmark oldest-unresolved queries before indexing; separate disposed jobs from unresolved cancelled/discarded ones, and future schedules from overdue work.
 
 ### Exercise the Orders pressure policy
 
-The [Orders fixture](../../../examples/messaging/orders/internal/pressure/gate.go) bounds concurrent misses by the smaller of the HTTP and application pool limits, leaving one slot when possible. A saved replay bypasses this gate. A refused miss returns `503 dependency_unavailable` before Catalog. Orders checks capacity again inside the transaction before the first insert. In-flight commits still need budget.
+[Orders pressure gate](../../../examples/messaging/orders/internal/pressure/gate.go) caps concurrent misses at `min(HTTP, app pool)` leaving 1 slot where possible, bypasses saved replays, returns `503 dependency_unavailable` pre-Catalog on refusal, and rechecks inside the tx pre-insert. Omitting `ORDERS_PRESSURE_CONFIG` leaves concurrency limiting only; pointing it at a trusted local JSON file enables storage-aware admission:
 
-Set `ORDERS_PRESSURE_CONFIG` to a trusted local JSON file to enable storage-aware admission. Omitting it leaves only the concurrency limit. This policy belongs to the disposable owner. Products choose limits from measured write amplification, outage tolerance, recovery throughput and connection budgets.
-
-| Input | Meaning |
+| JSON input | Purpose |
 | --- | --- |
-| `ProbeFile` | Atomically replace this JSON file with `ObservedAt` (UTC timestamp at measurement start), `FreeBytes` (least available across data and WAL filesystems) and `WALBytes` (actual retained WAL). Use a separate storage observer with access to those filesystems. Keep its credentials outside Orders. |
-| `StatusFile` | Optional per-replica diagnostics. Give the sampler a writable directory on a local Unix filesystem. It publishes each complete file by atomic replacement with [renameio](https://github.com/google/renameio). Watch both timestamps, `Reason`, `Rejected`, `ProbeErrors`, slots, sessions, pending work, oldest age and completed obligations. A failed diagnostics write does not participate in the business transaction. |
-| `IntervalMS`, `FreshMS`, `MaxAgeMS` | Delay after each bounded SQL scan, maximum age of either sample, oldest publication or overdue local work limit. Count future local jobs separately. A disposed publication exits the backlog. A discarded or cancelled obligation without disposition stays visible. |
-| `Replicas`, `OtherConnections`, `ReserveConnections` | Include both API revisions during rollout. Each process budgets its pool plus one sampler. Include all other pools, dedicated worker listeners, surge, migration sessions and sibling databases in the second number. Preserve an operator reserve. Compare the projection and observed sessions against usable slots. |
-| `ReserveBytes`, `MarginBytes`, `MaxWALBytes`, `WALMarginBytes` | Protect recovery space. Set separate filesystem and WAL margins to cover growth through detection, concurrent commits and intervention. Close when free space above the reserve or remaining WAL budget falls to its margin, or when observed WAL growth or disk loss reaches the corresponding limit. |
-| `CloseBacklog`, `ReopenBacklog` | Close at the first count. Keep the second lower. Resume only with new storage evidence after closure, twice the space margin, low growth, age within half the limit and an empty or demonstrably draining publication queue. Ramp up by one slot per healthy scan. Bound starts between scans and step back to one under pressure. |
+| `ProbeFile` | Atomically replaced JSON (`ObservedAt` UTC start, `FreeBytes` min across data/WAL fs, `WALBytes` retained WAL) from an external observer with separate creds |
+| `StatusFile` | Optional per-replica diagnostics replaced atomically via [renameio](https://github.com/google/renameio) on local Unix fs (`Reason`, `Rejected`, `ProbeErrors`, timestamps, slots, sessions, pending, oldest age, completed; write failures stay outside tx) |
+| `IntervalMS`, `FreshMS`, `MaxAgeMS` | Post-scan delay, max sample age, oldest pub or overdue local-work limit (future local jobs separate; disposed pubs exit backlog; undisposed cancelled/discarded stay visible) |
+| `Replicas`, `OtherConnections`, `ReserveConnections` | Include both API revisions (pool + 1 sampler each), all other pools, worker listeners, surge, migrations, sibling DBs, and operator reserve |
+| `ReserveBytes`, `MarginBytes`, `MaxWALBytes`, `WALMarginBytes` | Separate fs and WAL margins for detection, in-flight commits, intervention; close when headroom hits margin or observed WAL/disk loss reaches limit |
+| `CloseBacklog`, `ReopenBacklog` | Close at first (`ReopenBacklog < CloseBacklog`); reopen only on fresh post-closure sample, `2×` margin, low growth, age `≤` half limit, empty/draining pub queue; ramp `+1` slot/healthy scan, step back to `1` under pressure |
 
-Run [TestMessagingPressure](../../../tests/e2e/pressure_test.go) with Docker and the [Messaging prerequisites](../../../tests/messaging.md). The rehearsal builds the checked-in service code.
+Run [`TestMessagingPressure`](../../../tests/e2e/pressure_test.go) with Docker ([prerequisites](../../../tests/messaging.md)):
 
 ```sh
 PATH="$PWD/.tools/bin:$PATH" go test -tags=integration -count=1 -v -run '^TestMessagingPressure$' ./tests/e2e
 ```
 
-The two-replica rehearsal stops reporting capacity, advances WAL separately and exercises a full stream before restoring the original limit. The four-item backlog exercises two batches of the fixture's two-worker relay. The test samples at most four times a second and allows at least twice the measured filesystem probe time between scans. It sets the WAL margin to one actual segment. Other containers can consume multiple segments' worth of storage between scans, so the rehearsal reserves a quarter of initially available space with a further sixteenth as filesystem margin. Inspect saved replies, neighbor responses, confirmed identities, drain rates and allocated pages. A separate [Audit scan](recovery.md#reconcile-independently) checks that the subscriber still has work and time left to capture it after Orders drains.
-
-These small disposable observations establish the transitions only. Recheck under representative sustained traffic, retained history, failover and operator response times before setting deployment thresholds.
+Rehearsal parameters (transitions only—remeasure under real load): 2 API replicas, stop probe, advance WAL separately, fill stream then restore; 4-item backlog (2 batches of 2-worker relay), `≤4` scans/s, `≥2×` measured fs probe delay, WAL margin = 1 segment, fs reserve = `1/4` initial free space + `1/16` margin; separate Audit scan verifies capture margin post-drain.
 
 ## Deadlines and readiness
 
 | Path | Budget |
 | --- | --- |
-| HTTP | Include body read, authorization, replay, Catalog, acquire, work, COMMIT and response. Skip calls with no budget left |
-| Catalog | Earlier of peer cap and remaining parent deadline less persistence and reply reserves |
-| River | Decode and validate, then publish within JobTimeout less the completion reserve |
-| Rescue | Above maximum legitimate effective execution plus margin |
-| Consumer | Include batch waiting, validation, acquire, transaction, COMMIT and ACK in effective AckWait or make bounded progress |
-| Shutdown | Termination grace must cover withdrawal, stop, drain, cancellation, joins, flush and closure |
+| HTTP | Body read, auth, replay, Catalog, acquire, SQL, `COMMIT`, reply (skip if 0 budget left) |
+| Catalog | `min(peer cap, remaining parent deadline − persistence & reply reserves)` ([rpcclient](../../../internal/platform/peer/rpcclient/client.go)) |
+| River | Decode, validate, publish inside `JobTimeout − completion reserve` |
+| Rescue | Above max legitimate execution + margin |
+| Consumer | Batch wait, validation, acquire, tx, `COMMIT`, ACK inside effective `AckWait` (or bounded `InProgress`) |
+| Shutdown | Termination grace covers withdraw, stop, drain, cancel, joins, flush, close |
 
-Keep the [existing call budget](../../../internal/platform/peer/rpcclient/client.go) as a starting point. A request cancellation ends that wait. It cannot revoke a committed obligation. Use a fresh bounded context for each asynchronous attempt and for rollback cleanup.
+Request cancellation ends waits without revoking committed obligations; use fresh bounded contexts for async attempts and rollback cleanup.
 
 | Command | Required resources | Readiness |
 | --- | --- | --- |
 | Standalone | None | Local serving path |
-| Orders API | PostgreSQL, authorization, Catalog only on misses | Local serving schema and trusted authorization. Report degraded new writes separately |
-| Orders relay | PostgreSQL and JetStream | Running worker, usable publisher and expected stream |
-| Audit | Its database and JetStream | Serving schema, provisioned durable and progressing pull loop |
-| Local jobs | Owner database | Healthy executor with scheduling and rescue progress |
-| Recovery | Required sources for the scan | Can read and persist verifiable recovery evidence |
+| Orders API | PG, auth, Catalog (misses only) | Serving schema + trusted auth; report degraded new writes separately |
+| Orders relay | PG, JetStream | Running worker, usable publisher, expected stream |
+| Audit | Audit DB, JetStream | Serving schema, provisioned durable, active pull loop |
+| Local jobs | Owner DB | Healthy executor, scheduler, and rescue progress |
+| Recovery | Scan sources | Can read and persist verifiable recovery evidence |
 
-A single HTTP readiness bit cannot express partial operation availability. Keep replay routable and apply new-work restrictions inside the service. A worker must actually stop fetching when it cannot honor work. A healthy admin listener alone proves little. Liveness observes process progress. An external outage alone should not restart the fleet.
+Keep replay routable during partial degradation and gate new writes internally; workers stop fetching when unable to honor work (admin listeners alone prove nothing; external outages must not restart the fleet).
 
 ## Startup and shutdown
 
-Use go-zero conf, explicit ServiceContext constructors, logx, proc and the existing REST or gRPC server. Validate selected resources only, register owners incrementally and unwind partial startup in reverse order. [The local service configuration](../../../internal/platform/runtime/config.go) sets a four-second wait. Qualify the actual worker budget with [go-zero proc](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/shutdown.go). Preserve the tested single-server drain and avoid an independent shutdown of the underlying REST server.
+Use go-zero `conf`, explicit `ServiceContext`, `logx`, `proc`, REST/gRPC servers; validate selected resources only and unwind partial startup in reverse. [Local runtime config](../../../internal/platform/runtime/config.go) sets a 4s wait; qualify budgets with [go-zero `proc`](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/shutdown.go) and [foundation `WrapUpTime`](../../decisions/foundation.md#signals-and-recovery), keeping single-server drain.
 
 ```mermaid
 flowchart TD
@@ -158,30 +131,48 @@ flowchart TD
     P --> E[Exit]
 ```
 
-Coordinate in-flight registration with closing admission. Do not rely on propagation of readiness or parallel shutdown callbacks to order dependencies. Use a soft River Stop with a deadline, escalate to StopAndCancel as needed and observe actual termination before releasing shared clients. A [Stop timeout](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L1286-L1400) bounds the caller's wait. A still-running worker may continue to use dependencies. After forced termination recover through transactions, rescue, redelivery and stable business identities. Exercise early signals and multi-replica rollout under load.
+Escalate River soft `Stop` to `StopAndCancel` before closing clients ([`client.go#L1286-L1400`](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L1286-L1400) bounds caller wait only).
 
-### Buffered callbacks and connection closure
+1. Use go-zero wrap-up hook for nonblocking transition; size total budget below supervisor grace.
+2. Close admission and register active callbacks through **one** sync point (separate draining flag races join); keep NATS/pool open while registered work can commit.
+3. Stop pulls via [`ConsumeContext.Stop` (`pull.go#L55-L72`)](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/pull.go#L55-L72) (discards client buffer) so unadmitted deliveries recover—with `Drain`, buffered callbacks still hit the admission check and [later `Stop` cannot reliably undo `Drain` (`pull.go#L827-L855`)](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/pull.go#L827-L855). Cover buffered final-attempt deliveries via [reconciliation](recovery.md#reconcile-independently).
+4. Join consumer, admitted tasks, scans, and River while deps stay open; cancel on deadline; await actual [NATS connection drain completion (`nats.go#L6672-L6700`)](https://github.com/nats-io/nats.go/blob/v1.56.0/nats.go#L6672-L6700) (immediate `Close` aborts async drain; log forced closure as uncertain).
+5. Close remaining clients and flush diagnostics in dependency order; test signals pre-registration, mid-callback, full buffer, and final delivery.
 
-1. Use the existing go-zero wrap-up hook for a nonblocking transition. Retain the [foundation's default WrapUpTime](../../decisions/foundation.md#signals-and-recovery). Check that the process wait covers active work and teardown and expires before the supervisor grace period. Set the budget per command from measurements.
-2. Close admission and register a callback as active through the same synchronization point. A separate draining flag read followed by a later registration permits a handler to start after the join. Keep shutdown listeners from closing NATS or the pool while registered work can still commit.
-3. For the first durable pull profile stop fetching, let already admitted handlers finish and leave unadmitted deliveries unacknowledged for recovery. [ConsumeContext.Stop](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/pull.go#L55-L72) discards the client buffer. If using Drain instead, buffered callbacks still run and must pass the same admission check. A later [Stop cannot reliably undo Drain](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/pull.go#L827-L855). A buffered delivery may already be on its final attempt. Include it in [independent reconciliation](recovery.md#reconcile-independently).
-4. Join consumer closure, admitted tasks, any active scan and River shutdown while dependencies remain usable. Signal cancellation on deadline, preserving unfinished work. A separate reconciliation process has its own lifecycle. Observe the actual [connection drain completion](https://github.com/nats-io/nats.go/blob/v1.56.0/nats.go#L6672-L6700) with a bounded wait. An immediate Close after Drain can interrupt the asynchronous drain. Use forced closure only on an explicit teardown failure or exhausted budget and record the uncertain result.
-5. Close remaining clients and flush diagnostics in dependency order. A supervisor kill must leave the next process enough evidence to recover. Exercise a signal before registration, during a callback, with a full buffer and on the last delivery.
+## Retire a process
+
+Retiring code never authorizes deleting product data. Verify live state under a write fence before removing the last worker/reader:
+
+1. Stop all writers (incl. retries and follow-ups); record owner, version, candidate; keep workers, decoders, recovery tools, and creds live while draining.
+2. Inspect [River backlog by queue/kind/state](../../../internal/platform/jobs/README.md#detect-and-repair-stalled-work) and verify [uncertain publications](../../../internal/platform/outbox/README.md#investigate-a-final-claim) against decisions and subscriber evidence.
+3. Check pending/unacked counts on each durable and [reconcile](../../../internal/platform/inbox/reconcile/README.md#read-the-result) through last accepted sequence across generations (zero broker counters hide lost final attempts).
+4. Inspect unresolved [quarantine and recovery decisions](recovery.md#controlled-redrive) in each subscriber DB (Audit schema):
+
+```sql
+SELECT logical_consumer, resolution_state, count(*)
+FROM app.inbox_quarantine
+WHERE resolution_state NOT IN ('resolved_redriven', 'resolved_discarded')
+GROUP BY logical_consumer, resolution_state;
+
+SELECT count(*) AS unfinished_attempts
+FROM app.inbox_recovery WHERE finished_at IS NULL;
+```
+
+Ensure [retention and restore windows](#retention-is-an-end-to-end-constraint) have closed before retiring the last compatible reader. Keep applied SQL, decisions, and recovery history; remove commands, probes, grants, and credentials only after the last user is gone, then re-verify remaining commands and permissions.
 
 ## Minimum signals and data protection
 
-Expose bounded categories by service, queue, logical subscriber, kind and outcome. Do not turn buyer keys, event IDs, order IDs, arbitrary subjects or exception strings into metric labels.
+Bound metric labels to service, queue, logical consumer, kind, and outcome—never buyer keys, event/order IDs, arbitrary subjects, or raw error strings. Use [Application diagnostics](../../operations/diagnostics.md) ([emitted metric map](../../operations/diagnostics.md#exact-otlp-to-prometheus-metric-map), [known telemetry gaps](../../operations/diagnostics.md#known-telemetry-gaps), [read-only SQL views](../../operations/diagnostics.md#least-privilege-read-only-sql-access)) for actual emitted metrics, LogsQL queries, and SQL views.
 
-| Question | Proposed metrics and evidence |
+| Question | Required signals & invariants (DB, logs, metrics, broker) |
 | --- | --- |
-| Are obligations admitted and published? | Accepted operations, enqueue results, `messaging_publish_attempts_total`, `messaging_publish_confirmed_total`, `messaging_publish_oldest_unresolved_seconds` and last valid PubAck |
-| Are workers recovering? | Leader presence, scheduler progress, running duration, `messaging_job_rescued_total`, `messaging_job_exhausted_total`, `messaging_job_overdue_seconds` and unresolved cancelled age |
-| Is the subscriber making progress? | Pending, ACK pending, redelivery, oldest unapplied age, `messaging_inbox_applied_total`, `messaging_inbox_duplicates_total`, `messaging_inbox_conflicts_total` and revision gaps |
-| Will recovery finish in time? | `messaging_quarantine_open`, `messaging_quarantine_oldest_seconds`, `messaging_reconciliation_last_success_timestamp`, `messaging_reconciliation_missing_total`, open history gap count, age of the oldest gap, unresolved redrives and time to expiry |
-| Is there headroom? | Free bytes, growth rate, probe errors and sample age, pool wait and cancellation, active backends, disk, WAL, blocked SQL, rejected admissions and useful completion rate |
+| Admitted & published? | Accepted ops, enqueue outcomes, publish attempts/confirmations, **oldest unresolved publication age**, last valid `PubAck` |
+| Workers recovering? | Leader presence, scheduler progress, duration, rescued/exhausted counts, **oldest overdue local job age**, unresolved cancelled/discarded age |
+| Subscriber progressing? | Pending & ACK pending, redeliveries, oldest unapplied age, applied/duplicate/conflict counts, parked revision gaps |
+| Recovery within expiry? | Open quarantine count/oldest age, last completed reconciliation pass, captured missing count, **open unverified recovery ranges** & oldest gap age, **interrupted/unfinished redrive attempts**, margin to expiry |
+| Safe headroom? | Free bytes, growth rate, **capacity probe errors & sample age**, pool wait/cancels, active backends, disk/WAL, blocked SQL, rejected admissions, useful completion rate |
 
-A crash after commit can lose a metric update. Inspect actual owner records, retained messages and reconciliation results. Alert on stalled progress even when a queue appears empty. Exercise alert delivery and resolution.
+Post-commit crashes can lose metric increments—inspect owner DBs, retained stream records, and reconciliation outputs directly, alert on stalled progress even when queues look empty, and test alert delivery/resolution.
 
-On the first attempt correlate HTTP → PostgreSQL → enqueue → relay → JetStream → Inbox with a validated trusted traceparent carried separately. Strip untrusted trace state and baggage. Start new bounded roots linked to prior work for retries, redelivery, redrive, fan-in and delayed jobs. Use one pipeline per signal and avoid duplicate River spans. The [observability profile](../../technology.md#observability) remains optional. Collector or dashboard availability cannot decide a commit.
-
-Set access, encryption, retention and deletion policies for job arguments and errors, saved responses, stream records, Inbox, quarantine, backups and operator output. Return classified safe errors because River persists attempt errors. Test library logs, panics, malformed inputs, unknown routes, overload, RPC and exporter outages with markers. Exclude bodies, credentials, raw keys, SQL parameters, uncontrolled subjects and raw driver errors from logs, traces, public failures and uploaded evidence. Inspect output before collection. Verify the [404 trace regression](qualification.md) and other signal paths through the actual telemetry pipeline before enabling export.
+* **Tracing:** First attempts carry a validated trusted `traceparent` separately across HTTP → PG → enqueue → relay → JetStream → Inbox (strip untrusted `tracestate`/baggage). Retries, redeliveries, redrives, fan-in, and delayed jobs start new bounded root spans linked to prior work. Keep one pipeline per signal, avoid duplicate River spans, and keep [observability](../../technology.md#observability) optional (collector outages never decide commits).
+* **Data protection:** Govern access, encryption, retention, and deletion for job args/errors, saved replies, stream records, Inbox, quarantine, backups, and operator output. Return classified safe errors because River persists attempt errors. Exclude bodies, credentials, raw keys, SQL parameters, uncontrolled subjects, and raw driver errors from logs, traces, HTTP errors, and artifacts; test synthetic markers across library logs, panics, bad inputs, unknown routes, overload, RPC, and exporter outages, and verify the [404/405 route-template trace check](../../decisions/foundation.md#signals-and-recovery) through the live pipeline before enabling export.

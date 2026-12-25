@@ -1,51 +1,39 @@
 # Quote and rate contracts
 
-The [Quotes HTTP API](../../examples/rpc/quotes/quotes.api) calculates a fee without storing a quote.
-The [Rates RPC](../../examples/rpc/api/proto/rates/v1/rates.proto) supplies the paid rates. Neither
-operation creates a charge or requires a customer identity.
+[Quotes HTTP API](../../examples/rpc/quotes/quotes.api) computes fees without storing quotes; [Rates RPC](../../examples/rpc/api/proto/rates/v1/rates.proto) supplies paid rates. Neither creates a charge or requires customer identity.
 
 ## Disposable data API
 
-[Notes](../../examples/notes/) runs only as an isolated test fixture. Its process supplies a test space and actor and reads current permission before decoding each protected request, including a replay. A missing grant returns 403. The fixture supplies no identity mechanism for real traffic. Quotes, Rates and Standalone keep their existing contracts.
+[Notes](../../examples/notes/) runs only as an isolated test fixture (no real-traffic identity). It supplies a test space/actor and checks current permission before decoding every protected request, including replays (`403` on missing grant). Quotes, Rates and Standalone keep their contracts below.
 
-* `POST /v1/notes/get` takes one positive `id` and returns the current title and revision from the primary. A missing row returns 404.
-* `POST /v1/notes/display` accepts the same shape. With a cache and trusted clock it can show an older public title within the [declared limit](../patterns/cache-aside.md); without a cache it stays mounted in bounded primary `cache_bypass` mode. Responses send `Cache-Control: no-store`. It can return 503 under admission pressure. A cache outage alone leaves the API ready.
-* `POST /v1/notes/rename` takes a positive `id`, a positive `expected` revision below the maximum signed 64-bit integer, a nonzero lowercase canonical UUID `op` and a UTF-8 `title` of 1–512 bytes without NUL. Keep the key and exact input before sending. A success returns 200 with the accepted revision. A later successful change cannot alter that reply.
-* A revision conflict or reused key with a different input returns 409 `conflict`. Resource refusal returns 503. A known timeout can return 504. A lost commit reply returns 500 `outcome_unknown` while HTTP still works. After this response or a lost transport, reconcile at the primary and use only the identical request and key. Ordinary 500 remains `internal`.
+* `POST /v1/notes/get`: positive `id`; returns current `title` and revision from primary (`404` if missing).
+* `POST /v1/notes/display`: same shape. With cache + trusted clock may serve an older public title within [declared limit](../patterns/cache-aside.md); without cache runs in bounded primary `cache_bypass` mode. Sends `Cache-Control: no-store`, returns `503` under admission pressure, stays ready on cache-only outages.
+* `POST /v1/notes/rename`: positive `id`, positive `expected` revision `< MaxInt64`, nonzero lowercase canonical UUID `op`, UTF-8 `title` (`1–512` bytes, no NUL). Save key and exact input before sending. `200` returns accepted revision; later changes cannot alter that reply.
+* **Errors:** revision conflict or key reuse with different input returns `409 conflict`; refusal `503`; known timeout `504`; lost commit reply `500 outcome_unknown` while HTTP works (reconcile at primary after this or transport loss, retrying only identical request and key); ordinary 500 stays `internal`.
 
 ## Bind a request by source
 
-In the [mounted price example](../../internal/platform/web/binding_test.go), `GET /v1/prices/42?units=2` with `X-Region: na` reads `42` from `path`, `2` from `form` and `na` from `header`. Send no body. A repeated scalar `units` uses the first nonempty value. Missing required metadata, invalid numbers and a body on a bodyless request return 400 before logic runs.
-
-The fixture's PATCH also requires one JSON object with a nonnegative `value`. Only body fields are JSON members. Values in the route, query and headers cannot be replaced by JSON, including by using a Go field name. The same size and representation rules apply as for Quotes. A protected operation checks access before binding any body.
-
-For `POST /v1/reservations` send `room` in the JSON body and omit query parameters. Both the [Booking API](../../examples/booking/internal/handler/reservations.go) and [delegating portal](../../examples/booking/rpc/portal/portal.go) check the caller's read and write scopes first. The direct API also checks office membership. If those checks pass, query parameters return `400 invalid_request` without creating a reservation or consuming the operation key. The portal rejects the request before exchanging the token.
+* **Price fixture ([binding_test.go](../../internal/platform/web/binding_test.go)):** `GET /v1/prices/42?units=2` + `X-Region: na` binds `42` (`path`), `2` (`form`), `na` (`header`), no body. Repeated scalar `units` uses first nonempty value. Missing required metadata, invalid numbers or a body on a bodyless route return `400` pre-logic.
+* **Fixture `PATCH`:** one JSON object with nonnegative `value`. Only body fields are JSON members; route/query/header values cannot be overridden via JSON (including Go field names). Uses Quotes size and strict JSON rules; protected operations check access pre-body-bind.
+* **Booking `POST /v1/reservations`:** send `room` in JSON body, omit query parameters. [Booking API](../../examples/booking/internal/handler/reservations.go) and [delegating portal](../../examples/booking/rpc/portal/portal.go) check read/write scopes first (direct API also checks office membership). Query parameters then return `400 invalid_request` without reserving or consuming the key; portal rejects pre-token-exchange.
 
 ## Request a quote
 
-Send `POST /v1/quotes` with `Content-Type: application/json` and one uncompressed UTF-8 JSON object.
-Each of the three fields must appear exactly once, with the spelling shown.
-Unknown fields, nulls and trailing values are invalid. `amount_cents` must be a
-JSON integer from 0 through 1,000,000,000 inclusive. An explicit zero requests a
-zero fee. Omitting the amount is an error.
+`POST /v1/quotes` takes `Content-Type: application/json` and one uncompressed UTF-8 JSON object. Strict JSON rules: every field appears once with exact spelling; duplicates, unknown fields, `null` and trailing values fail. `amount_cents` is an integer `0..1,000,000,000` inclusive (`0` requests zero fee; omission fails).
 
-| `source` | `tier` | Rate in basis points | Who supplies the rate |
+| `source` | `tier` | Rate (bps) | Owner |
 | --- | --- | ---: | --- |
 | `local` | `free` | 0 | Quotes |
 | `remote` | `standard` | 100 | Rates |
 | `remote` | `priority` | 250 | Rates |
 
-Quotes rejects other combinations before making an RPC. The free tier works
-while Rates is offline. Both paid tiers require a valid reply from Rates, even
-when the amount is zero.
+Other pairs fail pre-RPC. `free` works with Rates offline; paid tiers require a valid Rates reply even at `amount_cents = 0`.
 
 ```json
 {"source":"remote","tier":"priority","amount_cents":12345}
 ```
 
-On success, Quotes returns HTTP 200 and echoes the validated fields. It computes
-`fee_cents` by multiplying `amount_cents` by `rate_bps` and dividing by 10,000,
-rounding down to whole cents. All five fields appear even when their value is zero.
+`200` echoes validated fields with `fee_cents = floor(amount_cents * rate_bps / 10,000)` (whole cents); all five fields always appear even when `0`.
 
 ```json
 {"source":"remote","tier":"priority","amount_cents":12345,"rate_bps":250,"fee_cents":308}
@@ -53,50 +41,36 @@ rounding down to whole cents. All five fields appear even when their value is ze
 
 ## Look up a paid rate
 
-The unary RPC `/rates.v1.RatesService/GetRate` takes only the requested tier.
-Rates rejects missing or unsupported tiers with `INVALID_ARGUMENT`. It returns
-the same tier and its rate in basis points. Both messages use proto3 `optional`
-for presence tracking. The contract requires every declared field.
-
-Rates owns the paid rate values in the table. Quotes checks that both reply
-fields are present, that the tier matches the request and that the rate is
-between 1 and 10,000 inclusive. It propagates cancellation and bounds the
-lookup by the remaining request deadline. A failed lookup never substitutes
-the free tier.
+Unary `/rates.v1.RatesService/GetRate` takes only `tier` (missing/unsupported returns `INVALID_ARGUMENT`), returning `tier` + `rate_bps` (proto3 `optional` presence; every field required). Rates owns paid values. Quotes checks both fields present, `tier` matches and `rate_bps` is `1..10,000` inclusive, propagating cancel and bounding by remaining deadline; failed lookup never falls back to `free`.
 
 ## HTTP problems
 
-Errors use `application/problem+json`. The numeric `status` matches the HTTP
-status. Branch on `code`. The `title` is a short public description and excludes
-internal errors and addresses. A HEAD response has no body. A refusal before
-upload can close the HTTP/1.1 connection without waiting for the body.
+Errors use `application/problem+json` (RFC 9457): numeric `status` matches HTTP status, branch on `code`, `title` is short public text (no internal errors/addresses). `HEAD` carries no body; refusal pre-upload may close HTTP/1.1 connections without reading the body.
 
-The table covers the shared vocabulary. Each operation chooses its applicable
-codes. See [Invitations](invitations.md) for Bearer authentication, operation
-keys and recovery after a lost response. Quotes and Standalone remain anonymous.
+Shared vocabulary (operations select applicable codes; see [Invitations](invitations.md) for Bearer auth, operation keys and recovery; Quotes/Standalone stay anonymous):
 
-| HTTP status | `code` | Meaning |
+| HTTP | `code` | Meaning |
 | ---: | --- | --- |
-| 400 | `invalid_request` | The body, path parameters or required inputs such as an operation key violate the contract. |
-| 401 | `unauthorized` | Authentication is missing or invalid. Invitations sends a Bearer challenge in `WWW-Authenticate`. |
-| 403 | `forbidden` | The caller lacks current permission for the action or object. |
-| 404 | `not_found` | No route matches the path or the requested resource was not found. |
-| 405 | `method_not_allowed` | The path matches a static or parameterized route for other methods. `Allow` lists each matching method once, in any order. |
-| 408 | `request_timeout` | The connection read deadline expired before the server received the complete request body. |
-| 409 | `conflict`, `version_conflict` | The operation reports a conflict. Notes uses `conflict` for both a revision conflict and an inconsistent replay. |
-| 409 | `idempotency_in_progress` | The operation confirmed that the same intent is still running. |
-| 413 | `too_large` | The request body exceeds MaxBytes (4,096 bytes by default, inclusive, including whitespace). |
-| 415 | `unsupported_media_type` | The request does not declare a supported JSON media type. |
-| 422 | `idempotency_payload_mismatch` | The key is already bound to another intent. |
-| 500 | `internal` | Internal failure, including a handler that returns without a response after cancellation or expiry of its own deadline. |
-| 500 | `outcome_unknown` | The owner cannot confirm whether the write committed. Preserve the original request and key. |
-| 502 | `invalid_reply` | A required dependency returned an unusable reply, including an incomplete, mismatched or out-of-range rate. |
-| 503 | `unavailable` | Admission is full, shutdown has started or Rates is unavailable. |
-| 503 | `dependency_unavailable` | An operation such as Invitations reports that a required dependency is unavailable. |
-| 504 | `timeout` | A required call such as the rate lookup exceeded its deadline. An uncertain commit takes precedence. |
+| 400 | `invalid_request` | Body, path parameters or required inputs (e.g., operation key) violate contract. |
+| 401 | `unauthorized` | Missing/invalid auth. Invitations sends Bearer `WWW-Authenticate`. |
+| 403 | `forbidden` | Caller lacks current permission for action or object. |
+| 404 | `not_found` | Unmatched route or resource not found. |
+| 405 | `method_not_allowed` | Path matches static/parameterized route for other methods; `Allow` lists each valid method once (any order). |
+| 408 | `request_timeout` | Connection read deadline expired before complete body arrived. |
+| 409 | `conflict`, `version_conflict` | Operation conflict (Notes uses `conflict` for revision conflicts and inconsistent replays). |
+| 409 | `idempotency_in_progress` | Confirmed same intent still running. |
+| 413 | `too_large` | Body exceeds `MaxBytes` (`4,096` bytes default, inclusive, including whitespace). |
+| 415 | `unsupported_media_type` | Missing supported JSON media type. |
+| 422 | `idempotency_payload_mismatch` | Operation key bound to another intent. |
+| 500 | `internal` | Internal error, including handler returning without response after cancel or own deadline expiry. |
+| 500 | `outcome_unknown` | Owner cannot confirm write commit. Preserve original request and key. |
+| 502 | `invalid_reply` | Required dependency returned unusable reply (incomplete, mismatched or out-of-range rate). |
+| 503 | `unavailable` | Admission full, shutdown started or Rates unavailable. |
+| 503 | `dependency_unavailable` | Operation (e.g., Invitations) reports required dependency unavailable. |
+| 504 | `timeout` | Required call (e.g., rate lookup) exceeded deadline. Uncertain commit takes precedence. |
 
-A disconnected caller may receive no response. A handler can still report a known result after its context ends. For writes, follow the operation's recovery rules. A generic failure or lost response does not establish whether a write committed.
+Disconnected callers may get nothing; handlers can still report known outcomes after context end. For writes, follow operation recovery rules — generic errors or lost replies never prove commit or rollback.
 
 ## Standalone calculation
 
-The [independent API](../../examples/standalone/standalone.api) takes one required signed 32-bit integer at `POST /v1/double`. It returns twice that value as a signed 64-bit result. The same strict JSON rules apply. Both API operations are anonymous, stateless and safe to repeat. Neither uses an idempotency key.
+[Independent API](../../examples/standalone/standalone.api) `POST /v1/double` takes one required `int32` and returns twice that value as `int64` under strict JSON rules. Both Quotes and Standalone are anonymous, stateless, safe to repeat and use no idempotency key.

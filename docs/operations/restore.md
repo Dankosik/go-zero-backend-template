@@ -2,41 +2,46 @@
 
 [Incident response](README.md) · [Recovery decisions](../architecture/messaging/recovery.md) · [Release and rollback](release.md)
 
-Use this procedure when a database, stream or durable consumer can be older than another owner's history. The incident lead coordinates the cutover. Each owner verifies its own data and signs off on unresolved consequences. Keep affected traffic closed if a surviving event lacks a decision, a payment outcome is unknown or a gap has no explanation.
+Use whenever a DB, stream, or durable consumer may lag behind another owner's history. Incident lead coordinates cutover; each owner verifies its own data and signs off on unresolved consequences. Keep affected traffic closed while any surviving event lacks a decision, a payment outcome is unknown, or a gap is unexplained.
 
 ## Fence before restoring
 
-1. Record the incident start time, affected owners and last verified outcomes. Stop new writes, claims, redrives, pulls and provider dispatch. Revoke obsolete access and terminate existing sessions. Check a delayed transaction cannot commit and a new connection under the old identity fails. Confirm the previous broker and provider credentials cannot dispatch. Account for requests already in flight.
-2. Preserve surviving records and the operator journal. Keep original backup media, encrypted and access restricted. Record backup times, PostgreSQL timelines, stream names and generations, subscription starts, filters and progress. Assign a new generation to every divergent stream. Never resolve an old advisory by sequence alone.
-3. Use isolated targets with new credentials. Restore each complete owner database, including replay, jobs, receipts, pending work, quarantine, decisions and migration history. For a shared PostgreSQL server, recover the original cluster timeline separately before extracting an owner. Check the approved release package, roles, grants, histories and readers against each recovered database. Preserve applied migrations. Keep operator access separate from runtime admission.
-4. Restore the broker and durable consumers independently. Compare storage, replication, retention, duplicate interval, filter, start, ACK policy and limits with the approved profile. Verify current replicas and retained first and last sequences. Fence old coverage and rebuild disposable caches.
+1. **Freeze writers & dispatch:** Log start time, affected owners, last verified outcomes. Stop writes, claims, redrives, pulls, provider dispatch; revoke obsolete access, terminate sessions. Verify delayed transactions cannot commit, old DB/broker/provider creds fail, and in-flight requests are accounted for.
+2. **Preserve evidence & timelines:** Keep surviving records, operator journal, encrypted access-restricted backups. Record backup times, PG timelines, stream names/generations, subscription starts/filters/progress. Assign a new generation to every divergent stream; never resolve old advisories by sequence alone.
+3. **Restore owner DBs in isolation:** Restore each full owner DB (replay, jobs, receipts, pending work, quarantine, decisions, migrations) to isolated targets with fresh creds (on shared PG servers, recover the cluster timeline first before extracting an owner). Check release package, roles, grants, applied migrations, readers; keep operator access separate from runtime admission.
+4. **Restore broker & consumers:** Match storage, replication, retention, duplicate interval, filter, start, ACK policy, limits to approved profile. Verify replicas and retained first/last sequences, fence old coverage, rebuild disposable caches.
 
 ## Compare evidence and repair
 
-Exchange restricted owner exports. Keep raw payloads, identifiers and credentials out of incident logs. Compare scoped request keys, saved responses, draft revisions and publication bindings with the actual retained route, immutable attributes and payload bytes. Compare Audit receipts and effects under the original logical subscriber. Preserve the observed differences before any repair.
+Exchange restricted owner exports (no raw payloads, IDs, or creds in logs). Compare scoped keys, saved responses, draft revisions, and publication bindings vs retained routes, immutable attributes, and payload bytes; compare Audit receipts/effects under the original logical subscriber; keep all diffs before repairing.
 
-| Observation | Recovery owner and required proof |
+| Observation | Recovery owner & required proof |
 | --- | --- |
-| An event survives a lost producer decision | Orders locates an authoritative later backup or verified journal. Restore the decision, original response, publication job and outstanding deadline together. Never accept a replacement decision under that key. |
-| Confirmed publication is absent from the restored stream | Orders verifies its retained binding and obligations, then republishes only proven missing occurrences under their original IDs. Inspect each stored message after confirmation. A reused sequence can identify different bytes. |
-| Audit is behind a fully advanced cursor | Audit opens a recovery pull at a verified earlier boundary. Keep the same logical subscriber and compare saved outcomes before acknowledging. Reconcile unresolved cases using the original attempt journal. |
-| A durable cursor is behind Audit | Consume again through the same Inbox. Compare original attributes, digest and effect. Resolve conflicts through quarantine. |
-| A source record expired | Retain the uncertain interval. Check surviving producer, subscriber and quarantine evidence. Record the exact range, owner, time and evidence for verification or an explicit disposition with affected dependents and remaining loss. |
-| A provider acknowledgement was lost | The payment owner inquires under the saved reference. Keep dispatch fenced and the matching reservation held while uncertain. A confirmed success prevents compensation. A confirmed decline can release its own reservation once. |
+| Event survives lost producer decision | Orders restores decision, original response, publication job, and deadline together from an authoritative later backup or verified journal. Never accept a replacement decision under that key. |
+| Confirmed publication missing from stream | Orders verifies retained binding/obligations, republishes only proven missing events under original IDs, and inspects each stored message (reused sequences can hold different bytes). |
+| Audit behind advanced cursor | Audit pulls from a verified earlier boundary under the same logical subscriber, compares saved outcomes pre-ACK, and reconciles unresolved cases via attempt journal. |
+| Durable cursor behind Audit | Re-consume via same Inbox; compare attributes, digest, effect; resolve conflicts via quarantine. |
+| Source record expired | Retain uncertain interval; inspect producer/subscriber/quarantine evidence; record exact range, owner, time, evidence for verification or explicit disposition (with dependents and remaining loss). |
+| Provider acknowledgement lost | Payment owner inquires under saved ref while dispatch stays fenced and reservation held. Confirmed success blocks compensation; confirmed decline releases reservation once. |
 
-Run reconciliation again. Check every unresolved interval, earlier pending revision, retry budget and unknown provider attempt. Record repaired counts, potential and confirmed loss separately, elapsed time and the oldest recovered decision. Require documented owner approval for remaining uncertainty. Preserve the disputed history and stop affected work if it cannot be resolved safely. When approved, enable a canary, replay an old key, submit one new intent and verify its publication and one local effect through fresh connections. Increase traffic only while capacity and oldest unresolved age stay within the approved limits. On a mismatch, close admission again and preserve both histories.
+**Reconcile and reopen:**
+
+1. Re-run reconciliation over all unresolved intervals, pending revisions, retry budgets, and unknown provider attempts.
+2. Record repaired counts, potential vs confirmed loss, elapsed time, oldest recovered decision; get documented owner sign-off for remaining uncertainty (keep closed and preserve disputed history if unresolved).
+3. On approval, open a canary on fresh connections: replay an old key, submit one new intent, verify publication + one local effect.
+4. Ramp traffic only within capacity and oldest-unresolved-age limits; close admission and preserve both histories on any mismatch.
 
 ## Qualify the deployment
 
-The deployment owner rehearses these steps before relying on recovery and after changes to topology, storage, backup policy or provider semantics. Record the approved recovery point and time objectives, the exact releases, the intervention, a healthy control, timings, residual loss and the decision to reopen or keep traffic closed. Protect captured data as production data.
+Rehearse before relying on recovery and after topology, storage, backup, or provider changes. Log RPO/RTO, releases, intervention, healthy control, timings, residual loss, reopen/stay-closed decision; protect captures as production data.
 
-* **Replication.** Verify normal delivery first. With an unacknowledged pull, lose the stream leader. Check quorum, redelivery, retained bytes, durable progress and one subscriber effect. Lose the last advisory and measure independent capture before expiry. Exercise a follower outage, publication beyond the duplicate window and catch-up on return. Check the actual disk sync and failure domains.
-* **Independent histories.** Recover encrypted backups into isolation. Exercise the differences above, including a cursor ahead of the subscriber, a reused sequence in another generation and an expired original. Check stale credentials, in-flight work, interrupted recovery decisions, applied migrations, effects and a fresh canary. Measure from fencing through the verified canary. A missing decision with no authoritative copy can require manual settlement or permanent closure of an affected key.
-* **External effects.** Persist the intent and provider reference before dispatch. Interrupt after provider acceptance and before the reply. Restart with dispatch fenced. Verify a repeated caller sees the unresolved decision. Query the provider under the original reference and compare its action count with the restored ledger. A missing or inconclusive answer keeps the action and any dependent release blocked. Escalate to the provider or an authorized operator. Exercise a confirmed decline separately and check that compensation runs once. No example payment integration ships here.
+* **Replication:** Verify normal delivery, drop stream leader during unacknowledged pull (check quorum, redelivery, retained bytes, durable progress, single effect), drop last advisory and measure capture pre-expiry; test follower outage, publication past duplicate window, catch-up, disk sync, failure domains.
+* **Independent histories:** Recover encrypted backups into isolation; test cursor ahead of subscriber, reused sequence in another generation, expired original, stale creds, in-flight work, interrupted recovery decisions, applied migrations, effects, fresh canary; measure fencing → verified canary (missing decisions without an authoritative copy may need manual settlement or permanent key closure).
+* **External effects:** Persist intent + provider ref pre-dispatch, interrupt post-accept pre-reply, restart fenced; verify repeated callers see unresolved decision; query provider under original ref and compare action count vs ledger (missing/inconclusive keeps action + release blocked — escalate); verify confirmed decline compensates once. No live external payment gateway integration ships here; local exercises use the simulated payment fixture in [`examples/payments/`](../../examples/payments/README.md).
 
 ## Check the local recovery path
 
-Follow the [Messaging prerequisites](../../tests/messaging.md#reproduce-a-failure) and run from the repository root with Docker available.
+Follow [Messaging prerequisites](../../tests/messaging.md#reproduce-a-failure) and run from repo root with Docker:
 
 ```sh
 just tools
@@ -45,4 +50,4 @@ go test -mod=readonly -tags=integration -count=1 -p=1 -v -timeout=10m \
   ./tests/resilience ./tests/compatibility/messaging
 ```
 
-[Independent reconciliation](../../tests/resilience/reconcile_test.go) checks the stalled ACK floor, loss of a final notice, an approved repair, expiry and conflicting generations on a disposable broker. [Current readers](../../tests/compatibility/messaging/README.md) recover stored work in disposable databases. These checks leave replication, independent backups, provider behavior and recovery objectives to the deployment exercises above.
+[`reconcile_test.go`](../../tests/resilience/reconcile_test.go) checks stalled ACK floors, lost final notices, approved repairs, expiry, and conflicting generations on a disposable broker; [`tests/compatibility/messaging/README.md`](../../tests/compatibility/messaging/README.md) recovers stored work in disposable DBs. Replication, backups, provider behavior, and RPO/RTO remain deployment exercises above.

@@ -1,107 +1,70 @@
 # Reserve limited stock in Inventory
 
-Inventory owns fungible stock quantities (`available bigint >= 0`), individual holds and terminal closure decisions in PostgreSQL. Only this owner decrements or credits `available`. A reservation moves once from open (`reserved`) to either `confirmed` or `released`.
+Inventory owns fungible stock (`available bigint >= 0`), holds, and terminal decisions in PostgreSQL. Only this owner debits/credits `available`; each hold transitions once from `reserved` to `confirmed` or `released`.
 
 ## How it works
 
-1. **Schema and grants ([00001_inventory.sql](migrations/00001_inventory.sql), [verify.sql](verify.sql)).**
-   * `app.stock_item` stores `(tenant_id, sku, available)` with `CHECK (available >= 0)` and grants `SELECT, UPDATE (available)` to `inventory_app`.
-   * `app.stock_reservation` stores immutable holds keyed by `(tenant_id, reservation_id)` and `UNIQUE (tenant_id, principal_id, request_key)` with `SELECT, INSERT` only (no `UPDATE`, `DELETE` or `created_at` override).
-   * `app.stock_reservation_decision` stores at most one terminal outcome (`confirmed` or `released`) per `(tenant_id, reservation_id)` and binds `(tenant_id, principal_id, outcome, request_key)` with `SELECT, INSERT` only (no `UPDATE`, `DELETE` or `decided_at` override). Because `inventory_app` has no `UPDATE` or `DELETE` privilege on reservations or decisions, PostgreSQL enforces terminal immutability without triggers.
-2. **Atomic operations and transaction composition ([internal/stock](internal/stock/)).**
-   * **`Store.Reserve` vs `stock.ReserveTx` ([reserve.go](internal/stock/reserve.go)).** `Store.Reserve` checks the winning `(tenant_id, principal_id, request_key)` with a read-only lookup first, so replaying the winning key recovers the original reservation (`OutcomeReplayed`) even when `available = 0` or `INSERT` / `UPDATE` privileges are temporarily paused; otherwise it opens an explicit `Read Committed` transaction via [`postgres.Write`](../../internal/platform/postgres/transaction.go) and runs `Store.AfterReserve` only when `changed == true`. Direct `stock.ReserveTx` skips the read-only pre-lookup and runs inside the caller's `pgx.Tx`, starting with `INSERT ... ON CONFLICT DO NOTHING` inside a savepoint (`tx.Begin`) before decrementing `available` (`WHERE available >= $3`). Direct `ReserveTx` therefore requires `SELECT` + `INSERT` on `app.stock_reservation` and `UPDATE (available)` on `app.stock_item`, requires the caller's transaction to use `Read Committed` (under `Repeatable Read` or `Serializable`, a post-conflict `SELECT` cannot see a newly committed winner and fails closed with `idempotency.ErrUnresolved`), rolls back only its internal savepoint on `ErrUnavailable` (insufficient stock or unknown SKU `23503`) or key conflict so the caller's outer transaction remains committable, and returns `changed == true` only for a newly created hold — commit the outer transaction with `postgres.Commit` and run transactional side effects (River job, Outbox row, order update) only when `changed == true`, never on `changed == false` replays; roll back the outer transaction on other errors via `postgres.Rollback`.
-   * **Confirm, release and decision keys ([decision.go](internal/stock/decision.go), [handler](internal/handler/reservations.go)).** `Store.Confirm` / `Store.Release` run a read-only `lookupDecision` first (recovering the winning key even while writes are paused), then run `decideTx` in `postgres.Write` (`Read Committed`), invoking `Store.AfterDecision` only when `changed == true`. Direct `stock.ConfirmTx` / `stock.ReleaseTx` compose inside a caller's `Read Committed` `pgx.Tx`, require `SELECT` + `INSERT` on `app.stock_reservation_decision` (plus `UPDATE (available)` on `app.stock_item` for `ReleaseTx`), leave the outer transaction usable on domain rejections via `ON CONFLICT DO NOTHING`, and return `changed == true` only when this call inserts the terminal decision. `Confirm` inserts `'confirmed'` without changing `available`; `Release` inserts `'released'` and credits `available = available + r.quantity` in one atomic CTE.
-   * **Original key (`K1`) vs second key (`K2`).** Each closed reservation binds durably to the single winning command key `(tenant_id, principal_id, outcome, request_key)`. Repeating `POST /v1/reservations/{id}/confirm` or `/release` with the original key `K1` and identical `(reservation_id, order_id, reason, evidence_ref)` recovers the saved decision (`200 OK`, `Replayed: true`) with no second stock change, including after a new reservation `H2` takes the freed stock. Reusing `K1` with a different reservation, `orderId`, `reason` or `evidenceRef` returns `422 Unprocessable Entity` (`idempotency.ErrMismatch`), or `403 Forbidden` first if `Authorizer` revoked access to the saved reservation. A command with a different key `K2` targeting an already-closed reservation returns `409 Conflict` (`ErrAlreadyConfirmed` or `ErrAlreadyReleased`) identically both sequentially and after a concurrent race, for both `Confirm` and `Release`, with no state change and no stock credit (if `Authorizer` denies access to the reloaded closed reservation, both sequential and post-conflict paths conceal object-level `ErrForbidden` as `404 Not Found` before disclosing conflict). Because `K2` is rejected and not bound to `H1`, it carries no replay promise for `H1` and remains unbound for a fresh command on another open reservation `H2`; callers inspect `H1`'s recorded outcome, `reason`, `evidenceRef` and `decidedAt` via `GET /v1/reservations/{id}` (`Store.Get`).
-   * **Agreed payment contract (Option A).** Within a tenant, one reservation permits one logical payment. Payment settlement authorizes `Confirm` (`payment_settled`); a definitive refusal, cancellation, reversal or pre-payment cancellation of that payment authorizes `Release`. A new payment attempt after refusal requires a new reservation (`H2`); a late outcome for `H1` targets `H1` by `(reservation_id, order_id)` and cannot close `H2`. Unknown payment outcome, temporary absence during reconciliation, timeout or local hold age (`created_at`) alone never authorize `Release`: `ValidReason` rejects `"timeout"` and `"expired"`, and proof of payment outcome must come from a trusted workflow owner (`handler.Authenticate` + `stock.Authorizer`) — a client-supplied `reason` string alone proves nothing.
-3. **Monolith, microservices and multi-SKU extension.**
-   * In a monolith, call `store.Reserve` / `Confirm` / `Release` directly or compose `stock.ReserveTx` / `ConfirmTx` / `ReleaseTx` inside a shared `pgx.Tx` alongside River jobs or order writes (or attach `Store.AfterReserve` / `Store.AfterDecision`).
-   * Across services, mount [`internal/handler`](internal/handler/reservations.go) behind [`internal/platform/identity/bearer`](../../internal/platform/identity/bearer/), wrap `stock.Store` in a delegated RPC server as in [Booking RPC](../booking/rpc/README.md), or adopt the [`events/`](events/subscriber/subscriber.go) Inbox consumer (`payments.outcome.v1` on stream `PAYMENTS`) together with [Payments `events/`](../payments/README.md#monolith-and-microservices-wiring). The `events/` extension provisions `inventory_worker` without River (`roles=app,worker`, [00002_inbox.sql](events/migrations/00002_inbox.sql), [events/verify.sql](events/verify.sql)), binds durable `INVENTORY_PAYMENT_OUTCOME`, commits `app.inbox` + `stock.ConfirmTx` / `stock.ReleaseTx` (`Key = event_id`, `EvidenceRef = "payment:<payment_id>:<event_id>"`) before `DoubleAck`, quarantines conflicting/duplicate-key outcomes, and ships [inbox-reconcile](events/cmd/inbox-reconcile/main.go) and [inbox-redrive](events/cmd/inbox-redrive/main.go).
-   * The base schema holds one SKU per reservation (matching [Orders](../messaging/orders/migrations/00001_drafts.sql)). Products that need multi-SKU baskets can move `(sku, quantity)` into a child `stock_reservation_line` table and lock `stock_item` rows with `ORDER BY sku FOR NO KEY UPDATE` on both reserve and release, following the lock-order check in [`TestStock/multiple_items`](../../tests/integration/testdata/probe/stock_test.go).
+### Schema and grants ([`00001_inventory.sql`](migrations/00001_inventory.sql), [`verify.sql`](verify.sql))
+
+| Table | Keys & constraints | `inventory_app` grants | Guarantee |
+| --- | --- | --- | --- |
+| `app.stock_item` | `(tenant_id, sku, available)`, `CHECK (available >= 0)` | `SELECT, UPDATE (available)` | Non-negative stock; owner-only updates. |
+| `app.stock_reservation` | `(tenant_id, reservation_id)`, `UNIQUE (tenant_id, principal_id, request_key)` | `SELECT, INSERT` (no `UPDATE`/`DELETE`/`created_at` override) | Immutable holds. |
+| `app.stock_reservation_decision` | <=1 terminal outcome (`confirmed`/`released`) per `(tenant_id, reservation_id)`; binds `(tenant_id, principal_id, outcome, request_key)` | `SELECT, INSERT` (no `UPDATE`/`DELETE`/`decided_at` override) | Grants enforce immutability without triggers. |
+
+### `Store.*` vs `*Tx` contract ([`internal/stock`](internal/stock/))
+
+| API | Transaction, savepoint & grant rules |
+| --- | --- |
+| `Store.Reserve` ([`reserve.go`](internal/stock/reserve.go)) | Read-only pre-lookup recovers `OutcomeReplayed` even at `available = 0` or paused `INSERT`/`UPDATE`; else `postgres.Write` (`Read Committed`) + `Store.AfterReserve` only if `changed == true`. |
+| `stock.ReserveTx` ([`reserve.go`](internal/stock/reserve.go)) | No pre-lookup; requires caller's `Read Committed` `pgx.Tx` (`Repeatable Read`/`Serializable` -> `idempotency.ErrUnresolved`) and `SELECT`+`INSERT` `stock_reservation`, `UPDATE (available)` `stock_item`. Runs `INSERT ... ON CONFLICT DO NOTHING` in a savepoint (`tx.Begin`) before `WHERE available >= $3`; rolls back only savepoint on `ErrUnavailable` (low stock / unknown SKU `23503`) or conflict so outer tx stays committable. Commit via `postgres.Commit`; run side effects (River/Outbox/order) only if `changed == true` (never replays); `postgres.Rollback` other errors. |
+| `Store.Confirm` / `Release` ([`decision.go`](internal/stock/decision.go)) | Read-only `lookupDecision` first (works while writes paused), then `decideTx` in `postgres.Write` (`Read Committed`); `Store.AfterDecision` only if `changed == true`. |
+| `stock.ConfirmTx` / `ReleaseTx` ([`decision.go`](internal/stock/decision.go)) | Caller's `Read Committed` `pgx.Tx`; needs `SELECT`+`INSERT` `stock_reservation_decision` (+ `UPDATE (available)` `stock_item` for `ReleaseTx`). `ON CONFLICT DO NOTHING` keeps outer tx usable; `changed == true` only on insert. `Confirm` keeps `available`; `Release` credits `available + r.quantity` in one atomic CTE. |
+
+### `K1`, `K2`, and `Authorizer` matrix ([`handler`](internal/handler/reservations.go))
+
+| Case | Outcome |
+| --- | --- |
+| Repeat `K1` matching `(reservation_id, order_id, reason, evidence_ref)` | `200 OK` (`Replayed: true`), no second stock change (even after hold `H2` takes freed stock). |
+| Reuse `K1` with different hold/`orderId`/`reason`/`evidenceRef` | `422` (`idempotency.ErrMismatch`), or `403` **first** if `Authorizer` revoked access to saved hold. |
+| Different key `K2` on closed hold (`Confirm`/`Release`, sequential or race) | `409` (`ErrAlreadyConfirmed`/`ErrAlreadyReleased`), zero state/stock change; `K2` stays unbound (reusable on `H2`). Inspect `H1` (`outcome`, `reason`, `evidenceRef`, `decidedAt`) via `GET /v1/reservations/{id}` (`Store.Get`). |
+| `K2` on closed hold when `Authorizer` denies access (sequential or post-conflict) | `404` (conceals `ErrForbidden` **before** `409`). |
+| Unknown payment, absence, timeout, or hold age (`created_at`) | Never authorizes `Release`; `ValidReason` rejects `"timeout"` and `"expired"`. |
+
+### Option A contract, topologies, and multi-SKU
+
+* **Option A:** one hold permits one logical payment per tenant. Settlement authorizes `Confirm` (`payment_settled`); definitive refusal, cancellation, reversal, or pre-payment cancellation authorizes `Release`. Retrying needs a new hold `H2`; late outcomes for `H1` target `(reservation_id, order_id)` and cannot close `H2`. Proof requires a trusted owner (`handler.Authenticate` + `stock.Authorizer`), never a client `reason` string alone.
+* **Topologies:** in a monolith, call `store.*`, compose `*Tx`, or attach `After*`. Across services, mount [`internal/handler`](internal/handler/reservations.go) behind [`identity/bearer`](../../internal/platform/identity/bearer/), wrap `stock.Store` in delegated RPC ([Booking RPC](../booking/rpc/README.md)), or run [`events/`](events/subscriber/subscriber.go) (`00002_inbox.sql`, [`events/verify.sql`](events/verify.sql), [`inbox-reconcile`](events/cmd/inbox-reconcile/main.go), [`inbox-redrive`](events/cmd/inbox-redrive/main.go)) with [Payments `events/`](../payments/README.md#monolith-and-microservices-wiring): commits `app.inbox` + `ConfirmTx`/`ReleaseTx` (`Key = event_id`, `EvidenceRef = "payment:<payment_id>:<event_id>"`) before `DoubleAck` and quarantines conflicting/duplicate-key outcomes.
+* **Multi-SKU:** base schema stores 1 SKU/hold (like [Orders](../messaging/orders/migrations/00001_drafts.sql)). For baskets, move `(sku, quantity)` into `stock_reservation_line` and lock `stock_item` with `ORDER BY sku FOR NO KEY UPDATE` on reserve and release ([`TestStock/multiple_items`](../../tests/integration/testdata/probe/stock_test.go)).
 
 ## Copy into a product
 
+Follow the [copy workflow](../../docs/development/README.md#use-a-pattern-in-a-product) and [shared rules](../README.md#shared-rules-for-all-examples).
+
 ### Standalone Inventory
 
-Start at the repository root with Go from `go.mod` on `PATH`. This path needs only an application role and a migrator. For payment events, use the [two-service recipe](#inventory-and-payments-saga) in a fresh directory.
+App + migrator only (for payment events, use [the Saga recipe](#inventory-and-payments-saga) in a fresh directory):
 
-```sh
-set -e
-export GOENV=off GOWORK=off GOTOOLCHAIN=local
-product=$(mktemp -d)
-platform=internal/platform
-app=services/inventory
-src=examples/inventory
-mkdir -p "$product/$app" "$product/$platform" "$product/deploy"
-cp LICENSE go.mod go.sum "$product/"
-cp deploy/postgres.sql "$product/deploy/"
-cp "$src/verify.sql" "$product/$app/"
-for part in cmd internal migrations; do
-  cp -R "$src/$part" "$product/$app/"
-done
-for package in endpoint idempotency runtime secretfile postgres web; do
-  cp -R "$platform/$package" "$product/$platform/"
-done
-cd "$product"
-go mod edit -module=example.org/inventory
-find services internal -name '*.go' -exec perl -pi -e \
-  's!example\.com/backend/examples/inventory!example.org/inventory/services/inventory!g; s!example\.com/backend/!example.org/inventory/!g' {} +
-go mod tidy
-go mod verify
-go test -mod=readonly -race -count=1 ./...
-bin=$(mktemp -d)
-go build -mod=readonly -o "$bin/migrate" "./$app/cmd/migrate"
-(cd "$app" && "$bin/migrate" --plan)
-```
-
-Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtected`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) using `-v owner=inventory -v roles=app`. Set `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for `inventory_migrator`. Run `(cd "$app" && "$bin/migrate")` to apply the schema and run `verify.sql` before granting `CONNECT` on `inventory` to `inventory_app`.
+* **Copy & build:** `LICENSE`, `go.mod`, `go.sum`, `deploy/postgres.sql`; `examples/inventory/{verify.sql,cmd,internal,migrations}` -> `services/inventory/`; `internal/platform/{endpoint,idempotency,runtime,secretfile,postgres,web}`. Rename module (`example.org/inventory`), rewrite imports, tidy/verify/test, build `./services/inventory/cmd/migrate`, check `(cd services/inventory && "$bin/migrate" --plan)`.
+* **Own & provision:** supply `stock.Authorizer`, `handler.Authenticate`, seeding, `web.NewProtected`. Provision via [`deploy/postgres.sql`](../../deploy/postgres.sql) (`-v owner=inventory -v roles=app`), run `migrate` as `inventory_migrator` (`DATA_ADDRESS`, `DATA_CA_FILE`, `DATA_PASSWORD_FILE`) from `services/inventory`, then grant `CONNECT` on `inventory` to `inventory_app`.
 
 ### Inventory and Payments Saga
 
-Start again at the template root with the pinned Go and Buf tools available. The [adoption test](../../tests/adoption/saga_adoption_test.go) copies both services, their unit tests and the selected platform sources. The only generated binding is the [Payments event](../payments/events/api/events/payments/events/v1/payment_outcome.proto). Rewrite both Go imports and the Buf module mapping before generating it. The HTTP wiring is handwritten and needs no goctl step.
+Sole copy, provisioning, and JetStream spec for the two-service Saga ([`saga_adoption_test.go`](../../tests/adoption/saga_adoption_test.go); HTTP wiring is handwritten, no `goctl`):
 
-```sh
-set -e
-just tools
-export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
-product=$(mktemp -d)
-bin=$(mktemp -d)
-mkdir -p "$product/services" "$product/internal/platform" "$product/deploy"
-cp LICENSE go.mod go.sum "$product/"
-cp deploy/postgres.sql "$product/deploy/"
-tar -C examples --exclude='*/integration' --exclude='payments/events/gen' -cf - inventory payments |
-  tar -C "$product/services" -xf -
-tar -C internal/platform --exclude='*_test.go' -cf - endpoint event idempotency \
-  inbox/consume inbox/runner inbox/reconcile inbox/redrive jetstream jobs outbox/record outbox/relay \
-  postgres providerhttp recovery runtime secretfile telemetry tlsroots web | tar -C "$product/internal/platform" -xf -
-cd "$product"
-go mod edit -module=example.org/acme
-find services internal \( -name '*.go' -o -name buf.gen.yaml \) -exec perl -pi -e \
-  's!example\.com/backend/examples/(inventory|payments)!example.org/acme/services/$1!g; s!example\.com/backend/!example.org/acme/!g' {} +
-(cd services/payments/events && buf generate api/events)
-go mod tidy
-go mod verify
-go test -mod=readonly -race -count=1 ./services/...
-for owner in inventory payments; do
-  go build -mod=readonly -o "$bin/$owner-migrate" "./services/$owner/events/cmd/migrate"
-done
-go build -mod=readonly -o "$bin/" ./services/payments/cmd/api \
-  ./services/payments/events/cmd/worker ./services/payments/events/cmd/relay \
-  ./services/payments/events/cmd/payment-recover ./services/inventory/events/cmd/subscriber \
-  ./services/inventory/events/cmd/inbox-reconcile ./services/inventory/events/cmd/inbox-redrive
-```
+* **Copy (`just tools` for Go + `buf`):** `LICENSE`, `go.mod`, `go.sum`, `deploy/postgres.sql`; `examples/{inventory,payments}` -> `services/` (excluding `*/integration`, `payments/events/gen`); `internal/platform/{endpoint,event,idempotency,inbox/{consume,runner,reconcile,redrive},jetstream,jobs,outbox/{record,relay},postgres,providerhttp,recovery,runtime,secretfile,telemetry,tlsroots,web}` (excluding `*_test.go`).
+* **Codegen & build:** rename module (`example.org/acme`), rewrite `examples/(inventory|payments)` -> `services/$1` and prefix in `*.go`/`buf.gen.yaml`, run `(cd services/payments/events && buf generate api/events)` for [`payment_outcome.proto`](../payments/events/api/events/payments/events/v1/payment_outcome.proto), tidy/verify/test `./services/...`, build `./services/{inventory,payments}/events/cmd/migrate`, `./services/payments/cmd/api`, `./services/payments/events/cmd/{worker,relay,payment-recover}`, and `./services/inventory/events/cmd/{subscriber,inbox-reconcile,inbox-redrive}`.
 
-Provision each database separately with `deploy/postgres.sql`, set login passwords and supply the endpoint, CA and matching migrator password file as above. Run each binary from its service root so it reads both `migrations/` and `events/migrations/` and checks both `verify.sql` files. Grant runtime `CONNECT` only after successful verification, scoped to the matching database.
+Provision each DB separately with `deploy/postgres.sql`, run each migrator from its service root (applying `migrations/` + `events/migrations/` and both `verify.sql`), and grant `CONNECT` per DB only after verification:
 
-| Provisioning arguments | Migrator and working directory | Runtime roles and event tables |
+| Provisioning args | Migrator & working dir | Runtime roles & tables |
 | --- | --- | --- |
-| `-v owner=inventory -v roles=app,worker` | [Inventory](events/cmd/migrate/main.go) as `inventory_migrator` via `(cd services/inventory && "$bin/inventory-migrate")` | `inventory_app` serves requests. `inventory_worker` records `app.inbox` and applies stock decisions without River. |
-| `-v owner=payments -v roles=app,worker` | [Payments](../payments/events/cmd/migrate/main.go) as `payments_migrator` via `(cd services/payments && "$bin/payments-migrate")` | `payments_app` enqueues payments. `payments_worker` runs River and records `app.outbox_publication`. |
+| `-v owner=inventory -v roles=app,worker` | [Inventory](events/cmd/migrate/main.go) (`inventory_migrator`, `services/inventory`) | `inventory_app` (API); `inventory_worker` (`app.inbox` + stock decisions, no River). |
+| `-v owner=payments -v roles=app,worker` | [Payments](../payments/events/cmd/migrate/main.go) (`payments_migrator`, `services/payments`) | `payments_app` (enqueue); `payments_worker` (River + `app.outbox_publication`). |
 
-Provision a JetStream limits stream `PAYMENTS` for `payments.outcome.v1` and a durable pull consumer `INVENTORY_PAYMENT_OUTCOME` filtered to that subject. Use explicit acknowledgements, deliver-all and the [consumer limits](../../internal/platform/jetstream/delivery.go). The [test broker](../../tests/fixtures/broker/server.go) adapts [disposable configurations](../../deploy/nats/testdata/) for this topology. Supply separate mTLS identities for publishing, consuming and recovery, each with its own inbox prefix. Keep `inventory.payment_outcome` stable across restarts and change the generation when replacing stream history.
-
-The subscriber and [`inbox-reconcile -init`](events/cmd/inbox-reconcile/main.go) require a nonempty `LogicalConsumer`, `Durable` and `Generation` with no leading or trailing whitespace. To scan an existing subscription, omit `-init` and `-start` and supply the exact stored values. Quote historical names in YAML to preserve spaces. For [redrive](events/cmd/inbox-redrive/main.go), copy the quarantine row's exact `logical_consumer` into `Approval.Consumer`. Trimming it changes both the Inbox key and the service principal that records the stock decision. The [Saga test](integration/saga_test.go) checks that only the original consumer can recover a missed release.
-
-Use the [Payments event commands](../payments/README.md#monolith-and-microservices-wiring) and the [Inventory subscriber](events/cmd/subscriber/subscriber.yaml). Pass product configuration paths with `-f` because the built-in paths refer to the template. The product owns user authorization, stock seeding, provider credentials and the decision to start a payment for a specific hold.
+* **JetStream:** limits stream `PAYMENTS` on `payments.outcome.v1`; durable pull consumer `INVENTORY_PAYMENT_OUTCOME` filtered to that subject (explicit acks, deliver-all, [consumer limits](../../internal/platform/jetstream/delivery.go); disposable configs in [`deploy/nats/testdata/`](../../deploy/nats/testdata/), test broker [`tests/fixtures/broker/server.go`](../../tests/fixtures/broker/server.go)). Separate mTLS identities + inbox prefixes for publish, consume, recovery; keep `inventory.payment_outcome` stable across restarts and bump generation when replacing stream history.
+* **Consumer names & redrive:** subscriber and `inbox-reconcile -init` require nonempty trimmed `LogicalConsumer`, `Durable`, `Generation`; omit `-init`/`-start` to scan an existing subscription with exact stored values (quote historical YAML spaces). For `inbox-redrive`, copy exact untrimmed `logical_consumer` into `Approval.Consumer` — trimming alters Inbox key and stock-decision principal ([`saga_test.go`](integration/saga_test.go)).
+* **Runtime:** pass `-f` to [Payments event commands](../payments/README.md#monolith-and-microservices-wiring) and [`subscriber.yaml`](events/cmd/subscriber/subscriber.yaml). Product owns auth, seeding, provider creds, and payment initiation.
 
 ## Verify in the template
 
@@ -113,4 +76,9 @@ python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=integration ./e
 python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=integration -run '^(TestInventoryAdoption|TestInventoryPaymentsSagaAdoption)$' ./tests/adoption
 ```
 
-Keep [integration](integration/) and [tests/fixtures](../../tests/fixtures/) outside product code.
+| Suite | File | Coverage |
+| --- | --- | --- |
+| Core & HTTP | [reservation_test.go](integration/reservation_test.go) | Migrations/grants, last-unit contention, confirm/release, HTTP flow. |
+| Hardening & faults | [hardening_test.go](integration/hardening_test.go), [faults_test.go](integration/faults_test.go), [ownership_test.go](integration/ownership_test.go) | Savepoints on `ErrUnavailable`, concurrent `K1`/`K2`, double release, `403`-before-`422`, `404`-before-`409`, `ErrCommitUnknown`, pool ownership. |
+| Saga | [saga_test.go](integration/saga_test.go), [saga_signals_test.go](integration/saga_signals_test.go) | Cross-DB Outbox/Inbox, JetStream redelivery, original-consumer redrive, diagnostic signals. |
+| Adoption | [inventory_adoption_test.go](../../tests/adoption/inventory_adoption_test.go), [saga_adoption_test.go](../../tests/adoption/saga_adoption_test.go) | `TestInventoryAdoption` and `TestInventoryPaymentsSagaAdoption` copied module builds/grants. |
