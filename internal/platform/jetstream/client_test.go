@@ -1016,6 +1016,19 @@ func TestOpenInternalTimeoutWithLiveParent(t *testing.T) {
 	srv.waitClientClosed(t)
 }
 
+func watchAsyncError(c *Client) <-chan struct{} {
+	handled := make(chan struct{})
+	var once sync.Once
+	orig := c.Conn.ErrorHandler()
+	c.Conn.SetErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
+		if orig != nil {
+			orig(nc, sub, err)
+		}
+		once.Do(func() { close(handled) })
+	})
+	return handled
+}
+
 func TestDrainErrorPaths(t *testing.T) {
 	pki := newTestPKI(t)
 
@@ -1026,11 +1039,17 @@ func TestDrainErrorPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Conn.Close()
+		handled := watchAsyncError(c)
 		if err := c.Conn.Publish("forbidden.perm", nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Conn.FlushTimeout(time.Second); err != nil {
 			t.Fatal(err)
+		}
+		select {
+		case <-handled:
+		case <-time.After(time.Second):
+			t.Fatal("async ErrorHandler did not run before drain")
 		}
 		if !errors.Is(c.Conn.LastError(), nats.ErrPermissionViolation) {
 			t.Fatalf("LastError = %v, want ErrPermissionViolation", c.Conn.LastError())
@@ -1049,11 +1068,17 @@ func TestDrainErrorPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Conn.Close()
+		handled := watchAsyncError(c)
 		if err := c.Conn.Publish("transient.maxsubs", nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Conn.FlushTimeout(time.Second); err != nil {
 			t.Fatal(err)
+		}
+		select {
+		case <-handled:
+		case <-time.After(time.Second):
+			t.Fatal("async ErrorHandler did not run before drain")
 		}
 		if !errors.Is(c.Conn.LastError(), nats.ErrMaxSubscriptionsExceeded) {
 			t.Fatalf("LastError = %v, want ErrMaxSubscriptionsExceeded", c.Conn.LastError())
