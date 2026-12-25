@@ -61,11 +61,6 @@ func RunGoTestResult(t *testing.T, dir string, args []string, required ...Requir
 	return result
 }
 
-func VerifyGoTest(stdout, stderr []byte, runErr error, required ...RequiredTest) error {
-	_, err := VerifyGoTestResult(stdout, stderr, runErr, required...)
-	return err
-}
-
 func VerifyGoTestResult(stdout, stderr []byte, runErr error, required ...RequiredTest) (GoTestResult, error) {
 	var (
 		activePkgs    = map[string]int{}

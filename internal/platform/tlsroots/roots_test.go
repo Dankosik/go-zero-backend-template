@@ -174,3 +174,87 @@ func TestLoadFileRejectsInvalidFilesWithoutDisclosure(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadSystemUsesHostPoolNotLocalFile(t *testing.T) {
+	cert, certPEM := testCertPEM(t, 20, true)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "system"), certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	got, err := tlsroots.Load("system")
+	if err != nil {
+		t.Fatalf("Load(\"system\") error = %v", err)
+	}
+	if got == nil {
+		t.Fatal("Load(\"system\") returned nil pool with nil error")
+	}
+
+	wantSystem, err := x509.SystemCertPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Equal(wantSystem) {
+		t.Fatal("Load(\"system\") did not return the host system cert pool")
+	}
+
+	localOnly := x509.NewCertPool()
+	localOnly.AddCert(cert)
+	if got.Equal(localOnly) {
+		t.Fatal("Load(\"system\") loaded local file named \"system\" instead of host pool")
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{Roots: got}); err == nil {
+		t.Fatal("Load(\"system\") unexpectedly trusted local test CA")
+	}
+}
+
+func TestLoadDelegatesNonSystemToLoadFile(t *testing.T) {
+	const canary = "tlsrootsLoadCanary404"
+	ca, caPEM := testCertPEM(t, 21, true)
+	dir := t.TempDir()
+
+	validPath := filepath.Join(dir, "valid.pem")
+	if err := os.WriteFile(validPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalidPath := filepath.Join(dir, "invalid_"+canary+".pem")
+	if err := os.WriteFile(invalidPath, []byte("not pem "+canary), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("valid_pem", func(t *testing.T) {
+		want := x509.NewCertPool()
+		want.AddCert(ca)
+		got, err := tlsroots.Load(validPath)
+		if err != nil {
+			t.Fatalf("Load(valid) = %v", err)
+		}
+		if !got.Equal(want) {
+			t.Fatal("Load(valid) returned unexpected cert pool")
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		caFile string
+		want   error
+	}{
+		{"empty_path", "", tlsroots.ErrInvalid},
+		{"missing_file", filepath.Join(dir, "missing_"+canary+".pem"), tlsroots.ErrRead},
+		{"directory", dir, tlsroots.ErrNotRegular},
+		{"invalid_pem", invalidPath, tlsroots.ErrInvalid},
+		{"uppercase_system_treated_as_path", "SYSTEM", tlsroots.ErrRead},
+		{"padded_system_treated_as_path", " system ", tlsroots.ErrRead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, err := tlsroots.Load(tc.caFile)
+			if pool != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("Load(%q) = (%v, %v), want (nil, %v)", tc.caFile, pool, err, tc.want)
+			}
+			if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), dir) {
+				t.Fatalf("error disclosed path or content: %q", err.Error())
+			}
+		})
+	}
+}

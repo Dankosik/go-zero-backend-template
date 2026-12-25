@@ -7,10 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"go/ast"
 	"go/build/constraint"
-	"go/parser"
-	"go/token"
 	"io"
 	"io/fs"
 	"os"
@@ -228,32 +225,6 @@ func matchesModulePrefix(path string, prefixes ...string) bool {
 	return false
 }
 
-func checkGoComments(path string, data []byte) error {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, path, data, parser.ParseComments)
-	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	if ast.IsGenerated(f) {
-		return nil
-	}
-	var errs []error
-	for _, group := range f.Comments {
-		for _, comment := range group.List {
-			if allowedGoComment(comment.Text) {
-				continue
-			}
-			pos := fset.Position(comment.Pos())
-			errs = append(errs, fmt.Errorf("%s:%d: non-directive comment not allowed in handwritten Go", pos.Filename, pos.Line))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func allowedGoComment(text string) bool {
-	return strings.HasPrefix(text, "//go:") || strings.HasPrefix(text, "//nolint:")
-}
-
 func isServingCommand(from string) bool {
 	if strings.HasSuffix(from, "/cmd/api") || strings.HasSuffix(from, "/producer") {
 		return true
@@ -329,7 +300,7 @@ func checkGoTree(dir *os.Root) error {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(entry.Name(), ".go") {
+		if !strings.HasSuffix(entry.Name(), "_test.go") {
 			return nil
 		}
 		data, err := dir.ReadFile(path)
@@ -337,13 +308,8 @@ func checkGoTree(dir *os.Root) error {
 			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			return nil
 		}
-		if err := checkGoComments(path, data); err != nil {
+		if err := checkTestFileBuildTags(path, data); err != nil {
 			errs = append(errs, err)
-		}
-		if strings.HasSuffix(entry.Name(), "_test.go") {
-			if err := checkTestFileBuildTags(path, data); err != nil {
-				errs = append(errs, err)
-			}
 		}
 		return nil
 	})

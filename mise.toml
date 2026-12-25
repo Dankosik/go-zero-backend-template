@@ -1,7 +1,6 @@
 [tools]
 go = "1.27.5"
 just = "1.59.0"
-protoc = "37.0"
 buf = "1.76.0"
 golangci-lint = "2.16.0"
 actionlint = "1.7.12"
@@ -21,4 +20,3 @@ promtool = "3.13.7"
 "github:quarylabs/sqruff" = "0.45.0"
 "github:sbdchd/squawk" = "2.75.0"
 "github:nats-io/nats-server" = "2.15.4"
-"github:nats-io/natscli" = "0.5.2"

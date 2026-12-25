@@ -156,7 +156,7 @@ linters:
           msg: "use internal/platform/tlsroots.LoadFile instead of calling AppendCertsFromPEM directly"
         - pattern: '^x509\.SystemCertPool$'
           pkg: '^crypto/x509$'
-          msg: "use internal/platform/tlsroots.LoadFile or providerhttp instead of calling x509.SystemCertPool directly"
+          msg: "use internal/platform/tlsroots.Load instead of calling x509.SystemCertPool directly"
         - pattern: '^river\.NewClient$'
           pkg: '^github\.com/riverqueue/river$'
           msg: "use internal/platform/jobs or internal/platform/jobs/enqueue instead of calling river.NewClient directly"
@@ -316,7 +316,7 @@ linters:
         text: AppendCertsFromPEM
       - linters:
           - forbidigo
-        path: (_test\.go$|^tests/|/integration/|^internal/platform/providerhttp/client\.go$)
+        path: (_test\.go$|^tests/|/integration/|^internal/platform/tlsroots/roots\.go$|^internal/platform/providerhttp/client\.go$)
         text: x509\.SystemCertPool
       - linters:
           - forbidigo
