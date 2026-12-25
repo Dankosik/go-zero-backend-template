@@ -24,23 +24,32 @@ type Config struct {
 
 func NoTelemetry[C any](*C) *telemetry.Config { return nil }
 
+type Command[C any] struct {
+	Owner        string
+	ConfigFile   string
+	ShutdownWait time.Duration
+	Postgres     func(*C) postgres.Config
+	Telemetry    func(*C) *telemetry.Config
+	Run          func(context.Context, *pgxpool.Pool, C) error
+}
+
 func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) error) {
 	var runCfg func(context.Context, *pgxpool.Pool, Config) error
 	if run != nil {
 		runCfg = func(ctx context.Context, pool *pgxpool.Pool, _ Config) error { return run(ctx, pool) }
 	}
-	MainWith(owner, configFile, 4*time.Second,
-		func(c *Config) postgres.Config { return c.Postgres },
-		func(c *Config) *telemetry.Config { return c.Telemetry },
-		runCfg,
-	)
+	Command[Config]{
+		Owner:        owner,
+		ConfigFile:   configFile,
+		ShutdownWait: 4 * time.Second,
+		Postgres:     func(c *Config) postgres.Config { return c.Postgres },
+		Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
+		Run:          runCfg,
+	}.Main()
 }
 
-func MainWith[C any](owner, configFile string, shutdownWait time.Duration,
-	pg func(*C) postgres.Config,
-	tel func(*C) *telemetry.Config,
-	run func(context.Context, *pgxpool.Pool, C) error,
-) {
+func (c Command[C]) Main() {
+	shutdownWait := c.ShutdownWait
 	if shutdownWait <= 0 {
 		shutdownWait = 4 * time.Second
 	}
@@ -49,24 +58,20 @@ func MainWith[C any](owner, configFile string, shutdownWait time.Duration,
 	if len(os.Args) > 1 {
 		args = os.Args[1:]
 	}
-	code := execute(ctx, args, os.Stderr, owner, configFile, pg, tel, run)
+	code := c.execute(ctx, args, os.Stderr)
 	stop()
 	if code != 0 {
 		os.Exit(code)
 	}
 }
 
-func execute[C any](ctx context.Context, args []string, stderr io.Writer, owner, configFile string,
-	pg func(*C) postgres.Config,
-	tel func(*C) *telemetry.Config,
-	run func(context.Context, *pgxpool.Pool, C) error,
-) int {
+func (c Command[C]) execute(ctx context.Context, args []string, stderr io.Writer) int {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	flags := flag.NewFlagSet(owner+"-jobs", flag.ContinueOnError)
+	flags := flag.NewFlagSet(c.Owner+"-jobs", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	file := configFile
+	file := c.ConfigFile
 	var sawFile bool
 	flags.Func("f", "worker configuration", func(value string) error {
 		if sawFile || strings.TrimSpace(value) == "" {
@@ -80,42 +85,38 @@ func execute[C any](ctx context.Context, args []string, stderr io.Writer, owner,
 	if flags.Parse(args) != nil || flags.NArg() != 0 {
 		err = ErrConfig
 	} else {
-		err = serveWith(ctx, owner, file, pg, tel, run)
+		err = c.serve(ctx, file)
 	}
 	if err != nil {
 		reason := StartupReason(err)
 		if errors.Is(err, ErrConfig) || errors.Is(err, postgres.ErrConfig) || errors.Is(err, telemetry.ErrConfig) {
 			reason = ErrConfig.Error()
 		}
-		_, _ = fmt.Fprintln(stderr, owner, "jobs failed", reason)
+		_, _ = fmt.Fprintln(stderr, c.Owner, "jobs failed", reason)
 		return 1
 	}
 	return 0
 }
 
-func serveWith[C any](ctx context.Context, owner, file string,
-	pg func(*C) postgres.Config,
-	tel func(*C) *telemetry.Config,
-	run func(context.Context, *pgxpool.Pool, C) error,
-) (err error) {
-	if pg == nil || tel == nil || run == nil {
+func (c Command[C]) serve(ctx context.Context, file string) (err error) {
+	if c.Postgres == nil || c.Telemetry == nil || c.Run == nil {
 		return ErrRegistry
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var c C
-	if err := local.LoadWithOptional(file, &c); err != nil {
+	var cfg C
+	if err := local.LoadWithOptional(file, &cfg); err != nil {
 		return ErrConfig
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	var telCfg telemetry.Config
-	if cfg := tel(&c); cfg != nil {
-		telCfg = *cfg
+	if sel := c.Telemetry(&cfg); sel != nil {
+		telCfg = *sel
 	}
-	rt, err := telemetry.Start(ctx, owner+"-jobs", telCfg)
+	rt, err := telemetry.Start(ctx, c.Owner+"-jobs", telCfg)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -128,7 +129,7 @@ func serveWith[C any](ctx context.Context, owner, file string,
 		}
 	}()
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	pool, err := postgres.NewWorkerPool(startup, owner, pg(&c))
+	pool, err := postgres.NewWorkerPool(startup, c.Owner, c.Postgres(&cfg))
 	cancel()
 	if err != nil {
 		return err
@@ -144,5 +145,5 @@ func serveWith[C any](ctx context.Context, owner, file string,
 			stopPoolMetrics()
 		}
 	}()
-	return run(ctx, pool, c)
+	return c.Run(ctx, pool, cfg)
 }

@@ -24,6 +24,7 @@ import (
 
 const reconcileAccessSQL = `SELECT NOT pg_is_in_recovery()
 	AND NOT current_setting('transaction_read_only')::boolean
+	AND has_schema_privilege('app', 'USAGE')
 	AND has_table_privilege('app.inbox', 'SELECT')
 	AND has_table_privilege('app.inbox_quarantine', 'SELECT')
 	AND has_table_privilege('app.inbox_quarantine', 'INSERT')
@@ -59,26 +60,19 @@ type Command struct {
 	Stream                   string
 	Filter                   string
 	DefaultFile              string
-	CheckAccess              bool
 	AccessError              error
 	AllowHistoricalScanNames bool
 }
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if pool == nil {
+	err := inbox.CheckAccess(ctx, pool, reconcileAccessSQL)
+	if errors.Is(err, inbox.ErrAccess) {
 		return ErrAccess
 	}
-	var ok bool
-	if err := pool.QueryRow(ctx, reconcileAccessSQL).Scan(&ok); err != nil {
-		return err
-	}
-	if !ok {
-		return ErrAccess
-	}
-	return nil
+	return err
 }
 
-func (c Command) CheckPool(ctx context.Context, pool *pgxpool.Pool) error {
+func (c Command) checkPool(ctx context.Context, pool *pgxpool.Pool) error {
 	err := CheckAccess(ctx, pool)
 	if errors.Is(err, ErrAccess) && c.AccessError != nil {
 		return c.AccessError
@@ -107,10 +101,8 @@ func RunCommand(parent context.Context, cmd Command, opts RunOptions) (report Re
 		return report, err
 	}
 	defer pool.Close()
-	if cmd.CheckAccess || cmd.AccessError != nil {
-		if err := cmd.CheckPool(ctx, pool); err != nil {
-			return report, err
-		}
+	if err := cmd.checkPool(ctx, pool); err != nil {
+		return report, err
 	}
 	client, err := jetstream.Open(ctx, cfg.JetStream)
 	if err != nil {
@@ -120,6 +112,9 @@ func RunCommand(parent context.Context, cmd Command, opts RunOptions) (report Re
 		drain, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer done()
 		err = errors.Join(err, client.Drain(drain))
+		if err != nil {
+			report = Report{}
+		}
 	}()
 	sub := Subscription{
 		LogicalConsumer: cfg.LogicalConsumer,
@@ -137,9 +132,24 @@ func RunCommand(parent context.Context, cmd Command, opts RunOptions) (report Re
 }
 
 func Execute(ctx context.Context, args []string, stdout, stderr io.Writer, cmd Command) int {
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
 	flags := flag.NewFlagSet("inbox-reconcile", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	file := flags.String("f", cmd.DefaultFile, "recovery configuration")
+	file := cmd.DefaultFile
+	var sawFile bool
+	flags.Func("f", "recovery configuration", func(value string) error {
+		if sawFile || strings.TrimSpace(value) == "" {
+			return ErrSubscription
+		}
+		sawFile = true
+		file = value
+		return nil
+	})
 	register := flags.Bool("init", false, "register the subscription before scanning")
 	start := flags.Uint64("start", 0, "inclusive sequence for registration")
 	window := flags.Duration("window", 10*time.Second, "ordinary processing grace")
@@ -148,7 +158,7 @@ func Execute(ctx context.Context, args []string, stdout, stderr io.Writer, cmd C
 		return 1
 	}
 	report, err := RunCommand(ctx, cmd, RunOptions{
-		ConfigFile:    *file,
+		ConfigFile:    file,
 		RegisterStart: *start,
 		Window:        *window,
 	})

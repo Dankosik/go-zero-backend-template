@@ -50,6 +50,7 @@ func TestClassify(t *testing.T) {
 		{&pgconn.PgError{Code: "23505"}, postgres.UniqueViolation, "23505"},
 		{&pgconn.PgError{Code: "57014"}, postgres.Timeout, "57014"},
 		{&pgconn.PgError{Code: "secret"}, postgres.Other, "failed"},
+		{(*pgconn.PgError)(nil), postgres.Other, "failed"},
 	} {
 		if kind, cause := postgres.Classify(t.Context(), tt.err); kind != tt.kind || cause != tt.cause {
 			t.Errorf("%T classified as %v/%s, want %v/%s", tt.err, kind, cause, tt.kind, tt.cause)
@@ -139,7 +140,6 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 	logx.SetWriter(logx.NewWriter(&logs))
 
 	sentinel := errors.New("mapped_unavailable")
-	commitMapped := errors.New("mapped_commit")
 	obs := postgres.Observer{
 		Pool:    pool,
 		Message: "ledger postgres",
@@ -150,43 +150,16 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 			}
 			return postgres.Result{Outcome: outcome, Cause: cause, Err: err}
 		},
-		MapCommit: func(err error) postgres.Result {
-			return postgres.Result{Outcome: "aborted", Cause: "23514", Err: commitMapped}
-		},
 	}
 
 	if conn, err := obs.Acquire(ctx, 0, 10*time.Millisecond); conn != nil || !errors.Is(err, sentinel) {
 		t.Fatalf("Observer.Acquire(0) = (%v, %v), want mapped unavailable", conn, err)
 	}
-	if err := obs.Report(ctx, "begin", time.Now(), nil); err != nil {
-		t.Fatalf("Report(begin, nil) = %v", err)
+	if err := obs.Observe(ctx, "write", time.Now(), nil); err != nil {
+		t.Fatalf("Observe(write, nil) = %v", err)
 	}
-	if err := obs.Report(ctx, "write", time.Now(), nil); err != nil {
-		t.Fatalf("Report(write, nil) = %v", err)
-	}
-	if err := obs.Report(ctx, "write", time.Now(), pgconn.ErrConnClosed); !errors.Is(err, sentinel) {
-		t.Fatalf("Report(write, err) = %v, want mapped unavailable", err)
-	}
-	if err := obs.Report(ctx, "commit", time.Now(), nil); err != nil {
-		t.Fatalf("Report(commit, nil) = %v", err)
-	}
-	if err := obs.Report(ctx, "commit", time.Now(), postgres.ErrCommitAborted); !errors.Is(err, commitMapped) {
-		t.Fatalf("Report(commit, err) = %v, want mapped commit error", err)
-	}
-	defaultCommitObs := postgres.Observer{Pool: pool, Message: "ledger postgres", MapError: obs.MapError}
-	unknownCommit := errors.Join(postgres.ErrCommitUnknown, io.ErrUnexpectedEOF)
-	if err := defaultCommitObs.Report(ctx, "commit", time.Now(), unknownCommit); !errors.Is(err, postgres.ErrCommitUnknown) {
-		t.Fatalf("Report(commit, unknown, MapCommit=nil) = %v, want ErrCommitUnknown", err)
-	}
-	abortedCommit := errors.Join(postgres.ErrCommitAborted, &pgconn.PgError{Code: "40001"})
-	if err := defaultCommitObs.Report(ctx, "commit", time.Now(), abortedCommit); !errors.Is(err, postgres.ErrCommitAborted) {
-		t.Fatalf("Report(commit, aborted, MapCommit=nil) = %v, want ErrCommitAborted", err)
-	}
-	if err := obs.Report(ctx, "rollback", time.Now(), context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Report(rollback, err) = %v, want DeadlineExceeded", err)
-	}
-	if err := obs.Report(ctx, "rollback", time.Now(), pgconn.ErrConnClosed); !errors.Is(err, pgconn.ErrConnClosed) {
-		t.Fatalf("Report(rollback, closed) = %v, want ErrConnClosed", err)
+	if err := obs.Observe(ctx, "write", time.Now(), pgconn.ErrConnClosed); !errors.Is(err, sentinel) {
+		t.Fatalf("Observe(write, err) = %v, want mapped unavailable", err)
 	}
 	pool.Close()
 	if conn, err := obs.Acquire(ctx, time.Second, 10*time.Millisecond); conn != nil || !errors.Is(err, sentinel) {
@@ -209,12 +182,6 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 		"acquire=unavailable/deadline",
 		"write=ok/none",
 		"write=unavailable/connection",
-		"commit=ok/none",
-		"commit=aborted/23514",
-		"commit=outcome_unknown/connection",
-		"commit=aborted/40001",
-		"rollback=timeout/deadline",
-		"rollback=unavailable/connection",
 		"acquire=unavailable/failed",
 	}
 	if !slices.Equal(phases, want) {
@@ -245,8 +212,14 @@ func TestObservePoolAndOperationMetrics(t *testing.T) {
 	if conn, err := obs.Acquire(ctx, 0, 0); conn != nil || err == nil {
 		t.Fatalf("Observer.Acquire(0) = (%v, %v), want error", conn, err)
 	}
-	_ = obs.Report(ctx, "write", time.Now().Add(-5*time.Millisecond), &pgconn.PgError{Code: "57014"})
-	_ = obs.Report(ctx, "commit", time.Now().Add(-10*time.Millisecond), errors.Join(postgres.ErrCommitUnknown, io.ErrUnexpectedEOF))
+	_ = obs.Observe(ctx, "write", time.Now().Add(-5*time.Millisecond), &pgconn.PgError{Code: "57014"})
+	postgres.Observe(ctx, pool, postgres.Observation{
+		Message: "ledger postgres",
+		Phase:   "commit",
+		Elapsed: 10 * time.Millisecond,
+		Outcome: "outcome_unknown",
+		Cause:   "connection",
+	})
 
 	metricsByName := oteltest.CollectMetrics(t, reader)
 

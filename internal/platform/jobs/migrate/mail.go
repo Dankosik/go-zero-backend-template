@@ -1,9 +1,9 @@
 package migrate
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
-	"slices"
 	"strings"
 
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -233,7 +233,7 @@ func (River) VerifyPostconditions(ctx context.Context, tx *sql.Tx, p migrate.Pro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if tx == nil || (!slices.Equal(p.Roles, []string{"worker"}) && !slices.Equal(p.Roles, []string{"app", "worker"})) {
+	if tx == nil || !validRiverRoles(p.Roles) {
 		return migrate.ErrPostconditions
 	}
 	var hasDeliveries, hasRecovery bool
@@ -241,32 +241,20 @@ func (River) VerifyPostconditions(ctx context.Context, tx *sql.Tx, p migrate.Pro
 		to_regclass('app.mail_deliveries') IS NOT NULL,
 		to_regclass('app.mail_delivery_recovery') IS NOT NULL`).Scan(&hasDeliveries, &hasRecovery)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return migrate.ErrPostconditions
+		return cmp.Or(ctx.Err(), migrate.ErrPostconditions)
 	}
 	if !hasDeliveries && !hasRecovery {
 		return ctx.Err()
 	}
 	if !hasDeliveries || !hasRecovery {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return migrate.ErrPostconditions
+		return cmp.Or(ctx.Err(), migrate.ErrPostconditions)
 	}
 	var ok bool
 	if err := tx.QueryRowContext(ctx, mailObjects).Scan(&ok); err != nil || !ok {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return migrate.ErrPostconditions
+		return cmp.Or(ctx.Err(), migrate.ErrPostconditions)
 	}
 	if err := tx.QueryRowContext(ctx, mailGrants, strings.Join(p.Roles, ",")).Scan(&ok); err != nil || !ok {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return migrate.ErrPostconditions
+		return cmp.Or(ctx.Err(), migrate.ErrPostconditions)
 	}
 	return ctx.Err()
 }

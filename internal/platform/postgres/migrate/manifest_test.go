@@ -83,6 +83,10 @@ func TestExtensionRelease(t *testing.T) {
 	if _, _, err := o.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {
 		t.Fatal("release accepted a substituted extension check")
 	}
+	noBase := Options{Dir: o.Dir, Extension: o.Extension}
+	if _, _, err := noBase.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {
+		t.Fatal("extension check accepted without base VerifyFile")
+	}
 }
 
 func TestLocalVerification(t *testing.T) {

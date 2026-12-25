@@ -3,6 +3,7 @@
 package postgres_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -21,13 +22,41 @@ func TestConstructorsRejectFIFOCAFileWithoutBlocking(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.CAFile = fifo
-	done := make(chan struct{})
+	type result struct {
+		name string
+		pool *pgxpool.Pool
+		err  error
+	}
+	done := make(chan []result, 1)
 	go func() {
-		defer close(done)
-		requireRefusal(t, ctx, cfg.Database, cfg, postgres.ErrConfig)
+		appCfg := cfg
+		appCfg.User = cfg.Database + "_app"
+		appPool, appErr := postgres.NewPool(ctx, cfg.Database, appCfg)
+
+		workerCfg := cfg
+		workerCfg.User = cfg.Database + "_worker"
+		workerPool, workerErr := postgres.NewWorkerPool(ctx, cfg.Database, workerCfg)
+
+		migCfg := cfg
+		migCfg.User = cfg.Database + "_migrator"
+		migPool, migErr := postgres.NewMigrationPool(ctx, cfg.Database, migCfg)
+
+		done <- []result{
+			{name: "NewPool", pool: appPool, err: appErr},
+			{name: "NewWorkerPool", pool: workerPool, err: workerErr},
+			{name: "NewMigrationPool", pool: migPool, err: migErr},
+		}
 	}()
 	select {
-	case <-done:
+	case results := <-done:
+		for _, res := range results {
+			if res.pool != nil {
+				res.pool.Close()
+			}
+			if res.pool != nil || !errors.Is(res.err, postgres.ErrConfig) {
+				t.Errorf("%s returned handle=%t, error=%v, want nil and %v", res.name, res.pool != nil, res.err, postgres.ErrConfig)
+			}
+		}
 	case <-time.After(time.Second):
 		t.Fatal("constructor blocked on FIFO CAFile")
 	}

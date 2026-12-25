@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	inbox "example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/inbox/redrive"
@@ -140,39 +141,62 @@ func TestRunPreconditions(t *testing.T) {
 	reconcileApproval.Budget = 0
 	reconcileApproval.AttemptID = validAttemptID
 
+	inspectApproval := baseApproval()
+	inspectApproval.Action = redrive.ActionInspect
+	inspectApproval.Budget = 0
+
 	for _, tc := range []struct {
 		name     string
+		pool     *pgxpool.Pool
 		approval redrive.Approval
 		handler  redrive.Handler
 		want     error
 	}{
 		{
 			name:     "invalid_approval_denied",
+			pool:     &pgxpool.Pool{},
 			approval: redrive.Approval{},
 			handler:  redrive.Handler{Apply: noopApply, Match: noopMatch},
 			want:     redrive.ErrDenied,
 		},
 		{
+			name:     "nil_pool_unavailable_redrive",
+			pool:     nil,
+			approval: baseApproval(),
+			handler:  redrive.Handler{Apply: noopApply, Match: noopMatch},
+			want:     redrive.ErrUnavailable,
+		},
+		{
+			name:     "nil_pool_unavailable_inspect",
+			pool:     nil,
+			approval: inspectApproval,
+			handler:  redrive.Handler{},
+			want:     redrive.ErrUnavailable,
+		},
+		{
 			name:     "redrive_missing_apply",
+			pool:     &pgxpool.Pool{},
 			approval: baseApproval(),
 			handler:  redrive.Handler{Match: noopMatch},
 			want:     redrive.ErrUnavailable,
 		},
 		{
 			name:     "redrive_missing_match",
+			pool:     &pgxpool.Pool{},
 			approval: baseApproval(),
 			handler:  redrive.Handler{Apply: noopApply},
 			want:     redrive.ErrUnavailable,
 		},
 		{
 			name:     "reconcile_missing_match",
+			pool:     &pgxpool.Pool{},
 			approval: reconcileApproval,
 			handler:  redrive.Handler{Apply: noopApply},
 			want:     redrive.ErrUnavailable,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := redrive.Run(t.Context(), nil, tc.approval, tc.handler); !errors.Is(err, tc.want) {
+			if _, err := redrive.Run(t.Context(), tc.pool, tc.approval, tc.handler); !errors.Is(err, tc.want) {
 				t.Fatalf("Run(%s) = %v, want %v", tc.name, err, tc.want)
 			}
 		})

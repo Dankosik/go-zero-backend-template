@@ -2,13 +2,9 @@ package postgres_test
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"maps"
-	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -386,25 +382,13 @@ func TestNewPoolIgnoresAmbientHomeRootCert(t *testing.T) {
 	}
 
 	t.Run("valid_pem", func(t *testing.T) {
-		pub, key, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
+		home := t.TempDir()
+		pgDir := filepath.Join(home, ".postgresql")
+		if err := os.MkdirAll(pgDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		ambientTemplate := &x509.Certificate{
-			SerialNumber: big.NewInt(2), IsCA: true, BasicConstraintsValid: true,
-			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-			DNSNames: []string{"ambient.test"},
-		}
-		ambientDER, err := x509.CreateCertificate(rand.Reader, ambientTemplate, ambientTemplate, pub, key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ambientCA, err := x509.ParseCertificate(ambientDER)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ambientPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ambientDER})
-		writeAmbient(t, ambientPEM, 0o600)
+		_, ambientCA := postgrestest.WriteLoopbackCA(t, pgDir, "root.crt", "ambient.test")
+		t.Setenv("HOME", home)
 
 		pool, err := postgres.NewPool(ctx, cfg.Database, cfg)
 		if err != nil {

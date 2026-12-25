@@ -2,8 +2,11 @@ package migrate_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -22,6 +25,54 @@ func TestRiverPlan(t *testing.T) {
 	for i, f := range r.Files {
 		if f.Version != int64(i+1) || f.SHA256 == "" {
 			t.Fatalf("file[%d] = %+v, want version %d with SHA256", i, f, i+1)
+		}
+	}
+}
+
+func TestRiverApplyRejectsInvalidInputsAndPreservesContext(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := (jobsmigrate.River{}).Apply(canceled, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Apply(canceled) = %v, want context.Canceled", err)
+	}
+	validRelease := &migrate.RiverRelease{Line: "main", Target: 8}
+	if err := (jobsmigrate.River{}).Apply(t.Context(), nil, validRelease); !errors.Is(err, migrate.ErrBundle) {
+		t.Fatalf("Apply(nil pool) = %v, want ErrBundle", err)
+	}
+	if err := (jobsmigrate.River{}).Apply(t.Context(), &pgxpool.Pool{}, nil); !errors.Is(err, migrate.ErrBundle) {
+		t.Fatalf("Apply(nil release) = %v, want ErrBundle", err)
+	}
+	if err := (jobsmigrate.River{}).Apply(t.Context(), &pgxpool.Pool{}, &migrate.RiverRelease{Line: "main", Target: 0}); !errors.Is(err, migrate.ErrBundle) {
+		t.Fatalf("Apply(target=0) = %v, want ErrBundle", err)
+	}
+	if err := (jobsmigrate.River{}).Apply(t.Context(), &pgxpool.Pool{}, &migrate.RiverRelease{Line: "main", Target: -1}); !errors.Is(err, migrate.ErrBundle) {
+		t.Fatalf("Apply(target=-1) = %v, want ErrBundle", err)
+	}
+}
+
+func TestRiverVerifyRejectsInvalidInputsAndPreservesContext(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	validProfile := migrate.Profile{
+		Roles: []string{"worker"},
+		River: &migrate.RiverRelease{Line: "main", Target: 8},
+	}
+	if err := (jobsmigrate.River{}).Verify(canceled, nil, validProfile, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Verify(canceled) = %v, want context.Canceled", err)
+	}
+	if err := (jobsmigrate.River{}).Verify(t.Context(), nil, validProfile, true); !errors.Is(err, migrate.ErrHistory) {
+		t.Fatalf("Verify(nil tx) = %v, want ErrHistory", err)
+	}
+	if err := (jobsmigrate.River{}).Verify(t.Context(), &sql.Tx{}, migrate.Profile{Roles: []string{"worker"}}, true); !errors.Is(err, migrate.ErrHistory) {
+		t.Fatalf("Verify(nil River) = %v, want ErrHistory", err)
+	}
+	if err := (jobsmigrate.River{}).Verify(t.Context(), &sql.Tx{}, migrate.Profile{Roles: []string{"worker"}, River: &migrate.RiverRelease{Line: "main", Target: 0}}, true); !errors.Is(err, migrate.ErrHistory) {
+		t.Fatalf("Verify(target=0) = %v, want ErrHistory", err)
+	}
+	for _, roles := range [][]string{nil, {}, {"app"}, {"worker", "app"}, {"worker", "extra"}} {
+		p := migrate.Profile{Roles: roles, River: &migrate.RiverRelease{Line: "main", Target: 8}}
+		if err := (jobsmigrate.River{}).Verify(t.Context(), &sql.Tx{}, p, true); !errors.Is(err, migrate.ErrHistory) {
+			t.Fatalf("Verify(roles=%v) = %v, want ErrHistory", roles, err)
 		}
 	}
 }

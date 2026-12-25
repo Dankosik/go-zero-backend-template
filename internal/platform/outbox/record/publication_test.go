@@ -199,3 +199,27 @@ func TestBindingEdgeCases(t *testing.T) {
 		t.Fatalf("HTML/JS escaped binding = %x, want %x", got, wantEscaped)
 	}
 }
+
+func TestRoutesRejectNilPool(t *testing.T) {
+	binding := event.Binding{
+		Subject: "records.created.v1",
+		Source:  "urn:example:records",
+		Type:    "example.records.created.v1",
+		Schema:  "urn:example:records:created:v1",
+	}
+	routes := outbox.Routes{binding: "RECORDS"}
+	if err := routes.CheckAccess(t.Context(), nil); !errors.Is(err, outbox.ErrInvalid) {
+		t.Fatalf("CheckAccess(nil pool) = %v, want ErrInvalid", err)
+	}
+	msg, err := binding.Encode("019ff8c0-7248-795e-8260-53bec31e66a1", "rec-1", 1, time.Date(2026, 12, 21, 1, 2, 3, 0, time.UTC), []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := outbox.New("RECORDS", msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := routes.Authorize(t.Context(), nil, 1, pub); !errors.Is(err, outbox.ErrInvalid) {
+		t.Fatalf("Authorize(nil pool) = %v, want ErrInvalid", err)
+	}
+}

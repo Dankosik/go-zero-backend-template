@@ -36,11 +36,12 @@ func (f *fakeJS) Stream(_ context.Context, name string) (jetstream.Stream, error
 
 type fakeStream struct {
 	jetstream.Stream
-	cached  *jetstream.StreamInfo
-	after   *jetstream.StreamInfo
-	infoErr error
-	msgs    map[uint64]*jetstream.RawStreamMsg
-	getErr  map[uint64]error
+	cached   *jetstream.StreamInfo
+	after    *jetstream.StreamInfo
+	nilAfter bool
+	infoErr  error
+	msgs     map[uint64]*jetstream.RawStreamMsg
+	getErr   map[uint64]error
 }
 
 func (s *fakeStream) CachedInfo() *jetstream.StreamInfo { return s.cached }
@@ -48,6 +49,9 @@ func (s *fakeStream) CachedInfo() *jetstream.StreamInfo { return s.cached }
 func (s *fakeStream) Info(context.Context, ...jetstream.StreamInfoOpt) (*jetstream.StreamInfo, error) {
 	if s.infoErr != nil {
 		return nil, s.infoErr
+	}
+	if s.nilAfter {
+		return nil, nil
 	}
 	if s.after != nil {
 		return s.after, nil
@@ -224,6 +228,22 @@ func TestInspectAcceptedAndAbsent(t *testing.T) {
 			t.Fatal("case did not match empty-stream evidence")
 		}
 	})
+
+	t.Run("non_ascii_folded_nats_msg_id_header_ignored_as_unrelated", func(t *testing.T) {
+		unrelated := rawMsg(1, unrelated1)
+		unrelated.Header["Nat\u017f-Msg-Id"] = []string{pub.EventID}
+		js := &fakeJS{stream: &fakeStream{
+			cached: streamInfo(created, 1, 1),
+			msgs:   map[uint64]*jetstream.RawStreamMsg{1: unrelated},
+		}}
+		ev, err := repair.Inspect(t.Context(), js, pub)
+		if err != nil {
+			t.Fatalf("Inspect with non-ASCII folded header failed: %v", err)
+		}
+		if ev.Accepted != 0 {
+			t.Fatalf("Accepted = %d, want 0", ev.Accepted)
+		}
+	})
 }
 
 func TestInspectRejectsHistoryMismatch(t *testing.T) {
@@ -242,6 +262,12 @@ func TestInspectRejectsHistoryMismatch(t *testing.T) {
 	pubRev1, msgRev1 := newPublication(t, 1, []byte("same-bytes"))
 	pubRev0, msgRev0 := newPublication(t, 0, []byte("same-bytes"))
 
+	t.Run("nil_jetstream", func(t *testing.T) {
+		if _, err := repair.Inspect(t.Context(), nil, pubRev1); !errors.Is(err, repair.ErrHistory) {
+			t.Fatalf("nil js = %v, want ErrHistory", err)
+		}
+	})
+
 	for _, tc := range []struct {
 		name string
 		pub  outbox.PublishEventV1
@@ -251,6 +277,53 @@ func TestInspectRejectsHistoryMismatch(t *testing.T) {
 			name: "stream_lookup_error",
 			pub:  pubRev1,
 			js:   func() *fakeJS { return &fakeJS{streamErr: jetstream.ErrStreamNotFound} },
+		},
+		{
+			name: "nil_cached_info",
+			pub:  pubRev1,
+			js:   func() *fakeJS { return &fakeJS{stream: &fakeStream{cached: nil}} },
+		},
+		{
+			name: "zero_created_time",
+			pub:  pubRev1,
+			js:   func() *fakeJS { return &fakeJS{stream: &fakeStream{cached: streamInfo(time.Time{}, 0, 0)}} },
+		},
+		{
+			name: "zero_first_seq_with_nonzero_last_seq",
+			pub:  pubRev1,
+			js:   func() *fakeJS { return &fakeJS{stream: &fakeStream{cached: streamInfo(created, 0, 1)}} },
+		},
+		{
+			name: "cached_info_lost_messages",
+			pub:  pubRev1,
+			js: func() *fakeJS {
+				info := streamInfo(created, 1, 1)
+				info.State.Lost = &jetstream.LostStreamData{Msgs: []uint64{1}}
+				return &fakeJS{stream: &fakeStream{cached: info}}
+			},
+		},
+		{
+			name: "nil_after_info",
+			pub:  pubRev1,
+			js: func() *fakeJS {
+				return &fakeJS{stream: &fakeStream{
+					cached:   streamInfo(created, 0, 0),
+					nilAfter: true,
+				}}
+			},
+		},
+		{
+			name: "after_info_lost_messages",
+			pub:  pubRev1,
+			js: func() *fakeJS {
+				after := streamInfo(created, 1, 1)
+				after.State.Lost = &jetstream.LostStreamData{Msgs: []uint64{1}}
+				return &fakeJS{stream: &fakeStream{
+					cached: streamInfo(created, 1, 1),
+					after:  after,
+					msgs:   map[uint64]*jetstream.RawStreamMsg{1: rawMsg(1, msgRev1)},
+				}}
+			},
 		},
 		{
 			name: "missing_sequence",
@@ -401,6 +474,13 @@ func TestInspectRejectsHistoryMismatch(t *testing.T) {
 }
 
 func TestLockAndCaseGuards(t *testing.T) {
+	if _, err := repair.LoadPublication(t.Context(), nil, 7, "discarded", 1); !errors.Is(err, repair.ErrIneligible) {
+		t.Fatalf("LoadPublication(nil pool) = %v, want ErrIneligible", err)
+	}
+	if _, err := repair.Lock(t.Context(), nil, 7); !errors.Is(err, repair.ErrIneligible) {
+		t.Fatalf("Lock(nil tx) = %v, want ErrIneligible", err)
+	}
+
 	dbErr := errors.New("connection lost")
 	for _, tc := range []struct {
 		name string

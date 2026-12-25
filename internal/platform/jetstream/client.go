@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
@@ -195,7 +196,11 @@ func (cfg Config) valid() bool {
 		return false
 	}
 	port := u.Port()
-	target := strings.ToLower(strings.TrimSuffix(u.Host, port)) + strings.TrimLeft(port, "0")
+	hostPrefix, ok := lowerASCII(strings.TrimSuffix(u.Host, port))
+	if !ok {
+		return false
+	}
+	target := hostPrefix + strings.TrimLeft(port, "0")
 	if _, _, err := endpoint.Target(target); err != nil {
 		return false
 	}
@@ -205,6 +210,31 @@ func (cfg Config) valid() bool {
 		}
 	}
 	return true
+}
+
+func lowerASCII(s string) (string, bool) {
+	var b strings.Builder
+	for i := range len(s) {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return "", false
+		}
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+			continue
+		}
+		if b.Len() != 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s, true
+	}
+	return b.String(), true
 }
 
 func (c *Client) Drain(ctx context.Context) error {

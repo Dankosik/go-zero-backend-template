@@ -20,6 +20,7 @@ import (
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/postgrestest"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
 )
 
@@ -132,6 +133,7 @@ func TestSubscriberValidation(t *testing.T) {
 }
 
 func TestRunPreservesStartupCancellationAndDependencyErrors(t *testing.T) {
+	oteltest.IsolateGlobals(t)
 	spec := validSpec()
 	cfg := Config{LogicalConsumer: "orders.created", Durable: "ORDERS_CREATED", Generation: "g1"}
 	badTel := cfg
@@ -171,25 +173,18 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 	runExec := func(
 		t *testing.T,
 		s Subscriber,
-		done <-chan struct{},
-		defaultCfg string,
-		args []string,
+		env execEnv,
 		runFn func(context.Context, context.CancelFunc, Config) error,
-	) (code int, stopped, wrapped bool, stderr string) {
+	) (code int, wrapped bool, stderr string) {
 		t.Helper()
 		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 		var buf bytes.Buffer
-		code = s.execute(
-			ctx,
-			func() { stopped = true; cancel() },
-			done,
-			func() { wrapped = true },
-			defaultCfg,
-			args,
-			func(runCtx context.Context, cfg Config) error { return runFn(runCtx, cancel, cfg) },
-			&buf,
-		)
-		return code, stopped, wrapped, buf.String()
+		env.wrapped = func() { wrapped = true }
+		env.run = func(runCtx context.Context, cfg Config) error { return runFn(runCtx, cancel, cfg) }
+		env.stderr = &buf
+		code = s.execute(ctx, env)
+		return code, wrapped, buf.String()
 	}
 
 	for _, tc := range []struct {
@@ -202,12 +197,12 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		{"missing_config", spec, filepath.Join(t.TempDir(), "missing.yaml"), "orders subscriber failed " + ErrConfig.Error() + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			code, stopped, wrapped, stderr := runExec(t, tc.spec, nil, tc.file, nil, func(context.Context, context.CancelFunc, Config) error {
+			code, wrapped, stderr := runExec(t, tc.spec, execEnv{defaultConfig: tc.file}, func(context.Context, context.CancelFunc, Config) error {
 				t.Fatal("runFn must not run")
 				return nil
 			})
-			if code != 1 || !stopped || wrapped || stderr != tc.wantLine {
-				t.Fatalf("%s got code=%d stopped=%v wrapped=%v stderr=%q want=%q", tc.name, code, stopped, wrapped, stderr, tc.wantLine)
+			if code != 1 || wrapped || stderr != tc.wantLine {
+				t.Fatalf("%s got code=%d wrapped=%v stderr=%q want=%q", tc.name, code, wrapped, stderr, tc.wantLine)
 			}
 		})
 	}
@@ -227,13 +222,13 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 			{"blank_default", "   ", nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				code, stopped, wrapped, stderr := runExec(t, spec, nil, tc.defaultCfg, tc.args, func(context.Context, context.CancelFunc, Config) error {
+				code, wrapped, stderr := runExec(t, spec, execEnv{defaultConfig: tc.defaultCfg, args: tc.args}, func(context.Context, context.CancelFunc, Config) error {
 					t.Fatal("runFn must not run on invalid flags")
 					return nil
 				})
 				want := "orders subscriber failed " + ErrConfig.Error() + "\n"
-				if code != 1 || !stopped || wrapped || stderr != want {
-					t.Fatalf("%s got code=%d stopped=%v wrapped=%v stderr=%q want=%q", tc.name, code, stopped, wrapped, stderr, want)
+				if code != 1 || wrapped || stderr != want {
+					t.Fatalf("%s got code=%d wrapped=%v stderr=%q want=%q", tc.name, code, wrapped, stderr, want)
 				}
 				for _, forbidden := range []string{secretMarker, "flag provided", "Usage of"} {
 					if strings.Contains(stderr, forbidden) {
@@ -246,12 +241,13 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 
 	t.Run("flag_f_overrides_invalid_default_config", func(t *testing.T) {
 		var loaded Config
-		code, stopped, wrapped, stderr := runExec(t, spec, nil, filepath.Join(t.TempDir(), "missing.yaml"), []string{"-f", cfgPath}, func(_ context.Context, _ context.CancelFunc, cfg Config) error {
+		env := execEnv{defaultConfig: filepath.Join(t.TempDir(), "missing.yaml"), args: []string{"-f", cfgPath}}
+		code, wrapped, stderr := runExec(t, spec, env, func(_ context.Context, _ context.CancelFunc, cfg Config) error {
 			loaded = cfg
 			return nil
 		})
-		if code != 0 || !stopped || wrapped || stderr != "" || loaded.LogicalConsumer != "orders.created" {
-			t.Fatalf("flag -f override got code=%d stopped=%v wrapped=%v stderr=%q loaded=%+v", code, stopped, wrapped, stderr, loaded)
+		if code != 0 || wrapped || stderr != "" || loaded.LogicalConsumer != "orders.created" {
+			t.Fatalf("flag -f override got code=%d wrapped=%v stderr=%q loaded=%+v", code, wrapped, stderr, loaded)
 		}
 	})
 
@@ -273,51 +269,51 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		{"unexpected_error_redacted", errors.New("raw sql secret"), "orders_subscriber_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, nil, func(context.Context, context.CancelFunc, Config) error {
+			code, wrapped, stderr := runExec(t, spec, execEnv{defaultConfig: cfgPath}, func(context.Context, context.CancelFunc, Config) error {
 				return tc.runErr
 			})
 			wantLine := "orders subscriber failed " + tc.wantReason + "\n"
-			if code != 1 || !stopped || wrapped || stderr != wantLine {
-				t.Fatalf("%s got code=%d stopped=%v wrapped=%v stderr=%q want=%q", tc.name, code, stopped, wrapped, stderr, wantLine)
+			if code != 1 || wrapped || stderr != wantLine {
+				t.Fatalf("%s got code=%d wrapped=%v stderr=%q want=%q", tc.name, code, wrapped, stderr, wantLine)
 			}
 		})
 	}
 
 	t.Run("startup_cancellation_distinct_from_clean_drain", func(t *testing.T) {
-		code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, nil, func(_ context.Context, cancel context.CancelFunc, _ Config) error {
+		code, wrapped, stderr := runExec(t, spec, execEnv{defaultConfig: cfgPath}, func(_ context.Context, cancel context.CancelFunc, _ Config) error {
 			cancel()
 			return context.Canceled
 		})
 		want := "orders subscriber failed startup_canceled\n"
-		if code != 1 || !stopped || !wrapped || stderr != want {
-			t.Fatalf("startup cancel got code=%d stopped=%v wrapped=%v stderr=%q want=%q", code, stopped, wrapped, stderr, want)
+		if code != 1 || !wrapped || stderr != want {
+			t.Fatalf("startup cancel got code=%d wrapped=%v stderr=%q want=%q", code, wrapped, stderr, want)
 		}
 	})
 
 	t.Run("clean_stop_during_processing_exits_zero_after_wrapup", func(t *testing.T) {
 		var loaded Config
-		code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, nil, func(_ context.Context, cancel context.CancelFunc, cfg Config) error {
+		code, wrapped, stderr := runExec(t, spec, execEnv{defaultConfig: cfgPath}, func(_ context.Context, cancel context.CancelFunc, cfg Config) error {
 			loaded = cfg
 			cancel()
 			return nil
 		})
-		if code != 0 || !stopped || !wrapped || stderr != "" {
-			t.Fatalf("clean stop got code=%d stopped=%v wrapped=%v stderr=%q", code, stopped, wrapped, stderr)
+		if code != 0 || !wrapped || stderr != "" {
+			t.Fatalf("clean stop got code=%d wrapped=%v stderr=%q", code, wrapped, stderr)
 		}
 		if loaded.LogicalConsumer != "orders.created" || loaded.Durable != "ORDERS_CREATED" || loaded.Generation != "g1" || loaded.Telemetry != nil {
 			t.Fatalf("unexpected loaded config: %+v", loaded)
 		}
 	})
 
-	t.Run("already_done_exits_cleanly_and_stops", func(t *testing.T) {
+	t.Run("already_done_exits_cleanly", func(t *testing.T) {
 		done := make(chan struct{})
 		close(done)
-		code, stopped, wrapped, stderr := runExec(t, spec, done, cfgPath, nil, func(context.Context, context.CancelFunc, Config) error {
+		code, wrapped, stderr := runExec(t, spec, execEnv{done: done, defaultConfig: cfgPath}, func(context.Context, context.CancelFunc, Config) error {
 			t.Fatal("runFn must not run when proc already done")
 			return nil
 		})
-		if code != 0 || !stopped || wrapped || stderr != "" {
-			t.Fatalf("already done got code=%d stopped=%v wrapped=%v stderr=%q", code, stopped, wrapped, stderr)
+		if code != 0 || wrapped || stderr != "" {
+			t.Fatalf("already done got code=%d wrapped=%v stderr=%q", code, wrapped, stderr)
 		}
 	})
 }
@@ -358,17 +354,14 @@ func stalledPGConfig(t *testing.T) Config {
 }
 
 func TestRunDistinguishesInternalStartupTimeoutFromParentDeadline(t *testing.T) {
+	oteltest.IsolateGlobals(t)
 	spec := validSpec()
 	cfg := stalledPGConfig(t)
 
-	origTimeout := startupTimeout
-	t.Cleanup(func() { startupTimeout = origTimeout })
-
 	t.Run("internal_startup_timeout_not_classified_as_startup_timeout", func(t *testing.T) {
-		startupTimeout = 50 * time.Millisecond
-		err := spec.Run(t.Context(), cfg)
+		err := spec.run(t.Context(), cfg, 50*time.Millisecond)
 		if err == nil {
-			t.Fatal("Run unexpectedly succeeded against stalled postgres")
+			t.Fatal("run unexpectedly succeeded against stalled postgres")
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			t.Fatalf("internal startup timeout leaked context error: %v", err)
@@ -382,12 +375,11 @@ func TestRunDistinguishesInternalStartupTimeoutFromParentDeadline(t *testing.T) 
 	})
 
 	t.Run("parent_deadline_classified_as_startup_timeout", func(t *testing.T) {
-		startupTimeout = 2 * time.Second
 		parent, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
-		err := spec.Run(parent, cfg)
+		err := spec.run(parent, cfg, 2*time.Second)
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("parent deadline Run = %v, want context.DeadlineExceeded", err)
+			t.Fatalf("parent deadline run = %v, want context.DeadlineExceeded", err)
 		}
 		if got := spec.reason(err); got != "startup_timeout" {
 			t.Fatalf("reason(parent deadline) = %q, want startup_timeout", got)

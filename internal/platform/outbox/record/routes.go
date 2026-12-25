@@ -46,7 +46,7 @@ func (r Routes) Valid() bool {
 }
 
 func (r Routes) CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if !r.Valid() {
+	if !r.Valid() || pool == nil {
 		return ErrInvalid
 	}
 	_, err := pool.Exec(ctx, "SELECT job_id,event_id,binding FROM app.outbox_publication LIMIT 0")
@@ -54,6 +54,9 @@ func (r Routes) CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 func (r Routes) Authorize(ctx context.Context, pool *pgxpool.Pool, jobID int64, pub PublishEventV1) error {
+	if pool == nil {
+		return ErrInvalid
+	}
 	_, id, err := pub.message(event.Parse, false)
 	if err != nil || r.destination(id) != pub.Destination {
 		return ErrInvalid
