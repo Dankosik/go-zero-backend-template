@@ -22,7 +22,6 @@ import (
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	mailworker "example.com/backend/internal/platform/mail/worker"
-	"example.com/backend/internal/platform/runtime"
 )
 
 type stubTransport struct {
@@ -69,276 +68,147 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestLocalRejectsMissingCallbacks(t *testing.T) {
+func TestLocalRunValidationStartupAccessAndConfig(t *testing.T) {
 	pool := &pgxpool.Pool{}
 	tr := stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour}
-	checkCalls := 0
-	countingCheck := func(context.Context, *pgxpool.Pool) error {
-		checkCalls++
-		return nil
-	}
 
-	cases := []struct {
-		name  string
-		local resendworker.Local
-	}{
-		{name: "zero_value", local: resendworker.Local{}},
-		{name: "missing_prepare_tx", local: resendworker.Local{CheckAccess: countingCheck}},
-		{name: "missing_check_access", local: resendworker.Local{PrepareTx: noopPrepareTx}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := tc.local.Run(t.Context(), pool, tr, 1, time.Second); !errors.Is(err, jobs.ErrRegistry) {
-				t.Fatalf("Run returned %v, want jobs.ErrRegistry", err)
-			}
-			if err := tc.local.RunWithConfig(t.Context(), pool, resendworker.Config{}); !errors.Is(err, jobs.ErrRegistry) {
-				t.Fatalf("RunWithConfig returned %v, want jobs.ErrRegistry", err)
-			}
-		})
-	}
-	if checkCalls != 0 {
-		t.Fatalf("CheckAccess called %d times when callbacks were incomplete", checkCalls)
-	}
-}
-
-func TestLocalRunValidatesInputsBeforeCheckAccess(t *testing.T) {
-	checkCalls := 0
-	src := resendworker.Local{
-		CheckAccess: func(context.Context, *pgxpool.Pool) error {
+	t.Run("missing_callbacks_rejected_before_check_access", func(t *testing.T) {
+		checkCalls := 0
+		countingCheck := func(context.Context, *pgxpool.Pool) error {
 			checkCalls++
 			return nil
-		},
-		PrepareTx: noopPrepareTx,
-	}
-	pool := &pgxpool.Pool{}
-	validTransport := stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour}
-
-	cases := []struct {
-		name        string
-		ctx         context.Context
-		pool        *pgxpool.Pool
-		transport   mailworker.Transport
-		maxWorkers  int
-		sendTimeout time.Duration
-		wantErr     error
-	}{
-		{
-			name:        "nil_pool",
-			ctx:         t.Context(),
-			pool:        nil,
-			transport:   validTransport,
-			maxWorkers:  1,
-			sendTimeout: time.Second,
-			wantErr:     jobs.ErrRegistry,
-		},
-		{
-			name:        "nil_transport",
-			ctx:         t.Context(),
-			pool:        pool,
-			transport:   nil,
-			maxWorkers:  1,
-			sendTimeout: time.Second,
-			wantErr:     jobs.ErrRegistry,
-		},
-		{
-			name:        "negative_max_workers",
-			ctx:         t.Context(),
-			pool:        pool,
-			transport:   validTransport,
-			maxWorkers:  -1,
-			sendTimeout: time.Second,
-			wantErr:     jobs.ErrRegistry,
-		},
-		{
-			name:        "negative_send_timeout",
-			ctx:         t.Context(),
-			pool:        pool,
-			transport:   validTransport,
-			maxWorkers:  1,
-			sendTimeout: -time.Millisecond,
-			wantErr:     jobs.ErrRegistry,
-		},
-		{
-			name:        "excessive_send_timeout",
-			ctx:         t.Context(),
-			pool:        pool,
-			transport:   validTransport,
-			maxWorkers:  1,
-			sendTimeout: 8 * time.Second,
-			wantErr:     jobs.ErrRegistry,
-		},
-		{
-			name:        "positive_window_without_scope",
-			ctx:         t.Context(),
-			pool:        pool,
-			transport:   stubTransport{scope: "", window: time.Hour},
-			maxWorkers:  1,
-			sendTimeout: time.Second,
-			wantErr:     jobs.ErrRegistry,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := src.Run(tc.ctx, tc.pool, tc.transport, tc.maxWorkers, tc.sendTimeout); !errors.Is(err, tc.wantErr) {
-				t.Fatalf("Run returned %v, want %v", err, tc.wantErr)
+		}
+		for name, local := range map[string]resendworker.Local{
+			"zero_value":           {},
+			"missing_prepare_tx":   {CheckAccess: countingCheck},
+			"missing_check_access": {PrepareTx: noopPrepareTx},
+		} {
+			if err := local.Run(t.Context(), pool, tr, 1, time.Second); !errors.Is(err, jobs.ErrRegistry) {
+				t.Fatalf("%s Run = %v, want jobs.ErrRegistry", name, err)
 			}
-		})
-	}
+			if err := local.RunWithConfig(t.Context(), pool, resendworker.Config{}); !errors.Is(err, jobs.ErrRegistry) {
+				t.Fatalf("%s RunWithConfig = %v, want jobs.ErrRegistry", name, err)
+			}
+		}
+		if checkCalls != 0 {
+			t.Fatalf("CheckAccess called %d times when callbacks were incomplete", checkCalls)
+		}
+	})
 
-	canceled, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := src.Run(canceled, pool, validTransport, 1, time.Second); !errors.Is(err, context.Canceled) {
-		t.Fatalf("pre-canceled Run returned %v, want context.Canceled", err)
-	}
-	if checkCalls != 0 {
-		t.Fatalf("CheckAccess called %d times for invalid inputs", checkCalls)
-	}
-}
+	t.Run("invalid_inputs_rejected_before_check_access", func(t *testing.T) {
+		checkCalls := 0
+		src := resendworker.Local{
+			CheckAccess: func(context.Context, *pgxpool.Pool) error {
+				checkCalls++
+				return nil
+			},
+			PrepareTx: noopPrepareTx,
+		}
+		for _, tc := range []struct {
+			name        string
+			pool        *pgxpool.Pool
+			transport   mailworker.Transport
+			maxWorkers  int
+			sendTimeout time.Duration
+		}{
+			{"nil_pool", nil, tr, 1, time.Second},
+			{"nil_transport", pool, nil, 1, time.Second},
+			{"negative_max_workers", pool, tr, -1, time.Second},
+			{"negative_send_timeout", pool, tr, 1, -time.Millisecond},
+			{"excessive_send_timeout", pool, tr, 1, 8 * time.Second},
+			{"positive_window_without_scope", pool, stubTransport{window: time.Hour}, 1, time.Second},
+		} {
+			if err := src.Run(t.Context(), tc.pool, tc.transport, tc.maxWorkers, tc.sendTimeout); !errors.Is(err, jobs.ErrRegistry) {
+				t.Fatalf("%s Run = %v, want jobs.ErrRegistry", tc.name, err)
+			}
+		}
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := src.Run(canceled, pool, tr, 1, time.Second); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled Run = %v, want context.Canceled", err)
+		}
+		if checkCalls != 0 {
+			t.Fatalf("CheckAccess called %d times for invalid inputs", checkCalls)
+		}
+	})
 
-func TestLocalRunChecksSourceAccessWithStartupTimeout(t *testing.T) {
-	var sawDeadline bool
-	var remaining time.Duration
-	src := resendworker.Local{
-		CheckAccess: func(ctx context.Context, _ *pgxpool.Pool) error {
-			deadline, ok := ctx.Deadline()
-			sawDeadline = ok
-			remaining = time.Until(deadline)
-			return jobs.ErrAccess
-		},
-		PrepareTx: noopPrepareTx,
-	}
-	tr := stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour}
-	if err := src.Run(t.Context(), &pgxpool.Pool{}, tr, 0, 2*time.Second); !errors.Is(err, jobs.ErrAccess) {
-		t.Fatalf("source access failure returned %v, want jobs.ErrAccess", err)
-	}
-	if !sawDeadline || remaining <= 0 || remaining > 5*time.Second {
-		t.Fatalf("unexpected startup access deadline: ok=%v remaining=%v", sawDeadline, remaining)
-	}
+	t.Run("startup_access_uses_timeout_and_preserves_parent_cancel", func(t *testing.T) {
+		var sawDeadline bool
+		var remaining time.Duration
+		src := resendworker.Local{
+			CheckAccess: func(ctx context.Context, _ *pgxpool.Pool) error {
+				deadline, ok := ctx.Deadline()
+				sawDeadline = ok
+				remaining = time.Until(deadline)
+				return jobs.ErrAccess
+			},
+			PrepareTx: noopPrepareTx,
+		}
+		if err := src.Run(t.Context(), pool, tr, 0, 2*time.Second); !errors.Is(err, jobs.ErrAccess) {
+			t.Fatalf("source access failure = %v, want jobs.ErrAccess", err)
+		}
+		if !sawDeadline || remaining <= 0 || remaining > 5*time.Second {
+			t.Fatalf("unexpected startup access deadline: ok=%v remaining=%v", sawDeadline, remaining)
+		}
 
-	parent, cancel := context.WithCancel(t.Context())
-	cancelSrc := resendworker.Local{
-		CheckAccess: func(context.Context, *pgxpool.Pool) error {
-			cancel()
-			return jobs.ErrAccess
-		},
-		PrepareTx: noopPrepareTx,
-	}
-	if err := cancelSrc.Run(parent, &pgxpool.Pool{}, tr, 1, time.Second); !errors.Is(err, context.Canceled) {
-		t.Fatalf("parent cancellation during source access returned %v, want context.Canceled", err)
-	}
-}
+		parent, cancel := context.WithCancel(t.Context())
+		cancelSrc := resendworker.Local{
+			CheckAccess: func(context.Context, *pgxpool.Pool) error {
+				cancel()
+				return jobs.ErrAccess
+			},
+			PrepareTx: noopPrepareTx,
+		}
+		if err := cancelSrc.Run(parent, pool, tr, 1, time.Second); !errors.Is(err, context.Canceled) {
+			t.Fatalf("parent cancellation during source access = %v, want context.Canceled", err)
+		}
+	})
 
-func TestLocalRunWithConfigBuildsTransportAndRejectsInvalidMail(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	defer srv.Close()
+	t.Run("run_with_config_validates_mail_before_check_access", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer srv.Close()
+		dir := t.TempDir()
+		caPath := filepath.Join(dir, "ca.crt")
+		keyPath := filepath.Join(dir, "api_key")
+		if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keyPath, []byte("re_test_key\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
-	dir := t.TempDir()
-	caPath := filepath.Join(dir, "ca.crt")
-	keyPath := filepath.Join(dir, "api_key")
-	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
-	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, []byte("re_test_key\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	checkCalls := 0
-	src := resendworker.Local{
-		CheckAccess: func(context.Context, *pgxpool.Pool) error {
-			checkCalls++
-			return jobs.ErrAccess
-		},
-		PrepareTx: noopPrepareTx,
-	}
-
-	badCfg := resendworker.Config{
-		Mail: resend.Config{
-			BaseURL:    "http://127.0.0.1:8080",
-			AccountID:  "acct-1",
-			APIKeyFile: keyPath,
-			From:       "Team <no-reply@example.test>",
-		},
-	}
-	if err := src.RunWithConfig(t.Context(), &pgxpool.Pool{}, badCfg); !errors.Is(err, jobs.ErrConfig) {
-		t.Fatalf("invalid mail config returned %v, want jobs.ErrConfig", err)
-	}
-	if checkCalls != 0 {
-		t.Fatalf("CheckAccess called %d times on invalid mail config", checkCalls)
-	}
-
-	validCfg := resendworker.Config{
-		Mail: resend.Config{
-			BaseURL:    srv.URL,
-			AccountID:  "acct-1",
-			APIKeyFile: keyPath,
-			CAFile:     caPath,
-			From:       "Team <no-reply@example.test>",
-		},
-	}
-	if err := src.RunWithConfig(t.Context(), &pgxpool.Pool{}, validCfg); !errors.Is(err, jobs.ErrAccess) {
-		t.Fatalf("valid mail config returned %v, want jobs.ErrAccess", err)
-	}
-	if checkCalls != 1 {
-		t.Fatalf("CheckAccess called %d times, want 1", checkCalls)
-	}
-}
-
-func TestConfigLoadsYAMLAndExposesTelemetry(t *testing.T) {
-	dir := t.TempDir()
-	minimalPath := filepath.Join(dir, "minimal.yaml")
-	minimalYAML := `Postgres:
-  Address: postgres.test:5432
-  Database: booking
-  User: booking_worker
-  PasswordFile: /config/password
-  CAFile: /config/ca.crt
-  MaxConns: 8
-Mail:
-  BaseURL: https://127.0.0.1:9444
-  AccountID: booking-local
-  APIKeyFile: /config/mail_api_key
-  CAFile: /config/mail.crt
-  From: Booking <no-reply@example.test>
-`
-	if err := os.WriteFile(minimalPath, []byte(minimalYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var minimal resendworker.Config
-	if err := local.LoadWithOptional(minimalPath, &minimal); err != nil {
-		t.Fatalf("minimal worker YAML failed to load: %v", err)
-	}
-	if minimal.Postgres.Database != "booking" || minimal.Postgres.User != "booking_worker" ||
-		minimal.Mail.AccountID != "booking-local" || minimal.Mail.WorkerLimit() != 2 ||
-		minimal.Mail.Timeout() != 5*time.Second || minimal.Telemetry != nil {
-		t.Fatalf("unexpected minimal config: %+v", minimal)
-	}
-
-	withTelPath := filepath.Join(dir, "telemetry.yaml")
-	withTelYAML := minimalYAML + `Telemetry:
-  Endpoint: https://otel.example.test:4318
-  CAFile: /config/otel-ca.crt
-  SampleRatio: 0.5
-`
-	if err := os.WriteFile(withTelPath, []byte(withTelYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var withTel resendworker.Config
-	if err := local.LoadWithOptional(withTelPath, &withTel); err != nil {
-		t.Fatalf("telemetry worker YAML failed to load: %v", err)
-	}
-	if withTel.Telemetry == nil || withTel.Telemetry.Endpoint != "https://otel.example.test:4318" {
-		t.Fatalf("unexpected telemetry config: %+v", withTel.Telemetry)
-	}
-
-	unknownPath := filepath.Join(dir, "unknown.yaml")
-	if err := os.WriteFile(unknownPath, []byte(minimalYAML+"Extra: true\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var rejected resendworker.Config
-	if err := local.LoadWithOptional(unknownPath, &rejected); err == nil {
-		t.Fatal("unknown YAML field unexpectedly loaded")
-	}
+		checkCalls := 0
+		src := resendworker.Local{
+			CheckAccess: func(context.Context, *pgxpool.Pool) error {
+				checkCalls++
+				return jobs.ErrAccess
+			},
+			PrepareTx: noopPrepareTx,
+		}
+		badCfg := resendworker.Config{
+			Mail: resend.Config{
+				BaseURL:    "http://127.0.0.1:8080",
+				AccountID:  "acct-1",
+				APIKeyFile: keyPath,
+				From:       "Team <no-reply@example.test>",
+			},
+		}
+		if err := src.RunWithConfig(t.Context(), pool, badCfg); !errors.Is(err, jobs.ErrConfig) || checkCalls != 0 {
+			t.Fatalf("invalid mail config = %v (checkCalls=%d), want jobs.ErrConfig and 0", err, checkCalls)
+		}
+		validCfg := resendworker.Config{
+			Mail: resend.Config{
+				BaseURL:    srv.URL,
+				AccountID:  "acct-1",
+				APIKeyFile: keyPath,
+				CAFile:     caPath,
+				From:       "Team <no-reply@example.test>",
+			},
+		}
+		if err := src.RunWithConfig(t.Context(), pool, validCfg); !errors.Is(err, jobs.ErrAccess) || checkCalls != 1 {
+			t.Fatalf("valid mail config = %v (checkCalls=%d), want jobs.ErrAccess and 1", err, checkCalls)
+		}
+	})
 }
 
 func cleanPGEnv(env []string) []string {

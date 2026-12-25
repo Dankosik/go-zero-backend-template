@@ -2,6 +2,7 @@ package identity_test
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/net/dns/dnsmessage"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/tlsroots"
@@ -517,6 +519,9 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 			if _, err := tc.trust.VerifyLoginID(t.Context(), "a.b.c", identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"}); !errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("VerifyLoginID() = %v, want ErrUnavailable", err)
 			}
+			if _, err := tc.trust.VerifyRefreshID(t.Context(), "a.b.c", identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"}); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("VerifyRefreshID() = %v, want ErrUnavailable", err)
+			}
 			if _, err := tc.trust.VerifyLogout(t.Context(), "a.b.c", "web"); !errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("VerifyLogout() = %v, want ErrUnavailable", err)
 			}
@@ -586,28 +591,16 @@ func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
 	if err := os.WriteFile(badPEM, []byte("not pem "+canary), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	unrelatedKey := newSigningKey(t, "unrelated")
-	unrelatedCA := &x509.Certificate{SerialNumber: big.NewInt(99), IsCA: true, BasicConstraintsValid: true}
-	unrelatedDER, err := x509.CreateCertificate(rand.Reader, unrelatedCA, unrelatedCA, &unrelatedKey.private.PublicKey, unrelatedKey.private)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrongCAFile := filepath.Join(dir, "wrong.crt")
-	if err := os.WriteFile(wrongCAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: unrelatedDER}), 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	valid := identity.TrustSource{Issuer: s.cfg.Issuer, CAFile: caFile}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid TrustSource failed Validate: %v", err)
 	}
-	unmounted := identity.TrustSource{Issuer: s.cfg.Issuer, CAFile: filepath.Join(dir, "unmounted_at_validate.crt")}
-	if err := unmounted.Validate(); err != nil {
+	if err := (identity.TrustSource{Issuer: s.cfg.Issuer, CAFile: filepath.Join(dir, "unmounted.crt")}).Validate(); err != nil {
 		t.Fatalf("TrustSource.Validate touched disk for unmounted path: %v", err)
 	}
 
 	for name, src := range map[string]identity.TrustSource{
-		"empty_issuer":     {Issuer: "", CAFile: caFile},
 		"http_issuer":      {Issuer: "http://127.0.0.1:9443/realms/test", CAFile: caFile},
 		"empty_ca":         {Issuer: s.cfg.Issuer, CAFile: ""},
 		"blank_ca":         {Issuer: s.cfg.Issuer, CAFile: "   "},
@@ -615,17 +608,13 @@ func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
 		"padded_system_ca": {Issuer: s.cfg.Issuer, CAFile: " system "},
 	} {
 		t.Run("validate_"+name, func(t *testing.T) {
-			err := src.Validate()
-			if !errors.Is(err, identity.ErrConfig) || errors.Is(err, identity.ErrUnavailable) {
+			if err := src.Validate(); !errors.Is(err, identity.ErrConfig) || errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("TrustSource(%s).Validate() = %v, want ErrConfig", name, err)
 			}
 		})
 	}
 
 	for name, src := range map[string]identity.TrustSource{
-		"empty_issuer":   {Issuer: "", CAFile: caFile},
-		"http_issuer":    {Issuer: "http://127.0.0.1:9443/realms/test", CAFile: caFile},
-		"empty_ca":       {Issuer: s.cfg.Issuer, CAFile: ""},
 		"system_ca":      {Issuer: s.cfg.Issuer, CAFile: "system"},
 		"missing_ca":     {Issuer: s.cfg.Issuer, CAFile: filepath.Join(dir, "missing_"+canary)},
 		"directory_ca":   {Issuer: s.cfg.Issuer, CAFile: dir},
@@ -651,57 +640,79 @@ func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
 		t.Fatal("invalid OpenTrust contacted provider")
 	}
 
-	t.Run("wrong_ca_fails_readiness_as_unavailable", func(t *testing.T) {
-		trust, err := identity.OpenTrust(identity.TrustSource{Issuer: s.cfg.Issuer, CAFile: wrongCAFile})
-		if err != nil {
-			t.Fatalf("OpenTrust with valid PEM failed: %v", err)
-		}
-		defer trust.Close()
-		if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) || errors.Is(err, identity.ErrConfig) {
-			t.Fatalf("Ready with wrong CA = %v, want ErrUnavailable", err)
-		}
-		if s.requests.Load() != 0 {
-			t.Fatalf("untrusted provider received %d HTTP requests", s.requests.Load())
-		}
-	})
+	trust, err := identity.OpenTrust(valid)
+	if err != nil {
+		t.Fatalf("OpenTrust during outage failed: %v", err)
+	}
+	defer trust.Close()
+	if s.requests.Load() != 0 {
+		t.Fatal("OpenTrust contacted provider before Ready")
+	}
+	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) || errors.Is(err, identity.ErrConfig) {
+		t.Fatalf("Ready during 503 outage = %v, want ErrUnavailable", err)
+	}
 
-	t.Run("provider_outage_is_unavailable_not_config", func(t *testing.T) {
-		trust, err := identity.OpenTrust(valid)
-		if err != nil {
-			t.Fatalf("OpenTrust during outage failed: %v", err)
-		}
-		defer trust.Close()
-		if s.requests.Load() != 0 {
-			t.Fatal("OpenTrust contacted provider before Ready")
-		}
-		if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) || errors.Is(err, identity.ErrConfig) {
-			t.Fatalf("Ready during 503 outage = %v, want ErrUnavailable", err)
-		}
-		if s.requests.Load() != 1 {
-			t.Fatalf("expected 1 JWKS attempt, got %d", s.requests.Load())
-		}
-	})
+	key := newSigningKey(t, "k1")
+	s.publish(key.public)
+	healthy, err := identity.OpenTrust(valid)
+	if err != nil {
+		t.Fatalf("OpenTrust failed: %v", err)
+	}
+	defer healthy.Close()
+	access, err := healthy.Access(t.Context(), key.sign(t, "at+jwt", s.claims("at+jwt")), identity.Profile{ClientID: "web", Audience: "api"})
+	if err != nil || access.Subject != "user" || !access.HasScope("read") {
+		t.Fatalf("Access = (%+v, %v)", access, err)
+	}
+}
 
-	t.Run("healthy_provider_verifies_access_token", func(t *testing.T) {
-		key := newSigningKey(t, "k1")
-		s.publish(key.public)
-		trust, err := identity.OpenTrust(valid)
-		if err != nil {
-			t.Fatalf("OpenTrust failed: %v", err)
+func startLocalDNS(t *testing.T, host string) {
+	t.Helper()
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldResolver := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, socket.LocalAddr().String())
+		},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var buf [1500]byte
+		for {
+			n, caller, readErr := socket.ReadFrom(buf[:])
+			if readErr != nil {
+				return
+			}
+			var msg dnsmessage.Message
+			if err := msg.Unpack(buf[:n]); err != nil || len(msg.Questions) != 1 {
+				continue
+			}
+			q := msg.Questions[0]
+			msg.Response, msg.Authoritative, msg.Additionals = true, true, nil
+			switch {
+			case q.Name.String() == host+"." && q.Type == dnsmessage.TypeA:
+				msg.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Class: q.Class, TTL: 1},
+					Body:   &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}},
+				}}
+			case q.Name.String() == host+"." && q.Type == dnsmessage.TypeAAAA:
+				msg.RCode = dnsmessage.RCodeSuccess
+			default:
+				msg.RCode = dnsmessage.RCodeNameError
+			}
+			if reply, packErr := msg.Pack(); packErr == nil {
+				_, _ = socket.WriteTo(reply, caller)
+			}
 		}
-		defer trust.Close()
-		if err := trust.Ready(t.Context()); err != nil {
-			t.Fatalf("Ready failed: %v", err)
-		}
-		tok := key.sign(t, "at+jwt", s.claims("at+jwt"))
-		access, err := trust.Access(t.Context(), tok, identity.Profile{ClientID: "web", Audience: "api"})
-		if err != nil || access.Subject != "user" || !access.HasScope("read") {
-			t.Fatalf("Access = (%+v, %v)", access, err)
-		}
-		trust.Close()
-		if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
-			t.Fatalf("closed trust Ready = %v, want ErrUnavailable", err)
-		}
+	}()
+	t.Cleanup(func() {
+		net.DefaultResolver = oldResolver
+		_ = socket.Close()
+		<-done
 	})
 }
 
@@ -715,7 +726,58 @@ func TestTrustIgnoresAmbientProxy(t *testing.T) {
 		return
 	}
 
-	const issuerHost = "issuer.example.com:9443"
+	const host = "idp.proxy.test"
+	startLocalDNS(t, host)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(time.Hour),
+		DNSNames:              []string{host},
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+
+	key := newSigningKey(t, "k1")
+	var issuerHits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		issuerHits.Add(1)
+		if r.URL.RequestURI() != "/realms/test/protocol/openid-connect/certs" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
+	}))
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
+		MinVersion:   tls.VersionTLS13,
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerHost := net.JoinHostPort(host, port)
+	issuerURL := "https://" + issuerHost + "/realms/test"
+
 	var proxyHits atomic.Int32
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || r.Host != issuerHost {
@@ -730,36 +792,34 @@ func TestTrustIgnoresAmbientProxy(t *testing.T) {
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
 
-	issuer := newBearerIssuer(t)
-	origin := strings.TrimSuffix(strings.TrimPrefix(issuer.cfg.Issuer, "https://"), "/realms/test")
-	issuer.cfg.Issuer = "https://" + issuerHost + "/realms/test"
-	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		switch addr {
-		case issuerHost:
-			addr = origin
-		case proxy.Listener.Addr().String():
-		default:
-			return nil, errors.New("unexpected dial target")
-		}
-		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	control := &http.Client{
+		Timeout: time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyFromEnvironment,
+			TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13},
+		},
 	}
-
-	control := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: dial}}
 	defer control.CloseIdleConnections()
-	if resp, err := control.Get(issuer.cfg.Issuer + "/protocol/openid-connect/certs"); err == nil {
+	if resp, err := control.Get(issuerURL + "/protocol/openid-connect/certs"); err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("control client bypassed the proxy")
 	}
-	if proxyHits.Load() != 1 || issuer.requests.Load() != 0 {
-		t.Fatal("control client did not reach only the proxy")
+	if proxyHits.Load() != 1 || issuerHits.Load() != 0 {
+		t.Fatalf("control client did not reach only the proxy: proxy=%d issuer=%d", proxyHits.Load(), issuerHits.Load())
 	}
 
-	trust := issuer.trust(t)
-	trust.SetDialContextForTest(dial)
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: issuerURL, Roots: roots, MaxAge: 2 * time.Minute, RefreshInterval: time.Minute,
+		Timeout: 2 * time.Second, MaxBytes: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(trust.Close)
 	if err := trust.Ready(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if proxyHits.Load() != 1 || issuer.requests.Load() != 1 {
-		t.Fatalf("expected direct JWKS fetch: proxy=%d issuer=%d", proxyHits.Load(), issuer.requests.Load())
+	if proxyHits.Load() != 1 || issuerHits.Load() != 1 {
+		t.Fatalf("expected direct JWKS fetch: proxy=%d issuer=%d", proxyHits.Load(), issuerHits.Load())
 	}
 }

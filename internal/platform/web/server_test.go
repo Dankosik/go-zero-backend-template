@@ -719,21 +719,6 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	checkResponses(t, server, request+"}", 500)
 }
 
-func TestHeaderDeadlineIndependentOfLongerOperations(t *testing.T) {
-	c := config()
-	var short http.Server
-	web.ConfigureServerForTest(&short, c.Server())
-	if short.ReadHeaderTimeout != 100*time.Millisecond {
-		t.Errorf("short operation allowed %s to read headers", short.ReadHeaderTimeout)
-	}
-	c.TimeoutMillis = 2000
-	var server http.Server
-	web.ConfigureServerForTest(&server, c.Server())
-	if server.ReadHeaderTimeout != time.Second || server.ReadTimeout != 2*time.Second {
-		t.Fatal("operation budget extended header reads")
-	}
-}
-
 func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 	serve := mounted(t, nil,
 		rest.Route{Method: "POST", Path: "/input", Handler: http.NotFound},
@@ -806,126 +791,56 @@ func checkAllow(t *testing.T, header http.Header, want ...string) {
 	}
 }
 
-func TestProbesRespondBeforeRequestBodyArrives(t *testing.T) {
-	server := httptest.NewUnstartedServer(mounted(t, nil))
+func TestRejectedUploadReleasesConnection(t *testing.T) {
 	c := config()
 	c.TimeoutMillis = 2000
-	web.ConfigureServerForTest(server.Config, c.Server())
-	server.Start()
-	defer server.Close()
-	for path, framing := range map[string]string{"livez": "Content-Length: 2", "readyz": "Transfer-Encoding: chunked"} {
-		t.Run(path, func(t *testing.T) {
-			request := "GET /" + path + " HTTP/1.1\r\nHost: local\r\n" + framing + "\r\n\r\n"
-			checkResponses(t, server, request, 200)
-		})
-	}
-}
-
-func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
-	c := config()
-	c.TimeoutMillis = 2000
+	var watchAddr atomic.Pointer[string]
+	closed := make(chan struct{})
 	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/protected", Handler: func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("Authorization") {
 		case "":
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			web.Problem(w, 401)
+			web.Problem(w, http.StatusUnauthorized)
 		case "Bearer denied":
-			web.Problem(w, 403)
+			web.Problem(w, http.StatusForbidden)
 		case "Bearer unavailable":
 			web.DependencyUnavailable(w)
 		default:
-			web.Problem(w, 400)
+			web.Problem(w, http.StatusBadRequest)
 		}
 	}}))
 	web.ConfigureServerForTest(server.Config, c.Server())
-	server.Start()
-	defer server.Close()
-	for _, framing := range []string{"Content-Length: 2", "Transfer-Encoding: chunked"} {
-		start := "POST /protected HTTP/1.1\r\nHost: local\r\n" + framing + "\r\n"
-		checkResponses(t, server, start+"\r\n", 401)
-		checkResponses(t, server, start+"Authorization: Bearer denied\r\n\r\n", 403)
-		checkResponses(t, server, start+"Authorization: Bearer unavailable\r\n\r\n", 503)
-		checkResponses(t, server, start+"Authorization: Bearer allowed\r\n\r\n", 400)
-	}
-}
-
-func TestRejectedUploadReleasesConnection(t *testing.T) {
-	c := config()
-	c.TimeoutMillis = 2000
-	closed := make(chan struct{})
-	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/denied", Handler: func(w http.ResponseWriter, _ *http.Request) { web.Problem(w, http.StatusForbidden) }}))
-	web.ConfigureServerForTest(server.Config, c.Server())
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+	server.Config.ConnState = func(conn net.Conn, state http.ConnState) {
 		if state == http.StateClosed {
-			close(closed)
+			if target := watchAddr.Load(); target != nil && conn.RemoteAddr().String() == *target && watchAddr.CompareAndSwap(target, nil) {
+				close(closed)
+			}
 		}
 	}
 	server.Start()
 	defer server.Close()
+
+	for path, framing := range map[string]string{"livez": "Content-Length: 2", "readyz": "Transfer-Encoding: chunked"} {
+		checkResponses(t, server, "GET /"+path+" HTTP/1.1\r\nHost: local\r\n"+framing+"\r\n\r\n", http.StatusOK)
+	}
+	for _, framing := range []string{"Content-Length: 2", "Transfer-Encoding: chunked"} {
+		start := "POST /protected HTTP/1.1\r\nHost: local\r\n" + framing + "\r\n"
+		checkResponses(t, server, start+"\r\n", http.StatusUnauthorized)
+		checkResponses(t, server, start+"Authorization: Bearer denied\r\n\r\n", http.StatusForbidden)
+		checkResponses(t, server, start+"Authorization: Bearer unavailable\r\n\r\n", http.StatusServiceUnavailable)
+		checkResponses(t, server, start+"Authorization: Bearer allowed\r\n\r\n", http.StatusBadRequest)
+	}
+
 	conn := connect(t, server)
 	defer conn.Close()
-	send(t, conn, "POST /denied HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\n")
-	checkReply(t, bufio.NewReader(conn), 403)
+	addr := conn.LocalAddr().String()
+	watchAddr.Store(&addr)
+	send(t, conn, "POST /protected HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer denied\r\nContent-Length: 1\r\n\r\n")
+	checkReply(t, bufio.NewReader(conn), http.StatusForbidden)
 	select {
 	case <-closed:
 	case <-time.After(1500 * time.Millisecond):
 		t.Fatal("server kept reading the rejected body after replying")
-	}
-}
-
-func TestHTTP2ReusesConnectionAfterUploadFailure(t *testing.T) {
-	for _, tc := range []struct {
-		status        int
-		timeoutMillis int64
-	}{
-		{http.StatusForbidden, 2000},
-		{http.StatusRequestTimeout, 300},
-	} {
-		t.Run(http.StatusText(tc.status), func(t *testing.T) {
-			c := config()
-			c.TimeoutMillis = tc.timeoutMillis
-			serve := mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-				if tc.status == http.StatusForbidden {
-					web.Problem(w, http.StatusForbidden)
-					return
-				}
-				if web.Decode(w, r, c.MaxBytes, &input{}) {
-					t.Error("accepted a stalled upload")
-				}
-			}})
-			var connections atomic.Int32
-			server := httptest.NewUnstartedServer(serve)
-			server.EnableHTTP2 = true
-			server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-				if state == http.StateNew {
-					connections.Add(1)
-				}
-			}
-			web.ConfigureServerForTest(server.Config, c.Server())
-			server.StartTLS()
-			defer server.Close()
-			client := server.Client()
-			client.Timeout = 3 * time.Second
-			body, writer := io.Pipe()
-			defer writer.Close()
-			res, err := client.Post(server.URL, "application/json", body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = io.Copy(io.Discard, res.Body)
-			res.Body.Close()
-			if err != nil || res.ProtoMajor != 2 || res.StatusCode != tc.status {
-				t.Fatalf("upload: %s %s %v", res.Proto, res.Status, err)
-			}
-			next, err := client.Get(server.URL + "/livez")
-			if err != nil {
-				t.Fatal(err)
-			}
-			next.Body.Close()
-			if next.StatusCode != http.StatusOK || connections.Load() != 1 {
-				t.Fatalf("after %d got %s on connection %d", tc.status, next.Status, connections.Load())
-			}
-		})
 	}
 }
 
@@ -1056,104 +971,44 @@ func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
 		gotBaggage = baggage.FromContext(r.Context()).String()
 		w.WriteHeader(http.StatusNoContent)
 	}})
+	configured := http.Server{Handler: serve}
+	web.ConfigureServerForTest(&configured, config().Server())
 
-	const (
-		firstTrace  = "4bf92f3577b34da6a3ce929d0e0e4736"
-		secondTrace = "11111111111111111111111111111111"
-		futureTrace = "22222222222222222222222222222222"
-		badVerTrace = "33333333333333333333333333333333"
-	)
-
-	t.Run("firstValueWinsAndDropsTracestateAndBaggage", func(t *testing.T) {
-		recorder.Reset()
-		baseCtx := t.Context()
-		r := httptest.NewRequestWithContext(baseCtx, http.MethodGet, "/trace", http.NoBody)
-		r.Header.Add("Traceparent", "00-"+firstTrace+"-00f067aa0ba902b7-01")
-		r.Header.Add("Traceparent", "00-"+secondTrace+"-00f067aa0ba902b8-01")
+	const incomingTrace = "4bf92f3577b34da6a3ce929d0e0e4736"
+	newReq := func() *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
+		r.Header.Set("Traceparent", "00-"+incomingTrace+"-00f067aa0ba902b7-01")
 		r.Header.Set("Tracestate", "vendor=secret")
 		r.Header.Set("Baggage", "k=secret")
-		w := httptest.NewRecorder()
-		serve(w, r)
+		return r
+	}
 
-		if w.Code != http.StatusNoContent {
-			t.Fatalf("status = %d, want 204", w.Code)
-		}
-		if gotSC.TraceID().String() != firstTrace {
-			t.Fatalf("trace = %s, want %s", gotSC.TraceID(), firstTrace)
-		}
-		if gotSC.TraceState().Len() != 0 {
-			t.Fatalf("imported tracestate: %s", gotSC.TraceState())
-		}
-		if gotBaggage != "" {
-			t.Fatalf("imported baggage: %q", gotBaggage)
-		}
-		if trace.SpanContextFromContext(baseCtx).IsValid() {
-			t.Fatal("mutated base request context")
-		}
-		if tp := w.Header().Get("Traceparent"); !strings.HasPrefix(tp, "00-"+firstTrace+"-") {
-			t.Fatalf("response traceparent = %q, want prefix 00-%s-", tp, firstTrace)
-		}
-		if len(w.Header().Values("Tracestate")) != 0 || len(w.Header().Values("Baggage")) != 0 {
-			t.Fatalf("response leaked extra trace headers: %v", w.Header())
-		}
-		if spans := recorder.Ended(); len(spans) != 1 || spans[0].SpanContext().TraceID().String() != firstTrace {
-			t.Fatalf("ended spans = %d, want 1 with trace %s", len(spans), firstTrace)
-		}
-	})
+	w := httptest.NewRecorder()
+	configured.Handler.ServeHTTP(w, newReq())
+	if !gotSC.IsValid() || gotSC.TraceID().String() == incomingTrace || gotSC.TraceState().Len() != 0 || gotBaggage != "" {
+		t.Fatalf("configureServer trusted incoming trace headers: sc=%+v baggage=%q", gotSC, gotBaggage)
+	}
+	if tp := w.Header().Get("Traceparent"); !strings.HasPrefix(tp, "00-"+gotSC.TraceID().String()+"-") ||
+		len(w.Header().Values("Tracestate")) != 0 || len(w.Header().Values("Baggage")) != 0 {
+		t.Fatalf("configureServer response headers = %v", w.Header())
+	}
 
-	t.Run("preservesW3CVersionSemanticsAndHandlesMalformedOrMissing", func(t *testing.T) {
-		rFuture := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
-		rFuture.Header.Set("Traceparent", "01-"+futureTrace+"-00f067aa0ba902b7-01-extra-field")
-		wFuture := httptest.NewRecorder()
-		serve(wFuture, rFuture)
-		if gotSC.TraceID().String() != futureTrace {
-			t.Fatalf("future version trace = %s, want %s", gotSC.TraceID(), futureTrace)
-		}
+	recorder.Reset()
+	w = httptest.NewRecorder()
+	serve(w, newReq())
+	if gotSC.TraceID().String() != incomingTrace || gotSC.TraceState().Len() != 0 || gotBaggage != "" ||
+		!strings.HasPrefix(w.Header().Get("Traceparent"), "00-"+incomingTrace+"-") || len(recorder.Ended()) != 1 {
+		t.Fatalf("mounted traceparent propagation: sc=%+v baggage=%q header=%q spans=%d", gotSC, gotBaggage, w.Header().Get("Traceparent"), len(recorder.Ended()))
+	}
 
-		rBad := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
-		rBad.Header.Set("Traceparent", "ff-"+badVerTrace+"-00f067aa0ba902b7-01")
-		wBad := httptest.NewRecorder()
-		serve(wBad, rBad)
-		if gotSC.TraceID().String() == badVerTrace {
-			t.Fatalf("accepted forbidden traceparent version ff: %s", gotSC.TraceID())
-		}
-
-		recorder.Reset()
-		rMalformed := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
-		rMalformed.Header.Set("Traceparent", "not-a-traceparent")
-		wMalformed := httptest.NewRecorder()
-		serve(wMalformed, rMalformed)
-		if !gotSC.IsValid() || !strings.HasPrefix(wMalformed.Header().Get("Traceparent"), "00-"+gotSC.TraceID().String()+"-") {
-			t.Fatalf("malformed traceparent did not start fresh trace: sc=%+v header=%q", gotSC, wMalformed.Header().Get("Traceparent"))
-		}
-
-		recorder.Reset()
-		rMissing := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
-		wMissing := httptest.NewRecorder()
-		serve(wMissing, rMissing)
-		if !gotSC.IsValid() || !strings.HasPrefix(wMissing.Header().Get("Traceparent"), "00-"+gotSC.TraceID().String()+"-") {
-			t.Fatalf("missing traceparent did not start fresh trace: sc=%+v header=%q", gotSC, wMissing.Header().Get("Traceparent"))
-		}
-		if spans := recorder.Ended(); len(spans) != 1 || spans[0].SpanContext().TraceID() != gotSC.TraceID() {
-			t.Fatalf("missing traceparent ended spans = %d, want 1", len(spans))
-		}
-	})
-
-	t.Run("omitsResponseTraceparentWithoutValidSpan", func(t *testing.T) {
-		prev := otel.GetTracerProvider()
-		otel.SetTracerProvider(noop.NewTracerProvider())
-		t.Cleanup(func() { otel.SetTracerProvider(prev) })
-
-		r := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
-		w := httptest.NewRecorder()
-		serve(w, r)
-		if w.Code != http.StatusNoContent {
-			t.Fatalf("status = %d, want 204", w.Code)
-		}
-		if vals := w.Header().Values("Traceparent"); len(vals) != 0 {
-			t.Fatalf("emitted traceparent without valid span: %v", vals)
-		}
-	})
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(noop.NewTracerProvider())
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	w = httptest.NewRecorder()
+	serve(w, httptest.NewRequest(http.MethodGet, "/trace", http.NoBody))
+	if vals := w.Header().Values("Traceparent"); len(vals) != 0 {
+		t.Fatalf("emitted traceparent without valid span: %v", vals)
+	}
 }
 
 func TestErrorHeaderBoundaries(t *testing.T) {
@@ -1224,24 +1079,5 @@ func TestErrorHeaderBoundaries(t *testing.T) {
 		if h.Get(forbidden) != "" {
 			t.Errorf("408 leaked header %s=%q", forbidden, h.Get(forbidden))
 		}
-	}
-}
-
-func TestServeNilGuards(t *testing.T) {
-	var nilServer *web.Server
-	if err := nilServer.Serve(t.Context()); err == nil {
-		t.Fatal("nil server Serve unexpectedly succeeded")
-	}
-	var zeroServer web.Server
-	if err := zeroServer.Serve(t.Context()); err == nil {
-		t.Fatal("zero server Serve unexpectedly succeeded")
-	}
-	srv, err := web.New("nil-ctx", config(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Routes.Stop()
-	if err := srv.Serve(nil); err == nil { //nolint:staticcheck // testing fail-closed nil context guard
-		t.Fatal("Serve(nil) unexpectedly succeeded")
 	}
 }

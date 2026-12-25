@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -16,49 +17,44 @@ import (
 )
 
 func TestOperationContextRespectsCallerReserve(t *testing.T) {
-	ctx, cancel := correlation.OperationContext(t.Context(), 200*time.Millisecond)
-	defer cancel()
-	got, ok := ctx.Deadline()
-	if !ok {
-		t.Fatal("expected deadline on OperationContext")
-	}
-	if remaining := time.Until(got); remaining <= 0 || remaining > 250*time.Millisecond {
-		t.Fatalf("unexpected unbounded OperationContext remaining=%v", remaining)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx, stop := correlation.OperationContext(parent, 200*time.Millisecond)
+		defer stop()
+		if got, ok := ctx.Deadline(); !ok || time.Until(got) != 200*time.Millisecond {
+			t.Fatalf("unbounded OperationContext deadline = (%v, %v), want 200ms", got, ok)
+		}
+		cancel()
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("canceled parent err = %v, want Canceled", ctx.Err())
+		}
 
-	parentLimit := time.Now().Add(300 * time.Millisecond)
-	parent, stopParent := context.WithDeadline(t.Context(), parentLimit)
-	defer stopParent()
-	bounded, stopBounded := correlation.OperationContext(parent, time.Second)
-	defer stopBounded()
-	gotBounded, ok := bounded.Deadline()
-	if !ok {
-		t.Fatal("expected bounded deadline")
-	}
-	wantBounded := parentLimit.Add(-correlation.CallerReserve)
-	if !gotBounded.Equal(wantBounded) {
-		t.Fatalf("bounded deadline = %v, want %v", gotBounded, wantBounded)
-	}
+		parentLimit := time.Now().Add(300 * time.Millisecond)
+		shortParent, stopShort := context.WithDeadline(t.Context(), parentLimit)
+		defer stopShort()
+		bounded, stopBounded := correlation.OperationContext(shortParent, time.Second)
+		defer stopBounded()
+		if got, ok := bounded.Deadline(); !ok || !got.Equal(parentLimit.Add(-correlation.CallerReserve)) || time.Until(got) != 250*time.Millisecond {
+			t.Fatalf("bounded deadline = (%v, %v), want 250ms", got, ok)
+		}
 
-	looseParent, stopLoose := context.WithDeadline(t.Context(), time.Now().Add(5*time.Second))
-	defer stopLoose()
-	capped, stopCapped := correlation.OperationContext(looseParent, 150*time.Millisecond)
-	defer stopCapped()
-	gotCapped, ok := capped.Deadline()
-	if !ok {
-		t.Fatal("expected capped deadline")
-	}
-	if remaining := time.Until(gotCapped); remaining <= 0 || remaining > 200*time.Millisecond {
-		t.Fatalf("loose parent capped remaining = %v, want <= 200ms", remaining)
-	}
+		looseParent, stopLoose := context.WithDeadline(t.Context(), time.Now().Add(5*time.Second))
+		defer stopLoose()
+		capped, stopCapped := correlation.OperationContext(looseParent, 150*time.Millisecond)
+		defer stopCapped()
+		if got, ok := capped.Deadline(); !ok || time.Until(got) != 150*time.Millisecond {
+			t.Fatalf("loose parent capped deadline = (%v, %v), want 150ms", got, ok)
+		}
 
-	tightParent, stopTight := context.WithDeadline(t.Context(), time.Now().Add(correlation.CallerReserve/2))
-	defer stopTight()
-	expired, stopExpired := correlation.OperationContext(tightParent, time.Second)
-	defer stopExpired()
-	if !errors.Is(expired.Err(), context.DeadlineExceeded) {
-		t.Fatalf("sub-reserve parent err = %v, want DeadlineExceeded", expired.Err())
-	}
+		tightParent, stopTight := context.WithDeadline(t.Context(), time.Now().Add(correlation.CallerReserve/2))
+		defer stopTight()
+		expired, stopExpired := correlation.OperationContext(tightParent, time.Second)
+		defer stopExpired()
+		if !errors.Is(expired.Err(), context.DeadlineExceeded) {
+			t.Fatalf("sub-reserve parent err = %v, want DeadlineExceeded", expired.Err())
+		}
+	})
 }
 
 func TestParseTraceparentMatchesOTelExtractor(t *testing.T) {

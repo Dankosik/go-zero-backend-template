@@ -44,42 +44,6 @@ func TestAccessRejectsAmbiguousSignedFields(t *testing.T) {
 	}
 }
 
-func TestAccessChecksClientTimeAndScopeSyntax(t *testing.T) {
-	s := newKeySource(t)
-	key := newSigningKey(t, "key")
-	s.publish(key.public)
-	trust := s.trust(t)
-	p := identity.Profile{ClientID: "web", Audience: "api"}
-	check := func(c jwt.MapClaims, want error) identity.Access {
-		t.Helper()
-		a, err := trust.Access(t.Context(), key.sign(t, "at+jwt", c), p)
-		if !errors.Is(err, want) || (want != nil && a != (identity.Access{})) {
-			t.Fatalf("access = %v, want %v", err, want)
-		}
-		return a
-	}
-	for name, value := range map[string]any{
-		"client_id": "another", "azp": "another", "scope": "read\tcreate", "sub": " ", "iat": s.clock.Load() + 1,
-		"jti": " ", "nbf": nil, "aud": []string{"api", "api"},
-	} {
-		c := s.claims("at+jwt")
-		c[name] = value
-		check(c, identity.ErrInvalid)
-	}
-	c := s.claims("at+jwt")
-	c["iat"] = 0
-	check(c, identity.ErrInvalid)
-	c = s.claims("at+jwt")
-	delete(c, "scope")
-	delete(c, "sid")
-	a := check(c, nil)
-	if a.HasScope("") || a.HasScope("create") || a.Subject != "user" || a.ExpiresAt.Unix() != s.clock.Load()+600 {
-		t.Fatal("wrong claims for a token without scopes")
-	}
-	c["exp"] = s.clock.Load()
-	check(c, identity.ErrExpired)
-}
-
 func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 	s := newKeySource(t)
 	key := newSigningKey(t, "key")
@@ -87,10 +51,23 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 	trust := s.trust(t)
 	p := identity.Profile{ClientID: "web", Audience: "api"}
 
+	minimal := s.claims("at+jwt")
+	delete(minimal, "scope")
+	delete(minimal, "sid")
+	got, err := trust.Access(t.Context(), key.sign(t, "at+jwt", minimal), p)
+	if err != nil || got.HasScope("") || got.HasScope("create") || got.Subject != "user" || got.ExpiresAt.Unix() != s.clock.Load()+600 {
+		t.Fatalf("minimal access = (%+v, %v)", got, err)
+	}
+	minimal["exp"] = s.clock.Load()
+	if a, err := trust.Access(t.Context(), key.sign(t, "at+jwt", minimal), p); !errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
+		t.Fatalf("expired access = (%+v, %v), want ErrExpired", a, err)
+	}
+
 	for name, mutate := range map[string]func(jwt.MapClaims){
 		"wrong_iss":     func(c jwt.MapClaims) { c["iss"] = s.cfg.Issuer + "/other" },
 		"wrong_aud":     func(c jwt.MapClaims) { c["aud"] = "other" },
 		"multi_aud":     func(c jwt.MapClaims) { c["aud"] = []string{"api", "other"} },
+		"missing_exp":   func(c jwt.MapClaims) { delete(c, "exp") },
 		"missing_iat":   func(c jwt.MapClaims) { delete(c, "iat") },
 		"zero_iat":      func(c jwt.MapClaims) { c["iat"] = 0 },
 		"future_iat":    func(c jwt.MapClaims) { c["iat"] = s.clock.Load() + 10 },
@@ -99,16 +76,47 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 		"wrong_client":  func(c jwt.MapClaims) { c["client_id"] = "other" },
 		"wrong_azp":     func(c jwt.MapClaims) { c["azp"] = "other" },
 		"invalid_sub":   func(c jwt.MapClaims) { c["sub"] = " " },
+		"blank_jti":     func(c jwt.MapClaims) { c["jti"] = " " },
+		"blank_sid":     func(c jwt.MapClaims) { c["sid"] = " " },
 		"invalid_scope": func(c jwt.MapClaims) { c["scope"] = "read\twrite" },
 	} {
 		t.Run("access_"+name, func(t *testing.T) {
 			c := s.claims("at+jwt")
-			c["exp"] = s.clock.Load()
 			mutate(c)
-			if _, err := trust.Access(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) {
-				t.Fatalf("expired+%s Access = %v, want ErrInvalid", name, err)
+			if a, err := trust.Access(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
+				t.Fatalf("%s Access = (%+v, %v), want plain ErrInvalid", name, a, err)
+			}
+			if name == "missing_exp" {
+				return
+			}
+			c["exp"] = s.clock.Load()
+			if a, err := trust.Access(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
+				t.Fatalf("expired+%s Access = (%+v, %v), want plain ErrInvalid", name, a, err)
 			}
 		})
+	}
+
+	if _, err := trust.Access(t.Context(), key.sign(t, "JWT", s.claims("at+jwt")), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) {
+		t.Fatalf("JWT typ Access = %v, want plain ErrInvalid", err)
+	}
+	noKID := jwt.NewWithClaims(jwt.SigningMethodRS256, s.claims("at+jwt"))
+	noKID.Header["typ"] = "at+jwt"
+	rawNoKID, err := noKID.SignedString(key.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := trust.Access(t.Context(), rawNoKID, p); !errors.Is(err, identity.ErrInvalid) {
+		t.Fatalf("missing kid Access = %v, want ErrInvalid", err)
+	}
+	rs512 := jwt.NewWithClaims(jwt.SigningMethodRS512, s.claims("at+jwt"))
+	rs512.Header["typ"] = "at+jwt"
+	rs512.Header["kid"] = key.public.KID
+	rawRS512, err := rs512.SignedString(key.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := trust.Access(t.Context(), rawRS512, p); !errors.Is(err, identity.ErrInvalid) {
+		t.Fatalf("RS512 Access = %v, want ErrInvalid", err)
 	}
 }
 
@@ -160,8 +168,8 @@ func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 				t.Fatalf("%s = %+v, %v, want ErrInvalid", name, a, err)
 			}
 			c["exp"] = s.clock.Load()
-			if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) {
-				t.Fatalf("expired+%s = %v, want ErrInvalid", name, err)
+			if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) {
+				t.Fatalf("expired+%s = %v, want plain ErrInvalid", name, err)
 			}
 		})
 	}

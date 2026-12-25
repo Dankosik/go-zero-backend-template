@@ -1,6 +1,6 @@
 //go:build unix
 
-package peer
+package rpctls_test
 
 import (
 	"crypto/x509"
@@ -9,28 +9,30 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"example.com/backend/internal/platform/peer/rpctls"
 )
 
 func TestRPCTLSRejectsFIFOWithoutBlockingOrDisclosure(t *testing.T) {
 	const canary = "rpcTlsFifoCanary519"
-	dir := certificates(t, time.Now())
+	dir := standardPKI(t, time.Now())
 	fifo := filepath.Join(dir, "fifo_"+canary)
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	base := TLS{
+	base := rpctls.TLS{
 		CAFile:   filepath.Join(dir, "ca.pem"),
 		CertFile: filepath.Join(dir, "server.pem"),
 		KeyFile:  filepath.Join(dir, "server.key"),
 	}
 	for _, tc := range []struct {
 		name string
-		edit func(*TLS)
+		edit func(*rpctls.TLS)
 	}{
-		{"ca_fifo", func(f *TLS) { f.CAFile = fifo }},
-		{"cert_fifo", func(f *TLS) { f.CertFile = fifo }},
-		{"key_fifo", func(f *TLS) { f.KeyFile = fifo }},
+		{"ca_fifo", func(f *rpctls.TLS) { f.CAFile = fifo }},
+		{"cert_fifo", func(f *rpctls.TLS) { f.CertFile = fifo }},
+		{"key_fifo", func(f *rpctls.TLS) { f.KeyFile = fifo }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := base

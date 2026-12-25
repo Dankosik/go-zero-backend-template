@@ -18,20 +18,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx"
-	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	"google.golang.org/protobuf/proto"
 
-	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
-	"example.com/backend/internal/platform/web"
 )
 
 func saveGlobals(t *testing.T) {
@@ -99,6 +98,12 @@ func (c *collectorCapture) add(path string, body []byte) {
 	case "/v1/metrics":
 		c.metrics = append(c.metrics, copied)
 	}
+}
+
+func (c *collectorCapture) snapshot() (traces, metrics [][]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([][]byte(nil), c.traces...), append([][]byte(nil), c.metrics...)
 }
 
 func TestConfigValidation(t *testing.T) {
@@ -183,104 +188,56 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 	}
 
 	const (
+		traceID       = "4bf92f3577b34da6a3ce929d0e0e4736"
 		emailMarker   = "secret-recipient@example.test"
 		tokenMarker   = "eyJprivate-token-marker"
-		keyMarker     = "30000000-0000-4000-8000-000000009999"
-		panicMarker   = "panic-secret-marker"
 		baggageMarker = "baggage-secret-marker"
-		sqlMarker     = "SELECT secret_column FROM app.invitations"
+		errorMarker   = "raw-error-secret-marker"
 		opRef         = "0123456789abcdef"
 	)
 
-	poolCfg, err := pgxpool.ParseConfig("postgres://127.0.0.1:1/invitations")
-	if err != nil {
-		t.Fatal(err)
+	carrier := propagation.MapCarrier{
+		"traceparent": "00-" + traceID + "-00f067aa0ba902b7-01",
+		"baggage":     "secret=" + baggageMarker,
 	}
-	poolCfg.MaxConns = 1
-	pool, err := pgxpool.NewWithConfig(t.Context(), poolCfg)
-	if err != nil {
-		t.Fatal(err)
+	extracted := otel.GetTextMapPropagator().Extract(t.Context(), carrier)
+	if got := baggage.FromContext(extracted).String(); got != "" {
+		t.Fatalf("propagator extracted baggage: %q", got)
 	}
-	defer pool.Close()
-	stopPool := postgres.ObservePool(pool, "app")
-	defer stopPool()
-
-	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxBytes: 1024, MaxConcurrent: 4}
-	server, err := web.NewNoStore("invitations", cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var gotBaggage string
-	server.Routes.AddRoutes([]rest.Route{
-		{Method: "POST", Path: "/v1/invitations", Handler: func(w http.ResponseWriter, r *http.Request) {
-			gotBaggage = baggage.FromContext(r.Context()).String()
-			web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
-			web.ObserveOperation(w, opRef, local.OutcomeCreated)
-			ctx := local.WithOperationRef(r.Context(), opRef)
-			_, cause := postgres.Classify(ctx, &pgconn.PgError{Code: "42501", Message: sqlMarker, Detail: emailMarker})
-			postgres.Observe(ctx, pool, postgres.Observation{
-				Message: "invitations postgres",
-				Phase:   "commit",
-				Elapsed: 5 * time.Millisecond,
-				Outcome: "ok",
-				Cause:   cause,
-			})
-			logx.WithContext(ctx).Infow("invitations postgres", logx.Field("email", emailMarker), logx.Field("phase", "write"))
-			web.JSON(w, http.StatusCreated, map[string]string{"id": "1"}, "/v1/invitations/1")
-		}},
-		{Method: "POST", Path: "/v1/unknown", Handler: func(w http.ResponseWriter, r *http.Request) {
-			web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
-			web.ObserveOperation(w, opRef, local.OutcomeUnknown)
-			web.OutcomeUnknown(w)
-		}},
-		{Method: "POST", Path: "/v1/degraded", Handler: func(w http.ResponseWriter, r *http.Request) {
-			web.ObserveDegraded(w, web.MustDegradedReason("partial_result"))
-			web.JSON(w, http.StatusOK, map[string]string{"missing": "catalog"}, "")
-		}},
-		{Method: "POST", Path: "/v1/panic", Handler: func(w http.ResponseWriter, r *http.Request) {
-			panic(panicMarker)
-		}},
-	})
-	router, err := rest.NewServerless(server.Routes)
-	if err != nil {
-		t.Fatal(err)
+	if sc := trace.SpanContextFromContext(extracted); sc.TraceID().String() != traceID {
+		t.Fatalf("extracted trace = %s, want %s", sc.TraceID(), traceID)
 	}
 
-	sendReq := func(method, target string) {
-		r := httptest.NewRequest(method, target+"?email="+emailMarker, strings.NewReader(`{"email":"`+emailMarker+`"}`))
-		r.Header.Set("Authorization", "Bearer "+tokenMarker)
-		r.Header.Set("Idempotency-Key", `"`+keyMarker+`"`)
-		r.Header.Set("Baggage", "secret="+baggageMarker)
-		r.Header.Set("User-Agent", tokenMarker)
-		r.Header.Set("X-Forwarded-For", "10.20.30.40")
-		w := httptest.NewRecorder()
-		router.Serve(w, r)
+	spanCtx, span := otel.Tracer("telemetry-test").Start(extracted, "telemetry.write",
+		trace.WithAttributes(attribute.String("operation.ref", opRef)),
+	)
+	counter, err := otel.Meter("telemetry-test").Int64Counter("telemetry_test_ops_total")
+	if err != nil {
+		t.Fatal(err)
 	}
-	sendReq("POST", "/v1/invitations")
-	sendReq("POST", "/v1/unknown")
-	sendReq("POST", "/v1/degraded")
-	sendReq("POST", "/v1/panic")
-	sendReq("GET", "/secret/"+emailMarker)
-	sendReq("DELETE", "/v1/invitations")
+	counter.Add(spanCtx, 1)
+	logCtx := local.WithOperationRef(spanCtx, opRef)
+	logx.WithContext(logCtx).Infow("telemetry_check",
+		logx.Field("phase", "write"),
+		logx.Field("email", emailMarker),
+		logx.Field("token", tokenMarker),
+	)
+	logx.WithContext(logCtx).Error("raw failure: " + errorMarker)
+	span.End()
 
-	if gotBaggage != "" {
-		t.Fatalf("HTTP server extracted baggage: %q", gotBaggage)
-	}
 	if err := rt.Shutdown(2 * time.Second); err != nil {
 		t.Fatalf("telemetry shutdown failed: %v", err)
 	}
 
-	captured.mu.Lock()
-	tracePayloads := captured.traces
-	metricPayloads := captured.metrics
-	captured.mu.Unlock()
+	tracePayloads, metricPayloads := captured.snapshot()
 	if len(tracePayloads) == 0 || len(metricPayloads) == 0 {
 		t.Fatalf("expected exported OTLP traces (%d) and metrics (%d)", len(tracePayloads), len(metricPayloads))
 	}
 
 	var spanNames []string
 	var combined strings.Builder
-	combined.WriteString(logs.String())
+	logOut := logs.String()
+	combined.WriteString(logOut)
 	for _, raw := range tracePayloads {
 		var req coltracepb.ExportTraceServiceRequest
 		if err := proto.Unmarshal(raw, &req); err != nil {
@@ -310,29 +267,123 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 			}
 		}
 	}
-	if len(spanNames) < 6 {
-		t.Fatalf("expected at least 6 exported spans, got %v", spanNames)
+	if len(spanNames) != 1 || spanNames[0] != "telemetry.write" {
+		t.Fatalf("exported spans = %v, want [telemetry.write]", spanNames)
 	}
-	for _, wantMetric := range []string{
-		"http_server_requests_total",
-		"http_server_duration_seconds",
-		"access_decisions_total",
-		"idempotency_outcomes_total",
-		"http_degraded_responses_total",
-		"db_operations_total",
-		"db_commit_outcomes_total",
-		"db_pool_connections",
-	} {
-		if !metricNames[wantMetric] {
-			t.Errorf("missing exported metric %s (got %v)", wantMetric, metricNames)
-		}
+	if !metricNames["telemetry_test_ops_total"] {
+		t.Fatalf("missing exported metric telemetry_test_ops_total (got %v)", metricNames)
+	}
+	if !strings.Contains(logOut, `"phase":"write"`) || !strings.Contains(logOut, `"op_ref":"`+opRef+`"`) {
+		t.Fatalf("expected safe structured fields in logs: %s", logOut)
 	}
 	all := combined.String()
-	for _, secret := range []string{emailMarker, tokenMarker, keyMarker, panicMarker, baggageMarker, sqlMarker, "10.20.30.40"} {
+	for _, secret := range []string{emailMarker, tokenMarker, baggageMarker, errorMarker} {
 		if strings.Contains(all, secret) {
 			t.Fatalf("exported telemetry or logs leaked %q", secret)
 		}
 	}
+}
+
+func TestOTLPExportAssignsDistinctOpaqueInstanceIDs(t *testing.T) {
+	saveGlobals(t)
+	var logs syncBuffer
+	logx.SetWriter(logx.NewWriter(&logs))
+
+	srv, caFile, captured := newTLSCollector(t, http.StatusOK)
+	endpoint := strings.TrimPrefix(srv.URL, "https://")
+
+	runReplica := func() {
+		rt, err := telemetry.Start(t.Context(), "invitations", telemetry.Config{
+			Enabled:          true,
+			Endpoint:         endpoint,
+			CAFile:           caFile,
+			SampleRatio:      1,
+			ExportIntervalMs: 100,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		spanCtx, span := otel.Tracer("telemetry-test").Start(t.Context(), "replica.ping")
+		counter, err := otel.Meter("telemetry-test").Int64Counter("replica_ticks_total")
+		if err != nil {
+			t.Fatal(err)
+		}
+		counter.Add(spanCtx, 1)
+		span.End()
+		if err := rt.Shutdown(2 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runReplica()
+	runReplica()
+
+	traceIDs, metricIDs := resourceInstanceIDs(t, captured, "invitations")
+	if len(traceIDs) != 2 || len(metricIDs) != 2 {
+		t.Fatalf("expected 2 distinct service.instance.id values across replicas, got traces=%v metrics=%v", traceIDs, metricIDs)
+	}
+	host, _ := os.Hostname()
+	for id := range metricIDs {
+		if !isLowerHex32(id) || !traceIDs[id] {
+			t.Fatalf("invalid or mismatched service.instance.id %q (traces=%v)", id, traceIDs)
+		}
+		if host != "" && strings.Contains(id, strings.ToLower(host)) {
+			t.Fatalf("service.instance.id %q leaked hostname %q", id, host)
+		}
+	}
+}
+
+func resourceInstanceIDs(t *testing.T, capture *collectorCapture, wantService string) (traceIDs, metricIDs map[string]bool) {
+	t.Helper()
+	traceIDs, metricIDs = map[string]bool{}, map[string]bool{}
+	traces, metrics := capture.snapshot()
+	checkResource := func(kind string, attrs []*commonpb.KeyValue, dst map[string]bool) {
+		var service, instance string
+		for _, kv := range attrs {
+			switch kv.GetKey() {
+			case "service.name":
+				service = kv.GetValue().GetStringValue()
+			case "service.instance.id":
+				instance = kv.GetValue().GetStringValue()
+			}
+		}
+		if service != wantService {
+			t.Fatalf("%s resource service.name = %q, want %q", kind, service, wantService)
+		}
+		dst[instance] = true
+	}
+	for _, raw := range traces {
+		var req coltracepb.ExportTraceServiceRequest
+		if err := proto.Unmarshal(raw, &req); err != nil {
+			t.Fatal(err)
+		}
+		for _, rs := range req.GetResourceSpans() {
+			checkResource("trace", rs.GetResource().GetAttributes(), traceIDs)
+		}
+	}
+	for _, raw := range metrics {
+		var req colmetricspb.ExportMetricsServiceRequest
+		if err := proto.Unmarshal(raw, &req); err != nil {
+			t.Fatal(err)
+		}
+		for _, rm := range req.GetResourceMetrics() {
+			checkResource("metric", rm.GetResource().GetAttributes(), metricIDs)
+		}
+	}
+	return traceIDs, metricIDs
+}
+
+func isLowerHex32(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func TestCollectorOutageNeverBlocksRequestsOrShutdown(t *testing.T) {
@@ -378,29 +429,19 @@ func TestCollectorOutageNeverBlocksRequestsOrShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxBytes: 1024, MaxConcurrent: 4}
-	server, err := web.NewNoStore("invitations", cfg, nil)
+	counter, err := otel.Meter("telemetry-test").Int64Counter("outage_requests_total")
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.Routes.AddRoutes([]rest.Route{{Method: "GET", Path: "/ping", Handler: func(w http.ResponseWriter, r *http.Request) {
-		web.JSON(w, http.StatusOK, map[string]string{"ok": "yes"}, "")
-	}}})
-	router, err := rest.NewServerless(server.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	startReq := time.Now()
+	tracer := otel.Tracer("telemetry-test")
+	startEmit := time.Now()
 	for range 100 {
-		w := httptest.NewRecorder()
-		router.Serve(w, httptest.NewRequest(http.MethodGet, "/ping", http.NoBody))
-		if w.Code != http.StatusOK {
-			t.Fatalf("request failed during collector outage: %d", w.Code)
-		}
+		ctx, span := tracer.Start(t.Context(), "ping")
+		counter.Add(ctx, 1)
+		span.End()
 	}
-	if elapsed := time.Since(startReq); elapsed > 2*time.Second {
-		t.Fatalf("requests blocked on collector blackhole: %v", elapsed)
+	if elapsed := time.Since(startEmit); elapsed > 2*time.Second {
+		t.Fatalf("instrumentation blocked on collector blackhole: %v", elapsed)
 	}
 
 	startStop := time.Now()

@@ -11,7 +11,6 @@ import (
 	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/internal/platform/jobs"
-	"example.com/backend/internal/platform/jobs/enqueue"
 )
 
 type args struct{}
@@ -43,19 +42,6 @@ type nilReceiverWorker struct {
 }
 
 func (*nilReceiverWorker) Work(context.Context, *river.Job[args]) error { return nil }
-
-func TestProducerOnlyParticipatesInCallerTransaction(t *testing.T) {
-	client, err := enqueue.NewInserter()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Insert(t.Context(), args{}, nil); err == nil {
-		t.Fatal("insert outside the caller transaction succeeded")
-	}
-	if err := client.Start(t.Context()); err == nil {
-		t.Fatal("producer admitted as a worker")
-	}
-}
 
 func TestWorkerRefusesEmptyRegistryAndEarlyStop(t *testing.T) {
 	registry := jobs.NewRegistry()

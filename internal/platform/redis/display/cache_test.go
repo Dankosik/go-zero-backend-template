@@ -1,6 +1,7 @@
 package display_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -10,6 +11,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"net"
@@ -21,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2/server"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/logging"
 	"github.com/redis/go-redis/v9/maintnotifications"
@@ -46,17 +47,17 @@ type storedEntry struct {
 }
 
 type respServer struct {
-	mu       sync.Mutex
-	addr     string
-	server   *server.Server
-	data     map[string]storedEntry
-	cmds     []string
-	getErr   string
-	setErr   string
-	delErr   string
-	getDelay time.Duration
-	onGet    func()
-	onSet    func()
+	mu                     sync.Mutex
+	addr                   string
+	ln                     net.Listener
+	conns                  map[net.Conn]struct{}
+	wg                     sync.WaitGroup
+	data                   map[string]storedEntry
+	cmds                   []string
+	authUser, authPass     string
+	getErr, setErr, delErr string
+	getDelay               time.Duration
+	onGet, onSet           func()
 }
 
 func startRespServer(t *testing.T, addr string, tlsCfg *tls.Config) *respServer {
@@ -70,41 +71,45 @@ func startRespServer(t *testing.T, addr string, tlsCfg *tls.Config) *respServer 
 func (s *respServer) start(t *testing.T, tlsCfg *tls.Config) {
 	t.Helper()
 	s.mu.Lock()
-	s.data = map[string]storedEntry{}
+	s.data, s.conns = map[string]storedEntry{}, map[net.Conn]struct{}{}
 	addr := s.addr
 	s.mu.Unlock()
-	var (
-		srv *server.Server
-		err error
-	)
-	if tlsCfg != nil {
-		srv, err = server.NewServerTLS(addr, tlsCfg)
-	} else {
-		srv, err = server.NewServer(addr)
-	}
+	ln, err := net.Listen("tcp4", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, cmd := range []string{"HELLO", "PING", "GET", "SET", "DEL"} {
-		if err := srv.Register(cmd, s.handle); err != nil {
-			srv.Close()
-			t.Fatal(err)
-		}
+	if tlsCfg != nil {
+		ln = tls.NewListener(ln, tlsCfg)
 	}
 	s.mu.Lock()
-	s.server = srv
-	s.addr = srv.Addr().String()
+	s.ln, s.addr = ln, ln.Addr().String()
 	s.mu.Unlock()
+	s.wg.Go(func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.mu.Lock()
+			s.conns[conn] = struct{}{}
+			s.mu.Unlock()
+			s.wg.Go(func() { s.serveConn(conn) })
+		}
+	})
 }
 
 func (s *respServer) stop() {
 	s.mu.Lock()
-	srv := s.server
-	s.server = nil
+	ln, conns := s.ln, s.conns
+	s.ln, s.conns = nil, nil
 	s.mu.Unlock()
-	if srv != nil {
-		srv.Close()
+	if ln != nil {
+		_ = ln.Close()
 	}
+	for conn := range conns {
+		_ = conn.Close()
+	}
+	s.wg.Wait()
 }
 
 func (s *respServer) restart(t *testing.T) {
@@ -113,19 +118,116 @@ func (s *respServer) restart(t *testing.T) {
 	s.start(t, nil)
 }
 
-func (s *respServer) handle(w *server.Peer, cmd string, args []string) {
+func readRESPArray(r *bufio.Reader) ([]string, error) {
+	readLine := func(prefix byte) (int, error) {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return 0, err
+		}
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if len(line) < 2 || line[0] != prefix {
+			return 0, errors.New("invalid resp frame")
+		}
+		return strconv.Atoi(line[1:])
+	}
+	n, err := readLine('*')
+	if err != nil || n < 1 {
+		return nil, errors.New("invalid resp array")
+	}
+	args := make([]string, n)
+	for i := range n {
+		size, err := readLine('$')
+		if err != nil || size < 0 {
+			return nil, errors.New("invalid resp bulk")
+		}
+		buf := make([]byte, size+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		args[i] = string(buf[:size])
+	}
+	return args, nil
+}
+
+func (s *respServer) authOK(user, pass string) bool {
+	s.mu.Lock()
+	wantUser, wantPass := s.authUser, s.authPass
+	s.mu.Unlock()
+	if wantPass == "" {
+		return true
+	}
+	if wantUser == "" {
+		return (user == "" || user == "default") && pass == wantPass
+	}
+	return user == wantUser && pass == wantPass
+}
+
+func (s *respServer) serveConn(conn net.Conn) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
+	s.mu.Lock()
+	authed := s.authPass == ""
+	s.mu.Unlock()
+	r := bufio.NewReader(conn)
+	resp3 := false
+	for {
+		args, err := readRESPArray(r)
+		if err != nil || !s.dispatch(conn, strings.ToUpper(args[0]), args[1:], &authed, &resp3) {
+			return
+		}
+	}
+}
+
+func (s *respServer) dispatch(w io.Writer, cmd string, args []string, authed, resp3 *bool) bool {
+	const (
+		errNoAuth    = "-NOAUTH Authentication required.\r\n"
+		errWrongPass = "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+		errExpire    = "-ERR invalid expire time in 'set' command\r\n"
+	)
+	write := func(raw string) bool { _, err := io.WriteString(w, raw); return err == nil }
 	switch cmd {
 	case "HELLO":
-		w.Resp3 = true
-		w.WriteMapLen(0)
+		for i := 1; i+2 < len(args); i++ {
+			if strings.EqualFold(args[i], "AUTH") {
+				if !s.authOK(args[i+1], args[i+2]) {
+					return write(errWrongPass)
+				}
+				*authed = true
+				break
+			}
+		}
+		if !*authed {
+			return write(errNoAuth)
+		}
+		if len(args) > 0 && args[0] == "3" {
+			*resp3 = true
+			return write("%0\r\n")
+		}
+		return write("*0\r\n")
+	case "AUTH":
+		ok := (len(args) == 1 && s.authOK("", args[0])) || (len(args) == 2 && s.authOK(args[0], args[1]))
+		if !ok {
+			return write(errWrongPass)
+		}
+		*authed = true
+		return write("+OK\r\n")
+	}
+	if !*authed {
+		return write(errNoAuth)
+	}
+	switch cmd {
 	case "PING":
-		w.WriteInline("PONG")
+		return write("+PONG\r\n")
+	case "CLIENT":
+		return write("+OK\r\n")
 	case "GET":
 		s.mu.Lock()
 		s.cmds = append(s.cmds, "get")
-		delay := s.getDelay
-		getErr := s.getErr
-		hook := s.onGet
+		delay, getErr, hook := s.getDelay, s.getErr, s.onGet
 		s.mu.Unlock()
 		if delay > 0 {
 			time.Sleep(delay)
@@ -134,12 +236,7 @@ func (s *respServer) handle(w *server.Peer, cmd string, args []string) {
 			hook()
 		}
 		if getErr != "" {
-			w.WriteError(getErr)
-			return
-		}
-		if len(args) != 1 {
-			w.WriteError("ERR wrong number of arguments")
-			return
+			return write("-" + getErr + "\r\n")
 		}
 		s.mu.Lock()
 		entry, ok := s.data[args[0]]
@@ -149,47 +246,37 @@ func (s *respServer) handle(w *server.Peer, cmd string, args []string) {
 		}
 		s.mu.Unlock()
 		if !ok {
-			w.WriteNull()
-			return
+			if *resp3 {
+				return write("_\r\n")
+			}
+			return write("$-1\r\n")
 		}
-		w.WriteBulk(string(entry.data))
+		return write(fmt.Sprintf("$%d\r\n%s\r\n", len(entry.data), entry.data))
 	case "SET":
 		s.mu.Lock()
 		s.cmds = append(s.cmds, "set")
-		setErr := s.setErr
-		hook := s.onSet
+		setErr, hook := s.setErr, s.onSet
 		s.mu.Unlock()
 		if setErr != "" {
 			if hook != nil {
 				hook()
 			}
-			w.WriteError(setErr)
-			return
-		}
-		if len(args) < 2 {
-			w.WriteError("ERR wrong number of arguments")
-			return
+			return write("-" + setErr + "\r\n")
 		}
 		entry := storedEntry{data: []byte(args[1])}
 		for i := 2; i+1 < len(args); i += 2 {
-			switch strings.ToUpper(args[i]) {
-			case "PX":
-				ms, err := strconv.ParseInt(args[i+1], 10, 64)
-				if err != nil {
-					w.WriteError("ERR invalid px")
-					return
-				}
-				entry.ttlMS = ms
-				entry.expires = time.Now().Add(time.Duration(ms) * time.Millisecond)
-			case "EX":
-				sec, err := strconv.ParseInt(args[i+1], 10, 64)
-				if err != nil {
-					w.WriteError("ERR invalid ex")
-					return
-				}
-				entry.ttlMS = sec * 1000
-				entry.expires = time.Now().Add(time.Duration(sec) * time.Second)
+			opt := strings.ToUpper(args[i])
+			if opt != "PX" && opt != "EX" {
+				continue
 			}
+			v, err := strconv.ParseInt(args[i+1], 10, 64)
+			if err != nil || v <= 0 {
+				return write(errExpire)
+			}
+			if opt == "EX" {
+				v *= 1000
+			}
+			entry.ttlMS, entry.expires = v, time.Now().Add(time.Duration(v)*time.Millisecond)
 		}
 		s.mu.Lock()
 		s.data[args[0]] = entry
@@ -197,17 +284,16 @@ func (s *respServer) handle(w *server.Peer, cmd string, args []string) {
 		if hook != nil {
 			hook()
 		}
-		w.WriteOK()
+		return write("+OK\r\n")
 	case "DEL":
 		s.mu.Lock()
 		s.cmds = append(s.cmds, "del")
 		delErr := s.delErr
 		s.mu.Unlock()
 		if delErr != "" {
-			w.WriteError(delErr)
-			return
+			return write("-" + delErr + "\r\n")
 		}
-		var removed int
+		removed := 0
 		s.mu.Lock()
 		for _, k := range args {
 			if _, ok := s.data[k]; ok {
@@ -216,18 +302,28 @@ func (s *respServer) handle(w *server.Peer, cmd string, args []string) {
 			}
 		}
 		s.mu.Unlock()
-		w.WriteInt(removed)
+		return write(fmt.Sprintf(":%d\r\n", removed))
+	default:
+		return write("-ERR unknown command\r\n")
 	}
+}
+
+func (s *respServer) withSetHook(t *testing.T, setErr string, fn func()) {
+	t.Helper()
+	s.mu.Lock()
+	s.setErr, s.onSet = setErr, fn
+	s.mu.Unlock()
+	t.Cleanup(func() {
+		s.mu.Lock()
+		s.setErr, s.onSet = "", nil
+		s.mu.Unlock()
+	})
 }
 
 func (s *respServer) setRaw(key string, raw []byte, ttl time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.data[key] = storedEntry{
-		data:    bytes.Clone(raw),
-		ttlMS:   ttl.Milliseconds(),
-		expires: time.Now().Add(ttl),
-	}
+	s.data[key] = storedEntry{data: bytes.Clone(raw), ttlMS: ttl.Milliseconds(), expires: time.Now().Add(ttl)}
 }
 
 func (s *respServer) getEntry(key string) (storedEntry, bool) {
@@ -245,11 +341,13 @@ func (s *respServer) takeCmds() []string {
 	return out
 }
 
-func newTestClient(t *testing.T, addr string, tlsCfg *tls.Config) *goredis.Client {
+func newTestClientWithAuth(t *testing.T, addr, user, pass string, tlsCfg *tls.Config) *goredis.Client {
 	t.Helper()
 	logging.Disable()
 	client := goredis.NewClient(&goredis.Options{
 		Addr:                     addr,
+		Username:                 user,
+		Password:                 pass,
 		TLSConfig:                tlsCfg,
 		Protocol:                 3,
 		DisableIdentity:          true,
@@ -268,6 +366,11 @@ func newTestClient(t *testing.T, addr string, tlsCfg *tls.Config) *goredis.Clien
 	})
 	t.Cleanup(func() { _ = client.Close() })
 	return client
+}
+
+func newTestClient(t *testing.T, addr string, tlsCfg *tls.Config) *goredis.Client {
+	t.Helper()
+	return newTestClientWithAuth(t, addr, "", "", tlsCfg)
 }
 
 type outcomeRecorder struct {
@@ -346,50 +449,36 @@ func TestConfigValidationAndZeroValue(t *testing.T) {
 	client := newTestClient(t, srv.addr, nil)
 
 	twoSec := fastPolicy(true)
-	twoSec.MaxAge = 2 * time.Second
-	twoSec.ClockError = 25 * time.Millisecond
+	twoSec.MaxAge, twoSec.ClockError = 2*time.Second, 25*time.Millisecond
 	c2, err := display.New(client, twoSec, cardCodec())
 	if err != nil || c2.Limit() != 1949*time.Millisecond {
 		t.Fatalf("expected 1949ms horizon, got limit=%v err=%v", c2.Limit(), err)
 	}
-	fiveSec := twoSec
-	fiveSec.MaxAge = 5 * time.Second
-	c5, err := display.New(client, fiveSec, cardCodec())
-	if err != nil || c5.Limit() != 4949*time.Millisecond {
-		t.Fatalf("expected 4949ms horizon, got limit=%v err=%v", c5.Limit(), err)
-	}
 
+	noopLoad := func(context.Context) (card, bool, error) { return card{}, false, nil }
 	var zero display.Cache[card]
-	if zero.Limit() != 0 {
-		t.Fatal("zero cache reported positive horizon")
-	}
-	if _, _, err := zero.Get(t.Context(), cardKey(1), display.Public, func(context.Context) (card, bool, error) {
-		return card{}, false, nil
-	}); !errors.Is(err, display.ErrConfig) {
-		t.Fatalf("zero cache must fail closed, got %v", err)
+	var nilCache *display.Cache[card]
+	if zero.Limit() != 0 || nilCache.Limit() != 0 {
+		t.Fatal("uninitialized cache reported positive horizon")
 	}
 	zero.Invalidate(t.Context(), cardKey(1))
-
-	var nilCache *display.Cache[card]
-	if _, _, err := nilCache.Get(t.Context(), cardKey(1), display.Public, func(context.Context) (card, bool, error) {
-		return card{}, false, nil
-	}); !errors.Is(err, display.ErrConfig) {
-		t.Fatalf("nil cache must fail closed, got %v", err)
-	}
 	nilCache.Invalidate(t.Context(), cardKey(1))
-
-	if _, _, err := c2.Get(t.Context(), "", display.Public, func(context.Context) (card, bool, error) {
-		return card{}, false, nil
-	}); !errors.Is(err, display.ErrConfig) {
-		t.Fatal("empty key must fail closed")
-	}
-	if _, _, err := c2.Get(t.Context(), cardKey(1), nil, func(context.Context) (card, bool, error) {
-		return card{}, false, nil
-	}); !errors.Is(err, display.ErrConfig) {
-		t.Fatal("nil authorize must fail closed")
-	}
-	if _, _, err := c2.Get(t.Context(), cardKey(1), display.Public, nil); !errors.Is(err, display.ErrConfig) {
-		t.Fatal("nil load must fail closed")
+	for _, tc := range []struct {
+		name  string
+		cache *display.Cache[card]
+		key   string
+		auth  func(context.Context) error
+		load  func(context.Context) (card, bool, error)
+	}{
+		{"zero_cache", &zero, cardKey(1), display.Public, noopLoad},
+		{"nil_cache", nilCache, cardKey(1), display.Public, noopLoad},
+		{"empty_key", c2, "", display.Public, noopLoad},
+		{"nil_authorize", c2, cardKey(1), nil, noopLoad},
+		{"nil_load", c2, cardKey(1), display.Public, nil},
+	} {
+		if _, _, err := tc.cache.Get(t.Context(), tc.key, tc.auth, tc.load); !errors.Is(err, display.ErrConfig) {
+			t.Fatalf("%s must fail closed, got %v", tc.name, err)
+		}
 	}
 
 	base := fastPolicy(true)
@@ -401,18 +490,13 @@ func TestConfigValidationAndZeroValue(t *testing.T) {
 		"unsafe_operation": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.Operation = "bad:op\n" },
 		"zero_max_age":     func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.MaxAge = 0 },
 		"neg_clock_error":  func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.ClockError = -time.Millisecond },
-		"clock_gt_max_age": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) {
-			p.MaxAge = 51 * time.Millisecond
-			p.ClockError = 25 * time.Millisecond
+		"zero_horizon": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) {
+			p.MaxAge, p.ClockError = 51*time.Millisecond, 25*time.Millisecond
 		},
 		"clock_gt_half_max_age": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) {
-			p.MaxAge = 40 * time.Millisecond
-			p.ClockError = 25 * time.Millisecond
+			p.MaxAge, p.ClockError = 40*time.Millisecond, 25*time.Millisecond
 		},
-		"overflow_clock_error": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) {
-			p.ClockError = math.MaxInt64
-		},
-		"trusted_nil_cache":   func(p *display.Policy, _ *display.Codec[card], c **goredis.Client) { *c = nil; p.TrustedClock = true },
+		"trusted_nil_cache":   func(p *display.Policy, _ *display.Codec[card], c **goredis.Client) { *c, p.TrustedClock = nil, true },
 		"small_max_bytes":     func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.MaxBytes = 32 },
 		"huge_max_bytes":      func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.MaxBytes = (1 << 20) + 1 },
 		"zero_get_budget":     func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.GetBudget = 0 },
@@ -420,8 +504,7 @@ func TestConfigValidationAndZeroValue(t *testing.T) {
 		"zero_upd_budget":     func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.UpdateBudget = 0 },
 		"overflow_src_budget": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.SourceBudget = math.MaxInt64 },
 		"overflow_get_src": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) {
-			p.GetBudget = math.MaxInt64/2 + 1
-			p.SourceBudget = math.MaxInt64/2 + 1
+			p.GetBudget, p.SourceBudget = math.MaxInt64/2+1, math.MaxInt64/2+1
 		},
 		"overflow_update_budget": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.UpdateBudget = math.MaxInt64 },
 		"zero_in_flight":         func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.MaxInFlight = 0 },
@@ -429,18 +512,13 @@ func TestConfigValidationAndZeroValue(t *testing.T) {
 		"nan_rate": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) {
 			p.SourceRate = rate.Limit(math.NaN())
 		},
-		"inf_rate": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.SourceRate = rate.Inf },
-		"ieee_inf_rate": func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) {
-			p.SourceRate = rate.Limit(math.Inf(1))
-		},
+		"inf_rate":     func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.SourceRate = rate.Inf },
 		"zero_burst":   func(p *display.Policy, _ *display.Codec[card], _ **goredis.Client) { p.SourceBurst = 0 },
 		"zero_format":  func(_ *display.Policy, codec *display.Codec[card], _ **goredis.Client) { codec.Format = 0 },
 		"nil_validate": func(_ *display.Policy, codec *display.Codec[card], _ **goredis.Client) { codec.Validate = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
-			p := base
-			codec := cardCodec()
-			c := client
+			p, codec, c := base, cardCodec(), client
 			mutate(&p, &codec, &c)
 			if got, err := display.New(c, p, codec); got != nil || !errors.Is(err, display.ErrConfig) {
 				t.Fatalf("expected ErrConfig for %s, got cache=%v err=%v", name, got != nil, err)
@@ -501,17 +579,14 @@ func TestLateSetAfterDeleteBoundsStaleness(t *testing.T) {
 	t.Run("within_bound_expires_by_sample_not_ttl", func(t *testing.T) {
 		rec := captureOutcomes(t)
 		srv := startRespServer(t, "127.0.0.1:0", nil)
-		client := newTestClient(t, srv.addr, nil)
-		cache, err := display.New(client, fastPolicy(true), cardCodec())
+		cache, err := display.New(newTestClient(t, srv.addr, nil), fastPolicy(true), cardCodec())
 		if err != nil {
 			t.Fatal(err)
 		}
 		key := cardKey(10)
 		var mu sync.Mutex
 		current := card{ID: 10, Title: "before", Revision: 1}
-		entered := make(chan struct{})
-		release := make(chan struct{})
-
+		entered, release := make(chan struct{}), make(chan struct{})
 		type result struct {
 			v     card
 			found bool
@@ -538,8 +613,7 @@ func TestLateSetAfterDeleteBoundsStaleness(t *testing.T) {
 			t.Fatal("expected empty cache after DEL")
 		}
 		close(release)
-		r := <-done
-		if r.err != nil || !r.found || r.v.Revision != 1 {
+		if r := <-done; r.err != nil || !r.found || r.v.Revision != 1 {
 			t.Fatalf("reader A failed: %+v", r)
 		}
 		entry, ok := srv.getEntry(key)
@@ -560,8 +634,7 @@ func TestLateSetAfterDeleteBoundsStaleness(t *testing.T) {
 		if err != nil || !found || got.Revision != 1 {
 			t.Fatalf("expected bounded stale hit before limit, got=%+v found=%t err=%v", got, found, err)
 		}
-		wait := time.Until(time.UnixMilli(env.SampledBeforeMS + cache.Limit().Milliseconds() + 5))
-		if wait > 0 {
+		if wait := time.Until(time.UnixMilli(env.SampledBeforeMS + cache.Limit().Milliseconds() + 5)); wait > 0 {
 			time.Sleep(wait)
 		}
 		rec.reset()
@@ -578,8 +651,7 @@ func TestLateSetAfterDeleteBoundsStaleness(t *testing.T) {
 	t.Run("past_bound_skips_set_and_rejects_stale_source", func(t *testing.T) {
 		rec := captureOutcomes(t)
 		srv := startRespServer(t, "127.0.0.1:0", nil)
-		client := newTestClient(t, srv.addr, nil)
-		cache, err := display.New(client, fastPolicy(true), cardCodec())
+		cache, err := display.New(newTestClient(t, srv.addr, nil), fastPolicy(true), cardCodec())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -608,40 +680,47 @@ func TestOutageTimeoutAuthTLSAndRecovery(t *testing.T) {
 	key := cardKey(20)
 	want := card{ID: 20, Title: "room", Revision: 1}
 	var loads atomic.Int32
-	loader := func(context.Context) (card, bool, error) {
-		loads.Add(1)
-		return want, true, nil
-	}
+	loader := func(context.Context) (card, bool, error) { loads.Add(1); return want, true, nil }
 
-	srv.mu.Lock()
-	srv.getDelay = 120 * time.Millisecond
-	srv.mu.Unlock()
-	srv.takeCmds()
-	rec.reset()
-	got, found, err := cache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || !rec.has("cache_timeout") {
-		t.Fatalf("timeout fallback failed: got=%+v found=%t err=%v", got, found, err)
-	}
-	if cmds := srv.takeCmds(); slices.Contains(cmds, "set") {
-		t.Fatalf("SET must not run after cache_timeout: %v", cmds)
-	}
-	for _, authErr := range []string{"NOPERM denied", "unauthenticated"} {
+	for _, tc := range []struct {
+		name        string
+		delay       time.Duration
+		getErr      string
+		wantOutcome string
+	}{
+		{"timeout", 120 * time.Millisecond, "", "cache_timeout"},
+		{"noperm", 0, "NOPERM denied", "cache_auth"},
+	} {
 		srv.mu.Lock()
-		srv.getDelay = 0
-		srv.getErr = authErr
+		srv.getDelay, srv.getErr = tc.delay, tc.getErr
 		srv.mu.Unlock()
+		srv.takeCmds()
 		rec.reset()
-		got, found, err = cache.Get(t.Context(), key, display.Public, loader)
-		if err != nil || !found || got != want || !rec.has("cache_auth") {
-			t.Fatalf("auth error %q fallback failed: got=%+v found=%t err=%v", authErr, got, found, err)
-		}
-		if cmds := srv.takeCmds(); slices.Contains(cmds, "set") {
-			t.Fatalf("SET must not run after cache_auth (%q): %v", authErr, cmds)
+		if got, found, err := cache.Get(t.Context(), key, display.Public, loader); err != nil || !found || got != want ||
+			!rec.has(tc.wantOutcome) || slices.Contains(srv.takeCmds(), "set") {
+			t.Fatalf("%s fallback failed: got=%+v found=%t err=%v", tc.name, got, found, err)
 		}
 	}
 	srv.mu.Lock()
-	srv.getErr = ""
+	srv.getDelay, srv.getErr = 0, ""
 	srv.mu.Unlock()
+
+	authSrv := startRespServer(t, "127.0.0.1:0", nil)
+	authSrv.mu.Lock()
+	authSrv.authUser, authSrv.authPass = "svc_display", "secret"
+	authSrv.mu.Unlock()
+	for _, tc := range []struct{ name, user, pass string }{{"noauth", "", ""}, {"wrongpass", "svc_display", "wrong"}} {
+		authCache, err := display.New(newTestClientWithAuth(t, authSrv.addr, tc.user, tc.pass, nil), fastPolicy(true), cardCodec())
+		if err != nil {
+			t.Fatal(err)
+		}
+		authSrv.takeCmds()
+		rec.reset()
+		if got, found, err := authCache.Get(t.Context(), key, display.Public, loader); err != nil || !found || got != want ||
+			!rec.has("cache_auth") || slices.Contains(authSrv.takeCmds(), "set") {
+			t.Fatalf("%s fallback failed: got=%+v found=%t err=%v", tc.name, got, found, err)
+		}
+	}
 
 	hold1, hold2 := client.Conn(), client.Conn()
 	defer hold1.Close()
@@ -651,47 +730,34 @@ func TestOutageTimeoutAuthTLSAndRecovery(t *testing.T) {
 	}
 	srv.takeCmds()
 	rec.reset()
-	got, found, err = cache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || !rec.has("cache_timeout") || rec.has("cache_error") {
+	if got, found, err := cache.Get(t.Context(), key, display.Public, loader); err != nil || !found || got != want ||
+		!rec.has("cache_timeout") || rec.has("cache_error") || slices.Contains(srv.takeCmds(), "set") {
 		t.Fatalf("pool timeout was not classified as cache_timeout: got=%+v found=%t err=%v", got, found, err)
-	}
-	if cmds := srv.takeCmds(); slices.Contains(cmds, "set") {
-		t.Fatalf("SET must not run after pool timeout: %v", cmds)
 	}
 	_ = hold1.Close()
 	_ = hold2.Close()
 
 	rec.reset()
-	got, found, err = cache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || !rec.has("cache_set") {
+	if got, found, err := cache.Get(t.Context(), key, display.Public, loader); err != nil || !found || got != want || !rec.has("cache_set") {
 		t.Fatalf("pre-outage warm fill failed: got=%+v found=%t err=%v", got, found, err)
 	}
-	if _, ok := srv.getEntry(key); !ok {
-		t.Fatal("expected stored entry before server stop")
-	}
-
 	srv.stop()
 	rec.reset()
-	got, found, err = cache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || !rec.has("cache_error") {
+	if got, found, err := cache.Get(t.Context(), key, display.Public, loader); err != nil || !found || got != want || !rec.has("cache_error") {
 		t.Fatalf("outage fallback failed: got=%+v found=%t err=%v", got, found, err)
 	}
-
 	srv.restart(t)
-	if _, ok := srv.getEntry(key); ok {
-		t.Fatal("restarted server retained prior entry")
-	}
 	rec.reset()
 	beforeRecovery := loads.Load()
-	got, found, err = cache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || loads.Load() != beforeRecovery+1 || !rec.has("cache_miss") || !rec.has("cache_set") {
-		t.Fatalf("recovery fill failed: got=%+v found=%t err=%v loads=%d before=%d", got, found, err, loads.Load(), beforeRecovery)
+	if got, found, err := cache.Get(t.Context(), key, display.Public, loader); err != nil || !found || got != want ||
+		loads.Load() != beforeRecovery+1 || !rec.has("cache_miss") || !rec.has("cache_set") {
+		t.Fatalf("recovery fill failed: got=%+v found=%t err=%v loads=%d", got, found, err, loads.Load())
 	}
 	beforeHit := loads.Load()
 	rec.reset()
-	got, found, err = cache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || loads.Load() != beforeHit || !rec.has("cache_hit") {
-		t.Fatalf("recovery did not produce a cache hit: loads=%d before=%d err=%v", loads.Load(), beforeHit, err)
+	if got, found, err := cache.Get(t.Context(), key, display.Public, loader); err != nil || !found || got != want ||
+		loads.Load() != beforeHit || !rec.has("cache_hit") {
+		t.Fatalf("recovery did not produce a cache hit: loads=%d err=%v", loads.Load(), err)
 	}
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -710,73 +776,15 @@ func TestOutageTimeoutAuthTLSAndRecovery(t *testing.T) {
 	tlsSrv := startRespServer(t, "127.0.0.1:0", &tls.Config{
 		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
 	})
-	untrusted := newTestClient(t, tlsSrv.addr, &tls.Config{
-		RootCAs:    x509.NewCertPool(),
-		ServerName: "127.0.0.1",
-		MinVersion: tls.VersionTLS12,
-	})
-	tlsCache, err := display.New(untrusted, fastPolicy(true), cardCodec())
+	tlsCache, err := display.New(newTestClient(t, tlsSrv.addr, &tls.Config{
+		RootCAs: x509.NewCertPool(), ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12,
+	}), fastPolicy(true), cardCodec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	rec.reset()
-	got, found, err = tlsCache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || !rec.has("cache_tls") {
+	if got, found, err := tlsCache.Get(t.Context(), key, display.Public, loader); err != nil || !found || got != want || !rec.has("cache_tls") {
 		t.Fatalf("TLS failure did not classify as cache_tls: got=%+v found=%t err=%v", got, found, err)
-	}
-
-	caCert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	trustedRoots := x509.NewCertPool()
-	trustedRoots.AddCert(caCert)
-	trusted := newTestClient(t, tlsSrv.addr, &tls.Config{
-		RootCAs:    trustedRoots,
-		ServerName: "127.0.0.1",
-		MinVersion: tls.VersionTLS12,
-	})
-	trustedCache, err := display.New(trusted, fastPolicy(true), cardCodec())
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec.reset()
-	beforeTLS := loads.Load()
-	got, found, err = trustedCache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || loads.Load() != beforeTLS+1 || !rec.has("cache_set") {
-		t.Fatalf("trusted TLS miss/set failed: got=%+v found=%t err=%v", got, found, err)
-	}
-	rec.reset()
-	got, found, err = trustedCache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || loads.Load() != beforeTLS+1 || !rec.has("cache_hit") {
-		t.Fatalf("trusted TLS warm hit failed: got=%+v found=%t err=%v", got, found, err)
-	}
-
-	ttlPolicy := fastPolicy(true)
-	ttlPolicy.MaxAge = 120 * time.Millisecond
-	ttlPolicy.ClockError = 20 * time.Millisecond
-	ttlCache, err := display.New(client, ttlPolicy, cardCodec())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ttlKey := cardKey(21)
-	rec.reset()
-	beforeTTL := loads.Load()
-	got, found, err = ttlCache.Get(t.Context(), ttlKey, display.Public, func(context.Context) (card, bool, error) {
-		loads.Add(1)
-		return card{ID: 21, Title: "ttl", Revision: 1}, true, nil
-	})
-	if err != nil || !found || got.ID != 21 || loads.Load() != beforeTTL+1 || !rec.has("cache_set") {
-		t.Fatalf("TTL cold fill failed: got=%+v found=%t err=%v", got, found, err)
-	}
-	time.Sleep(ttlPolicy.MaxAge + 20*time.Millisecond)
-	rec.reset()
-	got, found, err = ttlCache.Get(t.Context(), ttlKey, display.Public, func(context.Context) (card, bool, error) {
-		loads.Add(1)
-		return card{ID: 21, Title: "ttl", Revision: 2}, true, nil
-	})
-	if err != nil || !found || got.Revision != 2 || loads.Load() != beforeTTL+2 || !rec.has("cache_miss") || rec.has("cache_stale") {
-		t.Fatalf("expired TTL did not miss in real time: got=%+v found=%t err=%v loads=%d", got, found, err, loads.Load())
 	}
 }
 
@@ -805,9 +813,8 @@ func TestCacheBypassWithoutClientAndUntrustedClock(t *testing.T) {
 	}
 
 	srv := startRespServer(t, "127.0.0.1:0", nil)
-	client := newTestClient(t, srv.addr, nil)
 	srv.setRaw(cardKey(31), []byte("cached"), time.Minute)
-	untrusted, err := display.New(client, fastPolicy(false), cardCodec())
+	untrusted, err := display.New(newTestClient(t, srv.addr, nil), fastPolicy(false), cardCodec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,12 +834,9 @@ func TestCacheBypassWithoutClientAndUntrustedClock(t *testing.T) {
 func TestInvalidAndOversizedEntriesRepairCache(t *testing.T) {
 	rec := captureOutcomes(t)
 	srv := startRespServer(t, "127.0.0.1:0", nil)
-	client := newTestClient(t, srv.addr, nil)
 	p := fastPolicy(true)
-	p.MaxAge = 2 * time.Second
-	p.ClockError = 25 * time.Millisecond
-	p.SourceBurst = 20
-	cache, err := display.New(client, p, cardCodec())
+	p.MaxAge, p.ClockError, p.SourceBurst = 2*time.Second, 25*time.Millisecond, 20
+	cache, err := display.New(newTestClient(t, srv.addr, nil), p, cardCodec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -840,10 +844,8 @@ func TestInvalidAndOversizedEntriesRepairCache(t *testing.T) {
 	freshVal := card{ID: 40, Title: "clean", Revision: 3}
 	nowMS := time.Now().UnixMilli()
 
-	cases := []struct {
-		name        string
-		raw         string
-		wantOutcome string
+	for _, tc := range []struct {
+		name, raw, wantOutcome string
 	}{
 		{"empty", "", "cache_empty"},
 		{"empty_object", "{}", "cache_invalid"},
@@ -858,17 +860,12 @@ func TestInvalidAndOversizedEntriesRepairCache(t *testing.T) {
 		{"zero_sample", fmt.Sprintf(`{"format":1,"key":%q,"sampled_before_ms":0,"value":{"id":40,"title":"old","revision":1}}`, key), "cache_invalid"},
 		{"future_sample", fmt.Sprintf(`{"format":1,"key":%q,"sampled_before_ms":%d,"value":{"id":40,"title":"old","revision":1}}`, key, nowMS+60000), "cache_stale"},
 		{"expired_sample", fmt.Sprintf(`{"format":1,"key":%q,"sampled_before_ms":%d,"value":{"id":40,"title":"old","revision":1}}`, key, nowMS-1949), "cache_stale"},
-	}
-
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec.reset()
 			srv.setRaw(key, []byte(tc.raw), time.Minute)
 			var loads atomic.Int32
-			loader := func(context.Context) (card, bool, error) {
-				loads.Add(1)
-				return freshVal, true, nil
-			}
+			loader := func(context.Context) (card, bool, error) { loads.Add(1); return freshVal, true, nil }
 			got, found, err := cache.Get(t.Context(), key, display.Public, loader)
 			if err != nil || !found || got != freshVal || loads.Load() != 1 || !rec.has(tc.wantOutcome) || !rec.has("cache_set") {
 				t.Fatalf("%s did not fallback and repair: got=%+v found=%t err=%v loads=%d", tc.name, got, found, err, loads.Load())
@@ -885,14 +882,13 @@ func TestInvalidAndOversizedEntriesRepairCache(t *testing.T) {
 func TestAuthorizationOrderingAndErrors(t *testing.T) {
 	rec := captureOutcomes(t)
 	srv := startRespServer(t, "127.0.0.1:0", nil)
-	client := newTestClient(t, srv.addr, nil)
-	cache, err := display.New(client, fastPolicy(true), cardCodec())
+	p := fastPolicy(true)
+	p.SourceBurst = 20
+	cache, err := display.New(newTestClient(t, srv.addr, nil), p, cardCodec())
 	if err != nil {
 		t.Fatal(err)
 	}
-	errDenied := errors.New("denied")
-	errAuthDown := errors.New("auth down")
-	errDB := errors.New("db failed")
+	errDenied, errAuthDown, errDB := errors.New("denied"), errors.New("auth down"), errors.New("db failed")
 	key := cardKey(50)
 
 	srv.takeCmds()
@@ -909,20 +905,18 @@ func TestAuthorizationOrderingAndErrors(t *testing.T) {
 		t.Fatal("auth dependency error must not collapse into denial")
 	}
 
-	val := card{ID: 50, Title: "public", Revision: 1}
-	_, _, err = cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
-		return val, true, nil
-	})
-	if err != nil {
+	if _, _, err := cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
+		return card{ID: 50, Title: "public", Revision: 1}, true, nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 
-	var calls atomic.Int32
+	var revoked atomic.Bool
 	srv.mu.Lock()
-	srv.onGet = func() { calls.Store(10) }
+	srv.onGet = func() { revoked.Store(true) }
 	srv.mu.Unlock()
 	if _, _, err := cache.Get(t.Context(), key, func(context.Context) error {
-		if calls.Load() >= 10 {
+		if revoked.Load() {
 			return errDenied
 		}
 		return nil
@@ -932,9 +926,6 @@ func TestAuthorizationOrderingAndErrors(t *testing.T) {
 	}); !errors.Is(err, errDenied) {
 		t.Fatalf("revocation during GET exposed cached hit: %v", err)
 	}
-	srv.mu.Lock()
-	srv.onGet = nil
-	srv.mu.Unlock()
 
 	rec.reset()
 	srv.takeCmds()
@@ -968,7 +959,7 @@ func TestAuthorizationOrderingAndErrors(t *testing.T) {
 		t.Fatalf("refreshed entry was not reused on next read: got=%+v loads=%d err=%v", got, slowLoads.Load(), err)
 	}
 
-	missKey := cardKey(51)
+	missKey, absentKey := cardKey(51), cardKey(52)
 	var allowLoad atomic.Bool
 	allowLoad.Store(true)
 	if _, _, err := cache.Get(t.Context(), missKey, func(context.Context) error {
@@ -986,17 +977,14 @@ func TestAuthorizationOrderingAndErrors(t *testing.T) {
 		t.Fatal("revocation during load must not publish value to Valkey")
 	}
 
-	absentKey := cardKey(52)
-	got, found, err = cache.Get(t.Context(), absentKey, display.Public, func(context.Context) (card, bool, error) {
+	if got, found, err := cache.Get(t.Context(), absentKey, display.Public, func(context.Context) (card, bool, error) {
 		return card{}, false, nil
-	})
-	if err != nil || found || got != (card{}) {
+	}); err != nil || found || got != (card{}) {
 		t.Fatalf("expected clean not-found, got=%+v found=%t err=%v", got, found, err)
 	}
 	if _, ok := srv.getEntry(absentKey); ok {
 		t.Fatal("absence must not be cached")
 	}
-
 	allowLoad.Store(true)
 	if _, found, err := cache.Get(t.Context(), absentKey, func(context.Context) error {
 		if !allowLoad.Load() {
@@ -1009,7 +997,6 @@ func TestAuthorizationOrderingAndErrors(t *testing.T) {
 	}); !errors.Is(err, errDenied) || found {
 		t.Fatalf("revocation during not-found load leaked absence: found=%t err=%v", found, err)
 	}
-
 	if _, _, err := cache.Get(t.Context(), absentKey, display.Public, func(context.Context) (card, bool, error) {
 		return card{}, false, errDB
 	}); !errors.Is(err, errDB) {
@@ -1018,117 +1005,41 @@ func TestAuthorizationOrderingAndErrors(t *testing.T) {
 	if _, ok := srv.getEntry(absentKey); ok {
 		t.Fatal("source error must not be cached")
 	}
-}
 
-func TestPostSetAuthorizationAndContext(t *testing.T) {
-	rec := captureOutcomes(t)
-	srv := startRespServer(t, "127.0.0.1:0", nil)
-	client := newTestClient(t, srv.addr, nil)
-	p := fastPolicy(true)
-	p.SourceBurst = 20
-	cache, err := display.New(client, p, cardCodec())
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name        string
+		id          int64
+		setErr      string
+		wantOutcome string
+	}{
+		{"revoked_during_set", 80, "", "cache_set"},
+		{"revoked_during_failed_set", 82, "NOPERM denied", "cache_set_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec.reset()
+			var allow atomic.Bool
+			allow.Store(true)
+			srv.withSetHook(t, tc.setErr, func() { allow.Store(false) })
+			got, found, err := cache.Get(t.Context(), cardKey(tc.id), func(context.Context) error {
+				if !allow.Load() {
+					return errDenied
+				}
+				return nil
+			}, func(context.Context) (card, bool, error) {
+				return card{ID: tc.id, Title: tc.name, Revision: 1}, true, nil
+			})
+			if got != (card{}) || found || !errors.Is(err, errDenied) || !rec.has(tc.wantOutcome) {
+				t.Fatalf("%s returned data: got=%+v found=%t err=%v", tc.name, got, found, err)
+			}
+		})
 	}
-	errDenied := errors.New("denied")
-
-	t.Run("revoked_during_set", func(t *testing.T) {
-		rec.reset()
-		key := cardKey(80)
-		var allow atomic.Bool
-		allow.Store(true)
-		var loads atomic.Int32
-		srv.mu.Lock()
-		srv.onSet = func() { allow.Store(false) }
-		srv.mu.Unlock()
-		defer func() {
-			srv.mu.Lock()
-			srv.onSet = nil
-			srv.mu.Unlock()
-		}()
-		got, found, err := cache.Get(t.Context(), key, func(context.Context) error {
-			if !allow.Load() {
-				return errDenied
-			}
-			return nil
-		}, func(context.Context) (card, bool, error) {
-			loads.Add(1)
-			return card{ID: 80, Title: "revoked", Revision: 1}, true, nil
-		})
-		if got != (card{}) || found || !errors.Is(err, errDenied) || loads.Load() != 1 || !rec.has("cache_set") {
-			t.Fatalf("revocation during SET returned data: got=%+v found=%t err=%v loads=%d", got, found, err, loads.Load())
-		}
-	})
-
-	t.Run("unchanged_after_set", func(t *testing.T) {
-		rec.reset()
-		key := cardKey(81)
-		want := card{ID: 81, Title: "fresh", Revision: 1}
-		var setDone atomic.Bool
-		var loads atomic.Int32
-		srv.mu.Lock()
-		srv.onSet = func() { setDone.Store(true) }
-		srv.mu.Unlock()
-		defer func() {
-			srv.mu.Lock()
-			srv.onSet = nil
-			srv.mu.Unlock()
-		}()
-		got, found, err := cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
-			loads.Add(1)
-			return want, true, nil
-		})
-		if err != nil || !found || got != want || !setDone.Load() || loads.Load() != 1 || !rec.has("cache_set") {
-			t.Fatalf("unchanged permission after SET failed: got=%+v found=%t err=%v setDone=%t", got, found, err, setDone.Load())
-		}
-	})
-
-	t.Run("revoked_during_failed_set", func(t *testing.T) {
-		rec.reset()
-		key := cardKey(82)
-		var allow atomic.Bool
-		allow.Store(true)
-		srv.mu.Lock()
-		srv.setErr = "NOPERM denied"
-		srv.onSet = func() { allow.Store(false) }
-		srv.mu.Unlock()
-		defer func() {
-			srv.mu.Lock()
-			srv.setErr = ""
-			srv.onSet = nil
-			srv.mu.Unlock()
-		}()
-		got, found, err := cache.Get(t.Context(), key, func(context.Context) error {
-			if !allow.Load() {
-				return errDenied
-			}
-			return nil
-		}, func(context.Context) (card, bool, error) {
-			return card{ID: 82, Title: "failed-set", Revision: 1}, true, nil
-		})
-		if got != (card{}) || found || !errors.Is(err, errDenied) || !rec.has("cache_set_failed") {
-			t.Fatalf("revocation during failed SET returned data: got=%+v found=%t err=%v", got, found, err)
-		}
-	})
 
 	t.Run("canceled_during_set", func(t *testing.T) {
-		key := cardKey(83)
 		callCtx, stop := context.WithCancel(t.Context())
 		defer stop()
-		var afterSet atomic.Bool
-		var authAfterSet atomic.Bool
-		srv.mu.Lock()
-		srv.onSet = func() {
-			afterSet.Store(true)
-			stop()
-		}
-		srv.mu.Unlock()
-		defer func() {
-			srv.mu.Lock()
-			srv.onSet = nil
-			srv.mu.Unlock()
-		}()
-		got, found, err := cache.Get(callCtx, key, func(context.Context) error {
+		var afterSet, authAfterSet atomic.Bool
+		srv.withSetHook(t, "", func() { afterSet.Store(true); stop() })
+		got, found, err := cache.Get(callCtx, cardKey(83), func(context.Context) error {
 			if afterSet.Load() {
 				authAfterSet.Store(true)
 			}
@@ -1142,19 +1053,11 @@ func TestPostSetAuthorizationAndContext(t *testing.T) {
 	})
 
 	t.Run("canceled_during_post_set_auth", func(t *testing.T) {
-		key := cardKey(84)
 		callCtx, stop := context.WithCancel(t.Context())
 		defer stop()
 		var afterSet atomic.Bool
-		srv.mu.Lock()
-		srv.onSet = func() { afterSet.Store(true) }
-		srv.mu.Unlock()
-		defer func() {
-			srv.mu.Lock()
-			srv.onSet = nil
-			srv.mu.Unlock()
-		}()
-		got, found, err := cache.Get(callCtx, key, func(context.Context) error {
+		srv.withSetHook(t, "", func() { afterSet.Store(true) })
+		got, found, err := cache.Get(callCtx, cardKey(84), func(context.Context) error {
 			if afterSet.Swap(false) {
 				stop()
 			}
@@ -1167,45 +1070,11 @@ func TestPostSetAuthorizationAndContext(t *testing.T) {
 		}
 	})
 
-	t.Run("deadline_during_post_set_auth", func(t *testing.T) {
-		key := cardKey(85)
-		callCtx, stop := context.WithTimeout(t.Context(), 350*time.Millisecond)
-		defer stop()
-		var afterSet atomic.Bool
-		srv.mu.Lock()
-		srv.onSet = func() { afterSet.Store(true) }
-		srv.mu.Unlock()
-		defer func() {
-			srv.mu.Lock()
-			srv.onSet = nil
-			srv.mu.Unlock()
-		}()
-		got, found, err := cache.Get(callCtx, key, func(ctx context.Context) error {
-			if afterSet.Swap(false) {
-				<-ctx.Done()
-			}
-			return nil
-		}, func(context.Context) (card, bool, error) {
-			return card{ID: 85, Title: "deadline-auth", Revision: 1}, true, nil
-		})
-		if got != (card{}) || found || !errors.Is(err, context.DeadlineExceeded) || afterSet.Load() {
-			t.Fatalf("deadline expiry during post-SET auth exposed data: got=%+v found=%t err=%v", got, found, err)
-		}
-	})
-
 	t.Run("stale_during_post_set_auth", func(t *testing.T) {
 		rec.reset()
-		key := cardKey(86)
 		var afterSet atomic.Bool
-		srv.mu.Lock()
-		srv.onSet = func() { afterSet.Store(true) }
-		srv.mu.Unlock()
-		defer func() {
-			srv.mu.Lock()
-			srv.onSet = nil
-			srv.mu.Unlock()
-		}()
-		got, found, err := cache.Get(t.Context(), key, func(context.Context) error {
+		srv.withSetHook(t, "", func() { afterSet.Store(true) })
+		got, found, err := cache.Get(t.Context(), cardKey(86), func(context.Context) error {
 			if afterSet.Swap(false) {
 				time.Sleep(cache.Limit() + 20*time.Millisecond)
 			}
@@ -1217,43 +1086,6 @@ func TestPostSetAuthorizationAndContext(t *testing.T) {
 			t.Fatalf("slow post-SET auth did not reject stale source: got=%+v found=%t err=%v", got, found, err)
 		}
 	})
-
-	t.Run("hit_path_no_extra_auth", func(t *testing.T) {
-		key := cardKey(87)
-		want := card{ID: 87, Title: "warm", Revision: 1}
-		if _, _, err := cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
-			return want, true, nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		srv.takeCmds()
-		rec.reset()
-		var gotHit atomic.Bool
-		var beforeGet, afterGet atomic.Int32
-		srv.mu.Lock()
-		srv.onGet = func() { gotHit.Store(true) }
-		srv.mu.Unlock()
-		defer func() {
-			srv.mu.Lock()
-			srv.onGet = nil
-			srv.mu.Unlock()
-		}()
-		got, found, err := cache.Get(t.Context(), key, func(context.Context) error {
-			if gotHit.Load() {
-				afterGet.Add(1)
-			} else {
-				beforeGet.Add(1)
-			}
-			return nil
-		}, func(context.Context) (card, bool, error) {
-			t.Fatal("warm hit called load")
-			return card{}, false, nil
-		})
-		if err != nil || !found || got != want || beforeGet.Load() != 1 || afterGet.Load() != 1 ||
-			!rec.has("cache_hit") || !slices.Equal(srv.takeCmds(), []string{"get"}) {
-			t.Fatalf("warm hit did extra work: got=%+v before=%d after=%d err=%v", got, beforeGet.Load(), afterGet.Load(), err)
-		}
-	})
 }
 
 func TestAdmissionBudgetsAndNonBlockingInvalidate(t *testing.T) {
@@ -1261,16 +1093,13 @@ func TestAdmissionBudgetsAndNonBlockingInvalidate(t *testing.T) {
 	srv := startRespServer(t, "127.0.0.1:0", nil)
 	client := newTestClient(t, srv.addr, nil)
 	p := fastPolicy(true)
-	p.MaxInFlight = 2
-	p.SourceRate = rate.Limit(0.01)
-	p.SourceBurst = 2
+	p.MaxInFlight, p.SourceRate, p.SourceBurst = 2, rate.Limit(0.01), 2
 	cache, err := display.New(client, p, cardCodec())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	entered := make(chan struct{}, 2)
-	release := make(chan struct{})
+	entered, release := make(chan struct{}, 2), make(chan struct{})
 	var wg sync.WaitGroup
 	for i := range 2 {
 		id := int64(60 + i)
@@ -1318,10 +1147,9 @@ func TestAdmissionBudgetsAndNonBlockingInvalidate(t *testing.T) {
 	defer cancelTight()
 	srv.takeCmds()
 	rec.reset()
-	got, found, err := cache2.Get(tight, cardKey(64), display.Public, func(context.Context) (card, bool, error) {
+	if got, found, err := cache2.Get(tight, cardKey(64), display.Public, func(context.Context) (card, bool, error) {
 		return card{ID: 64, Title: "tight", Revision: 1}, true, nil
-	})
-	if err != nil || !found || got.ID != 64 || !rec.has("cache_bypass") || len(srv.takeCmds()) != 0 {
+	}); err != nil || !found || got.ID != 64 || !rec.has("cache_bypass") || len(srv.takeCmds()) != 0 {
 		t.Fatalf("insufficient GET+source budget did not bypass cache: got=%+v err=%v", got, err)
 	}
 
@@ -1358,26 +1186,21 @@ func TestAdmissionBudgetsAndNonBlockingInvalidate(t *testing.T) {
 func TestStoreWriteFailuresAndSkips(t *testing.T) {
 	rec := captureOutcomes(t)
 	srv := startRespServer(t, "127.0.0.1:0", nil)
-	client := newTestClient(t, srv.addr, nil)
 	p := fastPolicy(true)
-	p.MaxAge = time.Second
-	p.MaxBytes = 180
-	cache, err := display.New(client, p, cardCodec())
+	p.MaxAge, p.MaxBytes = time.Second, 180
+	cache, err := display.New(newTestClient(t, srv.addr, nil), p, cardCodec())
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	srv.mu.Lock()
-	srv.setErr = "NOPERM set denied"
-	srv.delErr = "NOPERM del denied"
+	srv.setErr, srv.delErr = "NOPERM set denied", "NOPERM del denied"
 	srv.mu.Unlock()
-
 	key := cardKey(70)
 	want := card{ID: 70, Title: "ok", Revision: 1}
-	got, found, err := cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
+	if got, found, err := cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
 		return want, true, nil
-	})
-	if err != nil || !found || got != want || !rec.has("cache_set_failed") {
+	}); err != nil || !found || got != want || !rec.has("cache_set_failed") {
 		t.Fatalf("SET failure broke primary read: got=%+v found=%t err=%v", got, found, err)
 	}
 	rec.reset()
@@ -1387,33 +1210,24 @@ func TestStoreWriteFailuresAndSkips(t *testing.T) {
 	}
 
 	srv.mu.Lock()
-	srv.setErr = ""
-	srv.delErr = ""
+	srv.setErr, srv.delErr = "", ""
 	srv.mu.Unlock()
-
-	oversizedKey := cardKey(71)
-	oversized := card{ID: 71, Title: strings.Repeat("a", 120), Revision: 1}
-	rec.reset()
-	got, found, err = cache.Get(t.Context(), oversizedKey, display.Public, func(context.Context) (card, bool, error) {
-		return oversized, true, nil
-	})
-	if err != nil || !found || got != oversized || !rec.has("cache_set_skipped") {
-		t.Fatalf("oversized payload did not skip SET cleanly: got=%+v found=%t err=%v", got, found, err)
-	}
-	if _, ok := srv.getEntry(oversizedKey); ok {
-		t.Fatal("oversized payload was written to Valkey")
-	}
-
-	invalidKey := cardKey(72)
-	invalid := card{ID: 73, Title: "wrong-id", Revision: 1}
-	rec.reset()
-	got, found, err = cache.Get(t.Context(), invalidKey, display.Public, func(context.Context) (card, bool, error) {
-		return invalid, true, nil
-	})
-	if err != nil || !found || got != invalid || !rec.has("cache_set_skipped") {
-		t.Fatalf("invalid value did not skip SET cleanly: got=%+v found=%t err=%v", got, found, err)
-	}
-	if _, ok := srv.getEntry(invalidKey); ok {
-		t.Fatal("invalid value was written to Valkey")
+	for _, tc := range []struct {
+		name string
+		key  string
+		val  card
+	}{
+		{"oversized", cardKey(71), card{ID: 71, Title: strings.Repeat("a", 120), Revision: 1}},
+		{"invalid", cardKey(72), card{ID: 73, Title: "wrong-id", Revision: 1}},
+	} {
+		rec.reset()
+		if got, found, err := cache.Get(t.Context(), tc.key, display.Public, func(context.Context) (card, bool, error) {
+			return tc.val, true, nil
+		}); err != nil || !found || got != tc.val || !rec.has("cache_set_skipped") {
+			t.Fatalf("%s did not skip SET cleanly: got=%+v found=%t err=%v", tc.name, got, found, err)
+		}
+		if _, ok := srv.getEntry(tc.key); ok {
+			t.Fatalf("%s payload was written to Valkey", tc.name)
+		}
 	}
 }

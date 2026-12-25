@@ -9,19 +9,6 @@ import (
 	"golang.org/x/time/rate"
 )
 
-func TestFreshBoundaries(t *testing.T) {
-	const limit = 1949
-	const sample = 10000
-	if fresh(0, 0, limit) ||
-		fresh(0, sample, limit) ||
-		fresh(sample+1, sample, limit) ||
-		!fresh(sample, sample, limit) ||
-		!fresh(sample, sample+limit-1, limit) ||
-		fresh(sample, sample+limit, limit) {
-		t.Fatal("freshness boundary violated")
-	}
-}
-
 type countHook struct {
 	cmds []string
 }

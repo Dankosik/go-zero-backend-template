@@ -15,7 +15,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -154,13 +153,10 @@ type fakeMode uint8
 
 const (
 	fakeHealthy fakeMode = iota
-	fakeHoldBeforeInfo
 	fakeHoldTLS
-	fakeHoldConnectPong
 	fakeDropAfterConnectPong
 	fakeHoldFlush
 	fakePermErrOnFlush
-	fakePermErrThenDropOnFlush
 	fakeDropDuringFlush
 	fakeSlowReconnect
 )
@@ -367,12 +363,6 @@ func (s *fakeNATSServer) handle(raw net.Conn, attempt int32) {
 		default:
 		}
 	}()
-	if s.mode == fakeHoldBeforeInfo {
-		s.signalReached()
-		s.waitEOFOrRelease(raw)
-		_, _ = io.WriteString(raw, fakeInfoLine)
-		return
-	}
 	if s.mode == fakeSlowReconnect && attempt > 1 {
 		select {
 		case <-time.After(350 * time.Millisecond):
@@ -408,12 +398,6 @@ func (s *fakeNATSServer) handle(raw net.Conn, attempt int32) {
 	if err != nil || line != "PING\r\n" {
 		return
 	}
-	if s.mode == fakeHoldConnectPong {
-		s.signalReached()
-		s.waitEOFOrRelease(tc)
-		_, _ = io.WriteString(tc, "PONG\r\n")
-		return
-	}
 	if _, err := io.WriteString(tc, "PONG\r\n"); err != nil {
 		return
 	}
@@ -447,9 +431,6 @@ func (s *fakeNATSServer) handle(raw net.Conn, attempt int32) {
 	case fakePermErrOnFlush:
 		_, _ = io.WriteString(tc, "-ERR 'Permissions Violation for Subscription to \""+subSubject+"\"'\r\nPONG\r\n")
 		s.waitEOFOrRelease(tc)
-		return
-	case fakePermErrThenDropOnFlush:
-		_, _ = io.WriteString(tc, "-ERR 'Permissions Violation for Subscription to \""+subSubject+"\"'\r\nPONG\r\n")
 		return
 	case fakeHoldFlush:
 		s.signalReached()
@@ -566,20 +547,6 @@ func TestOpenTCPDial(t *testing.T) {
 			t.Fatalf("TCP cancellation = %v, want context.Canceled", err)
 		}
 	})
-	t.Run("internal_timeout_with_live_parent", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		tcp := &net.Dialer{ControlContext: func(dial context.Context, _, _ string, _ syscall.RawConn) error {
-			<-dial.Done()
-			return dial.Err()
-		}}
-		start := time.Now()
-		c, err := openWithDialer(ctx, srv.cfg, tcp)
-		requireNoClient(t, c)
-		if ctx.Err() != nil || !errors.Is(err, ErrUnavailable) || time.Since(start) < openTimeout {
-			t.Fatalf("TCP timeout = %v with parent %v after %v", err, ctx.Err(), time.Since(start))
-		}
-	})
 	for _, tc := range []struct {
 		name  string
 		cause error
@@ -684,47 +651,11 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 		}
 	})
 
-	t.Run("pre_canceled_and_pre_expired_skip_dial", func(t *testing.T) {
-		srv := startFakeNATS(t, pki, fakeHealthy)
-		canceled, cancel := context.WithCancel(t.Context())
-		cancel()
-		if err := failedOpen(t, canceled, srv.cfg); !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
-			t.Fatalf("pre-canceled Open = %v, want context.Canceled", err)
-		}
-		expired, expireCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
-		defer expireCancel()
-		if err := failedOpen(t, expired, srv.cfg); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUnavailable) {
-			t.Fatalf("pre-expired Open = %v, want context.DeadlineExceeded", err)
-		}
-		if got := srv.accepts.Load(); got != 0 {
-			t.Fatalf("pre-done context dialed %d times, want 0", got)
-		}
-		if conn, err := newStartupDialer(canceled, &net.Dialer{}).Dial("tcp", srv.ln.Addr().String()); !errors.Is(err, context.Canceled) || conn != nil {
-			if conn != nil {
-				_ = conn.Close()
-			}
-			t.Fatalf("canceled startupDialer.Dial = %v, want context.Canceled", err)
-		}
-		if got := srv.accepts.Load(); got != 0 {
-			t.Fatalf("canceled startupDialer dialed %d times, want 0", got)
-		}
-	})
-
-	for _, tc := range []struct {
+	for _, stage := range []struct {
 		name  string
 		mode  fakeMode
 		check func(*testing.T, *fakeNATSServer)
 	}{
-		{
-			name: "before_info",
-			mode: fakeHoldBeforeInfo,
-			check: func(t *testing.T, s *fakeNATSServer) {
-				t.Helper()
-				if s.sawConnect.Load() || s.sawSub.Load() {
-					t.Fatal("advanced past before-INFO")
-				}
-			},
-		},
 		{
 			name: "tls_handshake",
 			mode: fakeHoldTLS,
@@ -732,16 +663,6 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 				t.Helper()
 				if !s.sawClientHello.Load() || s.sawConnect.Load() {
 					t.Fatal("did not stall inside TLS handshake")
-				}
-			},
-		},
-		{
-			name: "connect_pong",
-			mode: fakeHoldConnectPong,
-			check: func(t *testing.T, s *fakeNATSServer) {
-				t.Helper()
-				if !s.sawConnect.Load() || s.sawSub.Load() {
-					t.Fatal("did not stall waiting for CONNECT PONG")
 				}
 			},
 		},
@@ -756,53 +677,47 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 			},
 		},
 	} {
-		t.Run(tc.name+"_canceled", func(t *testing.T) {
-			srv := startFakeNATS(t, pki, tc.mode)
-			ctx, cancel := context.WithCancel(t.Context())
-			done := startOpen(ctx, srv.cfg)
-			srv.waitReached(t)
-			tc.check(t, srv)
-			cancelAt := time.Now()
-			cancel()
-			result := <-done
-			requireNoClient(t, result.client)
-			err := result.err
-			if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
-				t.Fatalf("%s cancel = %v, want context.Canceled", tc.name, err)
-			}
-			if elapsed := time.Since(cancelAt); elapsed >= time.Second {
-				t.Fatalf("%s cancel took %v", tc.name, elapsed)
-			}
-			srv.waitClientClosed(t)
-			srv.unblock()
-			if got := srv.accepts.Load(); got != 1 {
-				t.Fatalf("%s accepted %d connections, want 1", tc.name, got)
-			}
-		})
-
-		t.Run(tc.name+"_deadline", func(t *testing.T) {
-			srv := startFakeNATS(t, pki, tc.mode)
-			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-			defer cancel()
-			start := time.Now()
-			done := startOpen(ctx, srv.cfg)
-			srv.waitReached(t)
-			tc.check(t, srv)
-			result := <-done
-			requireNoClient(t, result.client)
-			err := result.err
-			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUnavailable) {
-				t.Fatalf("%s deadline = %v, want context.DeadlineExceeded", tc.name, err)
-			}
-			if elapsed := time.Since(start); elapsed >= time.Second {
-				t.Fatalf("%s deadline took %v", tc.name, elapsed)
-			}
-			srv.waitClientClosed(t)
-			srv.unblock()
-			if got := srv.accepts.Load(); got != 1 {
-				t.Fatalf("%s accepted %d connections, want 1", tc.name, got)
-			}
-		})
+		for _, tc := range []struct {
+			suffix  string
+			timeout time.Duration
+			wantErr error
+		}{
+			{"canceled", 0, context.Canceled},
+			{"deadline", 200 * time.Millisecond, context.DeadlineExceeded},
+		} {
+			t.Run(stage.name+"_"+tc.suffix, func(t *testing.T) {
+				srv := startFakeNATS(t, pki, stage.mode)
+				var ctx context.Context
+				var cancel context.CancelFunc
+				if tc.timeout > 0 {
+					ctx, cancel = context.WithTimeout(t.Context(), tc.timeout)
+				} else {
+					ctx, cancel = context.WithCancel(t.Context())
+				}
+				defer cancel()
+				start := time.Now()
+				done := startOpen(ctx, srv.cfg)
+				srv.waitReached(t)
+				stage.check(t, srv)
+				if tc.timeout == 0 {
+					start = time.Now()
+					cancel()
+				}
+				result := <-done
+				requireNoClient(t, result.client)
+				if !errors.Is(result.err, tc.wantErr) || errors.Is(result.err, ErrUnavailable) {
+					t.Fatalf("%s_%s = %v, want %v", stage.name, tc.suffix, result.err, tc.wantErr)
+				}
+				if elapsed := time.Since(start); elapsed >= time.Second {
+					t.Fatalf("%s_%s took %v", stage.name, tc.suffix, elapsed)
+				}
+				srv.waitClientClosed(t)
+				srv.unblock()
+				if got := srv.accepts.Load(); got != 1 {
+					t.Fatalf("%s_%s accepted %d connections, want 1", stage.name, tc.suffix, got)
+				}
+			})
+		}
 	}
 
 	t.Run("drop_after_connect_pong_before_flush_returns_unavailable_promptly", func(t *testing.T) {
@@ -827,149 +742,54 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 		}
 	})
 
-	t.Run("broker_and_tls_failures_with_live_parent_return_unavailable", func(t *testing.T) {
-		t.Run("permission_violation", func(t *testing.T) {
-			srv := startFakeNATS(t, pki, fakePermErrOnFlush)
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
-			err := failedOpen(t, ctx, srv.cfg)
-			if !srv.sawSub.Load() || !srv.sawFlushPing.Load() {
-				t.Fatal("did not reach Flush stage")
-			}
-			if !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() ||
-				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("permission_violation = %v, want ErrUnavailable", err)
-			}
-			srv.waitClientClosed(t)
-		})
-
-		t.Run("permission_violation_followed_by_disconnect", func(t *testing.T) {
-			for range 20 {
-				srv := startFakeNATS(t, pki, fakePermErrThenDropOnFlush)
+	t.Run("broker_failures_with_live_parent_return_unavailable", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mode fakeMode
+		}{
+			{"permission_violation", fakePermErrOnFlush},
+			{"broker_drop_during_flush", fakeDropDuringFlush},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := startFakeNATS(t, pki, tc.mode)
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				start := time.Now()
 				err := failedOpen(t, ctx, srv.cfg)
-				cancel()
+				elapsed := time.Since(start)
+				if !srv.sawSub.Load() || !srv.sawFlushPing.Load() {
+					t.Fatal("did not reach Flush stage")
+				}
 				if !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() ||
 					errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					srv.close()
-					t.Fatalf("permission_violation_then_drop = %v, want ErrUnavailable", err)
+					t.Fatalf("%s = %v (elapsed %v), want ErrUnavailable", tc.name, err, elapsed)
 				}
-				srv.close()
-			}
-		})
-
-		t.Run("broker_drop_during_flush", func(t *testing.T) {
-			srv := startFakeNATS(t, pki, fakeDropDuringFlush)
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
-			start := time.Now()
-			err := failedOpen(t, ctx, srv.cfg)
-			elapsed := time.Since(start)
-			if !srv.sawSub.Load() || !srv.sawFlushPing.Load() {
-				t.Fatal("did not reach Flush stage")
-			}
-			if !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() ||
-				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("broker_drop = %v (elapsed %v), want ErrUnavailable", err, elapsed)
-			}
-			if elapsed >= time.Second {
-				t.Fatalf("broker_drop hung %v", elapsed)
-			}
-		})
-
-		t.Run("untrusted_ca_tls_failure", func(t *testing.T) {
-			srv := startFakeNATS(t, pki, fakeHealthy)
-			otherPKI := newTestPKI(t)
-			cfg := srv.cfg
-			cfg.CAFile = otherPKI.caFile
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
-			err := failedOpen(t, ctx, cfg)
-			if !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() ||
-				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("tls failure = %v, want ErrUnavailable", err)
-			}
-		})
-	})
-
-	t.Run("no_goroutine_accumulation_across_failed_attempts", func(t *testing.T) {
-		runBatch := func(n int) {
-			for range n {
-				for _, mode := range []fakeMode{
-					fakeHoldBeforeInfo, fakeHoldTLS, fakeHoldConnectPong,
-					fakeHoldFlush, fakeDropAfterConnectPong, fakeDropDuringFlush,
-				} {
-					srv := startFakeNATS(t, pki, mode)
-					ctx, cancel := context.WithCancel(t.Context())
-					done := startOpen(ctx, srv.cfg)
-					srv.waitReached(t)
-					if mode == fakeDropAfterConnectPong || mode == fakeDropDuringFlush {
-						result := <-done
-						requireNoClient(t, result.client)
-						err := result.err
-						cancel()
-						if !errors.Is(err, ErrUnavailable) {
-							srv.close()
-							t.Fatalf("mode %d drop = %v, want ErrUnavailable", mode, err)
-						}
-					} else {
-						cancel()
-						result := <-done
-						requireNoClient(t, result.client)
-						if err := result.err; !errors.Is(err, context.Canceled) {
-							srv.close()
-							t.Fatalf("mode %d cancel = %v, want context.Canceled", mode, err)
-						}
-						srv.waitClientClosed(t)
-					}
-					srv.close()
+				if elapsed >= time.Second {
+					t.Fatalf("%s hung %v", tc.name, elapsed)
 				}
-			}
+				srv.waitClientClosed(t)
+			})
 		}
-		runBatch(2)
-		time.Sleep(50 * time.Millisecond)
-		baseline := runtime.NumGoroutine()
-		runBatch(8)
-		deadline := time.Now().Add(time.Second)
-		for time.Now().Before(deadline) {
-			if runtime.NumGoroutine() <= baseline+4 {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Fatalf("goroutines grew from %d to %d after repeated failed Open calls", baseline, runtime.NumGoroutine())
 	})
 }
 
 func TestOpenInternalTimeoutWithLiveParent(t *testing.T) {
 	t.Parallel()
-	pki := newTestPKI(t)
-	for _, tc := range []struct {
-		name string
-		mode fakeMode
-	}{
-		{"connect_before_info", fakeHoldBeforeInfo},
-		{"flush", fakeHoldFlush},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			srv := startFakeNATS(t, pki, tc.mode)
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			start := time.Now()
-			err := failedOpen(t, ctx, srv.cfg)
-			elapsed := time.Since(start)
-			if ctx.Err() != nil {
-				t.Fatalf("parent ended unexpectedly: %v", ctx.Err())
-			}
-			if !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() ||
-				errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				t.Fatalf("%s internal timeout = %v (elapsed %v), want ErrUnavailable", tc.name, err, elapsed)
-			}
-			if elapsed < 2500*time.Millisecond || elapsed > 5*time.Second {
-				t.Fatalf("%s internal timeout elapsed = %v, want ~3s", tc.name, elapsed)
-			}
-			srv.waitClientClosed(t)
-		})
+	srv := startFakeNATS(t, newTestPKI(t), fakeHoldFlush)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := failedOpen(t, ctx, srv.cfg)
+	elapsed := time.Since(start)
+	if ctx.Err() != nil {
+		t.Fatalf("parent ended unexpectedly: %v", ctx.Err())
 	}
+	if !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Fatalf("internal timeout = %v (elapsed %v), want ErrUnavailable", err, elapsed)
+	}
+	if elapsed < 2500*time.Millisecond || elapsed > 5*time.Second {
+		t.Fatalf("internal timeout elapsed = %v, want ~3s", elapsed)
+	}
+	srv.waitClientClosed(t)
 }

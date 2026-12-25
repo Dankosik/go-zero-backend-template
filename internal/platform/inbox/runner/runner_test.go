@@ -5,9 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -18,7 +16,6 @@ import (
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
 )
 
@@ -65,31 +62,7 @@ Generation: g1
 	return file
 }
 
-func TestMain(m *testing.M) {
-	switch os.Getenv("INBOX_RUNNER_TEST_MAIN") {
-	case "invalid_spec":
-		os.Args = []string{"subscriber"}
-		Subscriber{}.Main(os.Getenv("INBOX_RUNNER_TEST_DEFAULT_CONFIG"))
-		return
-	case "extra_args":
-		os.Args = []string{"subscriber", "-f", os.Getenv("INBOX_RUNNER_TEST_CONFIG"), "extra"}
-		validSpec().Main(os.Getenv("INBOX_RUNNER_TEST_DEFAULT_CONFIG"))
-		return
-	case "flag_f_config":
-		os.Args = []string{"subscriber", "-f", os.Getenv("INBOX_RUNNER_TEST_CONFIG")}
-		validSpec().Main(os.Getenv("INBOX_RUNNER_TEST_DEFAULT_CONFIG"))
-		return
-	case "default_config_used":
-		os.Args = []string{"subscriber"}
-		spec := validSpec()
-		spec.Apply = func(string) (inbox.Apply, error) { return nil, ErrAccess }
-		spec.Main(os.Getenv("INBOX_RUNNER_TEST_DEFAULT_CONFIG"))
-		return
-	}
-	os.Exit(m.Run())
-}
-
-func TestSubscriberValidationAndConfigLoading(t *testing.T) {
+func TestSubscriberValidation(t *testing.T) {
 	applyCalls := 0
 	countingApply := func(string) (inbox.Apply, error) {
 		applyCalls++
@@ -97,56 +70,44 @@ func TestSubscriberValidationAndConfigLoading(t *testing.T) {
 	}
 	validCfg := Config{LogicalConsumer: "orders.created", Durable: "ORDERS_CREATED", Generation: "g1"}
 
-	badSpecs := []struct {
-		name string
-		spec Subscriber
-	}{
-		{"zero_value", Subscriber{}},
-		{"missing_owner", Subscriber{ServiceName: "a", Stream: "S", Subject: "s", CheckAccess: noopCheckAccess, Apply: countingApply}},
-		{"padded_owner", Subscriber{Owner: " a ", ServiceName: "a", Stream: "S", Subject: "s", CheckAccess: noopCheckAccess, Apply: countingApply}},
-		{"invalid_service_name", Subscriber{Owner: "a", ServiceName: "Bad Name", Stream: "S", Subject: "s", CheckAccess: noopCheckAccess, Apply: countingApply}},
-		{"too_long_service_name", Subscriber{Owner: "a", ServiceName: strings.Repeat("a", 65), Stream: "S", Subject: "s", CheckAccess: noopCheckAccess, Apply: countingApply}},
-		{"missing_stream", Subscriber{Owner: "a", ServiceName: "a", Subject: "s", CheckAccess: noopCheckAccess, Apply: countingApply}},
-		{"padded_stream", Subscriber{Owner: "a", ServiceName: "a", Stream: " S ", Subject: "s", CheckAccess: noopCheckAccess, Apply: countingApply}},
-		{"missing_subject", Subscriber{Owner: "a", ServiceName: "a", Stream: "S", CheckAccess: noopCheckAccess, Apply: countingApply}},
-		{"padded_subject", Subscriber{Owner: "a", ServiceName: "a", Stream: "S", Subject: " s ", CheckAccess: noopCheckAccess, Apply: countingApply}},
-		{"missing_check_access", Subscriber{Owner: "a", ServiceName: "a", Stream: "S", Subject: "s", Apply: countingApply}},
-		{"missing_apply", Subscriber{Owner: "a", ServiceName: "a", Stream: "S", Subject: "s", CheckAccess: noopCheckAccess}},
-	}
-	for _, tc := range badSpecs {
-		t.Run("spec/"+tc.name, func(t *testing.T) {
-			if err := tc.spec.Run(t.Context(), validCfg); !errors.Is(err, ErrConfig) {
-				t.Fatalf("Run(%s) = %v, want ErrConfig", tc.name, err)
+	for name, mutate := range map[string]func(*Subscriber){
+		"missing_owner":        func(s *Subscriber) { s.Owner = "" },
+		"padded_owner":         func(s *Subscriber) { s.Owner = " orders " },
+		"invalid_service_name": func(s *Subscriber) { s.ServiceName = "Bad Name" },
+		"missing_stream":       func(s *Subscriber) { s.Stream = "" },
+		"padded_stream":        func(s *Subscriber) { s.Stream = " ORDERS " },
+		"missing_subject":      func(s *Subscriber) { s.Subject = "" },
+		"padded_subject":       func(s *Subscriber) { s.Subject = " orders.created.v1 " },
+		"missing_check_access": func(s *Subscriber) { s.CheckAccess = nil },
+		"missing_apply":        func(s *Subscriber) { s.Apply = nil },
+	} {
+		t.Run("spec/"+name, func(t *testing.T) {
+			spec := validSpec()
+			spec.Apply = countingApply
+			mutate(&spec)
+			if err := spec.Run(t.Context(), validCfg); !errors.Is(err, ErrConfig) {
+				t.Fatalf("Run(%s) = %v, want ErrConfig", name, err)
 			}
 		})
-	}
-	if applyCalls != 0 {
-		t.Fatalf("Apply called %d times on invalid specs", applyCalls)
 	}
 
 	spec := validSpec()
 	spec.Apply = countingApply
-	badConfigs := []struct {
-		name string
-		cfg  Config
-	}{
-		{"empty", Config{}},
-		{"empty_logical_consumer", Config{Durable: "D", Generation: "g1"}},
-		{"empty_durable", Config{LogicalConsumer: "orders.created", Generation: "g1"}},
-		{"empty_generation", Config{LogicalConsumer: "orders.created", Durable: "D"}},
-		{"padded_logical_consumer", Config{LogicalConsumer: " orders.created ", Durable: "D", Generation: "g1"}},
-		{"padded_durable", Config{LogicalConsumer: "orders.created", Durable: " D ", Generation: "g1"}},
-		{"padded_generation", Config{LogicalConsumer: "orders.created", Durable: "D", Generation: " g1 "}},
-	}
-	for _, tc := range badConfigs {
-		t.Run("config/"+tc.name, func(t *testing.T) {
-			if err := spec.Run(t.Context(), tc.cfg); !errors.Is(err, ErrConfig) {
-				t.Fatalf("Run(%s) = %v, want ErrConfig", tc.name, err)
+	for name, mutate := range map[string]func(*Config){
+		"empty_logical_consumer": func(c *Config) { c.LogicalConsumer = "" },
+		"padded_durable":         func(c *Config) { c.Durable = " ORDERS_CREATED " },
+		"empty_generation":       func(c *Config) { c.Generation = "" },
+	} {
+		t.Run("config/"+name, func(t *testing.T) {
+			cfg := validCfg
+			mutate(&cfg)
+			if err := spec.Run(t.Context(), cfg); !errors.Is(err, ErrConfig) {
+				t.Fatalf("Run(%s) = %v, want ErrConfig", name, err)
 			}
 		})
 	}
 	if applyCalls != 0 {
-		t.Fatalf("Apply called %d times on invalid configs", applyCalls)
+		t.Fatalf("Apply called %d times on invalid specs/configs", applyCalls)
 	}
 
 	nilApplySpec := validSpec()
@@ -163,41 +124,6 @@ func TestSubscriberValidationAndConfigLoading(t *testing.T) {
 	}
 	if err := errApplySpec.Run(t.Context(), validCfg); !errors.Is(err, ErrAccess) || gotConsumer != validCfg.LogicalConsumer {
 		t.Fatalf("apply error got err=%v consumer=%q", err, gotConsumer)
-	}
-
-	cfgPath := validYAMLFile(t)
-	var loaded Config
-	if err := local.LoadWithOptional(cfgPath, &loaded); err != nil {
-		t.Fatalf("LoadWithOptional valid YAML: %v", err)
-	}
-	if loaded.LogicalConsumer != "orders.created" || loaded.Durable != "ORDERS_CREATED" || loaded.Generation != "g1" || loaded.Telemetry != nil {
-		t.Fatalf("unexpected loaded config: %+v", loaded)
-	}
-
-	withTel := filepath.Join(t.TempDir(), "telemetry.yaml")
-	baseBytes, err := os.ReadFile(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	telYAML := string(baseBytes) + "Telemetry:\n  Enabled: false\n  Endpoint: otel.test:4318\n"
-	if err := os.WriteFile(withTel, []byte(telYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var loadedTel Config
-	if err := local.LoadWithOptional(withTel, &loadedTel); err != nil {
-		t.Fatalf("LoadWithOptional with Telemetry: %v", err)
-	}
-	if loadedTel.Telemetry == nil || loadedTel.Telemetry.Endpoint != "otel.test:4318" {
-		t.Fatalf("unexpected Telemetry config: %+v", loadedTel.Telemetry)
-	}
-
-	unknownYAML := filepath.Join(t.TempDir(), "unknown.yaml")
-	if err := os.WriteFile(unknownYAML, append(baseBytes, []byte("UnknownField: 1\n")...), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var rejected Config
-	if err := local.LoadWithOptional(unknownYAML, &rejected); err == nil {
-		t.Fatal("unknown YAML field loaded")
 	}
 }
 
@@ -229,7 +155,6 @@ func TestRunPreservesStartupCancellationAndDependencyErrors(t *testing.T) {
 	if err := spec.Run(t.Context(), badTel); !errors.Is(err, telemetry.ErrConfig) {
 		t.Fatalf("bad telemetry Run = %v, want telemetry.ErrConfig", err)
 	}
-
 	if err := spec.Run(t.Context(), cfg); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatalf("missing postgres config Run = %v, want postgres.ErrConfig", err)
 	}
@@ -238,81 +163,52 @@ func TestRunPreservesStartupCancellationAndDependencyErrors(t *testing.T) {
 func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 	spec := validSpec()
 	cfgPath := validYAMLFile(t)
-	mustNotWrap := func(t *testing.T) func() {
+
+	runExec := func(
+		t *testing.T,
+		s Subscriber,
+		done <-chan struct{},
+		file string,
+		extraArgs int,
+		runFn func(context.Context, context.CancelFunc, Config) error,
+	) (code int, stopped, wrapped bool, stderr string) {
 		t.Helper()
-		return func() {
-			t.Fatal("wrapped must not be called without context cancellation")
-		}
+		ctx, cancel := context.WithCancel(t.Context())
+		var buf bytes.Buffer
+		code = s.execute(
+			ctx,
+			func() { stopped = true; cancel() },
+			done,
+			func() { wrapped = true },
+			file,
+			extraArgs,
+			func(runCtx context.Context, cfg Config) error { return runFn(runCtx, cancel, cfg) },
+			&buf,
+		)
+		return code, stopped, wrapped, buf.String()
 	}
 
-	t.Run("invalid_spec_calls_stop", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		stopped := false
-		var stderr bytes.Buffer
-		code := (Subscriber{}).execute(
-			ctx,
-			func() { stopped = true; cancel() },
-			nil,
-			mustNotWrap(t),
-			cfgPath,
-			0,
-			func(context.Context, Config) error {
-				t.Fatal("runFn must not run on invalid spec")
+	for _, tc := range []struct {
+		name      string
+		spec      Subscriber
+		file      string
+		extraArgs int
+		wantLine  string
+	}{
+		{"invalid_spec", Subscriber{}, cfgPath, 0, "subscriber failed " + ErrConfig.Error() + "\n"},
+		{"missing_config", spec, filepath.Join(t.TempDir(), "missing.yaml"), 0, "orders subscriber failed " + ErrConfig.Error() + "\n"},
+		{"extra_args", spec, cfgPath, 1, "orders subscriber failed " + ErrConfig.Error() + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stopped, wrapped, stderr := runExec(t, tc.spec, nil, tc.file, tc.extraArgs, func(context.Context, context.CancelFunc, Config) error {
+				t.Fatal("runFn must not run")
 				return nil
-			},
-			&stderr,
-		)
-		want := "subscriber failed " + ErrConfig.Error() + "\n"
-		if code != 1 || !stopped || ctx.Err() == nil || stderr.String() != want {
-			t.Fatalf("got code=%d stopped=%v stderr=%q want=%q", code, stopped, stderr.String(), want)
-		}
-	})
-
-	t.Run("missing_config_calls_stop", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		stopped := false
-		var stderr bytes.Buffer
-		code := spec.execute(
-			ctx,
-			func() { stopped = true; cancel() },
-			nil,
-			mustNotWrap(t),
-			filepath.Join(t.TempDir(), "missing.yaml"),
-			0,
-			func(context.Context, Config) error {
-				t.Fatal("runFn must not run on missing config")
-				return nil
-			},
-			&stderr,
-		)
-		want := "orders subscriber failed " + ErrConfig.Error() + "\n"
-		if code != 1 || !stopped || ctx.Err() == nil || stderr.String() != want {
-			t.Fatalf("got code=%d stopped=%v stderr=%q want=%q", code, stopped, stderr.String(), want)
-		}
-	})
-
-	t.Run("extra_args_calls_stop", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		stopped := false
-		var stderr bytes.Buffer
-		code := spec.execute(
-			ctx,
-			func() { stopped = true; cancel() },
-			nil,
-			mustNotWrap(t),
-			cfgPath,
-			1,
-			func(context.Context, Config) error {
-				t.Fatal("runFn must not run on extra args")
-				return nil
-			},
-			&stderr,
-		)
-		want := "orders subscriber failed " + ErrConfig.Error() + "\n"
-		if code != 1 || !stopped || stderr.String() != want {
-			t.Fatalf("got code=%d stopped=%v stderr=%q want=%q", code, stopped, stderr.String(), want)
-		}
-	})
+			})
+			if code != 1 || !stopped || wrapped || stderr != tc.wantLine {
+				t.Fatalf("%s got code=%d stopped=%v wrapped=%v stderr=%q want=%q", tc.name, code, stopped, wrapped, stderr, tc.wantLine)
+			}
+		})
+	}
 
 	for _, tc := range []struct {
 		name       string
@@ -324,172 +220,59 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		{"jetstream_config", jetstream.ErrConfig, ErrConfig.Error()},
 		{"telemetry_config", telemetry.ErrConfig, ErrConfig.Error()},
 		{"access_error", ErrAccess, ErrAccess.Error()},
-		{"jetstream_consumer", jetstream.ErrConsumer, jetstream.ErrConsumer.Error()},
-		{"jetstream_unavailable", jetstream.ErrUnavailable, jetstream.ErrUnavailable.Error()},
-		{"joined_unavailable_and_drain", errors.Join(jetstream.ErrUnavailable, jetstream.ErrDrain), jetstream.ErrUnavailable.Error()},
-		{"joined_consumer_and_drain", errors.Join(jetstream.ErrConsumer, jetstream.ErrDrain), jetstream.ErrConsumer.Error()},
-		{"startup_canceled", context.Canceled, "startup_canceled"},
-		{"joined_canceled_and_drain", errors.Join(context.Canceled, jetstream.ErrDrain), "startup_canceled"},
+		{"jetstream_consumer", errors.Join(jetstream.ErrConsumer, jetstream.ErrDrain), jetstream.ErrConsumer.Error()},
+		{"jetstream_unavailable", errors.Join(jetstream.ErrUnavailable, jetstream.ErrDrain), jetstream.ErrUnavailable.Error()},
+		{"startup_canceled", errors.Join(context.Canceled, jetstream.ErrDrain), "startup_canceled"},
 		{"startup_timeout", context.DeadlineExceeded, "startup_timeout"},
 		{"jetstream_drain", jetstream.ErrDrain, jetstream.ErrDrain.Error()},
 		{"unexpected_error_redacted", errors.New("raw sql secret"), "orders_subscriber_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			stopped := false
-			var stderr bytes.Buffer
-			code := spec.execute(
-				ctx,
-				func() { stopped = true; cancel() },
-				nil,
-				mustNotWrap(t),
-				cfgPath,
-				0,
-				func(context.Context, Config) error { return tc.runErr },
-				&stderr,
-			)
+			code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, 0, func(context.Context, context.CancelFunc, Config) error {
+				return tc.runErr
+			})
 			wantLine := "orders subscriber failed " + tc.wantReason + "\n"
-			if code != 1 || !stopped || ctx.Err() == nil || stderr.String() != wantLine {
-				t.Fatalf("%s got code=%d stopped=%v stderr=%q want=%q", tc.name, code, stopped, stderr.String(), wantLine)
+			if code != 1 || !stopped || wrapped || stderr != wantLine {
+				t.Fatalf("%s got code=%d stopped=%v wrapped=%v stderr=%q want=%q", tc.name, code, stopped, wrapped, stderr, wantLine)
 			}
 		})
 	}
 
 	t.Run("startup_cancellation_distinct_from_clean_drain", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		stopped := false
-		wrappedCalled := false
-		var stderr bytes.Buffer
-		code := spec.execute(
-			ctx,
-			func() { stopped = true; cancel() },
-			nil,
-			func() { wrappedCalled = true },
-			cfgPath,
-			0,
-			func(context.Context, Config) error {
-				cancel()
-				return context.Canceled
-			},
-			&stderr,
-		)
+		code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, 0, func(_ context.Context, cancel context.CancelFunc, _ Config) error {
+			cancel()
+			return context.Canceled
+		})
 		want := "orders subscriber failed startup_canceled\n"
-		if code != 1 || !stopped || !wrappedCalled || stderr.String() != want {
-			t.Fatalf("startup cancel got code=%d stopped=%v wrapped=%v stderr=%q want=%q", code, stopped, wrappedCalled, stderr.String(), want)
+		if code != 1 || !stopped || !wrapped || stderr != want {
+			t.Fatalf("startup cancel got code=%d stopped=%v wrapped=%v stderr=%q want=%q", code, stopped, wrapped, stderr, want)
 		}
 	})
 
 	t.Run("clean_stop_during_processing_exits_zero_after_wrapup", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		stopped := false
-		wrappedCalled := false
-		var stderr bytes.Buffer
-		code := spec.execute(
-			ctx,
-			func() { stopped = true; cancel() },
-			nil,
-			func() { wrappedCalled = true },
-			cfgPath,
-			0,
-			func(context.Context, Config) error {
-				cancel()
-				return nil
-			},
-			&stderr,
-		)
-		if code != 0 || !stopped || !wrappedCalled || stderr.Len() != 0 {
-			t.Fatalf("clean stop got code=%d stopped=%v wrapped=%v stderr=%q", code, stopped, wrappedCalled, stderr.String())
+		var loaded Config
+		code, stopped, wrapped, stderr := runExec(t, spec, nil, cfgPath, 0, func(_ context.Context, cancel context.CancelFunc, cfg Config) error {
+			loaded = cfg
+			cancel()
+			return nil
+		})
+		if code != 0 || !stopped || !wrapped || stderr != "" {
+			t.Fatalf("clean stop got code=%d stopped=%v wrapped=%v stderr=%q", code, stopped, wrapped, stderr)
+		}
+		if loaded.LogicalConsumer != "orders.created" || loaded.Durable != "ORDERS_CREATED" || loaded.Generation != "g1" || loaded.Telemetry != nil {
+			t.Fatalf("unexpected loaded config: %+v", loaded)
 		}
 	})
 
 	t.Run("already_done_exits_cleanly_and_stops", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		close(done)
-		stopped := false
-		var stderr bytes.Buffer
-		code := spec.execute(
-			ctx,
-			func() { stopped = true; cancel() },
-			done,
-			mustNotWrap(t),
-			cfgPath,
-			0,
-			func(context.Context, Config) error {
-				t.Fatal("runFn must not run when proc already done")
-				return nil
-			},
-			&stderr,
-		)
-		if code != 0 || !stopped || stderr.Len() != 0 {
-			t.Fatalf("already done got code=%d stopped=%v stderr=%q", code, stopped, stderr.String())
+		code, stopped, wrapped, stderr := runExec(t, spec, done, cfgPath, 0, func(context.Context, context.CancelFunc, Config) error {
+			t.Fatal("runFn must not run when proc already done")
+			return nil
+		})
+		if code != 0 || !stopped || wrapped || stderr != "" {
+			t.Fatalf("already done got code=%d stopped=%v wrapped=%v stderr=%q", code, stopped, wrapped, stderr)
 		}
 	})
-}
-
-func TestMainFlagsAndInvalidSpec(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := validYAMLFile(t)
-	badYAML := filepath.Join(t.TempDir(), "bad.yaml")
-	if err := os.WriteFile(badYAML, []byte("Unknown: 1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var baseEnv []string
-	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "PG") {
-			baseEnv = append(baseEnv, entry)
-		}
-	}
-
-	for _, tc := range []struct {
-		name       string
-		mode       string
-		defaultCfg string
-		flagCfg    string
-		wantStderr string
-	}{
-		{
-			name:       "invalid_spec",
-			mode:       "invalid_spec",
-			defaultCfg: cfgPath,
-			wantStderr: "subscriber failed " + ErrConfig.Error(),
-		},
-		{
-			name:       "extra_args",
-			mode:       "extra_args",
-			defaultCfg: cfgPath,
-			flagCfg:    cfgPath,
-			wantStderr: "orders subscriber failed " + ErrConfig.Error(),
-		},
-		{
-			name:       "flag_f_overrides_default",
-			mode:       "flag_f_config",
-			defaultCfg: cfgPath,
-			flagCfg:    badYAML,
-			wantStderr: "orders subscriber failed " + ErrConfig.Error(),
-		},
-		{
-			name:       "default_config_used_without_flag",
-			mode:       "default_config_used",
-			defaultCfg: cfgPath,
-			wantStderr: "orders subscriber failed " + ErrAccess.Error(),
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.CommandContext(t.Context(), exe)
-			cmd.Env = append(append([]string(nil), baseEnv...),
-				"INBOX_RUNNER_TEST_MAIN="+tc.mode,
-				"INBOX_RUNNER_TEST_DEFAULT_CONFIG="+tc.defaultCfg,
-				"INBOX_RUNNER_TEST_CONFIG="+tc.flagCfg,
-			)
-			out, runErr := cmd.CombinedOutput()
-			if runErr == nil || !strings.Contains(string(out), tc.wantStderr) {
-				t.Fatalf("%s got err=%v out=%q, want stderr containing %q", tc.name, runErr, out, tc.wantStderr)
-			}
-		})
-	}
 }

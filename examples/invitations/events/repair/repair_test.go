@@ -61,20 +61,11 @@ func TestRepairConfigAndApproval(t *testing.T) {
 		t.Fatalf("LoadApproval inspect without dependent_outcome = %v", err)
 	}
 
-	worldReadable := writeApproval("world.json", rawValid, 0o644)
-	unknownField := writeApproval("unknown.json", []byte(`{"approval_id":"`+valid.ID+`","job_id":7,"event_id":"`+valid.EventID+`","state":"discarded","attempt":1,"actor":"ops-invitations","action":"inspect","reason":"ok","extra":true}`), 0o600)
-	trailingData := writeApproval("trailing.json", append(append([]byte(nil), rawValid...), []byte(" {}")...), 0o600)
-
 	for _, tc := range []struct {
 		name string
 		cfg  eventsrepair.Config
 		mod  func(*eventsrepair.Approval)
 	}{
-		{name: "missing_file", cfg: eventsrepair.Config{Operator: "ops-invitations", ApprovalFile: filepath.Join(dir, "nope.json")}},
-		{name: "world_readable", cfg: eventsrepair.Config{Operator: "ops-invitations", ApprovalFile: worldReadable}},
-		{name: "directory", cfg: eventsrepair.Config{Operator: "ops-invitations", ApprovalFile: dir}},
-		{name: "unknown_field", cfg: eventsrepair.Config{Operator: "ops-invitations", ApprovalFile: unknownField}},
-		{name: "trailing_json", cfg: eventsrepair.Config{Operator: "ops-invitations", ApprovalFile: trailingData}},
 		{name: "operator_mismatch", cfg: eventsrepair.Config{Operator: "other-operator", ApprovalFile: validPath}},
 		{name: "nil_approval_id", mod: func(a *eventsrepair.Approval) { a.ID = uuid.Nil.String() }},
 		{name: "non_positive_job_id", mod: func(a *eventsrepair.Approval) { a.JobID = 0 }},

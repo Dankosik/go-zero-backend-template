@@ -20,7 +20,7 @@
 
 ## Copy and verify
 
-Copy `internal/platform/{endpoint,runtime,secretfile,tlsroots,redis}` + `deploy/valkey.conf`; exclude `examples/notes/integration`, `tests/fixtures/probe`, `ImmutableSource`. `cache_test.go` uses `github.com/alicebob/miniredis/v2/server` (test-only; unlinked in prod; omit `_test.go` to keep out of `go.mod`).
+Copy `internal/platform/{endpoint,runtime,secretfile,tlsroots,redis}` + `deploy/valkey.conf`; exclude `examples/notes/integration`, `tests/fixtures/probe`, `ImmutableSource`.
 
 ```sh
 go test -race -count=1 ./internal/platform/redis/...

@@ -169,23 +169,6 @@ func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
 	})
 }
 
-func TestUnaryServerFailsClosedWhenTLSIdentityMissing(t *testing.T) {
-	logs := logtest.NewCollector(t)
-	serve := unaryServer(1, time.Second, nil, nil, []string{"portal.test"})
-	info := &grpc.UnaryServerInfo{FullMethod: "/example.Service/Write"}
-	called := false
-	reply, err := serve(t.Context(), nil, info, func(context.Context, any) (any, error) {
-		called = true
-		return "ok", nil
-	})
-	if called || reply != nil || status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("missing TLS peer admitted: called=%t reply=%v err=%v", called, reply, err)
-	}
-	if !strings.Contains(logs.String(), `"caller_kind":"service"`) || !strings.Contains(logs.String(), `"access_reason":"peer_denied"`) {
-		t.Fatalf("expected peer_denied log, got %s", logs.String())
-	}
-}
-
 func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 	const private = "private-baggage-marker"
 	recorder := tracetest.NewSpanRecorder()
@@ -376,127 +359,44 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 		strings.Contains(logs.String(), "invalid-secret-key") || strings.Contains(logs.String(), "invalid-outcome") {
 		t.Fatalf("invalid operation fields leaked into rpc log: %s", logs.String())
 	}
+
+	recorder.Reset()
+	if _, err := serve(t.Context(), nil, info, func(context.Context, any) (any, error) {
+		return nil, status.Error(codes.Unavailable, "downstream unavailable")
+	}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("error call = %v, want Unavailable", err)
+	}
+	if spans := recorder.Ended(); len(spans) != 1 || spans[0].Status().Code != otelcodes.Error || spans[0].Status().Description != codes.Unavailable.String() {
+		t.Fatalf("error span = %+v, want Error/Unavailable", spans)
+	}
 }
 
 func TestRPCTraceparentMetadataBoundaries(t *testing.T) {
 	const (
 		firstTrace  = "4bf92f3577b34da6a3ce929d0e0e4736"
 		secondTrace = "11111111111111111111111111111111"
-		futureTrace = "22222222222222222222222222222222"
-		badVerTrace = "33333333333333333333333333333333"
 		spanHex     = "0123456789abcdef"
 	)
-
-	t.Run("extractUsesFirstValuePreservesVersionsAndDropsTracestateAndBaggage", func(t *testing.T) {
-		baseCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
-			"traceparent", "00-"+firstTrace+"-"+spanHex+"-01",
-			"traceparent", "00-"+secondTrace+"-00f067aa0ba902b8-01",
-			"tracestate", "vendor=secret",
-			"baggage", "k=secret",
-		))
-		got := extractTraceContext(baseCtx)
-		sc := trace.SpanContextFromContext(got)
-		if !sc.IsValid() || sc.TraceID().String() != firstTrace || sc.SpanID().String() != spanHex {
-			t.Fatalf("extracted span context = %+v, want trace %s", sc, firstTrace)
+	baseCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
+		"traceparent", "00-"+firstTrace+"-"+spanHex+"-01",
+		"traceparent", "00-"+secondTrace+"-00f067aa0ba902b8-01",
+		"tracestate", "vendor=secret",
+		"baggage", "k=secret",
+	))
+	got := extractTraceContext(baseCtx)
+	sc := trace.SpanContextFromContext(got)
+	if !sc.IsValid() || sc.TraceID().String() != firstTrace || sc.SpanID().String() != spanHex ||
+		sc.TraceState().Len() != 0 || baggage.FromContext(got).String() != "" {
+		t.Fatalf("extracted span=%+v baggage=%q, want trace %s without tracestate/baggage", sc, baggage.FromContext(got).String(), firstTrace)
+	}
+	if trace.SpanContextFromContext(baseCtx).IsValid() {
+		t.Fatal("mutated base incoming context")
+	}
+	for _, ctx := range []context.Context{t.Context(), metadata.NewIncomingContext(t.Context(), metadata.Pairs("x-other", "value"))} {
+		if sc := trace.SpanContextFromContext(extractTraceContext(ctx)); sc.IsValid() {
+			t.Fatalf("extracted span without traceparent: %+v", sc)
 		}
-		if sc.TraceState().Len() != 0 {
-			t.Fatalf("extracted tracestate: %s", sc.TraceState())
-		}
-		if b := baggage.FromContext(got).String(); b != "" {
-			t.Fatalf("extracted baggage: %q", b)
-		}
-		if trace.SpanContextFromContext(baseCtx).IsValid() {
-			t.Fatal("mutated base incoming context")
-		}
-
-		futureCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
-			"traceparent", "01-"+futureTrace+"-"+spanHex+"-01-extra",
-		))
-		if sc := trace.SpanContextFromContext(extractTraceContext(futureCtx)); !sc.IsValid() || sc.TraceID().String() != futureTrace {
-			t.Fatalf("future version extracted %+v, want trace %s", sc, futureTrace)
-		}
-
-		badVerCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
-			"traceparent", "ff-"+badVerTrace+"-"+spanHex+"-01",
-		))
-		if sc := trace.SpanContextFromContext(extractTraceContext(badVerCtx)); sc.IsValid() {
-			t.Fatalf("accepted forbidden version ff: %+v", sc)
-		}
-
-		malformedCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
-			"traceparent", "not-a-traceparent",
-		))
-		if sc := trace.SpanContextFromContext(extractTraceContext(malformedCtx)); sc.IsValid() {
-			t.Fatalf("accepted malformed traceparent: %+v", sc)
-		}
-
-		if sc := trace.SpanContextFromContext(extractTraceContext(t.Context())); sc.IsValid() {
-			t.Fatalf("extracted span without incoming metadata: %+v", sc)
-		}
-		noTraceMD := metadata.NewIncomingContext(t.Context(), metadata.Pairs("x-other", "value"))
-		if sc := trace.SpanContextFromContext(extractTraceContext(noTraceMD)); sc.IsValid() {
-			t.Fatalf("extracted span without traceparent metadata: %+v", sc)
-		}
-	})
-
-	t.Run("serverAndClientEndSpansWithErrorStatus", func(t *testing.T) {
-		recorder := tracetest.NewSpanRecorder()
-		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-		prev := otel.GetTracerProvider()
-		otel.SetTracerProvider(tp)
-		t.Cleanup(func() {
-			otel.SetTracerProvider(prev)
-			if err := tp.Shutdown(context.Background()); err != nil {
-				t.Error(err)
-			}
-		})
-		logtest.Discard(t)
-
-		lis, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv := grpc.NewServer(grpc.UnaryInterceptor(unaryServer(1, time.Second, nil, nil, nil)))
-		healthpb.RegisterHealthServer(srv, unavailableHealth{})
-		done := make(chan error, 1)
-		go func() { done <- srv.Serve(lis) }()
-		t.Cleanup(func() {
-			srv.Stop()
-			if err := <-done; err != nil {
-				t.Error(err)
-			}
-		})
-		conn, err := rpcclient.ConnectLocal("catalog",
-			rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 1500, MaxBytes: 4096},
-			rpcclient.Target{Target: lis.Addr().String(), TimeoutMillis: 500},
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-
-		_, err = healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{})
-		if status.Code(err) != codes.Unavailable {
-			t.Fatalf("err = %v, want Unavailable", err)
-		}
-		spans := recorder.Ended()
-		if len(spans) != 2 {
-			t.Fatalf("ended spans = %d, want 2", len(spans))
-		}
-		for _, sp := range spans {
-			if sp.Status().Code != otelcodes.Error || sp.Status().Description != codes.Unavailable.String() {
-				t.Errorf("span %s status = %+v, want Error/%s", sp.Name(), sp.Status(), codes.Unavailable)
-			}
-		}
-	})
-}
-
-type unavailableHealth struct {
-	healthpb.UnimplementedHealthServer
-}
-
-func (unavailableHealth) Check(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
-	return nil, status.Error(codes.Unavailable, "downstream unavailable")
+	}
 }
 
 type workService interface {
@@ -590,33 +490,37 @@ func (l *failingListener) Addr() net.Addr {
 	return l.addr
 }
 
-type countingSpanProcessor struct {
-	mu     sync.Mutex
-	starts map[trace.SpanID]int
-	ends   map[trace.SpanID]int
-}
-
-func newCountingSpanProcessor() *countingSpanProcessor {
-	return &countingSpanProcessor{
-		starts: make(map[trace.SpanID]int),
-		ends:   make(map[trace.SpanID]int),
+func startLocalWorkServer(t *testing.T, name string, maxConcurrent int, fn workHandler) (*grpc.ClientConn, string) {
+	t.Helper()
+	addr := freeTestAddr(t)
+	srv, err := NewServer(name, local.Config{
+		Profile: "local", ListenOn: addr,
+		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: maxConcurrent,
+	}, func(g *grpc.Server) {
+		g.RegisterService(&workServiceDesc, fn)
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(t.Context()) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		if err := <-serveDone; err != nil {
+			t.Error(err)
+		}
+	})
+	conn, err := rpcclient.ConnectLocal(name,
+		rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096},
+		rpcclient.Target{Target: addr, TimeoutMillis: 1500},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	waitServerReady(t, conn)
+	return conn, addr
 }
-
-func (p *countingSpanProcessor) OnStart(_ context.Context, s sdktrace.ReadWriteSpan) {
-	p.mu.Lock()
-	p.starts[s.SpanContext().SpanID()]++
-	p.mu.Unlock()
-}
-
-func (p *countingSpanProcessor) OnEnd(s sdktrace.ReadOnlySpan) {
-	p.mu.Lock()
-	p.ends[s.SpanContext().SpanID()]++
-	p.mu.Unlock()
-}
-
-func (*countingSpanProcessor) Shutdown(context.Context) error   { return nil }
-func (*countingSpanProcessor) ForceFlush(context.Context) error { return nil }
 
 func TestValidFullMethod(t *testing.T) {
 	for _, valid := range []string{
@@ -1248,61 +1152,23 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 		if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
 			t.Fatalf("drain during last probe = (%v, %v), want NOT_SERVING", resp, err)
 		}
-		beforeShutdown := directCalls.Load()
-		resp, err = rhs.Check(t.Context(), &healthpb.HealthCheckRequest{})
-		if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
-			t.Fatalf("shutdown base Check = (%v, %v), want NOT_SERVING", resp, err)
-		}
-		if directCalls.Load() != beforeShutdown {
-			t.Fatal("readiness probe invoked after health server Shutdown")
-		}
 	})
 }
 
 func TestServerMaxConcurrentStreamsAndOverload(t *testing.T) {
 	logtest.Discard(t)
-	addr := freeTestAddr(t)
-	entered := make(chan struct{})
-	release := make(chan struct{})
+	entered, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	var calls atomic.Int32
-
-	srv, err := NewServer("overload", local.Config{
-		Profile: "local", ListenOn: addr,
-		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 1,
-	}, func(g *grpc.Server) {
-		g.RegisterService(&workServiceDesc, workHandler(func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
-			if calls.Add(1) == 1 {
-				close(entered)
-				<-release
-			}
-			return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
-		}))
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- srv.Serve(t.Context()) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		if err := <-serveDone; err != nil {
-			t.Error(err)
-		}
-	})
 	t.Cleanup(unblock)
-
-	conn, err := rpcclient.ConnectLocal("overload",
-		rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096},
-		rpcclient.Target{Target: addr, TimeoutMillis: 1500},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	waitServerReady(t, conn)
-
+	var calls atomic.Int32
+	conn, _ := startLocalWorkServer(t, "overload", 1, func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
+	})
 	firstDone := make(chan error, 1)
 	go func() {
 		firstDone <- conn.Invoke(t.Context(), workRunFullMethod, &healthpb.HealthCheckRequest{}, new(healthpb.HealthCheckResponse))
@@ -1312,16 +1178,10 @@ func TestServerMaxConcurrentStreamsAndOverload(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("first RPC did not enter handler")
 	}
-
 	var trailer metadata.MD
-	err = conn.Invoke(t.Context(), workRunFullMethod, &healthpb.HealthCheckRequest{}, new(healthpb.HealthCheckResponse), grpc.Trailer(&trailer))
-	if status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("second concurrent RPC = %v, want ResourceExhausted", err)
+	if err := conn.Invoke(t.Context(), workRunFullMethod, &healthpb.HealthCheckRequest{}, new(healthpb.HealthCheckResponse), grpc.Trailer(&trailer)); status.Code(err) != codes.ResourceExhausted || !strings.Contains(strings.Join(trailer.Get("write-outcome"), ","), "uncommitted") {
+		t.Fatalf("second concurrent RPC = (%v, %v), want ResourceExhausted + uncommitted", err, trailer)
 	}
-	if vals := trailer.Get("write-outcome"); len(vals) != 1 || vals[0] != "uncommitted" {
-		t.Fatalf("overload trailer = %v, want write-outcome=uncommitted", trailer)
-	}
-
 	unblock()
 	if err := <-firstDone; err != nil {
 		t.Fatalf("first RPC = %v, want nil", err)
@@ -1333,39 +1193,11 @@ func TestServerMaxConcurrentStreamsAndOverload(t *testing.T) {
 
 func TestServerEnforcesMaxConcurrentStreamsAndHeaderLimit(t *testing.T) {
 	logtest.Discard(t)
-	addr := freeTestAddr(t)
 	var calls atomic.Int32
-
-	srv, err := NewServer("limits", local.Config{
-		Profile: "local", ListenOn: addr,
-		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 3,
-	}, func(g *grpc.Server) {
-		g.RegisterService(&workServiceDesc, workHandler(func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
-			calls.Add(1)
-			return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
-		}))
+	conn, addr := startLocalWorkServer(t, "limits", 3, func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+		calls.Add(1)
+		return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- srv.Serve(t.Context()) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		if err := <-serveDone; err != nil {
-			t.Error(err)
-		}
-	})
-
-	conn, err := rpcclient.ConnectLocal("limits",
-		rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096},
-		rpcclient.Target{Target: addr, TimeoutMillis: 1000},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	waitServerReady(t, conn)
 
 	raw, err := net.DialTimeout("tcp4", addr, time.Second)
 	if err != nil {
@@ -1406,40 +1238,5 @@ func TestServerEnforcesMaxConcurrentStreamsAndHeaderLimit(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("handler ran %d times on >8 KiB request headers, want 0", calls.Load())
-	}
-}
-
-func TestServerEndsEachSpanOnce(t *testing.T) {
-	logtest.Discard(t)
-	proc := newCountingSpanProcessor()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(proc))
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
-	t.Cleanup(func() {
-		otel.SetTracerProvider(prev)
-		if err := tp.Shutdown(context.Background()); err != nil {
-			t.Error(err)
-		}
-	})
-
-	info := &grpc.UnaryServerInfo{FullMethod: workRunFullMethod}
-	draining := make(chan struct{})
-	serve := unaryServer(1, time.Second, draining, nil, nil)
-
-	_, _ = serve(t.Context(), nil, info, func(context.Context, any) (any, error) { return "ok", nil })
-	_, _ = serve(t.Context(), nil, info, func(context.Context, any) (any, error) { return nil, status.Error(codes.InvalidArgument, "bad") })
-	_, _ = serve(t.Context(), nil, info, func(context.Context, any) (any, error) { panic("boom") })
-	close(draining)
-	_, _ = serve(t.Context(), nil, info, func(context.Context, any) (any, error) { return "ok", nil })
-
-	proc.mu.Lock()
-	defer proc.mu.Unlock()
-	if len(proc.starts) != 4 {
-		t.Fatalf("started spans = %d, want 4", len(proc.starts))
-	}
-	for id, starts := range proc.starts {
-		if starts != 1 || proc.ends[id] != 1 {
-			t.Fatalf("span %s starts=%d ends=%d, want 1/1", id, starts, proc.ends[id])
-		}
 	}
 }

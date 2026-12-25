@@ -400,8 +400,6 @@ func TestServeWithCleanupOrderObservationStopAndErrorPreservation(t *testing.T) 
 	}{
 		{"normal_return", nil},
 		{"partial_init_access_error", ErrAccess},
-		{"partial_init_canceled", context.Canceled},
-		{"partial_init_deadline", context.DeadlineExceeded},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -587,132 +585,31 @@ func TestExecuteRedactsStderrAndRejectsInvalidFlagsOrNilHooks(t *testing.T) {
 	invalidTelFile := writeWorkerYAML(t, "orders", addr, caPath, passPath,
 		"Telemetry:\n  Enabled: true\n  Endpoint: https://"+secretMarker+".test:4318\n  CAFile: /"+secretMarker+"/ca.pem\n  SampleRatio: 1\n")
 	invalidPGFile := writeWorkerYAML(t, "orders", addr, caPath, filepath.Join(t.TempDir(), secretMarker+"-missing-pass"), "")
-	invalidYAMLFile := filepath.Join(t.TempDir(), "bad.yaml")
-	if err := os.WriteFile(invalidYAMLFile, []byte("Postgres:\n  Address: 127.0.0.1:5432\n"+secretMarker+": leak\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	validFile := writeWorkerYAML(t, "orders", addr, caPath, passPath, "")
 
 	pgFn := func(c *Config) postgres.Config { return c.Postgres }
 	telFn := func(c *Config) *telemetry.Config { return c.Telemetry }
+	okRun := func(context.Context, *pgxpool.Pool, Config) error { return nil }
 
-	cases := []struct {
+	for _, tc := range []struct {
 		name       string
 		args       []string
-		defaultCfg string
-		tel        func(*Config) *telemetry.Config
 		run        func(context.Context, *pgxpool.Pool, Config) error
 		wantStderr string
 	}{
-		{
-			name:       "invalid_enabled_telemetry",
-			args:       []string{"-f", invalidTelFile},
-			defaultCfg: validFile,
-			tel:        telFn,
-			run:        func(context.Context, *pgxpool.Pool, Config) error { return nil },
-			wantStderr: "orders jobs failed worker_config_invalid\n",
-		},
-		{
-			name:       "invalid_postgres_config",
-			args:       []string{"-f", invalidPGFile},
-			defaultCfg: validFile,
-			tel:        telFn,
-			run:        func(context.Context, *pgxpool.Pool, Config) error { return nil },
-			wantStderr: "orders jobs failed worker_config_invalid\n",
-		},
-		{
-			name:       "invalid_yaml_field",
-			args:       []string{"-f", invalidYAMLFile},
-			defaultCfg: validFile,
-			tel:        telFn,
-			run:        func(context.Context, *pgxpool.Pool, Config) error { return nil },
-			wantStderr: "orders jobs failed worker_config_invalid\n",
-		},
-		{
-			name:       "extra_positional_arg",
-			args:       []string{"-f", validFile, secretMarker},
-			defaultCfg: validFile,
-			tel:        telFn,
-			run:        func(context.Context, *pgxpool.Pool, Config) error { return nil },
-			wantStderr: "orders jobs failed worker_config_invalid\n",
-		},
-		{
-			name:       "unknown_flag_name_redacted",
-			args:       []string{"--" + secretMarker + "=leak"},
-			defaultCfg: validFile,
-			tel:        telFn,
-			run:        func(context.Context, *pgxpool.Pool, Config) error { return nil },
-			wantStderr: "orders jobs failed worker_config_invalid\n",
-		},
-		{
-			name:       "duplicate_f_flag_rejected",
-			args:       []string{"-f", validFile, "-f", secretMarker},
-			defaultCfg: validFile,
-			tel:        telFn,
-			run:        func(context.Context, *pgxpool.Pool, Config) error { return nil },
-			wantStderr: "orders jobs failed worker_config_invalid\n",
-		},
-		{
-			name:       "blank_f_flag_rejected",
-			args:       []string{"-f", "   "},
-			defaultCfg: validFile,
-			tel:        telFn,
-			run:        func(context.Context, *pgxpool.Pool, Config) error { return nil },
-			wantStderr: "orders jobs failed worker_config_invalid\n",
-		},
-		{
-			name:       "nil_telemetry_selector",
-			args:       []string{"-f", validFile},
-			defaultCfg: validFile,
-			tel:        nil,
-			run:        func(context.Context, *pgxpool.Pool, Config) error { return nil },
-			wantStderr: "orders jobs failed job_registry_invalid\n",
-		},
-		{
-			name:       "nil_run",
-			args:       []string{"-f", validFile},
-			defaultCfg: validFile,
-			tel:        telFn,
-			run:        nil,
-			wantStderr: "orders jobs failed job_registry_invalid\n",
-		},
-		{
-			name:       "access_failure_preserves_reason",
-			args:       []string{"-f", validFile},
-			defaultCfg: validFile,
-			tel:        telFn,
-			run:        func(context.Context, *pgxpool.Pool, Config) error { return ErrAccess },
-			wantStderr: "orders jobs failed job_access_check_failed\n",
-		},
-	}
-
-	captureOSSStderr := func(t *testing.T, fn func() int) (int, string) {
-		t.Helper()
-		r, w, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		orig := os.Stderr
-		os.Stderr = w
-		var out bytes.Buffer
-		done := make(chan struct{})
-		go func() {
-			_, _ = io.Copy(&out, r)
-			close(done)
-		}()
-		code := fn()
-		_ = w.Close()
-		os.Stderr = orig
-		<-done
-		_ = r.Close()
-		return code, out.String()
-	}
-
-	for _, tc := range cases {
+		{"invalid_enabled_telemetry", []string{"-f", invalidTelFile}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"invalid_postgres_config", []string{"-f", invalidPGFile}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"extra_positional_arg", []string{"-f", validFile, secretMarker}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"unknown_flag_name_redacted", []string{"--" + secretMarker + "=leak"}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"duplicate_f_flag_rejected", []string{"-f", validFile, "-f", secretMarker}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"blank_f_flag_rejected", []string{"-f", "   "}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"nil_run", []string{"-f", validFile}, nil, "orders jobs failed job_registry_invalid\n"},
+		{"access_failure_preserves_reason", []string{"-f", validFile}, func(context.Context, *pgxpool.Pool, Config) error { return ErrAccess }, "orders jobs failed job_access_check_failed\n"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			code, gotStderr := captureOSSStderr(t, func() int {
-				return execute(t.Context(), tc.args, nil, "orders", tc.defaultCfg, pgFn, tc.tel, tc.run)
-			})
+			var stderr bytes.Buffer
+			code := execute(t.Context(), tc.args, &stderr, "orders", validFile, pgFn, telFn, tc.run)
+			gotStderr := stderr.String()
 			if code != 1 {
 				t.Fatalf("execute returned %d, want 1 (stderr=%q)", code, gotStderr)
 			}

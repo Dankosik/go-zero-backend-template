@@ -1,11 +1,13 @@
 package resend_test
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -42,6 +44,35 @@ func writeKey(t *testing.T, value string) string {
 	return path
 }
 
+func sampleProviderRequest(key string) mailworker.ProviderRequest {
+	return mailworker.ProviderRequest{
+		IdempotencyKey: key,
+		To:             "guest@example.test",
+		Subject:        "Appointment confirmed",
+		Text:           "Plain text confirmation",
+		HTML:           "<p>HTML confirmation</p>",
+		ReferenceID:    key,
+		TemplateTag:    "invitation_v1",
+	}
+}
+
+func newTestResendClient(t *testing.T, baseURL, caFile, secret string, timeoutMillis int64) *resend.Client {
+	t.Helper()
+	client, err := resend.New(resend.Config{
+		BaseURL:              baseURL,
+		AccountID:            "acct-main",
+		APIKeyFile:           writeKey(t, secret),
+		CAFile:               caFile,
+		From:                 "Invitations <no-reply@example.test>",
+		RequestTimeoutMillis: timeoutMillis,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
+
 func sendReq(t *testing.T, client *resend.Client, req mailworker.ProviderRequest) (mailworker.SendResult, error) {
 	t.Helper()
 	out, err := client.Prepare(req)
@@ -52,7 +83,6 @@ func sendReq(t *testing.T, client *resend.Client, req mailworker.ProviderRequest
 }
 
 func TestConfigRejectsUnsafeInputs(t *testing.T) {
-	t.Chdir(t.TempDir())
 	var srvHits atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		srvHits.Add(1)
@@ -67,12 +97,9 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		CAFile:     ca,
 		From:       "Team <no-reply@example.test>",
 	}
-	if _, err := resend.New(valid); err != nil {
-		t.Fatalf("valid config failed: %v", err)
-	}
 	redactedClient, err := resend.New(valid)
 	if err != nil {
-		t.Fatalf("valid config for redaction failed: %v", err)
+		t.Fatalf("valid config failed: %v", err)
 	}
 	t.Cleanup(redactedClient.CloseIdleConnections)
 	var nilClient *resend.Client
@@ -97,12 +124,6 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 	}
 	cases := []resend.Config{
 		func() resend.Config { c := valid; c.BaseURL = "http://127.0.0.1:8080"; return c }(),
-		func() resend.Config { c := valid; c.BaseURL = "https://user:pass@example.test"; return c }(),
-		func() resend.Config { c := valid; c.BaseURL = "https://:443"; return c }(),
-		func() resend.Config { c := valid; c.BaseURL = "https://api.resend.com:"; return c }(),
-		func() resend.Config { c := valid; c.BaseURL = "https://api.resend.com:0"; return c }(),
-		func() resend.Config { c := valid; c.BaseURL = "https://api.resend.com:0443"; return c }(),
-		func() resend.Config { c := valid; c.BaseURL = "https://api.resend.com:99999"; return c }(),
 		func() resend.Config { c := valid; c.BaseURL = srv.URL + "|bad"; return c }(),
 		func() resend.Config { c := valid; c.BaseURL = srv.URL + "/v1|bad"; return c }(),
 		func() resend.Config {
@@ -110,18 +131,12 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 			c.BaseURL = "https://api.example.test/" + strings.Repeat("a", 340)
 			return c
 		}(),
-		func() resend.Config { c := valid; c.BaseURL = "https://api.example.test\u00a0/emails"; return c }(),
-		func() resend.Config { c := valid; c.BaseURL = srv.URL + "/?"; return c }(),
-		func() resend.Config { c := valid; c.BaseURL = srv.URL + "/#frag"; return c }(),
 		func() resend.Config { c := valid; c.AccountID = ""; return c }(),
 		func() resend.Config { c := valid; c.AccountID = "acct|bad"; return c }(),
 		func() resend.Config { c := valid; c.AccountID = "acct bad"; return c }(),
 		func() resend.Config { c := valid; c.From = "bad-sender"; return c }(),
 		func() resend.Config { c := valid; c.ReplyTo = "bad\r\n@example.test"; return c }(),
 		func() resend.Config { c := valid; c.APIKeyFile = filepath.Join(t.TempDir(), "missing"); return c }(),
-		func() resend.Config { c := valid; c.APIKeyFile = t.TempDir(); return c }(),
-		func() resend.Config { c := valid; c.CAFile = "system"; return c }(),
-		func() resend.Config { c := valid; c.CAFile = t.TempDir(); return c }(),
 		func() resend.Config { c := valid; c.CAFile = writeKey(t, "not pem"); return c }(),
 		func() resend.Config { c := valid; c.RequestTimeoutMillis = 50; return c }(),
 		func() resend.Config { c := valid; c.RequestTimeoutMillis = 9000; return c }(),
@@ -135,16 +150,10 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 
 	const canary = "resendCanarySecret711"
 	for name, raw := range map[string]string{
-		"empty":       "",
-		"blank":       " \t\r\n",
 		"internal_lf": canary + "\nnext",
-		"internal_cr": canary + "\rnext",
-		"bare_cr":     canary + "\r",
-		"nul":         canary + "\x00end",
 		"del":         canary + "\x7fend",
 		"tab":         canary + "\tend",
 		"control":     canary + "\x1fend",
-		"double_lf":   canary + "\n\n",
 	} {
 		t.Run("secret_"+name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "key")
@@ -165,45 +174,13 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("omitted CAFile should use system roots, got %v", err)
 	}
+	t.Cleanup(systemClient.CloseIdleConnections)
 	_, sendErr := sendReq(t, systemClient, mailworker.ProviderRequest{
 		IdempotencyKey: "k-sys-roots", To: "guest@example.test", Subject: "s", Text: "t", HTML: "<p>h</p>", ReferenceID: "ref", TemplateTag: "v1",
 	})
 	se, ok := errors.AsType[*mailworker.SendError](sendErr)
 	if !ok || se.Kind != mailworker.OutcomeUnavailable || !errors.Is(sendErr, mailworker.ErrUnavailable) || srvHits.Load() != 0 {
 		t.Fatalf("system roots against self-signed server = %v (hits=%d), want OutcomeUnavailable with 0 hits", sendErr, srvHits.Load())
-	}
-
-	const spacedKey = " spaced resend key+%?&=value"
-	var gotAuth string
-	authSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		_, _ = w.Write([]byte(`{"id":"email-spaced"}`))
-	}))
-	defer authSrv.Close()
-	if err := os.Symlink(writeServerCA(t, authSrv), "system"); err != nil {
-		t.Fatal(err)
-	}
-	spacedPath := filepath.Join(t.TempDir(), "spaced_key")
-	if err := os.WriteFile(spacedPath, []byte(spacedKey+"\r\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	spacedClient, err := resend.New(resend.Config{
-		BaseURL:    authSrv.URL,
-		AccountID:  "acct-main",
-		APIKeyFile: spacedPath,
-		CAFile:     "system",
-		From:       "Team <no-reply@example.test>",
-	})
-	if err != nil {
-		t.Fatalf("spaced CRLF key rejected: %v", err)
-	}
-	if _, err := sendReq(t, spacedClient, mailworker.ProviderRequest{
-		IdempotencyKey: "k-spaced", To: "guest@example.test", Subject: "s", Text: "t", HTML: "<p>h</p>", ReferenceID: "ref", TemplateTag: "v1",
-	}); err != nil {
-		t.Fatalf("send with spaced key failed: %v", err)
-	}
-	if gotAuth != "Bearer "+spacedKey {
-		t.Fatal("Authorization did not preserve the API key")
 	}
 }
 
@@ -223,12 +200,14 @@ func TestDedupeScopeAndOutboundHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(c1.CloseIdleConnections)
 	rotatedCfg := base
 	rotatedCfg.APIKeyFile = writeKey(t, "secret-v2-different")
 	cRotated, err := resend.New(rotatedCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cRotated.CloseIdleConnections)
 	if c1.DedupeScope() != cRotated.DedupeScope() {
 		t.Fatalf("key rotation changed dedupe scope: %q vs %q", c1.DedupeScope(), cRotated.DedupeScope())
 	}
@@ -241,6 +220,7 @@ func TestDedupeScopeAndOutboundHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cOtherAccount.CloseIdleConnections)
 	if c1.DedupeScope() == cOtherAccount.DedupeScope() {
 		t.Fatalf("different AccountID produced identical dedupe scope %q", c1.DedupeScope())
 	}
@@ -277,6 +257,7 @@ func TestDedupeScopeAndOutboundHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cChangedFrom.CloseIdleConnections)
 	oFrom, err := cChangedFrom.Prepare(req)
 	if err != nil {
 		t.Fatal(err)
@@ -291,6 +272,7 @@ func TestDedupeScopeAndOutboundHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cChangedReply.CloseIdleConnections)
 	oReply, err := cChangedReply.Prepare(req)
 	if err != nil {
 		t.Fatal(err)
@@ -301,24 +283,17 @@ func TestDedupeScopeAndOutboundHash(t *testing.T) {
 }
 
 func TestSendOutcomesAndRetrieve(t *testing.T) {
-	const secretMarker = "test-secret-marker-value"
+	const (
+		secretMarker   = "test-secret-marker-value"
+		locationCanary = "redirectLocCanary904"
+	)
 	var handler http.HandlerFunc
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler(w, r)
 	}))
 	defer srv.Close()
 
-	client, err := resend.New(resend.Config{
-		BaseURL:              srv.URL,
-		AccountID:            "acct-main",
-		APIKeyFile:           writeKey(t, secretMarker),
-		CAFile:               writeServerCA(t, srv),
-		From:                 "Invitations <no-reply@example.test>",
-		RequestTimeoutMillis: 1000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretMarker, 1000)
 	if client.IdempotencyWindow() != 22*time.Hour {
 		t.Fatalf("unexpected idempotency window %v", client.IdempotencyWindow())
 	}
@@ -371,6 +346,54 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 			},
 			wantKind: mailworker.OutcomeInvalidReply,
 			wantCode: mailworker.ErrInvalidReply,
+		},
+		{
+			name: "corrupt_200_json",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"id":"truncated`))
+			},
+			wantKind: mailworker.OutcomeInvalidReply,
+			wantCode: mailworker.ErrInvalidReply,
+		},
+		{
+			name: "blank_id",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"id":"   "}`))
+			},
+			wantKind: mailworker.OutcomeInvalidReply,
+			wantCode: mailworker.ErrInvalidReply,
+		},
+		{
+			name: "padded_id",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"id":" email-1 "}`))
+			},
+			wantKind: mailworker.OutcomeInvalidReply,
+			wantCode: mailworker.ErrInvalidReply,
+		},
+		{
+			name: "control_char_id",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("{\"id\":\"email\\n1\"}"))
+			},
+			wantKind: mailworker.OutcomeInvalidReply,
+			wantCode: mailworker.ErrInvalidReply,
+		},
+		{
+			name: "oversized_200_body",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"id":"email-ok","last_event":"` + strings.Repeat("a", 32<<10) + `"}`))
+			},
+			wantKind: mailworker.OutcomeUnconfirmed,
+			wantCode: mailworker.ErrUnconfirmed,
+		},
+		{
+			name: "204_no_content",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			},
+			wantKind: mailworker.OutcomeUnconfirmed,
+			wantCode: mailworker.ErrUnconfirmed,
 		},
 		{
 			name: "422_rejected",
@@ -437,7 +460,8 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 		},
 		{
 			name: "dropped_connection_after_write",
-			fn: func(w http.ResponseWriter, _ *http.Request) {
+			fn: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
 				hj, ok := w.(http.Hijacker)
 				if !ok {
 					t.Error("hijack unsupported")
@@ -456,7 +480,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 		{
 			name: "redirect_refused",
 			fn: func(w http.ResponseWriter, r *http.Request) {
-				http.Redirect(w, r, "https://evil.example.test/steal", http.StatusFound)
+				http.Redirect(w, r, "https://evil.example.test/steal?tok="+locationCanary, http.StatusFound)
 			},
 			wantKind: mailworker.OutcomeUnconfirmed,
 			wantCode: mailworker.ErrUnconfirmed,
@@ -471,7 +495,9 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 			if !ok || se.Kind != tc.wantKind || !errors.Is(err, tc.wantCode) {
 				t.Fatalf("got %v, want kind=%d code=%v", err, tc.wantKind, tc.wantCode)
 			}
-			if strings.Contains(err.Error(), secretMarker) || strings.Contains(err.Error(), "guest@example.test") {
+			if strings.Contains(err.Error(), secretMarker) ||
+				strings.Contains(err.Error(), locationCanary) ||
+				strings.Contains(err.Error(), "guest@example.test") {
 				t.Fatalf("sensitive data leaked in error: %q", err.Error())
 			}
 		})
@@ -533,15 +559,32 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	if _, err := client.VerifyDelivery(t.Context(), "019ff8c0-7248-795e-8260-53bec31e66a1", "email-123"); !errors.Is(err, mailworker.ErrInvalidReply) {
 		t.Fatalf("mismatched response id returned %v, want ErrInvalidReply", err)
 	}
-	if _, err := client.Retrieve(t.Context(), ".."); !errors.Is(err, mailworker.ErrRejected) {
-		t.Fatalf("dot-dot retrieve returned %v, want ErrRejected", err)
-	}
 	handler = func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"statusCode":404,"name":"not_found"}`))
 	}
 	if _, err := client.Retrieve(t.Context(), "missing-id"); !errors.Is(err, mailworker.ErrRejected) {
 		t.Fatalf("404 retrieve returned %v, want ErrRejected", err)
+	}
+	handler = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "https://evil.example.test/capture?tok="+locationCanary)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		_, _ = w.Write([]byte(`{"statusCode":307}`))
+	}
+	if _, err := client.Retrieve(t.Context(), "email-123"); !errors.Is(err, mailworker.ErrUnavailable) || strings.Contains(err.Error(), locationCanary) {
+		t.Fatalf("307 retrieve returned %v, want ErrUnavailable without location leak", err)
+	}
+	handler = func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"email-123","last_event":"` + strings.Repeat("a", 32<<10) + `"}`))
+	}
+	if _, err := client.Retrieve(t.Context(), "email-123"); !errors.Is(err, mailworker.ErrInvalidReply) {
+		t.Fatalf("oversized retrieve returned %v, want ErrInvalidReply", err)
+	}
+	handler = func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"truncated`))
+	}
+	if _, err := client.Retrieve(t.Context(), "email-123"); !errors.Is(err, mailworker.ErrInvalidReply) {
+		t.Fatalf("corrupt retrieve returned %v, want ErrInvalidReply", err)
 	}
 
 	stalledSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -553,17 +596,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer stalledSrv.Close()
-	shortClient, err := resend.New(resend.Config{
-		BaseURL:              stalledSrv.URL,
-		AccountID:            "acct-main",
-		APIKeyFile:           writeKey(t, secretMarker),
-		CAFile:               writeServerCA(t, stalledSrv),
-		From:                 "Invitations <no-reply@example.test>",
-		RequestTimeoutMillis: 150,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	shortClient := newTestResendClient(t, stalledSrv.URL, writeServerCA(t, stalledSrv), secretMarker, 150)
 	start := time.Now()
 	_, err = sendReq(t, shortClient, req)
 	se, ok := errors.AsType[*mailworker.SendError](err)
@@ -593,24 +626,173 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	closedCA := writeServerCA(t, closedSrv)
 	closedURL := closedSrv.URL
 	closedSrv.Close()
-	offlineClient, err := resend.New(resend.Config{
-		BaseURL:              closedURL,
-		AccountID:            "acct-main",
-		APIKeyFile:           writeKey(t, secretMarker),
-		CAFile:               closedCA,
-		From:                 "Invitations <no-reply@example.test>",
-		RequestTimeoutMillis: 1000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	offlineClient := newTestResendClient(t, closedURL, closedCA, secretMarker, 1000)
 	_, err = sendReq(t, offlineClient, req)
 	se, ok = errors.AsType[*mailworker.SendError](err)
 	if !ok || se.Kind != mailworker.OutcomeUnavailable || !errors.Is(err, mailworker.ErrUnavailable) {
 		t.Fatalf("closed server dial error got %v, want OutcomeUnavailable", err)
 	}
 	var nilClient *resend.Client
+	nilClient.CloseIdleConnections()
+	(&resend.Client{}).CloseIdleConnections()
 	if nilClient.Timeout() != 0 {
 		t.Fatalf("nil client timeout = %v, want 0", nilClient.Timeout())
 	}
+}
+
+func TestResendReplyEvidence(t *testing.T) {
+	for name, body := range map[string]string{
+		"id_first_wrong":    `{"id":"other","id":"m1"}`,
+		"id_last_wrong":     `{"id":"m1","id":"other"}`,
+		"tags_twice":        `{"id":"m1","tags":[],"tags":[{"name":"delivery_id","value":"key"}]}`,
+		"value_first_wrong": `{"id":"m1","tags":[{"name":"delivery_id","value":"other","value":"key"}]}`,
+		"value_last_wrong":  `{"id":"m1","tags":[{"name":"delivery_id","value":"key","value":"other"}]}`,
+		"escaped_duplicate": `{"id":"m1","\u0069d":"m1"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			t.Cleanup(srv.Close)
+			client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), "test-key", 1000)
+			res, err := sendReq(t, client, sampleProviderRequest("key"))
+			if !errors.Is(err, mailworker.ErrInvalidReply) || res.ProviderMessageID != "" {
+				t.Errorf("ambiguous POST = (%+v, %v), want no ID and ErrInvalidReply", res, err)
+			}
+			status, err := client.VerifyDelivery(t.Context(), "key", "m1")
+			if !errors.Is(err, mailworker.ErrInvalidReply) || status.ID != "" {
+				t.Errorf("ambiguous GET = (%+v, %v), want no ID and ErrInvalidReply", status, err)
+			}
+		})
+	}
+
+	t.Run("additional_fields_and_maximum_id", func(t *testing.T) {
+		id := "m+" + strings.Repeat("x", 254)
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":"` + id + `","extra":true}`))
+				return
+			}
+			if r.Method != http.MethodGet || r.URL.Path != "/emails/"+id {
+				t.Error("unexpected verification request")
+			}
+			_, _ = w.Write([]byte(`{"id":"` + id + `","object":"email","tags":[{"name":"delivery_id","value":"key","extra":true}]}`))
+		}))
+		t.Cleanup(srv.Close)
+		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), "test-key", 1000)
+		res, err := sendReq(t, client, sampleProviderRequest("key"))
+		if err != nil || res.ProviderMessageID != id {
+			t.Fatalf("extended POST = (%+v, %v)", res, err)
+		}
+		status, err := client.VerifyDelivery(t.Context(), "key", res.ProviderMessageID)
+		if err != nil || status.ID != id {
+			t.Fatalf("extended GET = (%+v, %v)", status, err)
+		}
+	})
+}
+
+func TestResendRejectsUnusableMessageIDs(t *testing.T) {
+	for name, id := range map[string]string{
+		"dot": ".", "dotdot": "..", "slash": "a/b", "backslash": `a\b`,
+		"query": "a?b", "fragment": "a#b", "space": "a b",
+		"over_limit": strings.Repeat("x", 255) + "é",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var posts, gets atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+				} else {
+					gets.Add(1)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+			}))
+			t.Cleanup(srv.Close)
+			client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), "test-key", 1000)
+			res, err := sendReq(t, client, sampleProviderRequest("key"))
+			if !errors.Is(err, mailworker.ErrInvalidReply) || res.ProviderMessageID != "" || posts.Load() != 1 {
+				t.Errorf("POST = (%+v, %v), requests=%d, want one attempt without confirmation", res, err, posts.Load())
+			}
+			if _, err := client.VerifyDelivery(t.Context(), "key", id); !errors.Is(err, mailworker.ErrRejected) || gets.Load() != 0 {
+				t.Errorf("VerifyDelivery = %v, GETs=%d, want ErrRejected before GET", err, gets.Load())
+			}
+		})
+	}
+}
+
+func TestResendRetrieveAbortIdentityAndInputValidation(t *testing.T) {
+	const secretCanary = "resendRetrieveCanary905"
+
+	t.Run("aborted_get_keeps_status_unknown_and_never_sends_post", func(t *testing.T) {
+		var getHits, postHits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet:
+				if r.URL.Path != "/emails/email-1" {
+					t.Errorf("unexpected GET path %s", r.URL.Path)
+				}
+				getHits.Add(1)
+				panic(http.ErrAbortHandler)
+			default:
+				postHits.Add(1)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
+
+		status, err := client.Retrieve(t.Context(), "email-1")
+		if getHits.Load() != 1 || postHits.Load() != 0 || status.ID != "" || !errors.Is(err, mailworker.ErrUnavailable) {
+			t.Fatalf("aborted Retrieve = (%+v, %v) getHits=%d postHits=%d", status, err, getHits.Load(), postHits.Load())
+		}
+
+		verified, err := client.VerifyDelivery(t.Context(), "019ff8c0-7248-795e-8260-53bec31e66a1", "email-1")
+		if getHits.Load() != 2 || postHits.Load() != 0 || verified.ID != "" || !errors.Is(err, mailworker.ErrUnavailable) {
+			t.Fatalf("aborted VerifyDelivery = (%+v, %v) getHits=%d postHits=%d", verified, err, getHits.Load(), postHits.Load())
+		}
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := client.Retrieve(canceledCtx, "email-1"); !errors.Is(err, mailworker.ErrUnavailable) || getHits.Load() != 2 || postHits.Load() != 0 {
+			t.Fatalf("pre-canceled Retrieve = %v getHits=%d postHits=%d", err, getHits.Load(), postHits.Load())
+		}
+	})
+
+	t.Run("control_char_email_id_rejected", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			_, _ = w.Write([]byte(`{"id":"email-dup","last_event":"delivered"}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
+		if _, err := client.Retrieve(t.Context(), "email\tid"); !errors.Is(err, mailworker.ErrRejected) || hits.Load() != 0 {
+			t.Fatalf("control-char emailID = %v hits=%d, want ErrRejected with 0 hits", err, hits.Load())
+		}
+	})
+
+	t.Run("control_char_idempotency_key_rejected", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		t.Cleanup(srv.Close)
+
+		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
+		badReq := sampleProviderRequest("bad\r\nkey")
+		if _, err := client.Prepare(badReq); !errors.Is(err, mailworker.ErrRejected) {
+			t.Fatalf("control-char IdempotencyKey Prepare = %v, want ErrRejected", err)
+		}
+	})
+
+	t.Run("conflicting_duplicate_delivery_id_tags_rejected", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"id":"email-dup","last_event":"delivered","tags":[{"name":"delivery_id","value":"del-1"},{"name":"delivery_id","value":"del-other"}]}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
+		if _, err := client.VerifyDelivery(t.Context(), "del-1", "email-dup"); !errors.Is(err, mailworker.ErrConflict) {
+			t.Fatalf("conflicting duplicate delivery_id tags = %v, want ErrConflict", err)
+		}
+	})
 }

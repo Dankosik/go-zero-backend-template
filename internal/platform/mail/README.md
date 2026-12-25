@@ -55,7 +55,7 @@ Full 10-row delivery × River decision matrix, crash guarantees, and backlog que
 
 ## Local evidence vs live qualification
 
-Local fixtures ([transport_scenarios_test.go](resend/transport_scenarios_test.go), [dispatch_internal_test.go](resend/dispatch_internal_test.go), [Invitations](../../../examples/invitations/integration/mail_http_recovery_test.go), [Booking](../../../examples/booking/integration/mail_http_recovery_test.go)) do not prove live provider semantics. Qualify against the live provider before production:
+Local fixtures ([client_test.go](resend/client_test.go), [Invitations](../../../examples/invitations/integration/mail_http_recovery_test.go), [Booking](../../../examples/booking/integration/mail_http_recovery_test.go)) do not prove live provider semantics. Qualify against the live provider before production:
 
 1. Template rendering in a disposable mailbox (e.g. Mailpit).
 2. Live idempotency: retention vs `IdempotencyWindow()`, key rotation under same `AccountID`, `Idempotent-Replayed` and `409` conflicts, `GET /emails/{id}` visibility lag and `delivery_id` tag retention using a separate read-only operator key.

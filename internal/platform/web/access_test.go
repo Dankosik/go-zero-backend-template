@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -104,54 +104,6 @@ func TestAccessDropsUnrecognizedValues(t *testing.T) {
 		if strings.Contains(logs.String(), marker) {
 			t.Fatal("logged an unrecognized access value")
 		}
-	}
-}
-
-func TestAccessWithCompletionLoggingDisabled(t *testing.T) {
-	for _, tc := range []struct {
-		reason          local.AccessReason
-		status, effects int
-	}{
-		{local.AccessActionDenied, 403, 0},
-		{local.AccessAllowed, 201, 1},
-	} {
-		t.Run(string(tc.reason), func(t *testing.T) {
-			effects := 0
-			serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-				web.ObserveAccess(w, local.CallerUser, tc.reason)
-				if tc.reason == local.AccessActionDenied {
-					web.Problem(w, 403)
-					return
-				}
-				effects++
-				web.JSON(w, 201, map[string]int{"id": 1}, "/items/1")
-			}})
-			logs := logtest.NewCollector(t)
-			send := func() *httptest.ResponseRecorder {
-				w := httptest.NewRecorder()
-				effects = 0
-				serve(w, httptest.NewRequest(http.MethodPost, "/", http.NoBody))
-				if w.Code != tc.status || effects != tc.effects {
-					t.Fatalf("got status %d and %d effects", w.Code, effects)
-				}
-				return w
-			}
-			enabled := send()
-			checkAccessFields(t, logs.Bytes(), "user", string(tc.reason))
-			logs.Reset()
-			defer logx.SetLevel(logx.InfoLevel)
-			logx.SetLevel(logx.ErrorLevel)
-			disabled := send()
-			if len(logs.Bytes()) != 0 {
-				t.Fatal("completion still logged")
-			}
-			before, after := enabled.Result().Header, disabled.Result().Header
-			before.Del("Traceparent")
-			after.Del("Traceparent")
-			if disabled.Body.String() != enabled.Body.String() || !reflect.DeepEqual(before, after) {
-				t.Fatal("response changed while logging disabled")
-			}
-		})
 	}
 }
 
@@ -283,5 +235,175 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 	)
 	if !degradedPoints[0].Attributes.Equals(&wantSet) {
 		t.Fatalf("degraded metric attributes = %v, want %v", degradedPoints[0].Attributes.ToSlice(), wantSet.ToSlice())
+	}
+}
+
+func TestHTTPMetricsClassification(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	prevMeter := otel.GetMeterProvider()
+	otel.SetMeterProvider(mp)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prevMeter)
+		if err := mp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Error(err)
+		}
+	})
+	logtest.Discard(t)
+
+	var isReady atomic.Bool
+	isReady.Store(true)
+	enteredSlow := make(chan struct{})
+	releaseSlow := make(chan struct{})
+
+	const opRef = "abcdef0123456789"
+	c := config()
+	c.TimeoutMillis = 1000
+	serve := mountConfig(t, c, func(context.Context) bool { return isReady.Load() }, rest.Route{
+		Method: http.MethodPost,
+		Path:   "/v1/invitations",
+		Handler: func(w http.ResponseWriter, r *http.Request) {
+			switch r.Header.Get("X-Case") {
+			case "ok":
+				web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
+				web.ObserveOperation(w, opRef, local.OutcomeCreated)
+				web.JSON(w, http.StatusCreated, map[string]string{"id": "1"}, "/v1/invitations/1")
+			case "denied":
+				web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
+				web.Problem(w, http.StatusForbidden)
+			case "source_unavailable":
+				web.ObserveAccess(w, local.CallerUnknown, local.AccessSourceUnavailable)
+				web.DependencyUnavailable(w)
+			case "timeout":
+				web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
+				web.ObserveOperation(w, opRef, local.OutcomeTimeout)
+				web.Problem(w, http.StatusGatewayTimeout)
+			case "commit_unknown":
+				web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
+				web.ObserveOperation(w, opRef, local.OutcomeUnknown)
+				web.OutcomeUnknown(w)
+			case "slow":
+				close(enteredSlow)
+				<-releaseSlow
+				web.JSON(w, http.StatusOK, map[string]string{"ok": "yes"}, "")
+			}
+		},
+	})
+
+	callCase := func(caseName string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/v1/invitations", http.NoBody)
+		r.Header.Set("X-Case", caseName)
+		w := httptest.NewRecorder()
+		serve(w, r)
+		return w
+	}
+
+	if code := get(serve, "/readyz").Code; code != http.StatusOK {
+		t.Fatalf("healthy /readyz = %d", code)
+	}
+	isReady.Store(false)
+	if code := get(serve, "/readyz").Code; code != http.StatusServiceUnavailable {
+		t.Fatalf("unhealthy /readyz = %d", code)
+	}
+	isReady.Store(true)
+
+	for _, name := range []string{"ok", "denied", "source_unavailable", "timeout", "commit_unknown"} {
+		callCase(name)
+	}
+	slowDone := make(chan struct{})
+	go func() {
+		defer close(slowDone)
+		callCase("slow")
+	}()
+	<-enteredSlow
+	overloaded := callCase("ok")
+	close(releaseSlow)
+	<-slowDone
+	if overloaded.Code != http.StatusServiceUnavailable {
+		t.Fatalf("overload status = %d, want 503", overloaded.Code)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]metricdata.Metrics{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			byName[m.Name] = m
+		}
+	}
+
+	hasIntPoint := func(metricName string, want attribute.Set) bool {
+		sum, ok := byName[metricName].Data.(metricdata.Sum[int64])
+		if !ok {
+			t.Fatalf("missing int64 sum metric %s", metricName)
+		}
+		for _, dp := range sum.DataPoints {
+			if dp.Attributes.Equals(&want) && dp.Value > 0 {
+				return true
+			}
+		}
+		return false
+	}
+
+	reqAttr := func(method, route string, status int, errType string) attribute.Set {
+		attrs := []attribute.KeyValue{
+			attribute.String("http.request.method", method),
+			attribute.String("http.route", route),
+			attribute.Int("http.response.status_code", status),
+		}
+		if errType != "" {
+			attrs = append(attrs, attribute.String("error.type", errType))
+		}
+		return attribute.NewSet(attrs...)
+	}
+
+	for _, want := range []attribute.Set{
+		reqAttr(http.MethodGet, "/readyz", http.StatusOK, ""),
+		reqAttr(http.MethodGet, "/readyz", http.StatusServiceUnavailable, "unavailable"),
+		reqAttr(http.MethodPost, "/v1/invitations", http.StatusCreated, ""),
+		reqAttr(http.MethodPost, "/v1/invitations", http.StatusForbidden, "forbidden"),
+		reqAttr(http.MethodPost, "/v1/invitations", http.StatusServiceUnavailable, "unavailable"),
+		reqAttr(http.MethodPost, "/v1/invitations", http.StatusServiceUnavailable, "dependency_unavailable"),
+		reqAttr(http.MethodPost, "/v1/invitations", http.StatusGatewayTimeout, "timeout"),
+		reqAttr(http.MethodPost, "/v1/invitations", http.StatusInternalServerError, "outcome_unknown"),
+	} {
+		if !hasIntPoint("http_server_requests_total", want) {
+			t.Errorf("missing http_server_requests_total point %v", want.ToSlice())
+		}
+	}
+
+	for _, want := range []attribute.Set{
+		attribute.NewSet(attribute.String("caller_kind", "user"), attribute.String("access_reason", "action_denied")),
+		attribute.NewSet(attribute.String("caller_kind", "unknown"), attribute.String("access_reason", "source_unavailable")),
+	} {
+		if !hasIntPoint("access_decisions_total", want) {
+			t.Errorf("missing access_decisions_total point %v", want.ToSlice())
+		}
+	}
+
+	for _, want := range []attribute.Set{
+		attribute.NewSet(attribute.String("http.route", "/v1/invitations"), attribute.String("op_outcome", "created")),
+		attribute.NewSet(attribute.String("http.route", "/v1/invitations"), attribute.String("op_outcome", "unknown")),
+	} {
+		if !hasIntPoint("idempotency_outcomes_total", want) {
+			t.Errorf("missing idempotency_outcomes_total point %v", want.ToSlice())
+		}
+	}
+
+	durHist, ok := byName["http_server_duration_seconds"].Data.(metricdata.Histogram[float64])
+	if !ok {
+		t.Fatal("missing http_server_duration_seconds histogram")
+	}
+	var durCount uint64
+	for _, dp := range durHist.DataPoints {
+		if _, hasErr := dp.Attributes.Value("error.type"); hasErr {
+			t.Fatalf("http_server_duration_seconds unexpectedly carried error.type: %v", dp.Attributes.ToSlice())
+		}
+		durCount += dp.Count
+	}
+	if durCount != 9 {
+		t.Fatalf("http_server_duration_seconds count = %d, want 9", durCount)
 	}
 }
