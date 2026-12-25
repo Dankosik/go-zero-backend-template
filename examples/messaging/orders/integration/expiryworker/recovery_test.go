@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"slices"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -21,7 +22,6 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/examples/messaging/orders/internal/expiry"
@@ -30,7 +30,9 @@ import (
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 func check(t *testing.T, err error) {
@@ -40,9 +42,14 @@ func check(t *testing.T, err error) {
 	}
 }
 
+func cleanupContext(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+	return context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+}
+
 func rollback(t *testing.T, tx pgx.Tx) {
 	t.Helper()
-	if err := tx.Rollback(t.Context()); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+	if err := postgres.Rollback(t.Context(), tx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
 		t.Error(err)
 	}
 }
@@ -104,23 +111,16 @@ type lab struct {
 	args   expiry.DraftExpiryCheck
 }
 
-func (l *lab) child(t *testing.T) *exec.Cmd {
+func (l *lab) child(t *testing.T) *probe.Process {
 	t.Helper()
 	cfg, err := json.Marshal(l.c.Config("orders_worker"))
 	check(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	t.Cleanup(cancel)
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBrokerlessExpiryRecovery$")
-	cmd.Env = append(os.Environ(), "EXPIRY_WORKER="+string(cfg))
-	cmd.Stderr, cmd.Stdout = os.Stderr, os.Stdout
-	check(t, cmd.Start())
-	t.Cleanup(func() {
-		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	})
-	return cmd
+	return probe.StartProcess(t, probe.ProcessConfig{
+		Env:       append(os.Environ(), "EXPIRY_WORKER="+string(cfg)),
+		Stdout:    os.Stdout,
+		Stderr:    os.Stderr,
+		WaitDelay: 10 * time.Second,
+	}, os.Args[0], "-test.run=^TestBrokerlessExpiryRecovery$")
 }
 
 func (l *lab) save(t *testing.T, due time.Time, commit bool) {
@@ -167,12 +167,16 @@ func TestBrokerlessExpiryRecovery(t *testing.T) {
 	c.Provision(t, "../..", "orders", "app,worker")
 	db, err := pgx.Connect(t.Context(), c.AdminDSN("orders"))
 	check(t, err)
-	defer db.Close(t.Context())
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_ = db.Close(cleanCtx)
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	app, err := postgres.NewPool(ctx, "orders", c.Config("orders_app"))
 	check(t, err)
-	defer app.Close()
+	t.Cleanup(app.Close)
 	client, err := enqueue.NewInserter()
 	check(t, err)
 	l := &lab{c: c, db: db, app: app, client: client}
@@ -202,11 +206,15 @@ func TestBrokerlessExpiryRecovery(t *testing.T) {
 	}
 }
 
-func killWorker(t *testing.T, child *exec.Cmd) {
+func killWorker(t *testing.T, child *probe.Process) {
 	t.Helper()
-	check(t, child.Process.Kill())
+	check(t, child.Kill())
 	err := child.Wait()
-	if status, ok := child.ProcessState.Sys().(syscall.WaitStatus); err == nil || !ok || status.Signal() != syscall.SIGKILL {
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if !ok {
+		t.Fatalf("worker did not exit on SIGKILL: %v", err)
+	}
+	if status, ok := exitErr.Sys().(syscall.WaitStatus); !ok || status.Signal() != syscall.SIGKILL {
 		t.Fatalf("worker did not exit on SIGKILL: %v", err)
 	}
 }
@@ -235,8 +243,7 @@ func (l *lab) restart(t *testing.T) {
 	l.await(t, `SELECT count(*)=1 FROM app.river_job j CROSS JOIN app.river_leader l
 		WHERE j.id=$1 AND j.state='completed' AND j.attempt=1 AND j.scheduled_at=$2
 		AND l.leader_id<>$3 AND l.leader_id=j.attempted_by[1] AND l.expires_at>now()`, jobID, deadline, leader)
-	check(t, second.Process.Signal(syscall.SIGTERM))
-	check(t, second.Wait())
+	check(t, second.Stop())
 	l.assert(t, `SELECT status='expired' AND revision=5 AND expires_at=$1 FROM app.order_draft`, deadline)
 }
 
@@ -298,12 +305,7 @@ func (l *lab) start(t *testing.T, worker river.Worker[expiry.DraftExpiryCheck]) 
 }
 
 func (l *lab) obsolete(t *testing.T, cancelled bool) {
-	record := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(record))
-	t.Cleanup(func() { check(t, provider.Shutdown(context.Background())) })
-	previous := otel.GetTracerProvider()
-	otel.SetTracerProvider(provider)
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	record := oteltest.RecordSpans(t)
 	var extension trace.SpanID
 	if !cancelled {
 		t.Cleanup(func() {
@@ -323,6 +325,7 @@ func (l *lab) obsolete(t *testing.T, cancelled bool) {
 	}
 	worker := &expiryworker.Worker{Pool: workerPool(t, l.c.Config("orders_worker"))}
 	claimed, resume := make(chan struct{}), make(chan struct{})
+	releaseResume := sync.OnceFunc(func() { close(resume) })
 	l.start(t, river.WorkFunc(func(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {
 		if job.Args.Revision == 4 && job.Attempt == 1 {
 			close(claimed)
@@ -334,6 +337,7 @@ func (l *lab) obsolete(t *testing.T, cancelled bool) {
 		}
 		return worker.Work(ctx, job)
 	}))
+	t.Cleanup(releaseResume)
 	select {
 	case <-claimed:
 	case <-time.After(10 * time.Second):
@@ -361,13 +365,13 @@ func (l *lab) obsolete(t *testing.T, cancelled bool) {
 		tx, err := l.app.Begin(ctx)
 		check(t, err)
 		defer rollback(t, tx)
-		ctx, span := provider.Tracer("orders").Start(ctx, "extend")
+		ctx, span := otel.Tracer("orders").Start(ctx, "extend")
 		extension = span.SpanContext().SpanID()
 		check(t, expiry.Extend(ctx, tx, l.client, l.args, time.Now().Add(2*time.Second)))
 		span.End()
 		check(t, tx.Commit(ctx))
 	}
-	close(resume)
+	releaseResume()
 	l.await(t, `SELECT state='completed' AND attempt=1 FROM app.river_job WHERE args->>'revision'='4'`)
 	if cancelled {
 		l.assert(t, `SELECT status='cancelled' AND revision=5 FROM app.order_draft`)
@@ -410,6 +414,11 @@ func (l *lab) rejected(t *testing.T) {
 		$$;
 		CREATE TRIGGER reject_expiry BEFORE UPDATE ON app.river_job
 			FOR EACH ROW WHEN (NEW.state='completed') EXECUTE FUNCTION app.reject_expiry()`)
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_, _ = l.db.Exec(cleanCtx, `DROP TRIGGER IF EXISTS reject_expiry ON app.river_job; DROP FUNCTION IF EXISTS app.reject_expiry()`)
+	})
 	l.start(t, nil)
 	l.await(t, `SELECT state='discarded' FROM app.river_job`)
 	l.assert(t, `SELECT status='draft' AND revision=4 FROM app.order_draft`)
@@ -422,7 +431,7 @@ func (l *lab) exec(t *testing.T, sql string, args ...any) {
 	check(t, err)
 }
 
-func (l *lab) blockCommit(t *testing.T) {
+func (l *lab) blockCommit(t *testing.T) func() {
 	t.Helper()
 	l.exec(t, `CREATE FUNCTION app.hold_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
@@ -434,22 +443,29 @@ func (l *lab) blockCommit(t *testing.T) {
 		CREATE CONSTRAINT TRIGGER hold_expiry AFTER UPDATE ON app.order_draft
 			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.hold_expiry();
 		SELECT pg_advisory_lock(929)`)
+	unblock := sync.OnceFunc(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		var unlocked bool
+		if err := l.db.QueryRow(cleanCtx, `SELECT pg_advisory_unlock(929)`).Scan(&unlocked); err != nil || !unlocked {
+			t.Errorf("unlock expiry commit barrier: unlocked=%v err=%v", unlocked, err)
+		}
+		if _, err := l.db.Exec(cleanCtx, `DROP TRIGGER IF EXISTS hold_expiry ON app.order_draft; DROP FUNCTION IF EXISTS app.hold_expiry()`); err != nil {
+			t.Errorf("drop expiry commit barrier: %v", err)
+		}
+	})
+	t.Cleanup(unblock)
+	return unblock
 }
 
 const waitingCommit = `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename='orders_worker'
 	AND lower(query)='commit' AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`
 
-func (l *lab) unblock(t *testing.T) {
-	t.Helper()
-	l.assert(t, `SELECT pg_advisory_unlock(929)`)
-	l.exec(t, `DROP TRIGGER hold_expiry ON app.order_draft; DROP FUNCTION app.hold_expiry()`)
-}
-
 func (l *lab) lostCompletion(t *testing.T, stopWorker bool) {
 	l.save(t, time.Now().Add(-time.Minute), true)
-	l.blockCommit(t)
 	gate := l.c.Gate(t, "orders_worker")
 	pool := workerPool(t, gate.Config)
+	unblock := l.blockCommit(t)
 	worker := &expiryworker.Worker{Pool: pool}
 	returned := make(chan error, 1)
 	stop := l.start(t, river.WorkFunc(func(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {
@@ -457,10 +473,13 @@ func (l *lab) lostCompletion(t *testing.T, stopWorker bool) {
 		returned <- err
 		return err
 	}))
-	defer gate.Release()
+	t.Cleanup(func() {
+		gate.Drop()
+		unblock()
+	})
 	l.await(t, waitingCommit)
 	gate.Hold()
-	l.unblock(t)
+	unblock()
 	gate.Wait(t)
 	l.assert(t, `SELECT status='expired' AND revision=5 AND (SELECT state='completed' FROM app.river_job)
 		FROM app.order_draft`)
@@ -490,14 +509,14 @@ func (l *lab) turnover(t *testing.T) {
 	l.await(t, `SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=928 AND granted)`)
 	l.assert(t, `SELECT state='running' AND attempt=1 AND (SELECT leader_id FROM app.river_leader)=attempted_by[1]
 		FROM app.river_job`)
-	l.blockCommit(t)
+	unblock := l.blockCommit(t)
 	other := *l
 	other.args.DraftID = "20000000-0000-4000-8000-000000000003"
 	other.save(t, time.Now().Add(-time.Minute), true)
 	l.await(t, waitingCommit)
 	killWorker(t, first)
 	l.await(t, "SELECT NOT ("+waitingCommit+")")
-	l.unblock(t)
+	unblock()
 	l.assert(t, `SELECT count(*)=2 AND bool_and(status='draft' AND revision=4) FROM app.order_draft`)
 	l.assert(t, `SELECT count(*)=2 AND bool_and(state='running' AND attempt=1) FROM app.river_job`)
 	l.exec(t, "UPDATE app.river_job SET attempted_at=now()-interval '2 minutes'")
@@ -510,8 +529,7 @@ func (l *lab) turnover(t *testing.T) {
 	l.await(t, `SELECT count(*)=2 AND max(attempt)=2 AND min(attempt)=1 FROM app.river_job WHERE state='completed'`)
 	l.assert(t, `SELECT count(*)=2 FROM app.order_draft WHERE status='expired' AND revision=5`)
 	l.assert(t, `SELECT status='draft' AND revision=4 FROM app.order_draft WHERE draft_id=$1`, l.args.DraftID)
-	check(t, second.Process.Signal(syscall.SIGTERM))
-	check(t, second.Wait())
+	check(t, second.Stop())
 	pool := workerPool(t, l.c.Config("orders_worker"))
 	ctx := t.Context()
 	tx, err := pool.Begin(ctx)
@@ -537,7 +555,8 @@ func (l *lab) drain(t *testing.T) {
 	worker := &expiryworker.Worker{Pool: workerPool(t, cfg)}
 	held, err := worker.Pool.Acquire(t.Context())
 	check(t, err)
-	defer held.Release()
+	releaseHeld := sync.OnceFunc(held.Release)
+	defer releaseHeld()
 	started, cancelled := make(chan struct{}), make(chan struct{})
 	stop := l.start(t, river.WorkFunc(func(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {
 		deadline, ok := ctx.Deadline()
@@ -580,8 +599,9 @@ func (l *lab) forced(t *testing.T) {
 	l.exec(t, "UPDATE app.river_job SET max_attempts=1")
 	first := l.child(t)
 	l.await(t, `SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=928 AND granted)`)
-	check(t, first.Process.Signal(syscall.SIGTERM))
-	if err := first.Wait(); err == nil || first.ProcessState.ExitCode() != 42 {
+	check(t, first.Signal(syscall.SIGTERM))
+	err := first.Wait()
+	if code, ok := first.ExitCode(); err == nil || !ok || code != 42 {
 		t.Fatalf("worker failed to report the drain timeout: %v", err)
 	}
 	l.assert(t, `SELECT state='running' AND attempt=1 AND (SELECT status='draft' FROM app.order_draft) FROM app.river_job`)

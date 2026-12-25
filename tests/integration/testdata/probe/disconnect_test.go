@@ -3,6 +3,7 @@
 package probe_test
 
 import (
+	"context"
 	"io"
 	"net"
 	"sync"
@@ -122,6 +123,10 @@ func commitBarrier(t *testing.T, operator *pgx.Conn, table string) {
  $$;
  CREATE CONSTRAINT TRIGGER commit_barrier AFTER INSERT ON app.`+table+` DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.commit_barrier();`)
 	execSQL(t, operator, "SELECT pg_advisory_lock(711)")
+	t.Cleanup(func() {
+		execCleanupSQL(t, operator, "SELECT pg_advisory_unlock(711)")
+		execCleanupSQL(t, operator, "DROP TRIGGER IF EXISTS commit_barrier ON app."+table+"; DROP FUNCTION IF EXISTS app.commit_barrier()")
+	})
 }
 
 func observeCommit(t *testing.T, observer *pgx.Conn, blocker uint32, role string) {
@@ -133,7 +138,7 @@ func observeCommit(t *testing.T, observer *pgx.Conn, blocker uint32, role string
 
 func uncertain(t *testing.T, id int, unfinished bool) {
 	t.Helper()
-	ctx := t.Context()
+	reqCtx, cancelReq := context.WithCancel(t.Context())
 	f := relay(t)
 	operator := session(t, "postgres")
 	observer := session(t, "postgres")
@@ -141,7 +146,12 @@ func uncertain(t *testing.T, id int, unfinished bool) {
 	commitBarrier(t, operator, "edit")
 	body := change(id, 1, id, "persisted")
 	result := make(chan reply, 1)
-	go func() { result <- request(ctx, faultAPI, rename, body) }()
+	var wg sync.WaitGroup
+	defer func() {
+		cancelReq()
+		wg.Wait()
+	}()
+	wg.Go(func() { result <- request(reqCtx, faultAPI, rename, body) })
 	observeCommit(t, observer, operator.PgConn().PID(), "notes_app")
 	f.hold.Store(true)
 	if unfinished {
@@ -150,7 +160,7 @@ func uncertain(t *testing.T, id int, unfinished bool) {
 		}
 		(<-result).expect(t, 500, "outcome_unknown")
 		assertSQL(t, observer, "SELECT NOT EXISTS(SELECT FROM app.edit WHERE note_id=$1)", id)
-		go func() { result <- request(ctx, replica, rename, body) }()
+		wg.Go(func() { result <- request(reqCtx, replica, rename, body) })
 		held(t, observer, "notes_app", 2)
 	}
 	assertSQL(t, operator, "SELECT pg_advisory_unlock(711)")

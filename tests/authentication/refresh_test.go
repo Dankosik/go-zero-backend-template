@@ -6,17 +6,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json/v2"
-	"errors"
 	"io"
 	"net"
 	"net/http"
-	"strings"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/cenkalti/backoff/v7"
 
 	"example.com/backend/tests/fixtures/oidc"
 )
@@ -37,11 +34,13 @@ func testRefreshSingleSenderAndLogout(t *testing.T) {
 			rotated := rotatedPair(t, f.provider)
 			arrived := make(chan struct{}, 2)
 			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			var badRefresh atomic.Bool
 			f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
 				user, pass, ok := r.BasicAuth()
 				if !ok || user != "portal" || pass != identitytest.Secret ||
 					r.PostForm.Has("client_secret") || r.PostForm.Get("refresh_token") != f.provider.Latest().Refresh {
-					t.Error("invalid refresh request or client authentication")
+					badRefresh.Store(true)
 				}
 				arrived <- struct{}{}
 				select {
@@ -50,9 +49,16 @@ func testRefreshSingleSenderAndLogout(t *testing.T) {
 				case <-r.Context().Done():
 				}
 			})
-			result := make(chan int, 1)
-			go func() {
-				result <- send(a, get("/account", cookie).WithContext(ctx)).Code
+			var (
+				wg      sync.WaitGroup
+				gotCode int
+			)
+			wg.Go(func() {
+				gotCode = send(a, get("/account", cookie).WithContext(ctx)).Code
+			})
+			defer func() {
+				unblock()
+				wg.Wait()
 			}()
 			select {
 			case <-arrived:
@@ -72,9 +78,13 @@ func testRefreshSingleSenderAndLogout(t *testing.T) {
 				expect(t, b, notice(f.provider.SignLogout(t, nil)), 200)
 				want = 401
 			}
-			close(release)
-			if got := <-result; got != want {
-				t.Fatalf("late result = %d, want %d", got, want)
+			unblock()
+			wg.Wait()
+			if badRefresh.Load() {
+				t.Error("invalid refresh request or client authentication")
+			}
+			if gotCode != want {
+				t.Fatalf("late result = %d, want %d", gotCode, want)
 			}
 			f.check(t, b, cookie, false, want)
 			if f.provider.Refreshes() != 1 {
@@ -97,7 +107,6 @@ func testRefreshConcurrentClaimRace(t *testing.T) {
 	arrived := make(chan struct{}, 2)
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
-	defer unblock()
 	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
 		arrived <- struct{}{}
 		select {
@@ -110,37 +119,29 @@ func testRefreshConcurrentClaimRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+	rollbackLock := sync.OnceFunc(func() {
+		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_ = lockTx.Rollback(cleanup)
-	}()
+		_ = lockTx.Rollback(cleanCtx)
+	})
+	defer rollbackLock()
 	if _, err := lockTx.Exec(ctx, "LOCK TABLE identity_sessions IN SHARE MODE"); err != nil {
 		t.Fatal(err)
 	}
+	var wg sync.WaitGroup
 	results := make(chan int, 2)
 	for _, s := range []*sessionReplica{a, b} {
-		go func() {
+		wg.Go(func() {
 			results <- send(s, get(session, cookie).WithContext(ctx)).Code
-		}()
+		})
 	}
-	waitCtx, waitCancel := context.WithTimeout(ctx, 3*time.Second)
-	defer waitCancel()
-	pending := errors.New("waiting for two refresh claim waiters")
-	var waiting int
-	_, err = backoff.Retry(waitCtx, func() (struct{}, error) {
-		if err := lockTx.QueryRow(waitCtx, `SELECT count(*) FROM pg_locks
-			WHERE relation = 'identity_sessions'::regclass AND mode = 'RowExclusiveLock' AND NOT granted`).Scan(&waiting); err != nil {
-			return struct{}{}, backoff.Permanent(err)
-		}
-		if waiting == 2 {
-			return struct{}{}, nil
-		}
-		return struct{}{}, pending
-	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0))
-	if err != nil {
-		t.Fatalf("expected two replicas racing on refresh claim, saw %d waiters: %v", waiting, err)
-	}
+	defer func() {
+		rollbackLock()
+		unblock()
+		wg.Wait()
+	}()
+	awaitLockWaiters(t, lockTx, "two replicas racing on refresh claim", 2, `SELECT count(*) FROM pg_locks
+		WHERE relation = 'identity_sessions'::regclass AND mode = 'RowExclusiveLock' AND NOT granted`)
 	if err := lockTx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -153,6 +154,7 @@ func testRefreshConcurrentClaimRace(t *testing.T) {
 		t.Fatalf("losing replica status = %d, want 503", first)
 	}
 	unblock()
+	wg.Wait()
 	if second := <-results; second != 200 {
 		t.Fatalf("winning replica status = %d, want 200", second)
 	}
@@ -184,9 +186,11 @@ func testRefreshBeforeSend(t *testing.T) {
 	t.Run("handshake timeout", func(t *testing.T) {
 		arrived := make(chan struct{})
 		release := make(chan struct{})
-		defer close(release)
+		signalArrived := sync.OnceFunc(func() { close(arrived) })
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
 		f.provider.FailNextHandshake(func() {
-			close(arrived)
+			signalArrived()
 			<-release
 		})
 		f.check(t, a, cookie, false, 503)
@@ -197,17 +201,21 @@ func testRefreshBeforeSend(t *testing.T) {
 		}
 		assertCleared(t)
 	})
-	f.provider.FailNextHandshake(func() {})
+	f.provider.FailNextHandshake(nil)
 	f.check(t, a, cookie, false, 503)
 	assertCleared(t)
 	rotated := rotatedPair(t, f.provider)
+	var lostToken atomic.Bool
 	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
 		if r.PostForm.Get("refresh_token") != f.provider.Latest().Refresh {
-			t.Error("pre-send failure lost the token")
+			lostToken.Store(true)
 		}
 		_ = json.MarshalWrite(w, rotated)
 	})
 	f.check(t, b, cookie, true, 200)
+	if lostToken.Load() {
+		t.Error("pre-send failure lost the token")
+	}
 	if f.provider.Refreshes() != 1 {
 		t.Fatal("expected one submission after recovery")
 	}
@@ -219,22 +227,32 @@ func testRefreshSurvivesCallerCancellationAfterClaim(t *testing.T) {
 	cookie := f.login(t, a, "device-a")
 	f.provider.Advance(6 * time.Minute)
 	rotated := rotatedPair(t, f.provider)
-	arrived := make(chan struct{}, 1)
+	arrived := make(chan struct{})
+	signalArrived := sync.OnceFunc(func() { close(arrived) })
 	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	var canceledByBrowser atomic.Bool
 	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
-		arrived <- struct{}{}
+		signalArrived()
 		select {
 		case <-release:
 			_ = json.MarshalWrite(w, rotated)
 		case <-r.Context().Done():
-			t.Error("provider refresh canceled when browser disconnected")
+			canceledByBrowser.Store(true)
 		}
 	})
 	reqCtx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan int, 1)
-	go func() {
-		done <- send(a, get(session, cookie).WithContext(reqCtx)).Code
+	var (
+		wg   sync.WaitGroup
+		code int
+	)
+	wg.Go(func() {
+		code = send(a, get(session, cookie).WithContext(reqCtx)).Code
+	})
+	defer func() {
+		cancel()
+		unblock()
+		wg.Wait()
 	}()
 	select {
 	case <-arrived:
@@ -242,8 +260,12 @@ func testRefreshSurvivesCallerCancellationAfterClaim(t *testing.T) {
 		t.Fatal("refresh did not reach provider")
 	}
 	cancel()
-	close(release)
-	if code := <-done; code != 200 {
+	unblock()
+	wg.Wait()
+	if canceledByBrowser.Load() {
+		t.Error("provider refresh canceled when browser disconnected")
+	}
+	if code != 200 {
 		t.Fatalf("refresh status after caller disconnect = %d", code)
 	}
 	f.check(t, b, cookie, false, 200)
@@ -351,8 +373,8 @@ func testRefreshProviderFailures(t *testing.T) {
 			})
 			logs := captureLogs(t)
 			f.check(t, a, cookie, true, tc.immediate)
-			if tc.name == "unavailable" && (!strings.Contains(logs.String(), `"action":"refresh"`) || !strings.Contains(logs.String(), `"outcome":"unavailable"`)) {
-				t.Fatalf("missing refresh unavailable log on expired access token: %s", logs.String())
+			if tc.name == "unavailable" && !slices.Contains(authEvents(t, logs.String()), authEvent{Action: "refresh", Outcome: "unavailable"}) {
+				t.Fatalf("missing refresh unavailable event on expired access token: %s", logs.String())
 			}
 			b := f.replica(t)
 			if tc.name == "still-valid" {
@@ -420,12 +442,16 @@ func testRefreshBeforeSendReturnsInvalidWhenSessionRevoked(t *testing.T) {
 	if err := s.trust.Ready(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	var deleteErr atomic.Pointer[error]
 	f.provider.FailNextHandshake(func() {
 		if _, err := f.pool.Exec(t.Context(), "DELETE FROM identity_sessions WHERE cookie_hash=$1", cookieHash(cookie)); err != nil {
-			t.Error(err)
+			deleteErr.Store(&err)
 		}
 	})
 	f.check(t, s, cookie, false, 401)
+	if err := deleteErr.Load(); err != nil {
+		t.Fatal(*err)
+	}
 }
 
 func testRefreshLeaseCoversInBudgetExchangeAndFinish(t *testing.T) {
@@ -435,18 +461,31 @@ func testRefreshLeaseCoversInBudgetExchangeAndFinish(t *testing.T) {
 	cookie := f.login(t, s, "device-a")
 	f.provider.Advance(6 * time.Minute)
 	rotated := rotatedPair(t, f.provider)
-	var lease time.Duration
-	f.provider.Refresh(func(w http.ResponseWriter, _ *http.Request) {
-		if err := f.pool.QueryRow(t.Context(),
-			"SELECT refreshing_until - clock_timestamp() FROM identity_sessions WHERE cookie_hash=$1", cookieHash(cookie)).Scan(&lease); err != nil {
-			t.Error(err)
+	var lease atomic.Int64
+	var queryErr atomic.Pointer[error]
+	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
+		var d time.Duration
+		if err := f.pool.QueryRow(r.Context(),
+			"SELECT refreshing_until - clock_timestamp() FROM identity_sessions WHERE cookie_hash=$1", cookieHash(cookie)).Scan(&d); err != nil {
+			queryErr.Store(&err)
+		} else {
+			lease.Store(int64(d))
 		}
-		time.Sleep(200 * time.Millisecond)
-		_ = json.MarshalWrite(w, rotated)
+		timer := time.NewTimer(200 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			_ = json.MarshalWrite(w, rotated)
+		case <-r.Context().Done():
+		}
 	})
 	f.check(t, s, cookie, false, 200)
-	if lease <= 2*f.cfg.RefreshTimeout {
-		t.Fatalf("refresh lease %v did not leave headroom above 2*RefreshTimeout (%v)", lease, 2*f.cfg.RefreshTimeout)
+	if err := queryErr.Load(); err != nil {
+		t.Fatal(*err)
+	}
+	gotLease := time.Duration(lease.Load())
+	if gotLease <= 2*f.cfg.RefreshTimeout {
+		t.Fatalf("refresh lease %v did not leave headroom above 2*RefreshTimeout (%v)", gotLease, 2*f.cfg.RefreshTimeout)
 	}
 }
 
@@ -511,38 +550,28 @@ func testRefreshRecoversDroppedCommitResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock := sync.OnceFunc(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_, _ = gate.Exec(cleanup, "SELECT pg_advisory_unlock(hashtext(current_schema()), 77)")
+		_, _ = gate.Exec(cleanCtx, "SELECT pg_advisory_unlock(hashtext(current_schema()), 77)")
 	})
-	defer unlock()
-
-	done := make(chan int, 1)
-	go func() {
-		done <- send(a, get("/account", cookie).WithContext(ctx)).Code
+	var (
+		wg   sync.WaitGroup
+		code int
+	)
+	wg.Go(func() {
+		code = send(a, get("/account", cookie).WithContext(ctx)).Code
+	})
+	defer func() {
+		unlock()
+		wg.Wait()
 	}()
-
-	waitCtx, waitCancel := context.WithTimeout(ctx, 3*time.Second)
-	defer waitCancel()
-	pending := errors.New("waiting for refresh commit trigger")
-	_, err = backoff.Retry(waitCtx, func() (struct{}, error) {
-		var blocked int
-		if err := f.pool.QueryRow(waitCtx, `SELECT count(*) FROM pg_locks
-			WHERE locktype='advisory' AND NOT granted AND objsubid=2
-			AND classid=(hashtext(current_schema())::bit(32)::bigint)::oid AND objid=77::oid`).Scan(&blocked); err != nil {
-			return struct{}{}, backoff.Permanent(err)
-		}
-		if blocked >= 1 {
-			return struct{}{}, nil
-		}
-		return struct{}{}, pending
-	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0))
-	if err != nil {
-		t.Fatalf("refresh update never reached commit trigger: %v", err)
-	}
+	awaitLockWaiters(t, f.pool, "refresh commit trigger", 1, `SELECT count(*) FROM pg_locks
+		WHERE locktype='advisory' AND NOT granted AND objsubid=2
+		AND classid=(hashtext(current_schema())::bit(32)::bigint)::oid AND objid=77::oid`)
 	arm.Store(true)
 	unlock()
-	if code := <-done; code != http.StatusOK {
+	wg.Wait()
+	if code != http.StatusOK {
 		t.Fatalf("dropped commit response during refresh returned %d, want 200", code)
 	}
 	if !dropped.Load() {
@@ -570,14 +599,14 @@ func testRefreshPreSendFallbackWhileAccessTokenValid(t *testing.T) {
 	if err := s.trust.Ready(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	f.provider.FailNextHandshake(func() {})
+	f.provider.FailNextHandshake(nil)
 	logs := captureLogs(t)
 	f.check(t, s, cookie, true, http.StatusOK)
 	if f.provider.Refreshes() != 0 {
 		t.Fatalf("pre-send failure recorded %d provider refreshes, want 0", f.provider.Refreshes())
 	}
-	if !strings.Contains(logs.String(), `"action":"refresh"`) || !strings.Contains(logs.String(), `"outcome":"not_sent"`) {
-		t.Fatalf("missing refresh not_sent log: %s", logs.String())
+	if !slices.Contains(authEvents(t, logs.String()), authEvent{Action: "refresh", Outcome: "not_sent"}) {
+		t.Fatalf("missing refresh not_sent event: %s", logs.String())
 	}
 	var version int
 	var cleared bool
@@ -586,13 +615,17 @@ func testRefreshPreSendFallbackWhileAccessTokenValid(t *testing.T) {
 		t.Fatalf("session after pre-send fallback = (version=%d cleared=%v err=%v), want version=1 cleared=true", version, cleared, err)
 	}
 	rotated := rotatedPair(t, f.provider)
+	var lostToken atomic.Bool
 	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
 		if r.PostForm.Get("refresh_token") != f.provider.Latest().Refresh {
-			t.Error("pre-send fallback lost the refresh token")
+			lostToken.Store(true)
 		}
 		_ = json.MarshalWrite(w, rotated)
 	})
 	f.check(t, b, cookie, true, http.StatusOK)
+	if lostToken.Load() {
+		t.Error("pre-send fallback lost the refresh token")
+	}
 	if f.provider.Refreshes() != 1 {
 		t.Fatalf("follow-up refresh count = %d, want 1", f.provider.Refreshes())
 	}

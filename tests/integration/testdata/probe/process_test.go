@@ -12,9 +12,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -43,6 +43,7 @@ BEGIN
  RAISE EXCEPTION 'discarded request fixture' USING DETAIL=NEW.title;
 END; $$;
 CREATE TRIGGER mark BEFORE INSERT ON app.edit FOR EACH ROW EXECUTE FUNCTION app.raise_signal();`)
+	defer execCleanupSQL(t, admin, "DROP TRIGGER IF EXISTS mark ON app.edit; DROP FUNCTION IF EXISTS app.raise_signal(); DROP SEQUENCE IF EXISTS app.signal_count")
 	control := session(t, "notes_app")
 	_, err := control.Exec(ctx, `INSERT INTO app.edit(space_id,actor,op,note_id,expected,title)
  VALUES(1,7,'000000ff-4c17-41d9-bc14-c391a1c99901',207,1,$1)`, probe.Marker)
@@ -178,7 +179,7 @@ func TestNewLogins(t *testing.T) {
 	}
 	awaitReady(t, api)
 	request(ctx, api, display, item(202)).expect(t, 200, representation(202))
-	if op.PTTL(ctx, key(202)).Val() <= 0 {
+	if ttl, err := op.PTTL(ctx, key(202)).Result(); err != nil || ttl <= 0 {
 		t.Fatal("replacement process failed to refill cache")
 	}
 	checkACL(t, op)
@@ -219,11 +220,11 @@ func signalAndCheckDrain(t *testing.T, pid int) {
 	if syscall.Kill(pid, syscall.SIGTERM) != nil {
 		t.Fatal("could not send TERM to application")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+	pollCtx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
 	defer cancel()
 	pending := errors.New("drain not yet active")
-	drained, err := backoff.Retry(ctx, func() (reply, error) {
-		r := request(ctx, api, rename, `{}`)
+	drained, err := backoff.Retry(pollCtx, func() (reply, error) {
+		r := request(pollCtx, api, rename, `{}`)
 		if r.err != nil {
 			return reply{}, backoff.Permanent(fmt.Errorf("expected HTTP 503 or 400 while draining, got %d (%T)", r.status, r.err))
 		}
@@ -240,8 +241,8 @@ func signalAndCheckDrain(t *testing.T, pid int) {
 		t.Fatal(err)
 	}
 	drained.expect(t, http.StatusServiceUnavailable, "unavailable")
-	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
-	get(ctx, api, "/livez").expect(t, 200, "")
+	get(t.Context(), api, "/readyz").expect(t, 503, "unavailable")
+	get(t.Context(), api, "/livez").expect(t, 200, "")
 }
 
 func writes(t *testing.T, op *redis.Client) [2]int {
@@ -252,14 +253,26 @@ func writes(t *testing.T, op *redis.Client) [2]int {
 	}
 	var calls [2]int
 	for i, name := range []string{"set", "del"} {
-		pattern := regexp.MustCompile("(?m)^cmdstat_" + name + ":calls=([0-9]+),")
-		match := pattern.FindStringSubmatch(stats)
-		if len(match) != 2 {
-			t.Fatalf("no %s control in command statistics", name)
+		prefix := "cmdstat_" + name + ":calls="
+		found := false
+		for line := range strings.Lines(stats) {
+			rest, ok := strings.CutPrefix(strings.TrimSpace(line), prefix)
+			if !ok {
+				continue
+			}
+			countText, _, ok := strings.Cut(rest, ",")
+			if !ok {
+				continue
+			}
+			calls[i], err = strconv.Atoi(countText)
+			if err != nil || calls[i] <= 0 {
+				t.Fatal("invalid command counter")
+			}
+			found = true
+			break
 		}
-		calls[i], err = strconv.Atoi(match[1])
-		if err != nil || calls[i] <= 0 {
-			t.Fatal("invalid command counter")
+		if !found {
+			t.Fatalf("no %s control in command statistics", name)
 		}
 	}
 	return calls
@@ -282,10 +295,17 @@ func TestTerm(t *testing.T) {
 	}
 	before := writes(t, op)
 	execSQL(t, blocker, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancelReq()
+		execCleanupSQL(t, blocker, "ROLLBACK")
+		wg.Wait()
+	}()
 	edit, show := make(chan reply, 1), make(chan reply, 1)
-	go func() { edit <- request(ctx, api, rename, change(204, 1, 204, "drained")) }()
+	wg.Go(func() { edit <- request(reqCtx, api, rename, change(204, 1, 204, "drained")) })
 	held(t, observer, "notes_app", 1)
-	go func() { show <- request(ctx, api, display, item(203)) }()
+	wg.Go(func() { show <- request(reqCtx, api, display, item(203)) })
 	held(t, observer, "notes_app", 2)
 	signalAndCheckDrain(t, pid)
 	assertSQL(t, observer, `SELECT count(*)=2 AND bool_or(query LIKE 'UPDATE app.note%') AND bool_or(query LIKE 'SELECT title,%')
@@ -306,9 +326,16 @@ func TestKill(t *testing.T) {
 	observer := session(t, "postgres")
 	blocker := session(t, "postgres")
 	execSQL(t, blocker, "BEGIN")
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer func() {
+		cancelReq()
+		execCleanupSQL(t, blocker, "ROLLBACK")
+		wg.Wait()
+	}()
 	assertSQL(t, blocker, "SELECT revision=1 FROM app.note WHERE space_id=1 AND id=205 FOR NO KEY UPDATE")
 	edit := make(chan reply, 1)
-	go func() { edit <- request(t.Context(), api, rename, change(205, 1, 205, "retry")) }()
+	wg.Go(func() { edit <- request(reqCtx, api, rename, change(205, 1, 205, "retry")) })
 	held(t, observer, "notes_app", 1)
 	signalAndCheckDrain(t, pid)
 	assertSQL(t, observer, `SELECT count(*)=1 FROM pg_stat_activity WHERE usename='notes_app' AND wait_event_type='Lock' AND query LIKE 'UPDATE app.note%' AND cardinality(pg_blocking_pids(pid))>0`)

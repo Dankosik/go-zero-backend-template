@@ -22,7 +22,6 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivertype"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -35,6 +34,7 @@ import (
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -60,53 +60,36 @@ func (*panicUnmarshalArgs) UnmarshalJSON([]byte) error {
 	panic("unmarshal panic " + privateMarker)
 }
 
-type panicUnmarshalWorker struct {
-	river.WorkerDefaults[panicUnmarshalArgs]
+type testWorker[T river.JobArgs] struct {
+	river.WorkerDefaults[T]
 	middleware func(*rivertype.JobRow) []rivertype.WorkerMiddleware
-	work       func(context.Context, *river.Job[panicUnmarshalArgs]) error
+	work       func(context.Context, *river.Job[T]) error
+	timeout    func(*river.Job[T]) time.Duration
+	nextRetry  func(*river.Job[T]) time.Time
 }
 
-func (w *panicUnmarshalWorker) Middleware(job *rivertype.JobRow) []rivertype.WorkerMiddleware {
+func (w *testWorker[T]) Middleware(job *rivertype.JobRow) []rivertype.WorkerMiddleware {
 	if w.middleware != nil {
 		return w.middleware(job)
 	}
 	return nil
 }
 
-func (w *panicUnmarshalWorker) Work(ctx context.Context, job *river.Job[panicUnmarshalArgs]) error {
-	return w.work(ctx, job)
-}
-
-type testMiddlewareWorker struct {
-	river.WorkerDefaults[mwArgs]
-	middleware func(*rivertype.JobRow) []rivertype.WorkerMiddleware
-	work       func(context.Context, *river.Job[mwArgs]) error
-	timeout    func(*river.Job[mwArgs]) time.Duration
-	nextRetry  func(*river.Job[mwArgs]) time.Time
-}
-
-func (w *testMiddlewareWorker) Middleware(job *rivertype.JobRow) []rivertype.WorkerMiddleware {
-	if w.middleware != nil {
-		return w.middleware(job)
-	}
-	return nil
-}
-
-func (w *testMiddlewareWorker) Timeout(job *river.Job[mwArgs]) time.Duration {
+func (w *testWorker[T]) Timeout(job *river.Job[T]) time.Duration {
 	if w.timeout != nil {
 		return w.timeout(job)
 	}
 	return 0
 }
 
-func (w *testMiddlewareWorker) NextRetry(job *river.Job[mwArgs]) time.Time {
+func (w *testWorker[T]) NextRetry(job *river.Job[T]) time.Time {
 	if w.nextRetry != nil {
 		return w.nextRetry(job)
 	}
 	return time.Time{}
 }
 
-func (w *testMiddlewareWorker) Work(ctx context.Context, job *river.Job[mwArgs]) error {
+func (w *testWorker[T]) Work(ctx context.Context, job *river.Job[T]) error {
 	return w.work(ctx, job)
 }
 
@@ -131,29 +114,12 @@ func captureAttemptTelemetry(t *testing.T) *attemptTelemetry {
 	log := &probe.SyncBuffer{}
 	prevLog := slog.Default()
 	slog.SetDefault(correlation.NewLogger(log))
-
-	spanRecorder := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spanRecorder))
-	prevTP := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
-
-	metricReader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
-	prevMP := otel.GetMeterProvider()
-	otel.SetMeterProvider(mp)
-
-	t.Cleanup(func() {
-		slog.SetDefault(prevLog)
-		otel.SetTracerProvider(prevTP)
-		otel.SetMeterProvider(prevMP)
-		if err := tp.Shutdown(context.Background()); err != nil {
-			t.Error(err)
-		}
-		if err := mp.Shutdown(context.Background()); err != nil {
-			t.Error(err)
-		}
-	})
-	return &attemptTelemetry{log: log, spanRecorder: spanRecorder, metricReader: metricReader}
+	t.Cleanup(func() { slog.SetDefault(prevLog) })
+	return &attemptTelemetry{
+		log:          log,
+		spanRecorder: oteltest.RecordSpans(t),
+		metricReader: oteltest.RecordMetrics(t),
+	}
 }
 
 func (at *attemptTelemetry) attempts(t *testing.T) []attemptRecord {
@@ -308,7 +274,7 @@ func inspectJob(t *testing.T, db *pgx.Conn, id int64) storedJob {
 	return sj
 }
 
-func startMiddlewareWorker(t *testing.T, pool *pgxpool.Pool, worker river.Worker[mwArgs], maxWorkers int) func() {
+func startWorker[T river.JobArgs](t *testing.T, pool *pgxpool.Pool, worker river.Worker[T], maxWorkers int) func() {
 	t.Helper()
 	r := jobs.NewRegistry()
 	jobs.Register(r, mwQueue, maxWorkers, worker)
@@ -330,16 +296,44 @@ func startMiddlewareWorker(t *testing.T, pool *pgxpool.Pool, worker river.Worker
 	return stop
 }
 
-func enqueueMWJob(t *testing.T, appPool *pgxpool.Pool, inserter *river.Client[pgx.Tx], caseName string, maxAttempts int, metadata []byte) int64 {
+type middlewareEnv struct {
+	db         *pgx.Conn
+	appPool    *pgxpool.Pool
+	workerPool *pgxpool.Pool
+	inserter   *river.Client[pgx.Tx]
+}
+
+func newMiddlewareEnv(t *testing.T) *middlewareEnv {
+	t.Helper()
+	c := pgtest.Start(t)
+	c.Provision(t, ordersRoot, "orders", "app,worker")
+	db := adminConn(t, c)
+	appStartup, appCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	appPool, err := postgres.NewPool(appStartup, "orders", c.Config("orders_app"))
+	appCancel()
+	check(t, err)
+	t.Cleanup(appPool.Close)
+	workerPool := warmedRuntimeWorkerPool(t, c.Config("orders_worker"))
+	inserter, err := enqueue.NewInserter()
+	check(t, err)
+	return &middlewareEnv{db: db, appPool: appPool, workerPool: workerPool, inserter: inserter}
+}
+
+func (e *middlewareEnv) reset(t *testing.T) {
+	t.Helper()
+	_, err := e.db.Exec(t.Context(), "TRUNCATE app.river_job, app.river_leader, app.river_queue")
+	check(t, err)
+}
+
+func (e *middlewareEnv) enqueueArgs(t *testing.T, args river.JobArgs, maxAttempts int, metadata []byte) int64 {
 	t.Helper()
 	var id int64
-	check(t, pgx.BeginFunc(t.Context(), appPool, func(tx pgx.Tx) error {
-		opts := &river.InsertOpts{
+	check(t, pgx.BeginFunc(t.Context(), e.appPool, func(tx pgx.Tx) error {
+		res, err := e.inserter.InsertTx(t.Context(), tx, args, &river.InsertOpts{
 			Queue:       mwQueue,
 			MaxAttempts: maxAttempts,
 			Metadata:    metadata,
-		}
-		res, err := inserter.InsertTx(t.Context(), tx, mwArgs{Case: caseName}, opts)
+		})
 		if err != nil {
 			return err
 		}
@@ -349,822 +343,800 @@ func enqueueMWJob(t *testing.T, appPool *pgxpool.Pool, inserter *river.Client[pg
 	return id
 }
 
-func TestRiverWorkerMiddlewareExecutionPaths(t *testing.T) {
-	c := pgtest.Start(t)
-	c.Provision(t, ordersRoot, "orders", "app,worker")
-	db := adminConn(t, c)
-	appStartup, appCancel := context.WithTimeout(t.Context(), 5*time.Second)
-	appPool, err := postgres.NewPool(appStartup, "orders", c.Config("orders_app"))
-	appCancel()
-	check(t, err)
-	defer appPool.Close()
-	workerPool := warmedRuntimeWorkerPool(t, c.Config("orders_worker"))
-	inserter, err := enqueue.NewInserter()
-	check(t, err)
+func (e *middlewareEnv) enqueueMWJob(t *testing.T, caseName string, maxAttempts int, metadata []byte) int64 {
+	t.Helper()
+	return e.enqueueArgs(t, mwArgs{Case: caseName}, maxAttempts, metadata)
+}
 
-	reset := func(t *testing.T) {
-		t.Helper()
-		_, err := db.Exec(t.Context(), "TRUNCATE app.river_job, app.river_leader, app.river_queue")
-		check(t, err)
+func (e *middlewareEnv) assertJobNotReplayed(t *testing.T, cancelledID int64) {
+	t.Helper()
+	sentinelID := e.enqueueMWJob(t, "replay_sentinel", 1, nil)
+	var replayed, sentinelCalls atomic.Int32
+	replayStop := startWorker(t, e.workerPool, &testWorker[mwArgs]{
+		work: func(_ context.Context, job *river.Job[mwArgs]) error {
+			switch job.ID {
+			case cancelledID:
+				replayed.Add(1)
+			case sentinelID:
+				sentinelCalls.Add(1)
+			}
+			return nil
+		},
+	}, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT state='completed' FROM app.river_job WHERE id=$1`, sentinelID)
+	replayStop()
+	if replayed.Load() != 0 || sentinelCalls.Load() != 1 {
+		t.Fatalf("cancelled job %d replayed=%d sentinelCalls=%d, want 0/1", cancelledID, replayed.Load(), sentinelCalls.Load())
+	}
+}
+
+func (e *middlewareEnv) testNormalSuccessAndWrappingOrder(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	const opRef = "0123456789abcdef"
+	id := e.enqueueMWJob(t, "success", 3, []byte(`{"op_ref":"`+opRef+`"}`))
+
+	var mu sync.Mutex
+	var order []string
+	var mwSawOpRef string
+	var mwSawSpan bool
+	var effects atomic.Int32
+	var timeoutCalls atomic.Int32
+	worker := &testWorker[mwArgs]{
+		timeout: func(*river.Job[mwArgs]) time.Duration {
+			timeoutCalls.Add(1)
+			return -1
+		},
+		middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+			return []rivertype.WorkerMiddleware{
+				river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+					mu.Lock()
+					order = append(order, "outer_before")
+					mwSawOpRef = correlation.OperationRef(ctx)
+					mwSawSpan = trace.SpanContextFromContext(ctx).IsValid()
+					mu.Unlock()
+					err := next(ctx)
+					mu.Lock()
+					order = append(order, "outer_after")
+					mu.Unlock()
+					return err
+				}),
+				river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+					mu.Lock()
+					order = append(order, "inner_before")
+					mu.Unlock()
+					err := next(ctx)
+					mu.Lock()
+					order = append(order, "inner_after")
+					mu.Unlock()
+					return err
+				}),
+			}
+		},
+		work: func(ctx context.Context, _ *river.Job[mwArgs]) error {
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 10*time.Second {
+				t.Errorf("attempt started without client-bounded deadline: ok=%v remaining=%v", ok, time.Until(deadline))
+			}
+			mu.Lock()
+			order = append(order, "work")
+			mu.Unlock()
+			effects.Add(1)
+			return nil
+		},
+	}
+	stop := startWorker(t, e.workerPool, worker, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT state='completed' FROM app.river_job WHERE id=$1`, id)
+	stop()
+
+	if timeoutCalls.Load() != 0 {
+		t.Fatalf("custom Timeout was called %d times, want 0", timeoutCalls.Load())
 	}
 
-	t.Run("normal_success_and_wrapping_order", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		const opRef = "0123456789abcdef"
-		id := enqueueMWJob(t, appPool, inserter, "success", 3, []byte(`{"op_ref":"`+opRef+`"}`))
+	wantOrder := []string{"outer_before", "inner_before", "work", "inner_after", "outer_after"}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("middleware execution order = %v, want %v", order, wantOrder)
+	}
+	if mwSawOpRef != opRef || !mwSawSpan {
+		t.Fatalf("worker middleware did not execute inside admission context: opRef=%q validSpan=%v", mwSawOpRef, mwSawSpan)
+	}
+	if effects.Load() != 1 {
+		t.Fatalf("effects = %d, want 1", effects.Load())
+	}
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "completed" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 0 {
+		t.Fatalf("unexpected completed job: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "success", "")
+}
 
-		var mu sync.Mutex
-		var order []string
-		var mwSawOpRef string
-		var mwSawSpan bool
-		var effects atomic.Int32
-		var timeoutCalls atomic.Int32
-		worker := &testMiddlewareWorker{
-			timeout: func(*river.Job[mwArgs]) time.Duration {
-				timeoutCalls.Add(1)
-				return -1
-			},
-			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-				return []rivertype.WorkerMiddleware{
-					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-						mu.Lock()
-						order = append(order, "outer_before")
-						mwSawOpRef = correlation.OperationRef(ctx)
-						mwSawSpan = trace.SpanContextFromContext(ctx).IsValid()
-						mu.Unlock()
-						err := next(ctx)
-						mu.Lock()
-						order = append(order, "outer_after")
-						mu.Unlock()
+func (e *middlewareEnv) testHandlerPanicRedacted(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	id := e.enqueueMWJob(t, "handler_panic", 1, nil)
+	var workCalls atomic.Int32
+	var nextRetryCalls atomic.Int32
+	worker := &testWorker[mwArgs]{
+		nextRetry: func(*river.Job[mwArgs]) time.Time {
+			nextRetryCalls.Add(1)
+			panic("custom NextRetry must not run: " + privateMarker)
+		},
+		work: func(context.Context, *river.Job[mwArgs]) error {
+			workCalls.Add(1)
+			panic("handler panic " + privateMarker)
+		},
+	}
+	stop := startWorker(t, e.workerPool, worker, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT state='discarded' FROM app.river_job WHERE id=$1`, id)
+	stop()
+
+	if workCalls.Load() != 1 || nextRetryCalls.Load() != 0 {
+		t.Fatalf("workCalls=%d nextRetryCalls=%d, want 1/0", workCalls.Load(), nextRetryCalls.Load())
+	}
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "job_panic" {
+		t.Fatalf("unexpected handler_panic job: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "panic", "job_panic")
+}
+
+func (e *middlewareEnv) testCustomNextRetryIgnored(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	id := e.enqueueMWJob(t, "custom_next_retry", 3, nil)
+	var nextRetryCalls atomic.Int32
+	worker := &testWorker[mwArgs]{
+		nextRetry: func(*river.Job[mwArgs]) time.Time {
+			nextRetryCalls.Add(1)
+			panic("NextRetry panic " + privateMarker)
+		},
+		work: func(context.Context, *river.Job[mwArgs]) error {
+			return fmt.Errorf("retryable: %s", privateMarker)
+		},
+	}
+	stop := startWorker(t, e.workerPool, worker, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT attempt=1 AND coalesce(cardinality(errors),0)=1 FROM app.river_job WHERE id=$1`, id)
+	stop()
+
+	if nextRetryCalls.Load() != 0 {
+		t.Fatalf("custom NextRetry was called %d times", nextRetryCalls.Load())
+	}
+	sj := inspectJob(t, e.db, id)
+	if (sj.state != "retryable" && sj.state != "available") || sj.firstError != "job_failed" {
+		t.Fatalf("unexpected retryable job: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "failed", "job_failed")
+}
+
+func (e *middlewareEnv) testPostNextPrivateError(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	id := e.enqueueMWJob(t, "post_next_private_error", 5, nil)
+	var effects atomic.Int32
+	var workCalls atomic.Int32
+	worker := &testWorker[mwArgs]{
+		middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+			return []rivertype.WorkerMiddleware{
+				river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+					if err := next(ctx); err != nil {
 						return err
-					}),
-					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-						mu.Lock()
-						order = append(order, "inner_before")
-						mu.Unlock()
-						err := next(ctx)
-						mu.Lock()
-						order = append(order, "inner_after")
-						mu.Unlock()
-						return err
-					}),
-				}
-			},
-			work: func(ctx context.Context, _ *river.Job[mwArgs]) error {
-				deadline, ok := ctx.Deadline()
-				if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 10*time.Second {
-					t.Errorf("attempt started without client-bounded deadline: ok=%v remaining=%v", ok, time.Until(deadline))
-				}
-				mu.Lock()
-				order = append(order, "work")
-				mu.Unlock()
-				effects.Add(1)
-				return nil
-			},
-		}
-		stop := startMiddlewareWorker(t, workerPool, worker, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT state='completed' FROM app.river_job WHERE id=$1`, id)
-		stop()
-
-		if timeoutCalls.Load() != 0 {
-			t.Fatalf("custom Timeout was called %d times, want 0", timeoutCalls.Load())
-		}
-
-		wantOrder := []string{"outer_before", "inner_before", "work", "inner_after", "outer_after"}
-		if !slices.Equal(order, wantOrder) {
-			t.Fatalf("middleware execution order = %v, want %v", order, wantOrder)
-		}
-		if mwSawOpRef != opRef || !mwSawSpan {
-			t.Fatalf("worker middleware did not execute inside admission context: opRef=%q validSpan=%v", mwSawOpRef, mwSawSpan)
-		}
-		if effects.Load() != 1 {
-			t.Fatalf("effects = %d, want 1", effects.Load())
-		}
-		sj := inspectJob(t, db, id)
-		if sj.state != "completed" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 0 {
-			t.Fatalf("unexpected completed job: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "success", "")
-	})
-
-	t.Run("handler_panic_redacted_without_stack_trace", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		id := enqueueMWJob(t, appPool, inserter, "handler_panic", 1, nil)
-		var workCalls atomic.Int32
-		var nextRetryCalls atomic.Int32
-		worker := &testMiddlewareWorker{
-			nextRetry: func(*river.Job[mwArgs]) time.Time {
-				nextRetryCalls.Add(1)
-				panic("custom NextRetry must not run: " + privateMarker)
-			},
-			work: func(context.Context, *river.Job[mwArgs]) error {
-				workCalls.Add(1)
-				panic("handler panic " + privateMarker)
-			},
-		}
-		stop := startMiddlewareWorker(t, workerPool, worker, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT state='discarded' FROM app.river_job WHERE id=$1`, id)
-		stop()
-
-		if workCalls.Load() != 1 || nextRetryCalls.Load() != 0 {
-			t.Fatalf("workCalls=%d nextRetryCalls=%d, want 1/0", workCalls.Load(), nextRetryCalls.Load())
-		}
-		sj := inspectJob(t, db, id)
-		if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "job_panic" {
-			t.Fatalf("unexpected handler_panic job: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "panic", "job_panic")
-	})
-
-	t.Run("custom_next_retry_is_ignored_on_retryable_failure", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		id := enqueueMWJob(t, appPool, inserter, "custom_next_retry", 3, nil)
-		var nextRetryCalls atomic.Int32
-		worker := &testMiddlewareWorker{
-			nextRetry: func(*river.Job[mwArgs]) time.Time {
-				nextRetryCalls.Add(1)
-				panic("NextRetry panic " + privateMarker)
-			},
-			work: func(context.Context, *river.Job[mwArgs]) error {
-				return fmt.Errorf("retryable: %s", privateMarker)
-			},
-		}
-		stop := startMiddlewareWorker(t, workerPool, worker, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT attempt=1 AND coalesce(cardinality(errors),0)=1 FROM app.river_job WHERE id=$1`, id)
-		stop()
-
-		if nextRetryCalls.Load() != 0 {
-			t.Fatalf("custom NextRetry was called %d times", nextRetryCalls.Load())
-		}
-		sj := inspectJob(t, db, id)
-		if (sj.state != "retryable" && sj.state != "available") || sj.firstError != "job_failed" {
-			t.Fatalf("unexpected retryable job: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "failed", "job_failed")
-	})
-
-	t.Run("post_next_private_error_prevents_blind_replay", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		id := enqueueMWJob(t, appPool, inserter, "post_next_private_error", 5, nil)
-		var effects atomic.Int32
-		var workCalls atomic.Int32
-		worker := &testMiddlewareWorker{
-			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-				return []rivertype.WorkerMiddleware{
-					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-						if err := next(ctx); err != nil {
-							return err
-						}
-						return fmt.Errorf("post-next error: %s", privateMarker)
-					}),
-				}
-			},
-			work: func(context.Context, *river.Job[mwArgs]) error {
-				workCalls.Add(1)
-				effects.Add(1)
-				return nil
-			},
-		}
-		stop := startMiddlewareWorker(t, workerPool, worker, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, id)
-		stop()
-
-		sj := inspectJob(t, db, id)
-		if sj.state != "cancelled" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 1 || sj.firstError != "JobCancelError: job_failed" {
-			t.Fatalf("unexpected post_next_private_error job: %+v", sj)
-		}
-		if workCalls.Load() != 1 || effects.Load() != 1 {
-			t.Fatalf("workCalls=%d effects=%d, want 1/1", workCalls.Load(), effects.Load())
-		}
-		tel.assertSingleAttempt(t, "cancelled", "job_failed")
-
-		var replayStart time.Time
-		check(t, db.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&replayStart))
-		replayStop := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-			work: func(context.Context, *river.Job[mwArgs]) error {
-				workCalls.Add(1)
-				effects.Add(1)
-				return nil
-			},
-		}, 1)
-		pgtest.AwaitSQL(t, db, 5*time.Second, 20*time.Millisecond,
-			`SELECT EXISTS (SELECT FROM app.river_leader WHERE expires_at > now())
-				AND EXISTS (SELECT FROM app.river_queue WHERE name = $1 AND updated_at >= $2)`, mwQueue, replayStart)
-		time.Sleep(150 * time.Millisecond)
-		replayStop()
-		if workCalls.Load() != 1 || effects.Load() != 1 {
-			t.Fatalf("recovery replayed committed effect: workCalls=%d effects=%d", workCalls.Load(), effects.Load())
-		}
-	})
-
-	t.Run("middleware_replacing_ctx_sanitizes_internal_river_error", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		id := enqueueMWJob(t, appPool, inserter, "replaced_ctx", 1, nil)
-		var workCalls atomic.Int32
-		worker := &testMiddlewareWorker{
-			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-				return []rivertype.WorkerMiddleware{
-					river.WorkerMiddlewareFunc(func(_ context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-						return next(context.Background())
-					}),
-				}
-			},
-			work: func(context.Context, *river.Job[mwArgs]) error {
-				workCalls.Add(1)
-				return nil
-			},
-		}
-		stop := startMiddlewareWorker(t, workerPool, worker, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT state='discarded' FROM app.river_job WHERE id=$1`, id)
-		stop()
-
-		if workCalls.Load() != 0 {
-			t.Fatalf("workCalls = %d, want 0", workCalls.Load())
-		}
-		sj := inspectJob(t, db, id)
-		if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "job_failed" {
-			t.Fatalf("unexpected replaced-ctx job: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "failed", "job_failed")
-	})
-
-	t.Run("post_next_shutdown_cancel_does_not_rewind_committed_effect", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		id := enqueueMWJob(t, appPool, inserter, "post_next_shutdown", 5, nil)
-		workDone := make(chan struct{})
-		var effects atomic.Int32
-		worker := &testMiddlewareWorker{
-			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-				return []rivertype.WorkerMiddleware{
-					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-						if err := next(ctx); err != nil {
-							return err
-						}
-						close(workDone)
-						<-ctx.Done()
-						return ctx.Err()
-					}),
-				}
-			},
-			work: func(context.Context, *river.Job[mwArgs]) error {
-				effects.Add(1)
-				return nil
-			},
-		}
-		stop := startMiddlewareWorker(t, workerPool, worker, 1)
-		select {
-		case <-workDone:
-		case <-time.After(10 * time.Second):
-			t.Fatal("work did not complete before shutdown")
-		}
-		stop()
-
-		if effects.Load() != 1 {
-			t.Fatalf("effects = %d, want 1", effects.Load())
-		}
-		sj := inspectJob(t, db, id)
-		if sj.state != "cancelled" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 1 || sj.firstError != "JobCancelError: job_failed" {
-			t.Fatalf("post-next shutdown job was rewound or not cancelled: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "cancelled", "job_failed")
-	})
-
-	t.Run("post_next_failure_after_job_complete_tx_never_reports_success", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		id := enqueueMWJob(t, appPool, inserter, "complete_tx_then_post_err", 5, nil)
-		var effects atomic.Int32
-		worker := &testMiddlewareWorker{
-			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-				return []rivertype.WorkerMiddleware{
-					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-						if err := next(ctx); err != nil {
-							return err
-						}
-						return fmt.Errorf("post-complete failure: %s", privateMarker)
-					}),
-				}
-			},
-			work: func(ctx context.Context, job *river.Job[mwArgs]) error {
-				effects.Add(1)
-				return pgx.BeginFunc(ctx, workerPool, func(tx pgx.Tx) error {
-					_, err := river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
-					return err
-				})
-			},
-		}
-		stop := startMiddlewareWorker(t, workerPool, worker, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT state='completed' FROM app.river_job WHERE id=$1`, id)
-		stop()
-
-		if effects.Load() != 1 {
-			t.Fatalf("effects = %d, want 1", effects.Load())
-		}
-		sj := inspectJob(t, db, id)
-		if sj.state != "completed" || sj.attempt != 1 {
-			t.Fatalf("unexpected completed-tx job: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "cancelled", "job_failed")
-	})
-
-	t.Run("river_resumable_post_work_error_covered_by_admission", func(t *testing.T) {
-		for _, swallow := range []bool{false, true} {
-			name := "propagated"
-			if swallow {
-				name = "swallowed_by_middleware"
+					}
+					return fmt.Errorf("post-next error: %s", privateMarker)
+				}),
 			}
-			t.Run(name, func(t *testing.T) {
-				reset(t)
-				tel := captureAttemptTelemetry(t)
-				id := enqueueMWJob(t, appPool, inserter, "resumable_post_err", 5,
-					[]byte(`{"river:resumable_step":"missing_`+privateMarker+`"}`))
-				var effects atomic.Int32
-				worker := &testMiddlewareWorker{
-					work: func(context.Context, *river.Job[mwArgs]) error {
-						effects.Add(1)
-						return nil
-					},
-				}
-				if swallow {
-					worker.middleware = func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-						return []rivertype.WorkerMiddleware{
-							river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-								_ = next(ctx)
-								return nil
-							}),
-						}
+		},
+		work: func(context.Context, *river.Job[mwArgs]) error {
+			workCalls.Add(1)
+			effects.Add(1)
+			return nil
+		},
+	}
+	stop := startWorker(t, e.workerPool, worker, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, id)
+	stop()
+
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "cancelled" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 1 || sj.firstError != "JobCancelError: job_failed" {
+		t.Fatalf("unexpected post_next_private_error job: %+v", sj)
+	}
+	if workCalls.Load() != 1 || effects.Load() != 1 {
+		t.Fatalf("workCalls=%d effects=%d, want 1/1", workCalls.Load(), effects.Load())
+	}
+	tel.assertSingleAttempt(t, "cancelled", "job_failed")
+	e.assertJobNotReplayed(t, id)
+}
+
+func (e *middlewareEnv) testMiddlewareReplacingCtx(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	id := e.enqueueMWJob(t, "replaced_ctx", 1, nil)
+	var workCalls atomic.Int32
+	worker := &testWorker[mwArgs]{
+		middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+			return []rivertype.WorkerMiddleware{
+				river.WorkerMiddlewareFunc(func(_ context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+					return next(context.Background())
+				}),
+			}
+		},
+		work: func(context.Context, *river.Job[mwArgs]) error {
+			workCalls.Add(1)
+			return nil
+		},
+	}
+	stop := startWorker(t, e.workerPool, worker, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT state='discarded' FROM app.river_job WHERE id=$1`, id)
+	stop()
+
+	if workCalls.Load() != 0 {
+		t.Fatalf("workCalls = %d, want 0", workCalls.Load())
+	}
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "job_failed" {
+		t.Fatalf("unexpected replaced-ctx job: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "failed", "job_failed")
+}
+
+func (e *middlewareEnv) testPostNextShutdownCancel(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	id := e.enqueueMWJob(t, "post_next_shutdown", 5, nil)
+	workDone := make(chan struct{})
+	var effects atomic.Int32
+	worker := &testWorker[mwArgs]{
+		middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+			return []rivertype.WorkerMiddleware{
+				river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+					if err := next(ctx); err != nil {
+						return err
+					}
+					close(workDone)
+					<-ctx.Done()
+					return ctx.Err()
+				}),
+			}
+		},
+		work: func(context.Context, *river.Job[mwArgs]) error {
+			effects.Add(1)
+			return nil
+		},
+	}
+	stop := startWorker(t, e.workerPool, worker, 1)
+	select {
+	case <-workDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("work did not complete before shutdown")
+	}
+	stop()
+
+	if effects.Load() != 1 {
+		t.Fatalf("effects = %d, want 1", effects.Load())
+	}
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "cancelled" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 1 || sj.firstError != "JobCancelError: job_failed" {
+		t.Fatalf("post-next shutdown job was rewound or not cancelled: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "cancelled", "job_failed")
+}
+
+func (e *middlewareEnv) testPostNextFailureAfterJobCompleteTx(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	id := e.enqueueMWJob(t, "complete_tx_then_post_err", 5, nil)
+	var effects atomic.Int32
+	worker := &testWorker[mwArgs]{
+		middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+			return []rivertype.WorkerMiddleware{
+				river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+					if err := next(ctx); err != nil {
+						return err
+					}
+					return fmt.Errorf("post-complete failure: %s", privateMarker)
+				}),
+			}
+		},
+		work: func(ctx context.Context, job *river.Job[mwArgs]) error {
+			effects.Add(1)
+			return pgx.BeginFunc(ctx, e.workerPool, func(tx pgx.Tx) error {
+				_, err := river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
+				return err
+			})
+		},
+	}
+	stop := startWorker(t, e.workerPool, worker, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT state='completed' FROM app.river_job WHERE id=$1`, id)
+	stop()
+
+	if effects.Load() != 1 {
+		t.Fatalf("effects = %d, want 1", effects.Load())
+	}
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "completed" || sj.attempt != 1 {
+		t.Fatalf("unexpected completed-tx job: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "cancelled", "job_failed")
+}
+
+func (e *middlewareEnv) testRiverResumablePostWorkError(t *testing.T) {
+	for _, swallow := range []bool{false, true} {
+		name := "propagated"
+		if swallow {
+			name = "swallowed_by_middleware"
+		}
+		t.Run(name, func(t *testing.T) {
+			e.reset(t)
+			tel := captureAttemptTelemetry(t)
+			id := e.enqueueMWJob(t, "resumable_post_err", 5,
+				[]byte(`{"river:resumable_step":"missing_`+privateMarker+`"}`))
+			var effects atomic.Int32
+			worker := &testWorker[mwArgs]{
+				work: func(context.Context, *river.Job[mwArgs]) error {
+					effects.Add(1)
+					return nil
+				},
+			}
+			if swallow {
+				worker.middleware = func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+					return []rivertype.WorkerMiddleware{
+						river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+							_ = next(ctx)
+							return nil
+						}),
 					}
 				}
-				stop := startMiddlewareWorker(t, workerPool, worker, 1)
-				pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, id)
-				stop()
-
-				if effects.Load() != 1 {
-					t.Fatalf("effects = %d, want 1", effects.Load())
-				}
-				sj := inspectJob(t, db, id)
-				if sj.state != "cancelled" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "JobCancelError: job_failed" {
-					t.Fatalf("unexpected resumable post-work job (%s): %+v", name, sj)
-				}
-				tel.assertSingleAttempt(t, "cancelled", "job_failed")
-			})
-		}
-	})
-
-	t.Run("recovered_unmarshal_panic_before_work_fails_closed", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		var id int64
-		check(t, pgx.BeginFunc(t.Context(), appPool, func(tx pgx.Tx) error {
-			res, err := inserter.InsertTx(t.Context(), tx, panicUnmarshalArgs{Case: "unmarshal"}, &river.InsertOpts{
-				Queue:       mwQueue,
-				MaxAttempts: 1,
-			})
-			if err != nil {
-				return err
 			}
-			id = res.Job.ID
-			return nil
-		}))
-		var workCalls atomic.Int32
-		r := jobs.NewRegistry()
-		jobs.Register(r, mwQueue, 1, &panicUnmarshalWorker{
-			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-				return []rivertype.WorkerMiddleware{
-					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) (err error) {
-						defer func() {
-							if recover() != nil {
-								err = nil
-							}
-						}()
-						return next(ctx)
-					}),
-				}
-			},
-			work: func(context.Context, *river.Job[panicUnmarshalArgs]) error {
-				workCalls.Add(1)
-				return nil
-			},
+			stop := startWorker(t, e.workerPool, worker, 1)
+			pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, id)
+			stop()
+
+			if effects.Load() != 1 {
+				t.Fatalf("effects = %d, want 1", effects.Load())
+			}
+			sj := inspectJob(t, e.db, id)
+			if sj.state != "cancelled" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "JobCancelError: job_failed" {
+				t.Fatalf("unexpected resumable post-work job (%s): %+v", name, sj)
+			}
+			tel.assertSingleAttempt(t, "cancelled", "job_failed")
 		})
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		go func() { done <- jobs.Run(ctx, workerPool, r) }()
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT state='discarded' FROM app.river_job WHERE id=$1`, id)
-		cancel()
-		check(t, <-done)
+	}
+}
 
-		if workCalls.Load() != 0 {
-			t.Fatalf("workCalls = %d, want 0", workCalls.Load())
-		}
-		sj := inspectJob(t, db, id)
-		if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "job_panic" {
-			t.Fatalf("unexpected unmarshal-panic job: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "panic", "job_panic")
-	})
-
-	t.Run("recovered_work_panic_converted_to_shutdown_cancel_not_rewound", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		id := enqueueMWJob(t, appPool, inserter, "panic_then_shutdown", 1, nil)
-		entered := make(chan struct{})
-		worker := &testMiddlewareWorker{
-			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-				return []rivertype.WorkerMiddleware{
-					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) (err error) {
-						defer func() {
-							if recover() != nil {
-								err = ctx.Err()
-							}
-						}()
-						return next(ctx)
-					}),
-				}
-			},
-			work: func(ctx context.Context, _ *river.Job[mwArgs]) error {
-				close(entered)
-				<-ctx.Done()
-				panic("work panic during shutdown " + privateMarker)
-			},
-		}
-		stop := startMiddlewareWorker(t, workerPool, worker, 1)
-		select {
-		case <-entered:
-		case <-time.After(10 * time.Second):
-			t.Fatal("work never entered")
-		}
-		stop()
-
-		sj := inspectJob(t, db, id)
-		if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "job_panic" {
-			t.Fatalf("shutdown-converted work panic was rewound or misclassified: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "panic", "job_panic")
-	})
-
-	t.Run("shutdown_stops_intake_and_restores_attempt", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		id := enqueueMWJob(t, appPool, inserter, "shutdown_interrupt", 1, nil)
-		entered := make(chan struct{})
-		var workCalls atomic.Int32
-		worker := &testMiddlewareWorker{
-			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-				return []rivertype.WorkerMiddleware{
-					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, _ func(context.Context) error) error {
-						close(entered)
-						<-ctx.Done()
-						return ctx.Err()
-					}),
-				}
-			},
-			work: func(context.Context, *river.Job[mwArgs]) error {
-				workCalls.Add(1)
-				return nil
-			},
-		}
-		stop := startMiddlewareWorker(t, workerPool, worker, 1)
-		select {
-		case <-entered:
-		case <-time.After(10 * time.Second):
-			t.Fatal("middleware never entered")
-		}
-		stop()
-
-		if workCalls.Load() != 0 {
-			t.Fatalf("workCalls = %d, want 0", workCalls.Load())
-		}
-		sj := inspectJob(t, db, id)
-		if sj.state != "available" || sj.attempt != 0 || sj.errorCount != 0 {
-			t.Fatalf("interrupted attempt was not restored cleanly: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "interrupted", "context canceled")
-
-		var completedCalls atomic.Int32
-		nextStop := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-			work: func(context.Context, *river.Job[mwArgs]) error {
-				completedCalls.Add(1)
-				return nil
-			},
-		}, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT state='completed' AND attempt=1 FROM app.river_job WHERE id=$1`, id)
-		nextStop()
-		if completedCalls.Load() != 1 {
-			t.Fatalf("replacement completedCalls = %d, want 1", completedCalls.Load())
-		}
-	})
-
-	t.Run("domain_reason_wrapped_retry_and_next_attempt", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		const wantReason = "mail_unconfirmed"
-		id := enqueueMWJob(t, appPool, inserter, "mail_unconfirmed_wrapped", 2, nil)
-		var workCalls atomic.Int32
-		stop1 := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-			work: func(_ context.Context, job *river.Job[mwArgs]) error {
-				workCalls.Add(1)
-				if job.ID != id || job.Attempt != 1 || len(job.Errors) != 0 {
-					t.Errorf("unexpected first delivery: id=%d attempt=%d errors=%d", job.ID, job.Attempt, len(job.Errors))
-				}
-				return fmt.Errorf("smtp lost %s: %w", privateMarker, mailworker.ErrUnconfirmed)
-			},
-		}, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
-			`SELECT attempt=1 AND coalesce(cardinality(errors),0)=1 FROM app.river_job WHERE id=$1`, id)
-		stop1()
-
-		if calls := workCalls.Load(); calls != 1 {
-			t.Fatalf("first attempt ran %d times, want 1", calls)
-		}
-		sj1 := inspectJob(t, db, id)
-		if (sj1.state != "retryable" && sj1.state != "available") || sj1.attempt != 1 || sj1.finalized || sj1.errorCount != 1 || sj1.firstError != wantReason {
-			t.Fatalf("unexpected retryable job after attempt 1: %+v", sj1)
-		}
-		tel.assertSingleAttempt(t, "failed", wantReason)
-
-		_, err := db.Exec(t.Context(), `UPDATE app.river_job SET state='available', scheduled_at=now() - interval '1 second' WHERE id=$1`, id)
-		check(t, err)
-		stop2 := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-			work: func(_ context.Context, job *river.Job[mwArgs]) error {
-				workCalls.Add(1)
-				if job.ID != id || job.Attempt != 2 || len(job.Errors) != 1 || job.Errors[0].Error != wantReason {
-					t.Errorf("retry did not receive the original job and safe reason: id=%d attempt=%d errors=%d", job.ID, job.Attempt, len(job.Errors))
-				}
-				return nil
-			},
-		}, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
-			`SELECT state='completed' AND attempt=2 FROM app.river_job WHERE id=$1`, id)
-		stop2()
-
-		if calls := workCalls.Load(); calls != 2 {
-			t.Fatalf("worker ran %d times after retry, want 2", calls)
-		}
-		sj2 := inspectJob(t, db, id)
-		if sj2.state != "completed" || sj2.attempt != 2 || !sj2.finalized || sj2.errorCount != 1 || sj2.firstError != wantReason {
-			t.Fatalf("unexpected completed job after retry: %+v", sj2)
-		}
-		tel.assertAttemptSequence(t,
-			struct{ outcome, reason string }{"failed", wantReason},
-			struct{ outcome, reason string }{"success", ""},
-		)
-	})
-
-	t.Run("permanent_cancel_safe_reason_blocks_retry", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		const (
-			wantReason = "mail_conflict"
-			wantStored = "JobCancelError: mail_conflict"
-		)
-		id := enqueueMWJob(t, appPool, inserter, "mail_conflict_wrapped", 5, nil)
-		var workCalls, effects atomic.Int32
-		stop := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-			work: func(context.Context, *river.Job[mwArgs]) error {
-				workCalls.Add(1)
-				effects.Add(1)
-				return fmt.Errorf("conflict %s: %w", privateMarker, river.JobCancel(mailworker.ErrConflict))
-			},
-		}, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
-			`SELECT state='cancelled' AND finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, id)
-		stop()
-
-		if workCalls.Load() != 1 || effects.Load() != 1 {
-			t.Fatalf("workCalls=%d effects=%d, want 1/1", workCalls.Load(), effects.Load())
-		}
-		sj := inspectJob(t, db, id)
-		if sj.state != "cancelled" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 1 || sj.firstError != wantStored {
-			t.Fatalf("unexpected cancelled job: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "cancelled", wantReason)
-
-		var replayStart time.Time
-		check(t, db.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&replayStart))
-		replayStop := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-			work: func(context.Context, *river.Job[mwArgs]) error {
-				workCalls.Add(1)
-				effects.Add(1)
-				return nil
-			},
-		}, 1)
-		pgtest.AwaitSQL(t, db, 5*time.Second, 20*time.Millisecond,
-			`SELECT EXISTS (SELECT FROM app.river_leader WHERE expires_at > now())
-				AND EXISTS (SELECT FROM app.river_queue WHERE name = $1 AND updated_at >= $2)`, mwQueue, replayStart)
-		time.Sleep(150 * time.Millisecond)
-		replayStop()
-		if workCalls.Load() != 1 || effects.Load() != 1 {
-			t.Fatalf("cancelled job re-executed after restart: workCalls=%d effects=%d", workCalls.Load(), effects.Load())
-		}
-	})
-
-	t.Run("middleware_shutdown_cancel_preserves_work_failure", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		id := enqueueMWJob(t, appPool, inserter, "work_err_then_shutdown", 1, nil)
-		entered := make(chan struct{})
-		worker := &testMiddlewareWorker{
-			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-				return []rivertype.WorkerMiddleware{
-					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-						err := next(ctx)
-						if err != nil && ctx.Err() != nil {
-							return ctx.Err()
+func (e *middlewareEnv) testRecoveredUnmarshalPanic(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	id := e.enqueueArgs(t, panicUnmarshalArgs{Case: "unmarshal"}, 1, nil)
+	var workCalls atomic.Int32
+	stop := startWorker(t, e.workerPool, &testWorker[panicUnmarshalArgs]{
+		middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+			return []rivertype.WorkerMiddleware{
+				river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) (err error) {
+					defer func() {
+						if recover() != nil {
+							err = nil
 						}
-						return err
-					}),
-				}
-			},
-			work: func(ctx context.Context, _ *river.Job[mwArgs]) error {
-				close(entered)
-				<-ctx.Done()
-				return fmt.Errorf("provider %s: %w", privateMarker, mailworker.ErrUnconfirmed)
-			},
-		}
-		stop := startMiddlewareWorker(t, workerPool, worker, 1)
-		select {
-		case <-entered:
-		case <-time.After(10 * time.Second):
-			t.Fatal("work never entered")
-		}
-		stop()
-
-		sj := inspectJob(t, db, id)
-		if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "mail_unconfirmed" {
-			t.Fatalf("work failure downgraded to interruption during shutdown: %+v", sj)
-		}
-		tel.assertSingleAttempt(t, "failed", "mail_unconfirmed")
-	})
-
-	t.Run("job_cancel_tx_available_running_and_guards", func(t *testing.T) {
-		reset(t)
-		availID := enqueueMWJob(t, appPool, inserter, "cancel_available", 3, nil)
-		probeID := enqueueMWJob(t, appPool, inserter, "cancel_probe", 1, nil)
-
-		var cancelledAvail *rivertype.JobRow
-		check(t, pgx.BeginFunc(t.Context(), workerPool, func(tx pgx.Tx) error {
-			var err error
-			cancelledAvail, err = inserter.JobCancelTx(t.Context(), tx, availID)
-			return err
-		}))
-		if cancelledAvail == nil || cancelledAvail.State != rivertype.JobStateCancelled {
-			t.Fatalf("JobCancelTx(available) returned %+v, want cancelled", cancelledAvail)
-		}
-
-		err := pgx.BeginFunc(t.Context(), workerPool, func(tx pgx.Tx) error {
-			_, cancelErr := inserter.JobCancelTx(t.Context(), tx, 999999999)
-			return cancelErr
-		})
-		if !errors.Is(err, rivertype.ErrNotFound) {
-			t.Fatalf("JobCancelTx(non-existent) returned %v, want rivertype.ErrNotFound", err)
-		}
-
-		var availCalls, probeCalls atomic.Int32
-		stopProbe := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-			work: func(_ context.Context, job *river.Job[mwArgs]) error {
-				switch job.ID {
-				case availID:
-					availCalls.Add(1)
-				case probeID:
-					probeCalls.Add(1)
-				}
-				return nil
-			},
-		}, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT state='completed' FROM app.river_job WHERE id=$1`, probeID)
-		stopProbe()
-
-		if availCalls.Load() != 0 || probeCalls.Load() != 1 {
-			t.Fatalf("availCalls=%d probeCalls=%d, want 0/1", availCalls.Load(), probeCalls.Load())
-		}
-		sjAvail := inspectJob(t, db, availID)
-		if sjAvail.state != "cancelled" || sjAvail.attempt != 0 || !sjAvail.finalized {
-			t.Fatalf("unexpected cancelled available job: %+v", sjAvail)
-		}
-
-		var alreadyCompleted *rivertype.JobRow
-		check(t, pgx.BeginFunc(t.Context(), workerPool, func(tx pgx.Tx) error {
-			var err error
-			alreadyCompleted, err = inserter.JobCancelTx(t.Context(), tx, probeID)
-			return err
-		}))
-		if alreadyCompleted == nil || alreadyCompleted.State != rivertype.JobStateCompleted {
-			t.Fatalf("JobCancelTx(completed) returned %+v, want completed", alreadyCompleted)
-		}
-		if sjProbe := inspectJob(t, db, probeID); sjProbe.state != "completed" {
-			t.Fatalf("completed job altered by JobCancelTx: %+v", sjProbe)
-		}
-
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		runID := enqueueMWJob(t, appPool, inserter, "cancel_running", 5, nil)
-		entered := make(chan struct{})
-		var causeMu sync.Mutex
-		var gotCause error
-		var runCalls atomic.Int32
-		stopRun := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-			work: func(ctx context.Context, _ *river.Job[mwArgs]) error {
-				runCalls.Add(1)
-				close(entered)
-				<-ctx.Done()
-				causeMu.Lock()
-				gotCause = context.Cause(ctx)
-				causeMu.Unlock()
-				return fmt.Errorf("canceled %s: %w", privateMarker, ctx.Err())
-			},
-		}, 1)
-		select {
-		case <-entered:
-		case <-time.After(10 * time.Second):
-			t.Fatal("running job never entered Work")
-		}
-		pgtest.AwaitSQL(t, db, 5*time.Second, 20*time.Millisecond, `SELECT state='running' FROM app.river_job WHERE id=$1`, runID)
-
-		check(t, pgx.BeginFunc(t.Context(), workerPool, func(tx pgx.Tx) error {
-			_, err := inserter.JobCancelTx(t.Context(), tx, runID)
-			return err
-		}))
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
-			`SELECT state='cancelled' AND finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, runID)
-		stopRun()
-
-		causeMu.Lock()
-		remoteCause := gotCause
-		causeMu.Unlock()
-		if !errors.Is(remoteCause, rivertype.ErrJobCancelledRemotely) {
-			t.Fatalf("running job context cause = %v, want rivertype.ErrJobCancelledRemotely", remoteCause)
-		}
-		if runCalls.Load() != 1 {
-			t.Fatalf("runCalls = %d, want 1", runCalls.Load())
-		}
-		sjRun := inspectJob(t, db, runID)
-		if sjRun.state != "cancelled" || sjRun.attempt != 1 || !sjRun.finalized || sjRun.errorCount != 1 || sjRun.firstError != "JobCancelError: job cancelled remotely" {
-			t.Fatalf("unexpected remotely cancelled job: %+v", sjRun)
-		}
-		tel.assertSingleAttempt(t, "cancelled", "job_failed")
-	})
-
-	t.Run("delayed_attempt_one_uses_span_link_not_parent", func(t *testing.T) {
-		reset(t)
-		tel := captureAttemptTelemetry(t)
-		const (
-			parentTrace = "0123456789abcdef0123456789abcdef"
-			parentSpan  = "0123456789abcdef"
-			opRef       = "fedcba9876543210"
-		)
-		meta := []byte(`{"traceparent":"00-` + parentTrace + `-` + parentSpan + `-01","op_ref":"` + opRef + `"}`)
-		immediateID := enqueueMWJob(t, appPool, inserter, "immediate", 3, meta)
-		delayedID := enqueueMWJob(t, appPool, inserter, "delayed", 3, meta)
-		_, err := db.Exec(t.Context(), `UPDATE app.river_job SET created_at = scheduled_at - interval '2 seconds' WHERE id=$1`, delayedID)
-		check(t, err)
-
-		stop := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-			work: func(context.Context, *river.Job[mwArgs]) error { return nil },
-		}, 1)
-		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
-			`SELECT (SELECT state='completed' AND attempt=1 FROM app.river_job WHERE id=$1)
-			    AND (SELECT state='completed' AND attempt=1 FROM app.river_job WHERE id=$2)`,
-			immediateID, delayedID)
-		stop()
-
-		byID := make(map[string]sdktrace.ReadOnlySpan, 2)
-		for _, sp := range tel.spanRecorder.Ended() {
-			if sp.Name() != "river.attempt" {
-				continue
+					}()
+					return next(ctx)
+				}),
 			}
-			for _, a := range sp.Attributes() {
-				if a.Key == "job.id" {
-					byID[a.Value.String()] = sp
-				}
+		},
+		work: func(context.Context, *river.Job[panicUnmarshalArgs]) error {
+			workCalls.Add(1)
+			return nil
+		},
+	}, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT state='discarded' FROM app.river_job WHERE id=$1`, id)
+	stop()
+
+	if workCalls.Load() != 0 {
+		t.Fatalf("workCalls = %d, want 0", workCalls.Load())
+	}
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "job_panic" {
+		t.Fatalf("unexpected unmarshal-panic job: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "panic", "job_panic")
+}
+
+func (e *middlewareEnv) testRecoveredWorkPanicConvertedToShutdown(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	id := e.enqueueMWJob(t, "panic_then_shutdown", 1, nil)
+	entered := make(chan struct{})
+	worker := &testWorker[mwArgs]{
+		middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+			return []rivertype.WorkerMiddleware{
+				river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) (err error) {
+					defer func() {
+						if recover() != nil {
+							err = ctx.Err()
+						}
+					}()
+					return next(ctx)
+				}),
+			}
+		},
+		work: func(ctx context.Context, _ *river.Job[mwArgs]) error {
+			close(entered)
+			<-ctx.Done()
+			panic("work panic during shutdown " + privateMarker)
+		},
+	}
+	stop := startWorker(t, e.workerPool, worker, 1)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("work never entered")
+	}
+	stop()
+
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "job_panic" {
+		t.Fatalf("shutdown-converted work panic was rewound or misclassified: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "panic", "job_panic")
+}
+
+func (e *middlewareEnv) testShutdownStopsIntake(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	id := e.enqueueMWJob(t, "shutdown_interrupt", 1, nil)
+	entered := make(chan struct{})
+	var workCalls atomic.Int32
+	worker := &testWorker[mwArgs]{
+		middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+			return []rivertype.WorkerMiddleware{
+				river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, _ func(context.Context) error) error {
+					close(entered)
+					<-ctx.Done()
+					return ctx.Err()
+				}),
+			}
+		},
+		work: func(context.Context, *river.Job[mwArgs]) error {
+			workCalls.Add(1)
+			return nil
+		},
+	}
+	stop := startWorker(t, e.workerPool, worker, 1)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("middleware never entered")
+	}
+	stop()
+
+	if workCalls.Load() != 0 {
+		t.Fatalf("workCalls = %d, want 0", workCalls.Load())
+	}
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "available" || sj.attempt != 0 || sj.errorCount != 0 {
+		t.Fatalf("interrupted attempt was not restored cleanly: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "interrupted", "context canceled")
+
+	var completedCalls atomic.Int32
+	nextStop := startWorker(t, e.workerPool, &testWorker[mwArgs]{
+		work: func(context.Context, *river.Job[mwArgs]) error {
+			completedCalls.Add(1)
+			return nil
+		},
+	}, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT state='completed' AND attempt=1 FROM app.river_job WHERE id=$1`, id)
+	nextStop()
+	if completedCalls.Load() != 1 {
+		t.Fatalf("replacement completedCalls = %d, want 1", completedCalls.Load())
+	}
+}
+
+func (e *middlewareEnv) testDomainReasonWrappedRetry(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	const wantReason = "mail_unconfirmed"
+	id := e.enqueueMWJob(t, "mail_unconfirmed_wrapped", 2, nil)
+	var workCalls atomic.Int32
+	stop1 := startWorker(t, e.workerPool, &testWorker[mwArgs]{
+		work: func(_ context.Context, job *river.Job[mwArgs]) error {
+			workCalls.Add(1)
+			if job.ID != id || job.Attempt != 1 || len(job.Errors) != 0 {
+				t.Errorf("unexpected first delivery: id=%d attempt=%d errors=%d", job.ID, job.Attempt, len(job.Errors))
+			}
+			return fmt.Errorf("smtp lost %s: %w", privateMarker, mailworker.ErrUnconfirmed)
+		},
+	}, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond,
+		`SELECT attempt=1 AND coalesce(cardinality(errors),0)=1 FROM app.river_job WHERE id=$1`, id)
+	stop1()
+
+	if calls := workCalls.Load(); calls != 1 {
+		t.Fatalf("first attempt ran %d times, want 1", calls)
+	}
+	sj1 := inspectJob(t, e.db, id)
+	if (sj1.state != "retryable" && sj1.state != "available") || sj1.attempt != 1 || sj1.finalized || sj1.errorCount != 1 || sj1.firstError != wantReason {
+		t.Fatalf("unexpected retryable job after attempt 1: %+v", sj1)
+	}
+	tel.assertSingleAttempt(t, "failed", wantReason)
+
+	_, err := e.db.Exec(t.Context(), `UPDATE app.river_job SET state='available', scheduled_at=now() - interval '1 second' WHERE id=$1`, id)
+	check(t, err)
+	stop2 := startWorker(t, e.workerPool, &testWorker[mwArgs]{
+		work: func(_ context.Context, job *river.Job[mwArgs]) error {
+			workCalls.Add(1)
+			if job.ID != id || job.Attempt != 2 || len(job.Errors) != 1 || job.Errors[0].Error != wantReason {
+				t.Errorf("retry did not receive the original job and safe reason: id=%d attempt=%d errors=%d", job.ID, job.Attempt, len(job.Errors))
+			}
+			return nil
+		},
+	}, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond,
+		`SELECT state='completed' AND attempt=2 FROM app.river_job WHERE id=$1`, id)
+	stop2()
+
+	if calls := workCalls.Load(); calls != 2 {
+		t.Fatalf("worker ran %d times after retry, want 2", calls)
+	}
+	sj2 := inspectJob(t, e.db, id)
+	if sj2.state != "completed" || sj2.attempt != 2 || !sj2.finalized || sj2.errorCount != 1 || sj2.firstError != wantReason {
+		t.Fatalf("unexpected completed job after retry: %+v", sj2)
+	}
+	tel.assertAttemptSequence(t,
+		struct{ outcome, reason string }{"failed", wantReason},
+		struct{ outcome, reason string }{"success", ""},
+	)
+}
+
+func (e *middlewareEnv) testPermanentCancelBlocksRetry(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	const (
+		wantReason = "mail_conflict"
+		wantStored = "JobCancelError: mail_conflict"
+	)
+	id := e.enqueueMWJob(t, "mail_conflict_wrapped", 5, nil)
+	var workCalls, effects atomic.Int32
+	stop := startWorker(t, e.workerPool, &testWorker[mwArgs]{
+		work: func(context.Context, *river.Job[mwArgs]) error {
+			workCalls.Add(1)
+			effects.Add(1)
+			return fmt.Errorf("conflict %s: %w", privateMarker, river.JobCancel(mailworker.ErrConflict))
+		},
+	}, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond,
+		`SELECT state='cancelled' AND finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, id)
+	stop()
+
+	if workCalls.Load() != 1 || effects.Load() != 1 {
+		t.Fatalf("workCalls=%d effects=%d, want 1/1", workCalls.Load(), effects.Load())
+	}
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "cancelled" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 1 || sj.firstError != wantStored {
+		t.Fatalf("unexpected cancelled job: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "cancelled", wantReason)
+	e.assertJobNotReplayed(t, id)
+}
+
+func (e *middlewareEnv) testMiddlewareShutdownCancelPreservesFailure(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	id := e.enqueueMWJob(t, "work_err_then_shutdown", 1, nil)
+	entered := make(chan struct{})
+	worker := &testWorker[mwArgs]{
+		middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+			return []rivertype.WorkerMiddleware{
+				river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+					err := next(ctx)
+					if err != nil && ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return err
+				}),
+			}
+		},
+		work: func(ctx context.Context, _ *river.Job[mwArgs]) error {
+			close(entered)
+			<-ctx.Done()
+			return fmt.Errorf("provider %s: %w", privateMarker, mailworker.ErrUnconfirmed)
+		},
+	}
+	stop := startWorker(t, e.workerPool, worker, 1)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("work never entered")
+	}
+	stop()
+
+	sj := inspectJob(t, e.db, id)
+	if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "mail_unconfirmed" {
+		t.Fatalf("work failure downgraded to interruption during shutdown: %+v", sj)
+	}
+	tel.assertSingleAttempt(t, "failed", "mail_unconfirmed")
+}
+
+func (e *middlewareEnv) testJobCancelTx(t *testing.T) {
+	e.reset(t)
+	availID := e.enqueueMWJob(t, "cancel_available", 3, nil)
+	probeID := e.enqueueMWJob(t, "cancel_probe", 1, nil)
+
+	var cancelledAvail *rivertype.JobRow
+	check(t, pgx.BeginFunc(t.Context(), e.workerPool, func(tx pgx.Tx) error {
+		var err error
+		cancelledAvail, err = e.inserter.JobCancelTx(t.Context(), tx, availID)
+		return err
+	}))
+	if cancelledAvail == nil || cancelledAvail.State != rivertype.JobStateCancelled {
+		t.Fatalf("JobCancelTx(available) returned %+v, want cancelled", cancelledAvail)
+	}
+
+	err := pgx.BeginFunc(t.Context(), e.workerPool, func(tx pgx.Tx) error {
+		_, cancelErr := e.inserter.JobCancelTx(t.Context(), tx, 999999999)
+		return cancelErr
+	})
+	if !errors.Is(err, rivertype.ErrNotFound) {
+		t.Fatalf("JobCancelTx(non-existent) returned %v, want rivertype.ErrNotFound", err)
+	}
+
+	var availCalls, probeCalls atomic.Int32
+	stopProbe := startWorker(t, e.workerPool, &testWorker[mwArgs]{
+		work: func(_ context.Context, job *river.Job[mwArgs]) error {
+			switch job.ID {
+			case availID:
+				availCalls.Add(1)
+			case probeID:
+				probeCalls.Add(1)
+			}
+			return nil
+		},
+	}, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond, `SELECT state='completed' FROM app.river_job WHERE id=$1`, probeID)
+	stopProbe()
+
+	if availCalls.Load() != 0 || probeCalls.Load() != 1 {
+		t.Fatalf("availCalls=%d probeCalls=%d, want 0/1", availCalls.Load(), probeCalls.Load())
+	}
+	sjAvail := inspectJob(t, e.db, availID)
+	if sjAvail.state != "cancelled" || sjAvail.attempt != 0 || !sjAvail.finalized {
+		t.Fatalf("unexpected cancelled available job: %+v", sjAvail)
+	}
+
+	var alreadyCompleted *rivertype.JobRow
+	check(t, pgx.BeginFunc(t.Context(), e.workerPool, func(tx pgx.Tx) error {
+		var err error
+		alreadyCompleted, err = e.inserter.JobCancelTx(t.Context(), tx, probeID)
+		return err
+	}))
+	if alreadyCompleted == nil || alreadyCompleted.State != rivertype.JobStateCompleted {
+		t.Fatalf("JobCancelTx(completed) returned %+v, want completed", alreadyCompleted)
+	}
+	if sjProbe := inspectJob(t, e.db, probeID); sjProbe.state != "completed" {
+		t.Fatalf("completed job altered by JobCancelTx: %+v", sjProbe)
+	}
+
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	runID := e.enqueueMWJob(t, "cancel_running", 5, nil)
+	entered := make(chan struct{})
+	signalEntered := sync.OnceFunc(func() { close(entered) })
+	var causeMu sync.Mutex
+	var gotCause error
+	var runCalls atomic.Int32
+	stopRun := startWorker(t, e.workerPool, &testWorker[mwArgs]{
+		work: func(ctx context.Context, _ *river.Job[mwArgs]) error {
+			runCalls.Add(1)
+			signalEntered()
+			<-ctx.Done()
+			causeMu.Lock()
+			gotCause = context.Cause(ctx)
+			causeMu.Unlock()
+			return fmt.Errorf("canceled %s: %w", privateMarker, ctx.Err())
+		},
+	}, 1)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("running job never entered Work")
+	}
+	pgtest.AwaitSQL(t, e.db, 5*time.Second, 20*time.Millisecond, `SELECT state='running' FROM app.river_job WHERE id=$1`, runID)
+
+	check(t, pgx.BeginFunc(t.Context(), e.workerPool, func(tx pgx.Tx) error {
+		_, err := e.inserter.JobCancelTx(t.Context(), tx, runID)
+		return err
+	}))
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond,
+		`SELECT state='cancelled' AND finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, runID)
+	stopRun()
+
+	causeMu.Lock()
+	remoteCause := gotCause
+	causeMu.Unlock()
+	if !errors.Is(remoteCause, rivertype.ErrJobCancelledRemotely) {
+		t.Fatalf("running job context cause = %v, want rivertype.ErrJobCancelledRemotely", remoteCause)
+	}
+	if runCalls.Load() != 1 {
+		t.Fatalf("runCalls = %d, want 1", runCalls.Load())
+	}
+	sjRun := inspectJob(t, e.db, runID)
+	if sjRun.state != "cancelled" || sjRun.attempt != 1 || !sjRun.finalized || sjRun.errorCount != 1 || sjRun.firstError != "JobCancelError: job cancelled remotely" {
+		t.Fatalf("unexpected remotely cancelled job: %+v", sjRun)
+	}
+	tel.assertSingleAttempt(t, "cancelled", "job_failed")
+}
+
+func (e *middlewareEnv) testDelayedAttemptOneSpanLink(t *testing.T) {
+	e.reset(t)
+	tel := captureAttemptTelemetry(t)
+	const (
+		parentTrace = "0123456789abcdef0123456789abcdef"
+		parentSpan  = "0123456789abcdef"
+		opRef       = "fedcba9876543210"
+	)
+	meta := []byte(`{"traceparent":"00-` + parentTrace + `-` + parentSpan + `-01","op_ref":"` + opRef + `"}`)
+	immediateID := e.enqueueMWJob(t, "immediate", 3, meta)
+	delayedID := e.enqueueMWJob(t, "delayed", 3, meta)
+	_, err := e.db.Exec(t.Context(), `UPDATE app.river_job SET created_at = scheduled_at - interval '2 seconds' WHERE id=$1`, delayedID)
+	check(t, err)
+
+	stop := startWorker(t, e.workerPool, &testWorker[mwArgs]{
+		work: func(context.Context, *river.Job[mwArgs]) error { return nil },
+	}, 1)
+	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond,
+		`SELECT (SELECT state='completed' AND attempt=1 FROM app.river_job WHERE id=$1)
+		    AND (SELECT state='completed' AND attempt=1 FROM app.river_job WHERE id=$2)`,
+		immediateID, delayedID)
+	stop()
+
+	byID := make(map[string]sdktrace.ReadOnlySpan, 2)
+	for _, sp := range tel.spanRecorder.Ended() {
+		if sp.Name() != "river.attempt" {
+			continue
+		}
+		for _, a := range sp.Attributes() {
+			if a.Key == "job.id" {
+				byID[a.Value.String()] = sp
 			}
 		}
-		immSpan, ok := byID[strconv.FormatInt(immediateID, 10)]
-		if !ok {
-			t.Fatalf("missing river.attempt span for immediate job %d", immediateID)
-		}
-		if immSpan.SpanContext().TraceID().String() != parentTrace ||
-			immSpan.Parent().SpanID().String() != parentSpan ||
-			len(immSpan.Links()) != 0 {
-			t.Fatalf("immediate attempt-1 job did not inherit parent trace: trace=%s parent=%s links=%+v",
-				immSpan.SpanContext().TraceID(), immSpan.Parent().SpanID(), immSpan.Links())
-		}
-		delSpan, ok := byID[strconv.FormatInt(delayedID, 10)]
-		if !ok {
-			t.Fatalf("missing river.attempt span for delayed job %d", delayedID)
-		}
-		if delSpan.SpanContext().TraceID().String() == parentTrace ||
-			delSpan.Parent().IsValid() ||
-			len(delSpan.Links()) != 1 ||
-			delSpan.Links()[0].SpanContext.TraceID().String() != parentTrace ||
-			delSpan.Links()[0].SpanContext.SpanID().String() != parentSpan {
-			t.Fatalf("delayed attempt-1 job did not use span link without parent: trace=%s parentValid=%v links=%+v",
-				delSpan.SpanContext().TraceID(), delSpan.Parent().IsValid(), delSpan.Links())
-		}
-	})
+	}
+	immSpan, ok := byID[strconv.FormatInt(immediateID, 10)]
+	if !ok {
+		t.Fatalf("missing river.attempt span for immediate job %d", immediateID)
+	}
+	if immSpan.SpanContext().TraceID().String() != parentTrace ||
+		immSpan.Parent().SpanID().String() != parentSpan ||
+		len(immSpan.Links()) != 0 {
+		t.Fatalf("immediate attempt-1 job did not inherit parent trace: trace=%s parent=%s links=%+v",
+			immSpan.SpanContext().TraceID(), immSpan.Parent().SpanID(), immSpan.Links())
+	}
+	delSpan, ok := byID[strconv.FormatInt(delayedID, 10)]
+	if !ok {
+		t.Fatalf("missing river.attempt span for delayed job %d", delayedID)
+	}
+	if delSpan.SpanContext().TraceID().String() == parentTrace ||
+		delSpan.Parent().IsValid() ||
+		len(delSpan.Links()) != 1 ||
+		delSpan.Links()[0].SpanContext.TraceID().String() != parentTrace ||
+		delSpan.Links()[0].SpanContext.SpanID().String() != parentSpan {
+		t.Fatalf("delayed attempt-1 job did not use span link without parent: trace=%s parentValid=%v links=%+v",
+			delSpan.SpanContext().TraceID(), delSpan.Parent().IsValid(), delSpan.Links())
+	}
+}
+
+func TestRiverWorkerMiddlewareExecutionPaths(t *testing.T) {
+	env := newMiddlewareEnv(t)
+	t.Run("normal_success_and_wrapping_order", env.testNormalSuccessAndWrappingOrder)
+	t.Run("handler_panic_redacted_without_stack_trace", env.testHandlerPanicRedacted)
+	t.Run("custom_next_retry_is_ignored_on_retryable_failure", env.testCustomNextRetryIgnored)
+	t.Run("post_next_private_error_prevents_blind_replay", env.testPostNextPrivateError)
+	t.Run("middleware_replacing_ctx_sanitizes_internal_river_error", env.testMiddlewareReplacingCtx)
+	t.Run("post_next_shutdown_cancel_does_not_rewind_committed_effect", env.testPostNextShutdownCancel)
+	t.Run("post_next_failure_after_job_complete_tx_never_reports_success", env.testPostNextFailureAfterJobCompleteTx)
+	t.Run("river_resumable_post_work_error_covered_by_admission", env.testRiverResumablePostWorkError)
+	t.Run("recovered_unmarshal_panic_before_work_fails_closed", env.testRecoveredUnmarshalPanic)
+	t.Run("recovered_work_panic_converted_to_shutdown_cancel_not_rewound", env.testRecoveredWorkPanicConvertedToShutdown)
+	t.Run("shutdown_stops_intake_and_restores_attempt", env.testShutdownStopsIntake)
+	t.Run("domain_reason_wrapped_retry_and_next_attempt", env.testDomainReasonWrappedRetry)
+	t.Run("permanent_cancel_safe_reason_blocks_retry", env.testPermanentCancelBlocksRetry)
+	t.Run("middleware_shutdown_cancel_preserves_work_failure", env.testMiddlewareShutdownCancelPreservesFailure)
+	t.Run("job_cancel_tx_available_running_and_guards", env.testJobCancelTx)
+	t.Run("delayed_attempt_one_uses_span_link_not_parent", env.testDelayedAttemptOneSpanLink)
 }

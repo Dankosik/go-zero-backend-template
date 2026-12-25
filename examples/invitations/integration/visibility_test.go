@@ -3,9 +3,11 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"reflect"
+	"maps"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,7 +88,7 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 		hidden.hides(t, id)
 		hidden.header.Del("Date")
 		hidden.header.Del("Traceparent")
-		if !reflect.DeepEqual(hidden, missing) {
+		if !maps.EqualFunc(hidden.header, missing.header, slices.Equal) || !bytes.Equal(hidden.body, missing.body) || hidden.closed != missing.closed {
 			t.Fatal("hidden and absent invitations returned different responses")
 		}
 	}

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"syscall"
 	"testing"
@@ -27,7 +26,36 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
+
+type workerBinary string
+
+const (
+	productionBinary workerBinary = "production"
+	faultBinary      workerBinary = "fault"
+)
+
+type workerLaunch struct {
+	name   string
+	binary workerBinary
+	env    []string
+}
+
+type claimantRole string
+
+const (
+	leaderClaimant   claimantRole = "leader"
+	followerClaimant claimantRole = "follower"
+)
+
+type claimantKill struct {
+	proc    *probe.Process
+	name    string
+	attempt int
+	role    claimantRole
+	ids     []int64
+}
 
 func checkWorker(t *testing.T, err error) {
 	t.Helper()
@@ -56,7 +84,7 @@ func TestWorkerRecovery(t *testing.T) {
 	defer cancel()
 	pool, err := postgres.NewPool(ctx, "orders", c.Config("orders_app"))
 	checkWorker(t, err)
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	ins, err := enqueue.NewInserter()
 	checkWorker(t, err)
 	schedule := func(delay time.Duration) int64 {
@@ -86,7 +114,11 @@ func TestWorkerRecovery(t *testing.T) {
 	scheduled := schedule(5 * time.Second)
 	db, err := pgx.Connect(ctx, c.AdminDSN("orders"))
 	checkWorker(t, err)
-	defer db.Close(ctx)
+	t.Cleanup(func() {
+		cleanCtx, stop := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer stop()
+		_ = db.Close(cleanCtx)
+	})
 	record := func(phase string) {
 		t.Helper()
 		var rows string
@@ -117,52 +149,52 @@ func TestWorkerRecovery(t *testing.T) {
 		checkWorker(t, err)
 		checkWorker(t, os.WriteFile(bin+"/"+name+".yaml", raw, 0o600))
 	}
-	command := func(ctx context.Context, name string, env ...string) *exec.Cmd {
-		dir := bin
-		if len(env) != 0 {
-			dir = faults
+	binaryDir := func(kind workerBinary) string {
+		if kind == faultBinary {
+			return faults
 		}
-		cmd := exec.CommandContext(ctx, dir+"/"+name, "-f", bin+"/"+name+".yaml")
-		cmd.Dir, cmd.Env = bin, []string{}
-		if len(env) > 0 {
-			cmd.Env = slices.Clone(env)
-		}
-		return cmd
+		return bin
 	}
 	refuse := func(name, reason string) {
 		t.Helper()
-		startup, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		out, err := command(startup, name).CombinedOutput()
+		startup, stopStartup := context.WithTimeout(ctx, 10*time.Second)
+		defer stopStartup()
+		cmd := exec.CommandContext(startup, bin+"/"+name, "-f", bin+"/"+name+".yaml")
+		cmd.Dir, cmd.Env = bin, []string{}
+		out, err := cmd.CombinedOutput()
 		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 || startup.Err() != nil || !bytes.Contains(out, []byte(reason)) {
 			record("unsafe startup")
 			t.Fatalf("%s did not refuse startup with %s: %v", name, reason, err)
 		}
 	}
-	start := func(name string, env ...string) *exec.Cmd {
+	start := func(spec workerLaunch) *probe.Process {
 		t.Helper()
-		cmd := command(ctx, name, env...)
-		cmd.Stderr = os.Stderr
-		checkWorker(t, cmd.Start())
-		t.Cleanup(func() {
-			if cmd.ProcessState == nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
-		})
-		return cmd
+		env := []string{}
+		if len(spec.env) > 0 {
+			env = slices.Clone(spec.env)
+		}
+		return probe.StartProcess(t, probe.ProcessConfig{
+			Dir:    bin,
+			Env:    env,
+			Stderr: os.Stderr,
+		}, binaryDir(spec.binary)+"/"+spec.name, "-f", bin+"/"+spec.name+".yaml")
 	}
-	killClaimant := func(cmd *exec.Cmd, attempt int, leader bool, ids ...int64) {
+	killClaimant := func(spec claimantKill) {
 		t.Helper()
+		wantLeader := spec.role == leaderClaimant
 		await(`SELECT count(*)=$2 FROM app.river_job
 			WHERE id=ANY($1) AND state='running' AND attempt=$3 AND max_attempts>attempt AND EXISTS (
 				SELECT FROM app.river_leader WHERE expires_at>now() AND (leader_id=attempted_by[attempt])=$4
-			)`, ids, len(ids), attempt, leader)
-		record("before killing " + filepath.Base(cmd.Path))
-		checkWorker(t, cmd.Process.Kill())
-		err := cmd.Wait()
-		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); err == nil || !ok || status.Signal() != syscall.SIGKILL {
+			)`, spec.ids, len(spec.ids), spec.attempt, wantLeader)
+		record("before killing " + spec.name)
+		checkWorker(t, spec.proc.Kill())
+		err := spec.proc.Wait()
+		exitErr, ok := errors.AsType[*exec.ExitError](err)
+		if !ok {
 			t.Fatalf("claimant survived: %v", err)
+		}
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); !ok || status.Signal() != syscall.SIGKILL {
+			t.Fatalf("claimant did not exit on SIGKILL: %v", err)
 		}
 	}
 	ageClaims := func(ids ...int64) {
@@ -174,10 +206,9 @@ func TestWorkerRecovery(t *testing.T) {
 			t.Fatal("expected an unfinished claim after SIGKILL")
 		}
 	}
-	stop := func(cmd *exec.Cmd) {
+	stop := func(p *probe.Process) {
 		t.Helper()
-		checkWorker(t, cmd.Process.Signal(syscall.SIGTERM))
-		checkWorker(t, cmd.Wait())
+		checkWorker(t, p.Stop())
 	}
 
 	_, err = db.Exec(ctx, "UPDATE app.river_job SET max_attempts=1 WHERE id=$1", scheduled)
@@ -186,6 +217,11 @@ func TestWorkerRecovery(t *testing.T) {
 	for _, privilege := range []string{"UPDATE (status)", "SELECT (expires_at)"} {
 		_, err = db.Exec(ctx, "REVOKE "+privilege+" ON app.order_draft FROM orders_worker")
 		checkWorker(t, err)
+		t.Cleanup(func() {
+			cleanCtx, stopClean := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+			defer stopClean()
+			_, _ = db.Exec(cleanCtx, "GRANT "+privilege+" ON app.order_draft TO orders_worker")
+		})
 		refuse(local, "job_access_check_failed")
 		await(`SELECT state='scheduled' AND attempt=0 AND max_attempts=1 AND NOT EXISTS (SELECT FROM app.river_leader)
 			FROM app.river_job WHERE id=$1`, scheduled)
@@ -195,10 +231,16 @@ func TestWorkerRecovery(t *testing.T) {
 	}
 
 	holdPublication := "RELAY_BEFORE_PUBLISH_FILE=" + bin + "/publishing"
-	killClaimant(start(relay, holdPublication), 1, true, publication)
+	killClaimant(claimantKill{
+		proc:    start(workerLaunch{name: relay, binary: faultBinary, env: []string{holdPublication}}),
+		name:    relay,
+		attempt: 1,
+		role:    leaderClaimant,
+		ids:     []int64{publication},
+	})
 	ageClaims(publication)
 	b.Stop(t)
-	cold := start(local)
+	cold := start(workerLaunch{name: local, binary: productionBinary})
 	await(`SELECT state='completed' AND attempt=1 AND EXISTS(SELECT FROM app.order_draft
 		WHERE draft_id::text=args->>'draft_id' AND status='expired' AND revision=2 AND expires_at<=now())
 		FROM app.river_job WHERE id=$1`, scheduled)
@@ -208,16 +250,22 @@ func TestWorkerRecovery(t *testing.T) {
 	record("cold start without NATS")
 	stop(cold)
 
-	first := start(local, "EXPIRY_HOLD_FIRST=1")
+	first := start(workerLaunch{name: local, binary: faultBinary, env: []string{"EXPIRY_HOLD_FIRST=1"}})
 	interrupted := []int64{schedule(0), schedule(0)}
 	await(`SELECT count(*)=2 FROM app.river_job WHERE id=ANY($1) AND state='running'
 		AND EXISTS (SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id=attempted_by[1])`, interrupted)
-	second := start(local)
+	second := start(workerLaunch{name: local, binary: productionBinary})
 	peer := schedule(0)
 	await(`SELECT state='completed' AND attempt=1 AND EXISTS (
 		SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id<>attempted_by[1]
 	) FROM app.river_job WHERE id=$1`, peer)
-	killClaimant(first, 1, true, interrupted...)
+	killClaimant(claimantKill{
+		proc:    first,
+		name:    local,
+		attempt: 1,
+		role:    leaderClaimant,
+		ids:     interrupted,
+	})
 	ageClaims(interrupted...)
 	await(`SELECT count(*)=2 FROM app.river_job
 		WHERE id=ANY($1) AND state='completed' AND attempt=2 AND attempted_by[1]<>attempted_by[2]
@@ -230,15 +278,27 @@ func TestWorkerRecovery(t *testing.T) {
 	stop(second)
 
 	b.Restart(t)
-	blockedRelay := start(relay, holdPublication)
+	blockedRelay := start(workerLaunch{name: relay, binary: faultBinary, env: []string{holdPublication}})
 	await(`SELECT state='running' AND attempt=2 AND EXISTS (
 		SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id=attempted_by[2]
 	) FROM app.river_job WHERE id=$1`, publication)
 	last := schedule(0)
-	killClaimant(start(local, "EXPIRY_HOLD_FIRST=1"), 1, false, last)
-	killClaimant(blockedRelay, 2, true, publication)
+	killClaimant(claimantKill{
+		proc:    start(workerLaunch{name: local, binary: faultBinary, env: []string{"EXPIRY_HOLD_FIRST=1"}}),
+		name:    local,
+		attempt: 1,
+		role:    followerClaimant,
+		ids:     []int64{last},
+	})
+	killClaimant(claimantKill{
+		proc:    blockedRelay,
+		name:    relay,
+		attempt: 2,
+		role:    leaderClaimant,
+		ids:     []int64{publication},
+	})
 	ageClaims(last, publication)
-	replacement := start(relay)
+	replacement := start(workerLaunch{name: relay, binary: productionBinary})
 	await(`SELECT state='available' AND attempt=1 AND EXISTS (
 		SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id<>attempted_by[1]
 	) FROM app.river_job WHERE id=$1`, last)
@@ -248,14 +308,14 @@ func TestWorkerRecovery(t *testing.T) {
 		FROM app.river_job WHERE id=$1`, publication, pub)
 	record("relay leader recovered both queues")
 	stop(replacement)
-	finisher := start(local)
+	finisher := start(workerLaunch{name: local, binary: productionBinary})
 	await(`SELECT state='completed' AND attempt=2 AND attempted_by[2]<>attempted_by[1]
 		AND attempted_by[2]<>(SELECT attempted_by[3] FROM app.river_job WHERE id=$2)
 		FROM app.river_job WHERE id=$1`, last, publication)
 	stop(finisher)
 	observer, err := jetstream.Open(ctx, b.Config(broker.Recovery))
 	checkWorker(t, err)
-	defer observer.Conn.Close()
+	t.Cleanup(observer.Conn.Close)
 	evidence, err := repair.Inspect(ctx, observer.JS, pub)
 	checkWorker(t, err)
 	if evidence.Accepted != 1 || evidence.Last != 1 {

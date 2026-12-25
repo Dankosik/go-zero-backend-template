@@ -7,8 +7,6 @@ import (
 	"os"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
-
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -48,11 +46,7 @@ func TestInvitationHistory(t *testing.T) {
 			}
 			migrateInvitations(t, cluster, old, "", count)
 			ctx := t.Context()
-			admin, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer admin.Close(ctx)
+			admin := connectConn(t, cluster.AdminDSN("invitations"))
 			if _, err := admin.Exec(ctx, tc.seed); err != nil {
 				t.Fatal(err)
 			}

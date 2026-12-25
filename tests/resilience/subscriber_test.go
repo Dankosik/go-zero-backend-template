@@ -5,14 +5,12 @@ package resilience_test
 import (
 	"context"
 	"encoding/json/v2"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 
@@ -28,7 +26,11 @@ func TestInboxCommitSignals(t *testing.T) {
 	ctx := h.ctx
 	admin, err := pgx.Connect(ctx, h.owner.AdminDSN("audit"))
 	requireHistory(t, err)
-	defer admin.Close(ctx)
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = admin.Close(cleanCtx)
+	}()
 	_, err = admin.Exec(ctx, `CREATE FUNCTION app.reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			RAISE EXCEPTION USING ERRCODE=current_setting('test.sqlstate');
@@ -55,7 +57,9 @@ func TestInboxCommitSignals(t *testing.T) {
 		t.Helper()
 		run, stop := context.WithTimeout(ctx, 7*time.Second)
 		defer stop()
+		handled := false
 		err := runner.Run(run, sub, h.sub.LogicalConsumer, h.sub.Generation, func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
+			handled = true
 			stop()
 			if code == "uncommitted quarantine" {
 				return inbox.ErrQuarantined
@@ -68,6 +72,9 @@ func TestInboxCommitSignals(t *testing.T) {
 			return rehearsal.Apply(work, tx, d)
 		})
 		requireHistory(t, err)
+		if !handled {
+			t.Fatalf("commit %q: subscriber exited without handling a delivery", code)
+		}
 		if want != "" {
 			got, err := signals.NextMsg(time.Second)
 			requireHistory(t, err)
@@ -75,21 +82,16 @@ func TestInboxCommitSignals(t *testing.T) {
 				t.Fatalf("commit %q: got %q, want %q", code, got.Data, want)
 			}
 		}
-		waitingPending := errors.New("waiting for consumer ack pending count")
-		_, err = backoff.Retry(ctx, func() (struct{}, error) {
+		pollUntil(t, ctx, 20*time.Millisecond, "waiting for consumer ack pending count", func() (bool, error) {
 			info, err := sub.Info(ctx)
 			if err != nil {
-				return struct{}{}, backoff.Permanent(err)
+				return false, err
 			}
 			if info.Delivered.Consumer != attempts {
-				return struct{}{}, backoff.Permanent(fmt.Errorf("commit %q: got %d attempts, want %d", code, info.Delivered.Consumer, attempts))
+				return false, fmt.Errorf("commit %q: got %d attempts, want %d", code, info.Delivered.Consumer, attempts)
 			}
-			if info.NumAckPending == pending {
-				return struct{}{}, nil
-			}
-			return struct{}{}, waitingPending
-		}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0))
-		requireHistory(t, err)
+			return info.NumAckPending == pending, nil
+		})
 		requireHistory(t, observer.Conn.FlushWithContext(ctx))
 		n, _, err := signals.Pending()
 		requireHistory(t, err)

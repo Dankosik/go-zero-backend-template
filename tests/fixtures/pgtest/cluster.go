@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +23,16 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/probe"
 )
+
+var repoRoot = sync.OnceValues(func() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "go", "env", "GOMOD").Output()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Dir(strings.TrimSpace(string(out))), nil
+})
 
 type Cluster struct {
 	Container string
@@ -72,7 +83,9 @@ func run(t *testing.T, dir string, name string, args ...string) string {
 
 func Start(t *testing.T) *Cluster {
 	t.Helper()
-	return StartFrom(t, filepath.Dir(run(t, "", "go", "env", "GOMOD")))
+	root, err := repoRoot()
+	check(t, err)
+	return StartFrom(t, root)
 }
 
 func StartFrom(t *testing.T, root string) *Cluster {
@@ -98,7 +111,7 @@ func StartFrom(t *testing.T, root string) *Cluster {
 		"--mount", "type=bind,src="+server+",dst=/server,readonly", "-e", "POSTGRES_PASSWORD_FILE=/server/password",
 		"--entrypoint", "bash", probe.PostgresImage, "-euc", startup)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 2*time.Minute)
 		defer cancel()
 		if err := exec.CommandContext(ctx, "docker", "rm", "-fv", c.Container).Run(); err != nil {
 			t.Errorf("remove messaging database: %v", err)

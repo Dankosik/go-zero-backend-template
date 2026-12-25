@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,7 +26,6 @@ import (
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/oidc"
@@ -129,6 +129,13 @@ func (site *invitationSite) signed(t *testing.T, r *http.Request, subject string
 func (site *invitationSite) post(t *testing.T, api *replica, body string) *http.Request {
 	t.Helper()
 	return site.signed(t, post(t, api.Server, body), "admin")
+}
+
+func (site *invitationSite) countNow(t *testing.T) int {
+	t.Helper()
+	var n int
+	check(t, site.Admin.QueryRow(t.Context(), `SELECT count(*) FROM app.invitations`).Scan(&n))
+	return n
 }
 
 func (site *invitationSite) count(t *testing.T, n int) {
@@ -345,11 +352,7 @@ func TestLostInvitationReply(t *testing.T) {
 			gate := site.Cluster.Gate(t, "invitations_app")
 			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			defer stop()
-			writer, err := postgres.NewPool(ctx, "invitations", gate.Config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(writer.Close)
+			writer := openPool(t, "invitations", gate.Config)
 			first := site.mount(t, writer, site.team)
 			second := site.mount(t, site.App, site.team)
 			second.beforeCommit = func() error { return svc.ErrDependencyUnavailable }
@@ -522,7 +525,6 @@ func (*holdWriter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndDa
 func TestInvitationWinner(t *testing.T) {
 	site := newSite(t)
 	winner := site.mount(t, site.App, site.team)
-	pairs := 0
 	for _, tc := range []struct {
 		name string
 		hide bool
@@ -531,7 +533,10 @@ func TestInvitationWinner(t *testing.T) {
 		{"SaveTxHidden", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			beforeCount := site.countNow(t)
 			hold := &holdWriter{make(chan struct{}, 2), make(chan struct{})}
+			releaseHold := sync.OnceFunc(func() { close(hold.release) })
+			defer releaseHold()
 			cfg := site.App.Config()
 			cfg.ConnConfig.Tracer = hold
 			pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
@@ -547,6 +552,7 @@ func TestInvitationWinner(t *testing.T) {
 			}
 			equal := pending(t, other, attempt(other, payload))
 			unequal := pending(t, other, attempt(other, changed))
+			t.Cleanup(releaseHold)
 			wait, stop := context.WithTimeout(t.Context(), 2*time.Second)
 			defer stop()
 			for range 2 {
@@ -557,11 +563,10 @@ func TestInvitationWinner(t *testing.T) {
 				}
 			}
 			id := create(t, winner.Server, attempt(winner, payload))
-			pairs++
 			if tc.hide {
 				site.exec(t, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", id)
 			}
-			close(hold.release)
+			releaseHold()
 			if tc.hide {
 				equal(403, "forbidden").hides(t, id)
 				unequal(403, "forbidden").hides(t, id)
@@ -579,7 +584,7 @@ func TestInvitationWinner(t *testing.T) {
 			if !tc.hide && (!strings.Contains(logs.String(), `"op_outcome":"replayed_race"`) || !strings.Contains(logs.String(), `"phase":"replay"`)) {
 				t.Fatalf("missing SaveTx race replay diagnostic")
 			}
-			site.count(t, pairs)
+			site.count(t, beforeCount+1)
 		})
 	}
 }

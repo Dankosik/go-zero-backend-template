@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -46,27 +45,6 @@ import (
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/probe"
 )
-
-type kcChild struct {
-	cmd    *exec.Cmd
-	cancel context.CancelFunc
-	logs   probe.SyncBuffer
-}
-
-func (p *kcChild) stop(t *testing.T) string {
-	t.Helper()
-	if p.cmd == nil || p.cmd.Process == nil {
-		return p.logs.String()
-	}
-	p.cancel()
-	cmd := p.cmd
-	err := cmd.Wait()
-	p.cmd = nil
-	if err != nil && (!errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !cmd.ProcessState.Success()) {
-		t.Fatalf("child process exited with error: %v\n%s", err, p.logs.String())
-	}
-	return p.logs.String()
-}
 
 func kcFreeAddr(t *testing.T) string {
 	t.Helper()
@@ -319,6 +297,191 @@ func tokenForm(t *testing.T, k *realm, issuer string, values url.Values) (int, m
 	return res.StatusCode, parsed
 }
 
+type delegationEnv struct {
+	pool       *pgxpool.Pool
+	k          *realm
+	dr         delegationRealm
+	dir        string
+	rpcAddr    string
+	portalAddr string
+	client     *http.Client
+}
+
+func (e *delegationEnv) dialRPC(t *testing.T, role string) *grpc.ClientConn {
+	t.Helper()
+	c := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
+	files := peer.TLS{
+		CAFile:   filepath.Join(e.dir, "ca.pem"),
+		CertFile: filepath.Join(e.dir, role+".pem"),
+		KeyFile:  filepath.Join(e.dir, role+".key"),
+	}
+	conn, err := rpcclient.ConnectTLS("booking", c, rpcclient.Target{Target: e.rpcAddr, TimeoutMillis: 2500}, files, "server.test")
+	check(t, err)
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func (e *delegationEnv) userLogin(t *testing.T, scope string) string {
+	t.Helper()
+	st, body := tokenForm(t, e.k, e.dr.issuer, url.Values{
+		"grant_type":    {"password"},
+		"client_id":     {"booking-web"},
+		"client_secret": {e.dr.webSecret},
+		"username":      {"alex"},
+		"password":      {e.k.password},
+		"scope":         {scope},
+	})
+	tok, _ := body["access_token"].(string)
+	if st != http.StatusOK || tok == "" {
+		t.Fatalf("Keycloak user login HTTP %d: %v", st, body["error"])
+	}
+	return tok
+}
+
+func (e *delegationEnv) exchangeToken(t *testing.T, subjectToken, audience, scope string) string {
+	t.Helper()
+	st, body := tokenForm(t, e.k, e.dr.issuer, url.Values{
+		"grant_type":           {"urn:ietf:params:oauth:grant-type:token-exchange"},
+		"client_id":            {"booking-portal"},
+		"client_secret":        {e.dr.portalSecret},
+		"subject_token":        {subjectToken},
+		"subject_token_type":   {"urn:ietf:params:oauth:token-type:access_token"},
+		"requested_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
+		"audience":             {audience},
+		"scope":                {scope},
+	})
+	tok, _ := body["access_token"].(string)
+	if st != http.StatusOK || tok == "" {
+		t.Fatalf("Keycloak exchange for %s HTTP %d: %v", audience, st, body["error"])
+	}
+	return tok
+}
+
+func (e *delegationEnv) postReservation(t *testing.T, tok, key, room string) (int, http.Header, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+e.portalAddr+"/v1/reservations", strings.NewReader(`{"room":"`+room+`"}`))
+	check(t, err)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", `"`+key+`"`)
+	resp, err := e.client.Do(req)
+	check(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	check(t, err)
+	return resp.StatusCode, resp.Header, raw
+}
+
+func (e *delegationEnv) getReservation(t *testing.T, tok, path string) (int, http.Header, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+e.portalAddr+path, http.NoBody)
+	check(t, err)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := e.client.Do(req)
+	check(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	check(t, err)
+	return resp.StatusCode, resp.Header, raw
+}
+
+func checkDelegationProblem(t *testing.T, st int, h http.Header, body []byte, wantStatus int, wantCode string) {
+	t.Helper()
+	var p struct {
+		Status int    `json:"status"`
+		Code   string `json:"code"`
+	}
+	if st != wantStatus || json.Unmarshal(body, &p) != nil || p.Status != wantStatus || p.Code != wantCode ||
+		h.Get("Cache-Control") != "no-store" || h.Get("Content-Type") != "application/problem+json" || h.Get("Location") != "" {
+		t.Fatalf("got HTTP %d %s (loc=%q), want %d %s", st, string(body), h.Get("Location"), wantStatus, wantCode)
+	}
+}
+
+func (e *delegationEnv) testCreateAndRead(t *testing.T, fullTok, readTok, key1 string) (string, string) {
+	t.Helper()
+	st, h, body := e.postReservation(t, fullTok, key1, "R1")
+	if st != http.StatusCreated || h.Get("Cache-Control") != "no-store" {
+		t.Fatalf("Keycloak delegated create HTTP %d: %s", st, string(body))
+	}
+	var created struct {
+		ID uuid.UUID `json:"id"`
+	}
+	check(t, json.Unmarshal(body, &created))
+	location := h.Get("Location")
+	if created.ID == uuid.Nil() || location != "/v1/reservations/"+created.ID.String() {
+		t.Fatalf("unexpected created response: %+v loc=%q", created, location)
+	}
+	resID := created.ID.String()
+
+	for _, tok := range []string{fullTok, readTok} {
+		st, h, body = e.getReservation(t, tok, location)
+		var got struct {
+			ID   string `json:"id"`
+			Room string `json:"room"`
+		}
+		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" ||
+			json.Unmarshal(body, &got) != nil || got.ID != resID || got.Room != "R1" {
+			t.Fatalf("Keycloak GET Location HTTP %d %s", st, string(body))
+		}
+	}
+	return resID, location
+}
+
+func (e *delegationEnv) testTokenExchangeBoundaries(t *testing.T, fullTok string) string {
+	t.Helper()
+	ctx := t.Context()
+	rpcReq := &bookingv1.CreateReservationRequest{RequestKey: new(uuid.New().String()), Room: new("R2")}
+
+	otherAudTok := e.exchangeToken(t, fullTok, "other-rpc", "booking.read booking.write aud-other-rpc")
+	if _, err := bookingv1.NewBookingServiceClient(e.dialRPC(t, "portal.test")).CreateReservation(
+		metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+otherAudTok)), rpcReq); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("wrong audience token returned %v, want Unauthenticated", err)
+	}
+
+	goodDelegTok := e.exchangeToken(t, fullTok, "booking-rpc", "booking.read booking.write aud-booking-rpc")
+	if _, err := bookingv1.NewBookingServiceClient(e.dialRPC(t, "other.test")).CreateReservation(
+		metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+goodDelegTok)), rpcReq); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("mismatched peer replaying real Keycloak delegated token returned %v, want Unauthenticated", err)
+	}
+
+	st, svcResp := tokenForm(t, e.k, e.dr.issuer, url.Values{
+		"grant_type":    {"client_credentials"},
+		"client_id":     {"svc-caller"},
+		"client_secret": {e.dr.svcSecret},
+	})
+	svcTok, _ := svcResp["access_token"].(string)
+	if st != http.StatusOK || svcTok == "" {
+		t.Fatalf("client_credentials login HTTP %d: %v", st, svcResp["error"])
+	}
+	svcDelegTok := e.exchangeToken(t, svcTok, "booking-rpc", "booking.read booking.write aud-booking-rpc")
+	if _, err := bookingv1.NewBookingServiceClient(e.dialRPC(t, "portal.test")).CreateReservation(
+		metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+svcDelegTok)), rpcReq); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("service-account exchanged token without sid returned %v, want Unauthenticated", err)
+	}
+	return goodDelegTok
+}
+
+func (e *delegationEnv) testUserLogoutAndDisableRevocation(t *testing.T, fullTok, key1, location string) string {
+	t.Helper()
+	e.k.api(t, "POST", "/p16/users/"+e.dr.userID+"/logout", object{}, nil)
+	st, h, body := e.postReservation(t, fullTok, key1, "R1")
+	checkDelegationProblem(t, st, h, body, http.StatusUnauthorized, "unauthorized")
+	if h.Get("WWW-Authenticate") != "Bearer" {
+		t.Fatalf("missing Bearer challenge after Keycloak logout: %q", h.Get("WWW-Authenticate"))
+	}
+	st, h, body = e.getReservation(t, fullTok, location)
+	checkDelegationProblem(t, st, h, body, http.StatusUnauthorized, "unauthorized")
+	if h.Get("WWW-Authenticate") != "Bearer" {
+		t.Fatalf("missing Bearer challenge on GET after Keycloak logout: %q", h.Get("WWW-Authenticate"))
+	}
+
+	freshTok := e.userLogin(t, "booking.read booking.write")
+	e.k.api(t, "PUT", "/p16/users/"+e.dr.userID, object{"enabled": false}, nil)
+	st, h, body = e.postReservation(t, freshTok, key1, "R1")
+	checkDelegationProblem(t, st, h, body, http.StatusUnauthorized, "unauthorized")
+	return freshTok
+}
+
 func TestKeycloakDelegation(t *testing.T) {
 	switch os.Getenv("TEST_KC_ROLE") {
 	case "booking":
@@ -351,22 +514,11 @@ func TestKeycloakDelegation(t *testing.T) {
 	check(t, os.WriteFile(filepath.Join(dir, "oidc-ca.pem"),
 		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: k.TLS.Certificates[0].Certificate[0]}), 0o600))
 
-	startChild := func(env ...string) *kcChild {
-		childCtx, cancel := context.WithCancel(t.Context())
-		cmd := exec.CommandContext(childCtx, os.Args[0], "-test.run=^TestKeycloakDelegation$")
-		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-		cmd.WaitDelay = 6 * time.Second
-		p := &kcChild{cmd: cmd, cancel: cancel}
-		p.cmd.Env = append(os.Environ(), env...)
-		p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
-		check(t, p.cmd.Start())
-		t.Cleanup(func() {
-			if p.cmd != nil {
-				p.stop(t)
-			}
-			cancel()
-		})
-		return p
+	startChild := func(env ...string) *probe.Process {
+		return probe.StartProcess(t, probe.ProcessConfig{
+			Env:       append(os.Environ(), env...),
+			WaitDelay: 6 * time.Second,
+		}, os.Args[0], "-test.run=^TestKeycloakDelegation$")
 	}
 
 	rpcAddr := kcFreeAddr(t)
@@ -405,6 +557,13 @@ func TestKeycloakDelegation(t *testing.T) {
 	defer readyCancel()
 	pending := errors.New("portal not ready")
 	_, err = backoff.Retry(readyCtx, func() (struct{}, error) {
+		select {
+		case <-rpcProc.Done():
+			return struct{}{}, backoff.Permanent(errors.New("booking RPC child exited before ready"))
+		case <-portalProc.Done():
+			return struct{}{}, backoff.Permanent(errors.New("portal child exited before ready"))
+		default:
+		}
 		req, err := http.NewRequestWithContext(readyCtx, http.MethodGet, "https://"+portalAddr+"/readyz", http.NoBody)
 		if err != nil {
 			return struct{}{}, backoff.Permanent(err)
@@ -420,189 +579,26 @@ func TestKeycloakDelegation(t *testing.T) {
 		return struct{}{}, pending
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
 	if err != nil {
-		t.Fatal("Keycloak delegation portal did not become ready")
+		t.Fatalf("Keycloak delegation portal did not become ready: %v", err)
 	}
 
-	dialRPC := func(role string) *grpc.ClientConn {
-		t.Helper()
-		c := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
-		files := peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, role+".pem"), KeyFile: filepath.Join(dir, role+".key")}
-		conn, err := rpcclient.ConnectTLS("booking", c, rpcclient.Target{Target: rpcAddr, TimeoutMillis: 2500}, files, "server.test")
-		check(t, err)
-		t.Cleanup(func() { conn.Close() })
-		return conn
+	env := &delegationEnv{
+		pool:       pool,
+		k:          k,
+		dr:         dr,
+		dir:        dir,
+		rpcAddr:    rpcAddr,
+		portalAddr: portalAddr,
+		client:     httpsClient,
 	}
 
-	userLogin := func(scope string) string {
-		t.Helper()
-		st, body := tokenForm(t, k, dr.issuer, url.Values{
-			"grant_type":    {"password"},
-			"client_id":     {"booking-web"},
-			"client_secret": {dr.webSecret},
-			"username":      {"alex"},
-			"password":      {k.password},
-			"scope":         {scope},
-		})
-		tok, _ := body["access_token"].(string)
-		if st != http.StatusOK || tok == "" {
-			t.Fatalf("Keycloak user login HTTP %d: %v", st, body["error"])
-		}
-		return tok
-	}
-
-	post := func(tok, key, room string) (int, http.Header, []byte) {
-		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+portalAddr+"/v1/reservations", strings.NewReader(`{"room":"`+room+`"}`))
-		check(t, err)
-		req.Header.Set("Authorization", "Bearer "+tok)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", `"`+key+`"`)
-		resp, err := httpsClient.Do(req)
-		check(t, err)
-		defer resp.Body.Close()
-		raw, err := io.ReadAll(resp.Body)
-		check(t, err)
-		return resp.StatusCode, resp.Header, raw
-	}
-
-	checkProblem := func(st int, h http.Header, body []byte, wantStatus int, wantCode string) {
-		t.Helper()
-		var p struct {
-			Status int    `json:"status"`
-			Code   string `json:"code"`
-		}
-		if st != wantStatus || json.Unmarshal(body, &p) != nil || p.Status != wantStatus || p.Code != wantCode ||
-			h.Get("Cache-Control") != "no-store" || h.Get("Content-Type") != "application/problem+json" || h.Get("Location") != "" {
-			t.Fatalf("got HTTP %d %s (loc=%q), want %d %s", st, string(body), h.Get("Location"), wantStatus, wantCode)
-		}
-	}
-
-	get := func(tok, path string) (int, http.Header, []byte) {
-		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+portalAddr+path, http.NoBody)
-		check(t, err)
-		req.Header.Set("Authorization", "Bearer "+tok)
-		resp, err := httpsClient.Do(req)
-		check(t, err)
-		defer resp.Body.Close()
-		raw, err := io.ReadAll(resp.Body)
-		check(t, err)
-		return resp.StatusCode, resp.Header, raw
-	}
-
-	fullTok := userLogin("booking.read booking.write")
-	readTok := userLogin("booking.read")
-
+	fullTok := env.userLogin(t, "booking.read booking.write")
+	readTok := env.userLogin(t, "booking.read")
 	key1 := uuid.New().String()
-	st, h, body := post(fullTok, key1, "R1")
-	if st != http.StatusCreated || h.Get("Cache-Control") != "no-store" {
-		t.Fatalf("Keycloak delegated create HTTP %d: %s", st, string(body))
-	}
-	var created struct {
-		ID uuid.UUID `json:"id"`
-	}
-	check(t, json.Unmarshal(body, &created))
-	location := h.Get("Location")
-	if created.ID == uuid.Nil() || location != "/v1/reservations/"+created.ID.String() {
-		t.Fatalf("unexpected created response: %+v loc=%q", created, location)
-	}
-	resID := created.ID.String()
 
-	for _, tok := range []string{fullTok, readTok} {
-		st, h, body = get(tok, location)
-		var got struct {
-			ID   string `json:"id"`
-			Room string `json:"room"`
-		}
-		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" ||
-			json.Unmarshal(body, &got) != nil || got.ID != resID || got.Room != "R1" {
-			t.Fatalf("Keycloak GET Location HTTP %d %s", st, string(body))
-		}
-	}
-
-	st, otherBody := tokenForm(t, k, dr.issuer, url.Values{
-		"grant_type":           {"urn:ietf:params:oauth:grant-type:token-exchange"},
-		"client_id":            {"booking-portal"},
-		"client_secret":        {dr.portalSecret},
-		"subject_token":        {fullTok},
-		"subject_token_type":   {"urn:ietf:params:oauth:token-type:access_token"},
-		"requested_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
-		"audience":             {"other-rpc"},
-		"scope":                {"booking.read booking.write aud-other-rpc"},
-	})
-	otherAudTok, _ := otherBody["access_token"].(string)
-	if st != http.StatusOK || otherAudTok == "" {
-		t.Fatalf("Keycloak exchange for other-rpc HTTP %d: %v", st, otherBody["error"])
-	}
-	rpcReq := &bookingv1.CreateReservationRequest{RequestKey: new(uuid.New().String()), Room: new("R2")}
-	if _, err := bookingv1.NewBookingServiceClient(dialRPC("portal.test")).CreateReservation(
-		metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+otherAudTok)), rpcReq); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("wrong audience token returned %v, want Unauthenticated", err)
-	}
-
-	st, goodBody := tokenForm(t, k, dr.issuer, url.Values{
-		"grant_type":           {"urn:ietf:params:oauth:grant-type:token-exchange"},
-		"client_id":            {"booking-portal"},
-		"client_secret":        {dr.portalSecret},
-		"subject_token":        {fullTok},
-		"subject_token_type":   {"urn:ietf:params:oauth:token-type:access_token"},
-		"requested_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
-		"audience":             {"booking-rpc"},
-		"scope":                {"booking.read booking.write aud-booking-rpc"},
-	})
-	goodDelegTok, _ := goodBody["access_token"].(string)
-	if st != http.StatusOK || goodDelegTok == "" {
-		t.Fatalf("Keycloak exchange for booking-rpc HTTP %d: %v", st, goodBody["error"])
-	}
-	if _, err := bookingv1.NewBookingServiceClient(dialRPC("other.test")).CreateReservation(
-		metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+goodDelegTok)), rpcReq); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("mismatched peer replaying real Keycloak delegated token returned %v, want Unauthenticated", err)
-	}
-
-	st, svcResp := tokenForm(t, k, dr.issuer, url.Values{
-		"grant_type":    {"client_credentials"},
-		"client_id":     {"svc-caller"},
-		"client_secret": {dr.svcSecret},
-	})
-	svcTok, _ := svcResp["access_token"].(string)
-	if st != http.StatusOK || svcTok == "" {
-		t.Fatalf("client_credentials login HTTP %d: %v", st, svcResp["error"])
-	}
-	st, svcEx := tokenForm(t, k, dr.issuer, url.Values{
-		"grant_type":           {"urn:ietf:params:oauth:grant-type:token-exchange"},
-		"client_id":            {"booking-portal"},
-		"client_secret":        {dr.portalSecret},
-		"subject_token":        {svcTok},
-		"subject_token_type":   {"urn:ietf:params:oauth:token-type:access_token"},
-		"requested_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
-		"audience":             {"booking-rpc"},
-		"scope":                {"booking.read booking.write aud-booking-rpc"},
-	})
-	svcDelegTok, _ := svcEx["access_token"].(string)
-	if st != http.StatusOK || svcDelegTok == "" {
-		t.Fatalf("expected Keycloak exchange of service-account token without sid to return 200, got HTTP %d: %v", st, svcEx["error"])
-	}
-	if _, err := bookingv1.NewBookingServiceClient(dialRPC("portal.test")).CreateReservation(
-		metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+svcDelegTok)), rpcReq); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("service-account exchanged token without sid returned %v, want Unauthenticated", err)
-	}
-
-	k.api(t, "POST", "/p16/users/"+dr.userID+"/logout", object{}, nil)
-	st, h, body = post(fullTok, key1, "R1")
-	checkProblem(st, h, body, http.StatusUnauthorized, "unauthorized")
-	if h.Get("WWW-Authenticate") != "Bearer" {
-		t.Fatalf("missing Bearer challenge after Keycloak logout: %q", h.Get("WWW-Authenticate"))
-	}
-	st, h, body = get(fullTok, location)
-	checkProblem(st, h, body, http.StatusUnauthorized, "unauthorized")
-	if h.Get("WWW-Authenticate") != "Bearer" {
-		t.Fatalf("missing Bearer challenge on GET after Keycloak logout: %q", h.Get("WWW-Authenticate"))
-	}
-
-	freshTok := userLogin("booking.read booking.write")
-	k.api(t, "PUT", "/p16/users/"+dr.userID, object{"enabled": false}, nil)
-	st, h, body = post(freshTok, key1, "R1")
-	checkProblem(st, h, body, http.StatusUnauthorized, "unauthorized")
+	resID, location := env.testCreateAndRead(t, fullTok, readTok, key1)
+	goodDelegTok := env.testTokenExchangeBoundaries(t, fullTok)
+	freshTok := env.testUserLogoutAndDisableRevocation(t, fullTok, key1, location)
 
 	var count int
 	check(t, pool.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&count))
@@ -610,11 +606,19 @@ func TestKeycloakDelegation(t *testing.T) {
 		t.Fatalf("got %d reservations, want 1", count)
 	}
 
-	rpcLogs := rpcProc.stop(t)
-	portalLogs := portalProc.stop(t)
+	rpcErr := rpcProc.Stop()
+	portalErr := portalProc.Stop()
+	rpcLogs := rpcProc.Output()
+	portalLogs := portalProc.Output()
 	for _, secret := range []string{dr.portalSecret, dr.webSecret, fullTok, freshTok, goodDelegTok, resID, key1} {
 		if strings.Contains(rpcLogs, secret) || strings.Contains(portalLogs, secret) {
 			t.Fatalf("Keycloak delegation logs exposed private marker")
 		}
+	}
+	if rpcErr != nil {
+		t.Fatalf("booking RPC child exited with error: %v\n%s", rpcErr, rpcLogs)
+	}
+	if portalErr != nil {
+		t.Fatalf("portal child exited with error: %v\n%s", portalErr, portalLogs)
 	}
 }

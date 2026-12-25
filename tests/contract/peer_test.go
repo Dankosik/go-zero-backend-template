@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,9 +57,14 @@ func startControlledPeer(t *testing.T, quotes string) (*process, string, *contro
 	}))
 	healthpb.RegisterHealthServer(server, health.NewServer())
 	ratesv1.RegisterRatesServiceServer(server, peer)
-	go server.Serve(listener)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = server.Serve(listener)
+	}()
 	t.Cleanup(func() {
 		server.Stop()
+		<-serveDone
 		if calls := peer.calls.Load(); calls != 1 {
 			t.Errorf("want one rate lookup, got %d", calls)
 		}
@@ -90,10 +96,14 @@ func checkPeer(t *testing.T, quotes string) {
 		t.Parallel()
 		api, addr, peer := startControlledPeer(t, quotes)
 		ctx, cancel := context.WithCancel(t.Context())
-		t.Cleanup(cancel)
 		req := quote(t, addr, paid).WithContext(ctx)
 		result := make(chan response, 1)
-		go func() { result <- send(req) }()
+		var wg sync.WaitGroup
+		wg.Go(func() { result <- send(req) })
+		t.Cleanup(func() {
+			cancel()
+			wg.Wait()
+		})
 		var rpc context.Context
 		select {
 		case rpc = <-peer.entered:
@@ -125,7 +135,7 @@ func checkPeer(t *testing.T, quotes string) {
 			t.Fatalf("HTTP cancellation: %v", err)
 		}
 		api.wait(t)
-		for line := range bytes.Lines(api.logs.Bytes()) {
+		for line := range bytes.Lines([]byte(api.logs())) {
 			var event struct {
 				Status  int    `json:"status"`
 				Context string `json:"context"`

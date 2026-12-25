@@ -128,9 +128,9 @@ func verifyOrder(t *testing.T, logs string, forced bool) {
 
 func (l *lab) blocked(t *testing.T, name string, exit int) {
 	t.Helper()
-	app := l.prepareService(t, l.config, "--pid", "container:"+l.network)
+	app := l.prepareService(t, l.configPath, "--pid", "container:"+l.network)
 	docker(t, "start", app)
-	l.probe(t, name)
+	l.probe(t, name, withPID())
 	logs := expectExit(t, app, exit)
 	if docker(t, "inspect", "--format", "{{.State.OOMKilled}} {{.State.Status}}", app) != "false exited" {
 		t.Fatal("unexpected application exit or OOM")

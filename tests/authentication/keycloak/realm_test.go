@@ -52,7 +52,7 @@ func command(t *testing.T, name string, args ...string) string {
 	t.Helper()
 	out, err := exec.CommandContext(t.Context(), name, args...).Output()
 	if err != nil {
-		t.Fatalf("%s %s failed: %v", name, args[0], err)
+		t.Fatalf("%s %s failed: %v", name, strings.Join(args, " "), err)
 	}
 	return strings.TrimSpace(string(out))
 }
@@ -79,9 +79,14 @@ type realm struct {
 	nonce                        atomic.Pointer[string]
 	hold                         atomic.Pointer[pause]
 	outage                       atomic.Bool
+	jwksFetches                  atomic.Int64
 }
 
 func (k *realm) capture(res *http.Response) error {
+	if res.Request.URL.Path == oidcPath+"/certs" && res.StatusCode == http.StatusOK {
+		k.jwksFetches.Add(1)
+		return nil
+	}
 	if res.Request.URL.Path != oidcPath+"/token" || res.StatusCode != http.StatusOK {
 		return nil
 	}
@@ -158,7 +163,7 @@ func start(t *testing.T, app http.Handler) *realm {
 	check(t, err)
 	container := strings.TrimSpace(string(data))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
 		defer cancel()
 		if exec.CommandContext(ctx, "docker", "rm", "-f", container).Run() != nil {
 			t.Error("could not remove Keycloak")
@@ -223,12 +228,18 @@ func start(t *testing.T, app http.Handler) *realm {
 
 func (k *realm) api(t *testing.T, method, path string, body, result any) {
 	t.Helper()
-	data, err := json.Marshal(body)
-	check(t, err)
-	req, err := http.NewRequestWithContext(t.Context(), method, k.URL+"/admin/realms"+path, bytes.NewReader(data))
+	var reqBody io.Reader = http.NoBody
+	if body != nil {
+		data, err := json.Marshal(body)
+		check(t, err)
+		reqBody = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, k.URL+"/admin/realms"+path, reqBody)
 	check(t, err)
 	req.Header.Set("Authorization", "Bearer "+k.admin)
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	res, err := k.Client().Do(req)
 	check(t, err)
 	defer res.Body.Close()

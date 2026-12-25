@@ -28,6 +28,7 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/messaging/orders/internal/svc"
 	"example.com/backend/examples/rpc/gen/catalogv1"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -83,7 +84,11 @@ func checkDrafts(t *testing.T, cluster *pgtest.Cluster, want int) {
 	ctx := t.Context()
 	fresh, err := pgx.Connect(ctx, cluster.AdminDSN("orders"))
 	check(t, err)
-	defer fresh.Close(ctx)
+	defer func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_ = fresh.Close(cleanCtx)
+	}()
 	var drafts, receipts, publications, expiries int
 	check(t, fresh.QueryRow(ctx, `SELECT (SELECT count(*) FROM app.order_draft),
             (SELECT count(*) FROM app.draft_request),
@@ -166,9 +171,21 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 			k := `"` + uuid.New().String() + `"`
 			revoked.Store(true)
 			ctx := t.Context()
+			reqCtx, cancelReq := context.WithCancel(ctx)
 			before := catalog.calls.Load()
 			retry := make(chan *httptest.ResponseRecorder, 1)
 			release := make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			var wg sync.WaitGroup
+			defer func() {
+				cancelReq()
+				releaseOnce()
+				wg.Wait()
+				select {
+				case <-catalog.next:
+				default:
+				}
+			}()
 			if path != "initial" {
 				entered := make(chan struct{})
 				catalog.next <- func(ctx context.Context) error {
@@ -183,7 +200,7 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 						return nil
 					}
 				}
-				go func() { retry <- post(ctx, mux.ServeHTTP, changed, k) }()
+				wg.Go(func() { retry <- post(reqCtx, mux.ServeHTTP, changed, k) })
 				select {
 				case <-entered:
 				case early := <-retry:
@@ -191,7 +208,7 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 				}
 			}
 			winner := post(ctx, original, body, k)
-			close(release)
+			releaseOnce()
 			if path == "initial" {
 				retry <- post(ctx, mux.ServeHTTP, changed, k)
 			}
@@ -260,8 +277,14 @@ func TestOrdersCatalogDeadline(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer func() {
+		cancelReq()
+		wg.Wait()
+	}()
 	delayed := make(chan *httptest.ResponseRecorder, 1)
-	go func() { delayed <- post(t.Context(), b, body, key) }()
+	wg.Go(func() { delayed <- post(reqCtx, b, body, key) })
 	select {
 	case <-entered:
 	case w := <-delayed:
@@ -284,7 +307,26 @@ func TestOrdersReplay(t *testing.T) {
 	cluster.Provision(t, "../..", "orders", "app,worker")
 	db, err := pgx.Connect(ctx, cluster.AdminDSN("orders"))
 	check(t, err)
-	defer db.Close(ctx)
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_ = db.Close(cleanCtx)
+	})
+
+	revoke := func(revokeSQL, grantSQL string) func() {
+		t.Helper()
+		_, err := db.Exec(ctx, revokeSQL)
+		check(t, err)
+		restore := sync.OnceFunc(func() {
+			cleanCtx, stop := cleanupContext(t)
+			defer stop()
+			if _, err := db.Exec(cleanCtx, grantSQL); err != nil {
+				t.Errorf("restore grant (%s): %v", grantSQL, err)
+			}
+		})
+		t.Cleanup(restore)
+		return restore
+	}
 
 	dir := t.TempDir()
 	catalog, target := serveCatalog(t)
@@ -322,31 +364,41 @@ func TestOrdersReplay(t *testing.T) {
 	if _, err := service.Drafts.Store.Save(ctx, bad, func() bool { return true }); err == nil {
 		t.Fatal("invalid draft persisted")
 	}
-	_, err = db.Exec(ctx, `REVOKE USAGE ON SEQUENCE app.river_job_id_seq FROM orders_app`)
-	check(t, err)
+
+	restoreSeq := revoke(
+		`REVOKE USAGE ON SEQUENCE app.river_job_id_seq FROM orders_app`,
+		`GRANT USAGE ON SEQUENCE app.river_job_id_seq TO orders_app`,
+	)
 	problem(t, post(ctx, a, body, key), 503, "dependency_unavailable")
-	_, err = db.Exec(ctx, `GRANT USAGE ON SEQUENCE app.river_job_id_seq TO orders_app`)
-	check(t, err)
-	_, err = db.Exec(ctx, `REVOKE INSERT ON app.draft_request FROM orders_app`)
-	check(t, err)
+	restoreSeq()
+
+	restoreDraftReq := revoke(
+		`REVOKE INSERT ON app.draft_request FROM orders_app`,
+		`GRANT INSERT ON app.draft_request TO orders_app`,
+	)
 	problem(t, post(ctx, a, body, key), 503, "dependency_unavailable")
-	_, err = db.Exec(ctx, `GRANT INSERT ON app.draft_request TO orders_app`)
-	check(t, err)
+	restoreDraftReq()
 	checkDrafts(t, cluster, 0)
 
 	lock, err := db.Begin(ctx)
 	check(t, err)
-	defer func() { _ = lock.Rollback(ctx) }()
+	reqCtx, cancelReqs := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancelReqs()
+		_ = postgres.Rollback(ctx, lock)
+		wg.Wait()
+	}()
 	_, err = lock.Exec(ctx, `LOCK TABLE app.river_job IN SHARE MODE`)
 	check(t, err)
 	winner := make(chan *httptest.ResponseRecorder, 1)
-	go func() { winner <- post(ctx, a, body, key) }()
+	wg.Go(func() { winner <- post(reqCtx, a, body, key) })
 	pending(t, db, "relation", 1)
 	problem(t, post(ctx, a, body, key), 409, "idempotency_in_progress")
 	equal, conflict := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
 	changed := strings.Replace(body, `"quantity":1`, `"quantity":2`, 1)
-	go func() { equal <- post(ctx, b, body, key) }()
-	go func() { conflict <- post(ctx, b, changed, key) }()
+	wg.Go(func() { equal <- post(reqCtx, b, body, key) })
+	wg.Go(func() { conflict <- post(reqCtx, b, changed, key) })
 	pending(t, db, "transactionid", 2)
 	check(t, lock.Rollback(ctx))
 	original := <-winner
@@ -427,15 +479,24 @@ func TestOrdersReplay(t *testing.T) {
 		},
 	} {
 		t.Run("draft_request_"+corrupt.name, func(t *testing.T) {
-			_, err := db.Exec(ctx, corrupt.alter, rawKey)
+			_, err := db.Exec(t.Context(), corrupt.alter, rawKey)
 			check(t, err)
-			problem(t, post(ctx, b, corrupt.payload, key), 500, "outcome_unknown")
-			if strings.Contains(corrupt.restore, "$2") {
-				_, err = db.Exec(ctx, corrupt.restore, rawKey, product)
-			} else {
-				_, err = db.Exec(ctx, corrupt.restore, rawKey)
-			}
-			check(t, err)
+			restoreRow := sync.OnceFunc(func() {
+				cleanCtx, stop := cleanupContext(t)
+				defer stop()
+				var restoreErr error
+				if strings.Contains(corrupt.restore, "$2") {
+					_, restoreErr = db.Exec(cleanCtx, corrupt.restore, rawKey, product)
+				} else {
+					_, restoreErr = db.Exec(cleanCtx, corrupt.restore, rawKey)
+				}
+				if restoreErr != nil {
+					t.Errorf("restore draft_request %s: %v", corrupt.name, restoreErr)
+				}
+			})
+			t.Cleanup(restoreRow)
+			problem(t, post(t.Context(), b, corrupt.payload, key), 500, "outcome_unknown")
+			restoreRow()
 		})
 	}
 	if replay := post(ctx, b, body, key); replay.Code != 201 || !bytes.Equal(original.Body.Bytes(), replay.Body.Bytes()) {

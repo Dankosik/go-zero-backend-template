@@ -3,17 +3,14 @@
 package integration_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -24,6 +21,7 @@ import (
 
 	"example.com/backend/examples/invitations/internal/app"
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/tlsroots"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
@@ -147,8 +145,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			assertClosed(t)
 		})
 	}
-	bin := dir + "/api"
-	check(t, exec.CommandContext(t.Context(), "go", "build", "-o", bin, "../cmd/api").Run())
+	bin := buildBinary(t, dir, "api", "../cmd/api")
 	t.Run("identityConfigVsProviderOutage", func(t *testing.T) {
 		badPEM := dir + "/bad_issuer.pem"
 		check(t, os.WriteFile(badPEM, []byte("not pem"), 0o600))
@@ -191,28 +188,11 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			assertClosed(t)
 
 			provider.Down(false)
-			freeLn, err := net.Listen("tcp4", "127.0.0.1:0")
-			check(t, err)
-			listenOn := freeLn.Addr().String()
-			check(t, freeLn.Close())
+			listenOn := freeAddress(t)
 			liveCfg := c
 			liveCfg.ListenOn = listenOn
-			cfgBytes, err := json.Marshal(liveCfg)
-			check(t, err)
-			cfgFile := filepath.Join(t.TempDir(), "live.yaml")
-			check(t, os.WriteFile(cfgFile, cfgBytes, 0o600))
-			cmdCtx, cmdCancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cmdCancel()
-			cmd := exec.CommandContext(cmdCtx, bin, "-f", cfgFile)
-			out := &probe.SyncBuffer{}
-			cmd.Stdout, cmd.Stderr = out, out
-			check(t, cmd.Start())
-			defer func() {
-				if cmd.ProcessState == nil {
-					_ = cmd.Process.Signal(syscall.SIGTERM)
-					_ = cmd.Wait()
-				}
-			}()
+			cfgFile := writeJSONFile(t, t.TempDir(), "live.yaml", liveCfg)
+			proc := probe.StartProcess(t, probe.ProcessConfig{WaitDelay: 8 * time.Second}, bin, "-f", cfgFile)
 			roots, err := tlsroots.LoadFile(dir + "/ca.pem")
 			check(t, err)
 			apiClient := &http.Client{
@@ -230,6 +210,11 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			defer stopReady()
 			pending := errors.New("not ready")
 			if _, err := backoff.Retry(readyCtx, func() (struct{}, error) {
+				select {
+				case <-proc.Done():
+					return struct{}{}, backoff.Permanent(fmt.Errorf("API exited early: %w", proc.Wait()))
+				default:
+				}
 				req, err := http.NewRequestWithContext(readyCtx, http.MethodGet, baseURL+"/readyz", http.NoBody)
 				if err != nil {
 					return struct{}{}, backoff.Permanent(err)
@@ -244,7 +229,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 				}
 				return struct{}{}, pending
 			}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
-				t.Fatalf("invitations API did not recover after provider came back: %s", out.String())
+				t.Fatalf("invitations API did not recover after provider came back: %v\n%s", err, proc.Output())
 			}
 			const (
 				accountID = "20000000-0000-4000-8000-000000000001"
@@ -272,8 +257,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			if authResp.StatusCode != http.StatusOK {
 				t.Fatalf("authorized GET = %d, want 200", authResp.StatusCode)
 			}
-			check(t, cmd.Process.Signal(syscall.SIGTERM))
-			check(t, cmd.Wait())
+			check(t, proc.Stop())
 			assertClosed(t)
 		})
 	})
@@ -307,18 +291,30 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			_, err := db.Admin.Exec(t.Context(), sql)
 			check(t, err)
 		}
+		execRestore := func(sql string) {
+			cleanCtx, cancel := cleanupCtx(t)
+			defer cancel()
+			_, _ = db.Admin.Exec(cleanCtx, sql)
+		}
 		execSQL("GRANT CREATE ON SCHEMA app TO invitations_app")
+		defer execRestore("REVOKE CREATE ON SCHEMA app FROM invitations_app")
 		refuse(c, "postgres_target")
 		execSQL("REVOKE CREATE ON SCHEMA app FROM invitations_app")
 		execSQL("REVOKE CONNECT ON DATABASE invitations FROM invitations_app")
+		defer execRestore("GRANT CONNECT ON DATABASE invitations TO invitations_app")
 		refuse(c, "postgres_unavailable")
 		execSQL("GRANT CONNECT ON DATABASE invitations TO invitations_app")
 		execSQL("ALTER TABLE app.invitations ALTER COLUMN email DROP NOT NULL")
+		defer execRestore("ALTER TABLE app.invitations ALTER COLUMN email SET NOT NULL")
 		refuse(c, "postgres_target")
 		execSQL("ALTER TABLE app.invitations ALTER COLUMN email SET NOT NULL")
 		tx, err := db.Admin.Begin(t.Context())
 		check(t, err)
-		defer func() { check(t, tx.Rollback(t.Context())) }()
+		defer func() {
+			cleanCtx, cancel := cleanupCtx(t)
+			defer cancel()
+			check(t, postgres.Rollback(cleanCtx, tx))
+		}()
 		_, err = tx.Exec(t.Context(), "LOCK TABLE app.team_members IN ACCESS EXCLUSIVE MODE")
 		check(t, err)
 		refuse(c, "postgres_unavailable")
@@ -328,34 +324,24 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 func refuseStartup(t *testing.T, bin string, cfg app.Config, cause string, gate *pgtest.Gate) {
 	t.Helper()
 	dir := t.TempDir()
-	data, err := json.Marshal(cfg)
-	check(t, err)
-	check(t, os.WriteFile(dir+"/service.yaml", data, 0o600))
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "-f", dir+"/service.yaml")
-	var output bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &output
-	check(t, cmd.Start())
-	defer func() {
-		if cmd.ProcessState == nil {
-			cancel()
-			_ = cmd.Wait()
-		}
-	}()
+	cfgPath := writeJSONFile(t, dir, "service.yaml", cfg)
+	proc := probe.StartProcess(t, probe.ProcessConfig{WaitDelay: 5 * time.Second}, bin, "-f", cfgPath)
 	if gate != nil {
 		gate.Wait(t)
-		check(t, cmd.Process.Signal(syscall.SIGTERM))
+		check(t, proc.Signal(syscall.SIGTERM))
 	}
-	err = cmd.Wait()
-	logs := output.String()
+	waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := proc.WaitContext(waitCtx)
+	logs := proc.Output()
 	for _, private := range []string{probe.Marker, dir, cfg.Postgres.Address, cfg.Postgres.PasswordFile, cfg.TLS.KeyFile, cfg.Identity.CAFile, "127.0.0.1", "PRIVATE KEY"} {
 		if strings.Contains(logs, private) {
 			t.Fatal("private startup diagnostic")
 		}
 	}
-	if err == nil || cmd.ProcessState.ExitCode() != 1 || !strings.Contains(logs, "phase=startup outcome=failed cause="+cause+"\n") ||
+	code, exited := proc.ExitCode()
+	if err == nil || !exited || code != 1 || !strings.Contains(logs, "phase=startup outcome=failed cause="+cause+"\n") ||
 		(cause != "postgres_config" && !strings.Contains(logs, "postgres_closed")) || strings.Contains(logs, "users_done") {
-		t.Fatalf("expected bounded startup failure %s, got %v: %s", cause, err, logs)
+		t.Fatalf("expected bounded startup failure %s, got err=%v exited=%t code=%d: %s", cause, err, exited, code, logs)
 	}
 }

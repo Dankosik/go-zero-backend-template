@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,17 +17,15 @@ import (
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
 func TestProjectionRepairEvidence(t *testing.T) {
-	ctx := t.Context()
 	cluster := db(t)
 	pool, store := worker(t, cluster.Config("projection_worker"))
-	admin, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
-	check(t, err)
-	defer admin.Close(ctx)
+	admin := connectAdmin(t, cluster)
 	changed, err := json.Marshal(message(t, entity, 2, 3).Data)
 	check(t, err)
 	for _, tc := range []struct {
@@ -43,6 +42,7 @@ func TestProjectionRepairEvidence(t *testing.T) {
 		{"encoding", "{Message,Data}", `"!"`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
 			consumer := logical + "." + tc.name
 			bad := message(t, entity, 2, 2)
 			good := message(t, other, 2, 2)
@@ -112,9 +112,7 @@ func TestProjectionRepairRetry(t *testing.T) {
 	server := broker.StartProjection(t)
 	consumer, err := connect(t, server.Config(broker.ProjectionSubscriber)).Bind(ctx, jetstream.ConsumerSpec{Stream: "ORDERS", Durable: "PROJECTION_ORDERS", Subject: "orders.*.v1", HandlerBudget: inbox.HandlerBudget})
 	check(t, err)
-	admin, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
-	check(t, err)
-	defer admin.Close(ctx)
+	admin := connectAdmin(t, cluster)
 	_, err = admin.Exec(ctx, `CREATE FUNCTION app.hold_repair() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			PERFORM set_config('lock_timeout','2s',true);
@@ -126,16 +124,30 @@ func TestProjectionRepairRetry(t *testing.T) {
 		EXECUTE FUNCTION app.hold_repair();
 		SELECT pg_advisory_lock(931)`)
 	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_, _ = admin.Exec(cleanCtx, `SELECT pg_advisory_unlock_all();
+			DROP TRIGGER IF EXISTS hold_repair ON app.inbox;
+			DROP FUNCTION IF EXISTS app.hold_repair()`)
+	})
 	lock, err := pool.Begin(ctx)
 	check(t, err)
-	defer func() { _ = lock.Rollback(ctx) }()
+	run, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		gate.Drop()
+		_ = postgres.Rollback(ctx, lock)
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_, _ = admin.Exec(cleanCtx, "SELECT pg_advisory_unlock_all()")
+		wg.Wait()
+	}()
 	_, err = lock.Exec(ctx, "SELECT FROM app.projection FOR UPDATE")
 	check(t, err)
-	run, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer gate.Release()
-	done := make(chan error, 1)
-	go func() { done <- store.Run(run, consumer, logical, "test") }()
+	wg.Go(func() { done <- store.Run(run, consumer, logical, "test") })
 	await := func(query string) {
 		t.Helper()
 		pgtest.AwaitSQL(t, admin, 10*time.Second, 25*time.Millisecond, query)
@@ -159,8 +171,14 @@ func TestProjectionRepairRetry(t *testing.T) {
 		AND (SELECT count(*) FROM app.inbox)=3 AND (SELECT count(*) FROM app.river_job)=3`)
 	cancel()
 	check(t, <-done)
+	wg.Wait()
 	_, err = admin.Exec(ctx, "REVOKE SELECT ON app.projection_changes FROM projection_worker")
 	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_, _ = admin.Exec(cleanCtx, "GRANT SELECT ON app.projection_changes TO projection_worker")
+	})
 	fatal, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
 	err = store.Run(fatal, consumer, logical, "test")

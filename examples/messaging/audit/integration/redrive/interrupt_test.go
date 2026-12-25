@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -98,6 +99,9 @@ func interrupt(t *testing.T, cluster *pgtest.Cluster, a redrive.Approval, stage 
 	}
 	check(t, cmd.Start())
 	defer func() {
+		if gate != nil {
+			gate.Drop()
+		}
 		if cmd.ProcessState == nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
@@ -133,10 +137,27 @@ func interrupt(t *testing.T, cluster *pgtest.Cluster, a redrive.Approval, stage 
 
 func reconcile(t *testing.T, pool *pgxpool.Pool, a redrive.Approval) redrive.Report {
 	t.Helper()
-	a.Action, a.AttemptID, a.ID, a.Budget = "reconcile", a.ID, uuid.New().String(), 0
+	a.Action, a.AttemptID, a.ID, a.Budget = redrive.ActionReconcile, a.ID, uuid.New().String(), 0
 	r, err := redrive.Run(t.Context(), pool, a, audit)
 	check(t, err)
 	return r
+}
+
+func execAdmin(t *testing.T, admin *pgx.Conn, sql string) {
+	t.Helper()
+	_, err := admin.Exec(t.Context(), sql)
+	check(t, err)
+}
+
+func revokeAuditInsert(t *testing.T, admin *pgx.Conn) {
+	t.Helper()
+	execAdmin(t, admin, "REVOKE INSERT ON app.audit_entry FROM audit_worker")
+	restore := sync.OnceFunc(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = admin.Exec(cleanCtx, "GRANT INSERT ON app.audit_entry TO audit_worker")
+	})
+	t.Cleanup(restore)
 }
 
 func TestRedriveInterruption(t *testing.T) {
@@ -148,23 +169,22 @@ func TestRedriveInterruption(t *testing.T) {
 	ctx := t.Context()
 	admin, err := pgx.Connect(ctx, cluster.AdminDSN("audit"))
 	check(t, err)
-	defer admin.Close(ctx)
-	execSQL := func(sql string) {
-		t.Helper()
-		_, err := admin.Exec(ctx, sql)
-		check(t, err)
-	}
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_ = admin.Close(cleanCtx)
+	})
 	d := delivery(t, 1)
 	a := capture(t, pool, d, inbox.Missing)
 	a.Budget = 3
 	for i, stage := range []string{"admitted", "rollback", "commit"} {
 		a.ID = uuid.New().String()
 		if stage == "rollback" {
-			execSQL("REVOKE INSERT ON app.audit_entry FROM audit_worker")
+			revokeAuditInsert(t, admin)
 		}
 		interrupt(t, cluster, a, stage, nil)
 		if stage == "rollback" {
-			execSQL("GRANT INSERT ON app.audit_entry TO audit_worker")
+			execAdmin(t, admin, "GRANT INSERT ON app.audit_entry TO audit_worker")
 		}
 		if stage != "commit" {
 			verify(t, pool, `SELECT resolution_state='redrive_requested' AND redrive_id=$1
@@ -185,7 +205,7 @@ func TestRedriveInterruption(t *testing.T) {
 				JOIN app.audit_entry USING (logical_consumer,event_id)`, a.ID, d.Message.Data, d.Message.Header["ce-id"][0], d.Message.Header["ce-time"][0])
 		}
 		report := reconcile(t, pool, a)
-		if report.Starts != int64(i+1) || (stage == "commit") != (report.State == "resolved_redriven") {
+		if report.Starts != int64(i+1) || (stage == "commit") != (report.State == redrive.StateResolvedRedriven) {
 			t.Fatalf("after %s: %+v", stage, report)
 		}
 	}
@@ -195,41 +215,46 @@ func TestRedriveInterruption(t *testing.T) {
 	check(t, err)
 	verify(t, pool, `SELECT count(*)=1 AND bool_and(logical_consumer=$1) FROM app.audit_entry`, d.LogicalConsumer)
 	t.Run("stale failure", func(t *testing.T) {
+		subCtx := t.Context()
 		other := capture(t, pool, delivery(t, 3), inbox.Missing)
-		execSQL("REVOKE INSERT ON app.audit_entry FROM audit_worker")
+		revokeAuditInsert(t, admin)
 		interrupt(t, cluster, other, "rollback", func() {
-			execSQL("GRANT INSERT ON app.audit_entry TO audit_worker")
+			execAdmin(t, admin, "GRANT INSERT ON app.audit_entry TO audit_worker")
 			reconcile(t, pool, other)
 			other.ID = uuid.New().String()
-			_, err := redrive.Run(ctx, pool, other, audit)
+			_, err := redrive.Run(subCtx, pool, other, audit)
 			check(t, err)
 		})
 		verify(t, pool, `SELECT resolution_state='resolved_redriven' AND redrive_id=$1 FROM app.inbox_quarantine WHERE quarantine_id=$2`, other.ID, other.CaseID)
 	})
 	t.Run("strict budget", func(t *testing.T) {
+		subCtx := t.Context()
 		other := capture(t, pool, delivery(t, 4), inbox.Missing)
 		other.Budget = 1
 		interrupt(t, cluster, other, "admitted", nil)
 		reconcile(t, pool, other)
 		for _, b := range []int64{1, 2} {
 			other.ID, other.Budget = uuid.New().String(), b
-			if _, err := redrive.Run(ctx, pool, other, audit); !errors.Is(err, redrive.ErrDenied) {
+			if _, err := redrive.Run(subCtx, pool, other, audit); !errors.Is(err, redrive.ErrDenied) {
 				t.Fatalf("budget bypassed: %v", err)
 			}
 		}
 	})
 	t.Run("two operators", func(t *testing.T) {
+		subCtx := t.Context()
 		a := capture(t, pool, delivery(t, 5), inbox.Missing)
 		start := make(chan struct{})
 		results := make(chan error, 2)
+		var wg sync.WaitGroup
+		defer wg.Wait()
 		for _, actor := range []string{"first", "second"} {
 			other := a
 			other.Actor, other.ID = actor, uuid.New().String()
-			go func() {
+			wg.Go(func() {
 				<-start
-				_, err := redrive.Run(ctx, pool, other, audit)
+				_, err := redrive.Run(subCtx, pool, other, audit)
 				results <- err
-			}()
+			})
 		}
 		close(start)
 		first, second := <-results, <-results
@@ -240,38 +265,40 @@ func TestRedriveInterruption(t *testing.T) {
 			FROM app.inbox_recovery WHERE quarantine_id=$1`, a.CaseID)
 	})
 	t.Run("late identity conflict", func(t *testing.T) {
+		subCtx := t.Context()
 		d := delivery(t, 6)
 		a := capture(t, pool, d, inbox.Missing)
 		interrupt(t, cluster, a, "admitted", nil)
 		d.Sequence++
 		d.Message.Header["ce-time"] = []string{"2026-02-01T04:05:06.123456Z"}
-		check(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return audit.Apply(ctx, tx, d) }))
-		a.Action, a.AttemptID, a.ID, a.Budget = "reconcile", a.ID, uuid.New().String(), 0
-		if _, err := redrive.Run(ctx, pool, a, audit); !errors.Is(err, redrive.ErrDenied) {
+		check(t, pgx.BeginFunc(subCtx, pool, func(tx pgx.Tx) error { return audit.Apply(subCtx, tx, d) }))
+		a.Action, a.AttemptID, a.ID, a.Budget = redrive.ActionReconcile, a.ID, uuid.New().String(), 0
+		if _, err := redrive.Run(subCtx, pool, a, audit); !errors.Is(err, redrive.ErrDenied) {
 			t.Fatalf("conflicting receipt: %v", err)
 		}
 		verify(t, pool, `SELECT resolution_state='investigating'
 			AND (SELECT result='conflict' FROM app.inbox_recovery WHERE decision_id=$1)
 			FROM app.inbox_quarantine WHERE quarantine_id=$2`, a.AttemptID, a.CaseID)
-		a.Action, a.AttemptID, a.ID, a.Budget = "redrive", "", uuid.New().String(), 2
-		if _, err := redrive.Run(ctx, pool, a, audit); !errors.Is(err, redrive.ErrDenied) {
+		a.Action, a.AttemptID, a.ID, a.Budget = redrive.ActionRedrive, "", uuid.New().String(), 2
+		if _, err := redrive.Run(subCtx, pool, a, audit); !errors.Is(err, redrive.ErrDenied) {
 			t.Fatalf("replayed conflict: %v", err)
 		}
-		a.Action, a.ID, a.Budget, a.Dependents = "discard", uuid.New().String(), 0, "producer retained original"
-		report, err := redrive.Run(ctx, pool, a, audit)
+		a.Action, a.ID, a.Budget, a.Dependents = redrive.ActionDiscard, uuid.New().String(), 0, "producer retained original"
+		report, err := redrive.Run(subCtx, pool, a, audit)
 		check(t, err)
-		if report.Starts != 1 || report.State != "resolved_discarded" {
+		if report.Starts != 1 || report.State != redrive.StateResolvedDiscarded {
 			t.Fatalf("lost conflicted attempt: %+v", report)
 		}
 	})
 	t.Run("missing decision history", func(t *testing.T) {
+		subCtx := t.Context()
 		a := capture(t, pool, delivery(t, 8), inbox.Missing)
-		_, err := redrive.Run(ctx, pool, a, audit)
+		_, err := redrive.Run(subCtx, pool, a, audit)
 		check(t, err)
-		_, err = admin.Exec(ctx, "DELETE FROM app.inbox_recovery WHERE decision_id=$1", a.ID)
+		_, err = admin.Exec(subCtx, "DELETE FROM app.inbox_recovery WHERE decision_id=$1", a.ID)
 		check(t, err)
-		a.Action, a.AttemptID, a.ID, a.Budget = "reconcile", a.ID, uuid.New().String(), 0
-		if _, err := redrive.Run(ctx, pool, a, audit); !errors.Is(err, inbox.ErrUncertain) {
+		a.Action, a.AttemptID, a.ID, a.Budget = redrive.ActionReconcile, a.ID, uuid.New().String(), 0
+		if _, err := redrive.Run(subCtx, pool, a, audit); !errors.Is(err, inbox.ErrUncertain) {
 			t.Fatalf("missing attempt: %v", err)
 		}
 	})

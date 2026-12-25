@@ -5,6 +5,7 @@ package e2e_test
 import (
 	"encoding/json/v2"
 	"os"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -18,6 +19,8 @@ import (
 func TestMessagingProcesses(t *testing.T) {
 	l := newLab(t)
 	ctx := t.Context()
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
 	addr, api := l.startOrders(t, l.pg.Config("orders_app"), nil)
 	drafts := map[string]string{}
 	accepted := func(id string, r reply) {
@@ -52,11 +55,12 @@ func TestMessagingProcesses(t *testing.T) {
 	})
 
 	check(t, os.WriteFile(hold, nil, 0o600))
+	t.Cleanup(func() { _ = os.Remove(hold) })
 	before, err := os.Stat(l.calls)
 	check(t, err)
 	third := uuid.New().String()
 	result := make(chan reply, 1)
-	go func() { result <- request(ctx, addr, third, draftBody) }()
+	wg.Go(func() { result <- request(ctx, addr, third, draftBody) })
 	await(t, "in-flight Catalog lookup", func() bool {
 		calls, err := os.Stat(l.calls)
 		check(t, err)

@@ -8,24 +8,22 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json/v2"
-	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
 
-	"github.com/cenkalti/backoff/v7"
-
 	"example.com/backend/examples/browser-confirm"
-	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
 )
 
 func testSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout(t *testing.T) {
@@ -146,58 +144,38 @@ func testBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock := sync.OnceFunc(func() {
-		_, _ = gate.Exec(t.Context(), "SELECT pg_advisory_unlock(hashtext(current_schema()), 1)")
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = gate.Exec(cleanCtx, "SELECT pg_advisory_unlock(hashtext(current_schema()), 1)")
 	})
-	defer unlock()
+	var (
+		wg  sync.WaitGroup
+		rel *httptest.ResponseRecorder
+		rev *httptest.ResponseRecorder
+	)
+	defer func() {
+		unlock()
+		wg.Wait()
+	}()
 	location, binding := begin(t, f.api, original)
 	callback := f.idp.Authorize(t, location, "employee", "device-a")
-	relogin := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		relogin <- send(f.api, get(callback, original, binding))
-		close(relogin)
-	}()
-	defer func() {
-		unlock()
-		<-relogin
-	}()
-	waitLock := func(query string, args ...any) {
-		t.Helper()
-		waitCtx, waitCancel := context.WithTimeout(t.Context(), 3*time.Second)
-		defer waitCancel()
-		pending := errors.New("advisory lock waiter not yet observed")
-		_, err := backoff.Retry(waitCtx, func() (struct{}, error) {
-			var blocked int
-			if err := f.pool.QueryRow(waitCtx, query, args...).Scan(&blocked); err != nil {
-				return struct{}{}, backoff.Permanent(err)
-			}
-			if blocked >= 1 {
-				return struct{}{}, nil
-			}
-			return struct{}{}, pending
-		}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
-		if err != nil {
-			t.Fatalf("timed out waiting for advisory lock waiter: %v", err)
-		}
-	}
-	waitLock(`SELECT count(*) FROM pg_locks
+	wg.Go(func() {
+		rel = send(f.api, get(callback, original, binding))
+	})
+	awaitLockWaiters(t, f.pool, "relogin trigger lock", 1, `SELECT count(*) FROM pg_locks
 		WHERE locktype='advisory' AND NOT granted AND objsubid=2
 		AND classid=(hashtext(current_schema())::bit(32)::bigint)::oid AND objid=1::oid`)
-	revoked := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		revoked <- send(peer, notice(f.idp.SignLogout(t, nil)))
-		close(revoked)
-	}()
-	defer func() {
-		unlock()
-		<-revoked
-	}()
+	logoutToken := f.idp.SignLogout(t, nil)
+	wg.Go(func() {
+		rev = send(peer, notice(logoutToken))
+	})
 	sidSum := sha256.Sum256([]byte(f.idp.Issuer + "\x00" + f.cfg.ClientID + "\x00device-a"))
-	waitLock(`SELECT count(*) FROM pg_locks
+	awaitLockWaiters(t, f.pool, "backchannel SID lock", 1, `SELECT count(*) FROM pg_locks
 		WHERE locktype='advisory' AND NOT granted AND objsubid=1
 		AND classid=$1::oid AND objid=$2::oid`,
 		binary.BigEndian.Uint32(sidSum[:4]), binary.BigEndian.Uint32(sidSum[4:8]))
 	unlock()
-	rel, rev := <-relogin, <-revoked
+	wg.Wait()
 	if rev.Code != 200 {
 		t.Fatalf("back-channel logout returned %d, want 200", rev.Code)
 	}
@@ -235,39 +213,23 @@ func testLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 			if tc.withSession {
 				existing = f.login(t, "existing")
 			}
-			started := make(chan struct{})
-			resume := make(chan struct{})
-			unblock := sync.OnceFunc(func() { close(resume) })
-			paused, err := browser.New(f.cfg, f.trust(t), f.pool, func(ctx context.Context, _ browser.AccountQuery) (uuid.UUID, error) {
-				close(started)
-				select {
-				case <-ctx.Done():
-					return uuid.Nil(), ctx.Err()
-				case <-resume:
-					return uuid.MustParse(account), nil
-				}
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			s, err := web.New(local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}.Server(), paused.Handler(http.NotFoundHandler()))
-			if err != nil {
-				t.Fatal(err)
-			}
+			pausedAPI, started, unblock := pausedLookupHandler(t, f, uuid.MustParse(account))
 			var loginCookies []*http.Cookie
 			if existing != nil {
 				loginCookies = []*http.Cookie{existing}
 			}
 			location, binding := begin(t, f.api, loginCookies...)
 			callback := f.idp.Authorize(t, location, "employee", "in-flight")
-			response := make(chan *httptest.ResponseRecorder, 1)
-			go func() {
-				response <- send(s, get(callback, append(loginCookies, binding)...))
-				close(response)
-			}()
+			var (
+				wg     sync.WaitGroup
+				cbResp *httptest.ResponseRecorder
+			)
+			wg.Go(func() {
+				cbResp = send(pausedAPI, get(callback, append(loginCookies, binding)...))
+			})
 			defer func() {
 				unblock()
-				<-response
+				wg.Wait()
 			}()
 			select {
 			case <-started:
@@ -310,8 +272,9 @@ func testLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 				}
 			}
 			unblock()
-			if w := <-response; w.Code != http.StatusBadRequest || w.Header().Get("Set-Cookie") != "" {
-				t.Fatalf("in-flight callback after %s returned %d with Set-Cookie=%q, want 400 without cookie", tc.path, w.Code, w.Header().Get("Set-Cookie"))
+			wg.Wait()
+			if cbResp.Code != http.StatusBadRequest || cbResp.Header().Get("Set-Cookie") != "" {
+				t.Fatalf("in-flight callback after %s returned %d with Set-Cookie=%q, want 400 without cookie", tc.path, cbResp.Code, cbResp.Header().Get("Set-Cookie"))
 			}
 			f.count(t, "SELECT count(*) FROM identity_sessions", 0)
 		})
@@ -348,64 +311,43 @@ func testConcurrentLogoutAndCallbackSerializeWithoutDeadlock(t *testing.T) {
 				t.Fatal(err)
 			}
 			unlock := sync.OnceFunc(func() {
-				_, _ = gate.Exec(t.Context(), "SELECT pg_advisory_unlock(hashtext(current_schema()), 2)")
+				cleanCtx, cancel := cleanupContext(t)
+				defer cancel()
+				_, _ = gate.Exec(cleanCtx, "SELECT pg_advisory_unlock(hashtext(current_schema()), 2)")
 			})
-			defer unlock()
+			var (
+				wg      sync.WaitGroup
+				cbResp  *httptest.ResponseRecorder
+				logResp *httptest.ResponseRecorder
+			)
+			defer func() {
+				unlock()
+				wg.Wait()
+			}()
 			location, binding := begin(t, f.api, original)
 			callback := f.idp.Authorize(t, location, "employee", "device-b")
-			cbDone := make(chan *httptest.ResponseRecorder, 1)
-			go func() {
-				cbDone <- send(f.api, get(callback, original, binding))
-				close(cbDone)
-			}()
-			defer func() {
-				unlock()
-				<-cbDone
-			}()
-			waitLock := func(label, query string, args ...any) {
-				t.Helper()
-				waitCtx, waitCancel := context.WithTimeout(t.Context(), 3*time.Second)
-				defer waitCancel()
-				pending := errors.New("lock waiter not yet observed")
-				_, err := backoff.Retry(waitCtx, func() (struct{}, error) {
-					var waiters int
-					if err := f.pool.QueryRow(waitCtx, query, args...).Scan(&waiters); err != nil {
-						return struct{}{}, backoff.Permanent(err)
-					}
-					if waiters >= 1 {
-						return struct{}{}, nil
-					}
-					return struct{}{}, pending
-				}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
-				if err != nil {
-					t.Fatalf("timed out waiting for %s: %v", label, err)
-				}
-			}
-			waitLock("callback trigger pause", `SELECT count(*) FROM pg_locks
+			wg.Go(func() {
+				cbResp = send(f.api, get(callback, original, binding))
+			})
+			awaitLockWaiters(t, f.pool, "callback trigger pause", 1, `SELECT count(*) FROM pg_locks
 				WHERE locktype='advisory' AND NOT granted AND objsubid=2
 				AND classid=(hashtext(current_schema())::bit(32)::bigint)::oid AND objid=2::oid`)
-			logoutDone := make(chan *httptest.ResponseRecorder, 1)
-			go func() {
+			wg.Go(func() {
 				req := post(tc.path, original, "", "")
 				req.AddCookie(binding)
-				logoutDone <- send(peer, req)
-				close(logoutDone)
-			}()
-			defer func() {
-				unlock()
-				<-logoutDone
-			}()
+				logResp = send(peer, req)
+			})
 			prevHash := sha256.Sum256([]byte(original.Value))
 			prevDigest := sha256.New()
 			prevDigest.Write([]byte("prev\x00" + f.idp.Issuer + "\x00" + f.cfg.ClientID + "\x00"))
 			prevDigest.Write(prevHash[:])
 			prevSum := prevDigest.Sum(nil)
-			waitLock("concurrent logout to wait on prevLock", `SELECT count(*) FROM pg_locks
+			awaitLockWaiters(t, f.pool, "concurrent logout to wait on prevLock", 1, `SELECT count(*) FROM pg_locks
 				WHERE locktype='advisory' AND NOT granted AND objsubid=2
 				AND classid=$1::oid AND objid=$2::oid`,
 				binary.BigEndian.Uint32(prevSum[:4]), binary.BigEndian.Uint32(prevSum[4:8]))
 			unlock()
-			cbResp, logResp := <-cbDone, <-logoutDone
+			wg.Wait()
 			if cbResp.Code == http.StatusServiceUnavailable || logResp.Code == http.StatusServiceUnavailable {
 				t.Fatalf("deadlock/503 between callback (%d) and %s (%d)", cbResp.Code, tc.path, logResp.Code)
 			}
@@ -424,7 +366,8 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 		f := setup(t)
 		c := f.login(t, "device-a")
 		release := make(chan struct{})
-		defer close(release)
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
 		f.idp.Revoke(func(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-r.Context().Done():
@@ -435,20 +378,7 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 		defer cancel()
 		expect(t, f.api, post(logout, c, "", "").WithContext(ctx), 204)
-		var sawUnavailable bool
-		for line := range strings.Lines(logs.String()) {
-			var entry struct {
-				Msg     string `json:"msg"`
-				Action  string `json:"action"`
-				Outcome string `json:"outcome"`
-			}
-			if json.Unmarshal([]byte(line), &entry) == nil &&
-				entry.Msg == "browser authentication" &&
-				entry.Action == "revocation" && entry.Outcome == "unavailable" {
-				sawUnavailable = true
-			}
-		}
-		if !sawUnavailable {
+		if !slices.Contains(authEvents(t, logs.String()), authEvent{Action: "revocation", Outcome: "unavailable"}) {
 			t.Fatalf("deadline timeout during revocation did not record revocation unavailable: %s", logs.String())
 		}
 	})
@@ -457,9 +387,10 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 		c := f.login(t, "device-a")
 		started := make(chan struct{})
 		release := make(chan struct{})
-		defer close(release)
+		signalStarted := sync.OnceFunc(func() { close(started) })
+		unblock := sync.OnceFunc(func() { close(release) })
 		f.idp.Revoke(func(w http.ResponseWriter, r *http.Request) {
-			close(started)
+			signalStarted()
 			select {
 			case <-r.Context().Done():
 			case <-release:
@@ -467,9 +398,14 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 		})
 		logs := captureLogs(t)
 		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan *httptest.ResponseRecorder, 1)
-		go func() {
-			done <- send(f.api, post(logout, c, "", "").WithContext(ctx))
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_ = send(f.api, post(logout, c, "", "").WithContext(ctx))
+		})
+		defer func() {
+			cancel()
+			unblock()
+			wg.Wait()
 		}()
 		select {
 		case <-started:
@@ -477,17 +413,9 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 			t.Fatal("revocation request never reached provider")
 		}
 		cancel()
-		<-done
-		for line := range strings.Lines(logs.String()) {
-			var entry struct {
-				Msg     string `json:"msg"`
-				Action  string `json:"action"`
-				Outcome string `json:"outcome"`
-			}
-			if json.Unmarshal([]byte(line), &entry) == nil &&
-				entry.Msg == "browser authentication" && entry.Action == "revocation" {
-				t.Fatalf("canceled revocation unexpectedly recorded outcome %q: %s", entry.Outcome, logs.String())
-			}
+		wg.Wait()
+		if slices.ContainsFunc(authEvents(t, logs.String()), func(e authEvent) bool { return e.Action == "revocation" }) {
+			t.Fatalf("canceled revocation unexpectedly recorded a revocation event: %s", logs.String())
 		}
 	})
 }
@@ -532,8 +460,8 @@ func testBackchannelBodyTimeoutReturns408(t *testing.T) {
 	if json.Unmarshal(body, &problem) != nil || problem.Status != http.StatusRequestTimeout || problem.Code != "request_timeout" {
 		t.Fatalf("unexpected 408 problem body %q", string(body))
 	}
-	if !strings.Contains(logs.String(), `"outcome":"timeout"`) {
-		t.Fatalf("expected timeout outcome in logs: %s", logs.String())
+	if !slices.Contains(authEvents(t, logs.String()), authEvent{Action: "backchannel", Outcome: "timeout"}) {
+		t.Fatalf("expected backchannel timeout event in logs: %s", logs.String())
 	}
 }
 
@@ -544,39 +472,46 @@ func testRevokeAuthEscapesSpecialClientSecret(t *testing.T) {
 	const specialSecret = "sec+ret/with=chars&more"
 	f.cfg.ClientSecret = specialSecret
 	replica := f.replica(t)
-	var sawRevoke bool
+	var sawRevoke atomic.Bool
+	var revokeErr atomic.Pointer[string]
+	recordErr := func(msg string) {
+		revokeErr.CompareAndSwap(nil, &msg)
+	}
 	f.idp.Revoke(func(w http.ResponseWriter, r *http.Request) {
-		sawRevoke = true
+		sawRevoke.Store(true)
 		rawUser, rawPass, ok := r.BasicAuth()
 		if !ok {
-			t.Error("missing Basic auth header on refresh revocation")
+			recordErr("missing Basic auth header on refresh revocation")
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		wantEscapedPass := url.QueryEscape(specialSecret)
 		if rawUser != url.QueryEscape(f.cfg.ClientID) || rawPass != wantEscapedPass {
-			t.Errorf("Basic auth got (%q, %q), want escaped (%q, %q)", rawUser, rawPass, url.QueryEscape(f.cfg.ClientID), wantEscapedPass)
+			recordErr(fmt.Sprintf("Basic auth got (%q, %q), want escaped (%q, %q)", rawUser, rawPass, url.QueryEscape(f.cfg.ClientID), wantEscapedPass))
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		decodedPass, err := url.QueryUnescape(rawPass)
 		if err != nil || decodedPass != specialSecret {
-			t.Errorf("unescaped client secret = (%q, %v), want %q", decodedPass, err, specialSecret)
+			recordErr(fmt.Sprintf("unescaped client secret = (%q, %v), want %q", decodedPass, err, specialSecret))
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		if r.PostFormValue("token") != wantRefresh || r.PostFormValue("token_type_hint") != "refresh_token" {
-			t.Errorf("unexpected revoke form: token=%q hint=%q", r.PostFormValue("token"), r.PostFormValue("token_type_hint"))
+			recordErr(fmt.Sprintf("unexpected revoke form: token=%q hint=%q", r.PostFormValue("token"), r.PostFormValue("token_type_hint")))
 		}
 		w.WriteHeader(http.StatusOK)
 	})
 	logs := captureLogs(t)
 	expect(t, replica, post(logout, c, "", ""), http.StatusNoContent)
-	if !sawRevoke {
+	if !sawRevoke.Load() {
 		t.Fatal("logout did not call provider revocation endpoint")
 	}
-	if !strings.Contains(logs.String(), `"action":"revocation"`) || !strings.Contains(logs.String(), `"outcome":"accepted"`) {
-		t.Fatalf("missing accepted revocation log: %s", logs.String())
+	if msg := revokeErr.Load(); msg != nil {
+		t.Fatal(*msg)
+	}
+	if !slices.Contains(authEvents(t, logs.String()), authEvent{Action: "revocation", Outcome: "accepted"}) {
+		t.Fatalf("missing accepted revocation event: %s", logs.String())
 	}
 	f.count(t, "SELECT count(*) FROM identity_sessions", 0)
 }

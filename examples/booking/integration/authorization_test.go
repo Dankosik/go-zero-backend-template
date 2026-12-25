@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -71,9 +72,9 @@ func newOffice(t *testing.T) office {
 		"; GRANT INSERT ON reservations TO "+role)
 	check(t, err)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_, err := owner.Exec(ctx, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+		_, err := owner.Exec(cleanCtx, "DROP OWNED BY "+role+"; DROP ROLE "+role)
 		check(t, err)
 	})
 	cfg.ConnConfig.RuntimeParams["role"] = role
@@ -395,34 +396,34 @@ func TestBookingContention(t *testing.T) {
 		member := bookingsvc.Staff{ID: custID, Office: "west"}
 		held, err := oneSlot.Acquire(ctx)
 		check(t, err)
+		releaseHeld := sync.OnceFunc(held.Release)
+		defer releaseHeld()
 		callCtx, stop := context.WithTimeout(ctx, 1100*time.Millisecond)
 		start := time.Now()
 		_, busyErr := bookingsvc.Reserve(callCtx, oneSlot, member, uuid.New().String(), "R1", nil)
 		elapsed := time.Since(start)
 		stop()
 		if !errors.Is(busyErr, postgres.ErrAcquireTimeout) || errors.Is(busyErr, context.DeadlineExceeded) || elapsed >= 500*time.Millisecond {
-			held.Release()
 			t.Fatalf("busy pool Reserve returned %v in %v, want ErrAcquireTimeout under 500ms", busyErr, elapsed)
 		}
 		shortCtx, stopShort := context.WithTimeout(ctx, 625*time.Millisecond)
 		_, parentErr := bookingsvc.Reserve(shortCtx, oneSlot, member, uuid.New().String(), "R1", nil)
 		stopShort()
 		if !errors.Is(parentErr, context.DeadlineExceeded) || errors.Is(parentErr, postgres.ErrAcquireTimeout) {
-			held.Release()
 			t.Fatalf("work deadline Reserve returned %v, want context.DeadlineExceeded", parentErr)
 		}
 		cancelCtx, stopCancel := context.WithCancel(ctx)
-		time.AfterFunc(15*time.Millisecond, stopCancel)
+		timer := time.AfterFunc(15*time.Millisecond, stopCancel)
+		defer timer.Stop()
 		_, cancelErr := bookingsvc.Reserve(cancelCtx, oneSlot, member, uuid.New().String(), "R1", nil)
 		stopCancel()
 		if !errors.Is(cancelErr, context.Canceled) {
-			held.Release()
 			t.Fatalf("canceled Reserve returned %v, want context.Canceled", cancelErr)
 		}
 		readStart := time.Now()
 		_, readErr := bookingsvc.OfficeStaff(ctx, oneSlot, custID)
 		readElapsed := time.Since(readStart)
-		held.Release()
+		releaseHeld()
 		if !errors.Is(readErr, postgres.ErrAcquireTimeout) || readElapsed >= 500*time.Millisecond {
 			t.Fatalf("busy pool OfficeStaff returned %v in %v, want ErrAcquireTimeout under 500ms", readErr, readElapsed)
 		}
@@ -449,6 +450,11 @@ func TestBookingContention(t *testing.T) {
 		CREATE TRIGGER trg_fail_http_57014 BEFORE INSERT ON reservations
 		FOR EACH ROW EXECUTE FUNCTION fail_http_57014()`)
 		check(t, err)
+		t.Cleanup(func() {
+			cleanCtx, cancel := cleanupContext(t)
+			defer cancel()
+			_, _ = o.owner.Exec(cleanCtx, `DROP TRIGGER IF EXISTS trg_fail_http_57014 ON reservations; DROP FUNCTION IF EXISTS fail_http_57014()`)
+		})
 		r, _ := o.post(t, "employee", "R1", requestKey)
 		assertProblem(t, serveRec(o.serve, r), http.StatusGatewayTimeout, "timeout", "")
 		_, err = o.owner.Exec(ctx, `DROP TRIGGER trg_fail_http_57014 ON reservations; DROP FUNCTION fail_http_57014()`)
@@ -532,10 +538,14 @@ func TestBookingProtectedBoundary(t *testing.T) {
 	defer cancel()
 	admin, err := pgx.Connect(ctx, cluster.AdminDSN("booking"))
 	check(t, err)
-	defer admin.Close(context.Background())
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_ = admin.Close(cleanCtx)
+	})
 	appPool, err := postgres.NewPool(ctx, "booking", cluster.Config("booking_app"))
 	check(t, err)
-	defer appPool.Close()
+	t.Cleanup(appPool.Close)
 
 	p, trust := issuer(t)
 	_, err = admin.Exec(ctx, `WITH people AS (
@@ -563,6 +573,12 @@ func TestBookingProtectedBoundary(t *testing.T) {
 
 	_, err = admin.Exec(ctx, "REVOKE UPDATE (lock_anchor) ON app.office_staff FROM booking_app")
 	check(t, err)
+	restoreLockAnchor := sync.OnceFunc(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_, _ = admin.Exec(cleanCtx, "GRANT UPDATE (lock_anchor) ON app.office_staff TO booking_app")
+	})
+	t.Cleanup(restoreLockAnchor)
 	if _, err := booking.NewProtectedAPI(ctx, protectedCfg); !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("startup without lock_anchor grant = %v, want postgres.ErrTarget", err)
 	}

@@ -5,7 +5,6 @@ package adoption_test
 import (
 	"encoding/json/v2"
 	"os/exec"
-	"slices"
 	"strings"
 	"testing"
 
@@ -147,17 +146,9 @@ func (i *invitations) faults(t *testing.T) {
 	})
 	t.Run("term", func(t *testing.T) {
 		app := i.serveInvitations(t, "postgres.test:5432")
-		i.probe(t, "TestInvitationsTerm")
+		i.probe(t, "TestInvitationsTerm", withPID())
 		expectExit(t, app, 0)
-		var phases []string
-		for line := range strings.SplitSeq(i.output(t, app), "\n") {
-			if phase, ok := strings.CutPrefix(line, "invitations phase="); ok {
-				phases = append(phases, phase)
-			}
-		}
-		if !slices.Equal(phases, []string{"stopping", "users_done acquired=0", "postgres_closed", "trust_closed", "logger_closing"}) {
-			t.Fatal("expected all leases returned before pool and logger shutdown")
-		}
+		assertShutdownPhases(t, i.output(t, app), "invitations", standardShutdownPhases...)
 		if i.psql(t, "invitations", "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='invitations_app')") != "t" {
 			t.Fatal("application session survived drain")
 		}
@@ -178,9 +169,9 @@ func (i *invitations) faults(t *testing.T) {
 		}
 	})
 	t.Run("collectorOutage", func(t *testing.T) {
-		client := i.startProbe(t, "TestInvitationsCollectorOutage")
+		client := i.startProbe(t, "TestInvitationsCollectorOutage", withPID())
 		waitLog(t, client, "collector endpoint ready")
-		telemetryCfg := parseInvitationsConfig(t, i.config)
+		telemetryCfg := i.baseConfig
 		telemetryCfg.Telemetry = &invitationsTelemetryYAML{
 			Enabled:          true,
 			Endpoint:         "127.0.0.1:4318",
@@ -188,25 +179,11 @@ func (i *invitations) faults(t *testing.T) {
 			SampleRatio:      1,
 			ExportIntervalMs: 100,
 		}
-		write(t, i.scratch+"/invitations_app/service.yaml", marshalInvitationsConfig(t, telemetryCfg))
-		app := i.start(t, "65532:65532", "/app", []string{
-			"--pid", "container:" + i.network,
-			"--mount", bind(i.scratch+"/api", "/app"),
-			"--mount", bind(i.scratch+"/hosts", "/etc/hosts"),
-			"--mount", bind(i.scratch+"/invitations_app", "/config"),
-		}, i.runtime, "-f", "/config/service.yaml")
+		app := i.startApp(t, i.scratch+"/api", "service.yaml", telemetryCfg)
 		result(t, client, "TestInvitationsCollectorOutage")
 		expectExit(t, app, 0)
 		logs := i.output(t, app)
-		var phases []string
-		for line := range strings.SplitSeq(logs, "\n") {
-			if phase, ok := strings.CutPrefix(line, "invitations phase="); ok {
-				phases = append(phases, phase)
-			}
-		}
-		if !slices.Equal(phases, []string{"stopping", "users_done acquired=0", "postgres_closed", "trust_closed", "logger_closing"}) {
-			t.Fatalf("unexpected shutdown phases during collector outage: %v", phases)
-		}
+		assertShutdownPhases(t, logs, "invitations", standardShutdownPhases...)
 		if !strings.Contains(logs, "telemetry delivery failed") {
 			t.Fatal("expected redacted telemetry delivery failure diagnostic during collector outage")
 		}

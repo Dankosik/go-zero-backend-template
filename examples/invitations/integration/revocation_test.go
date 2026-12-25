@@ -5,6 +5,7 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -78,12 +79,19 @@ func TestMembershipRevocation(t *testing.T) {
 			var createErr error
 			var id string
 			done := make(chan struct{})
-			go func() {
+			var wg sync.WaitGroup
+			wg.Go(func() {
 				defer close(done)
 				got, _, err := inv.Create(ctx, member, key, "member@example.test")
 				id, createErr = got.ID, err
+			})
+			defer func() {
+				cancel()
+				cleanCtx, cleanCancel := cleanupCtx(t)
+				defer cleanCancel()
+				_ = postgres.Rollback(cleanCtx, revoker)
+				wg.Wait()
 			}()
-			defer func() { cancel(); <-done }()
 			if tc.writerFirst {
 				select {
 				case <-writing:
@@ -99,7 +107,7 @@ func TestMembershipRevocation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			<-done
+			wg.Wait()
 			if !errors.Is(createErr, tc.wantErr) || (id != "") != (tc.wantRows == 1) {
 				t.Fatalf("creation returned id=%q err=%v, want rows=%d err=%v", id, createErr, tc.wantRows, tc.wantErr)
 			}
@@ -158,11 +166,11 @@ func waitForMembershipLock(ctx context.Context, observer *pgx.Conn, holder, wait
 func beginMembershipTx(t *testing.T, pool *pgxpool.Pool) pgx.Tx {
 	t.Helper()
 	tx, err := pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		t.Fatal(err)
-	}
+	check(t, err)
 	t.Cleanup(func() {
-		if err := postgres.Rollback(t.Context(), tx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		cleanCtx, cancel := cleanupCtx(t)
+		defer cancel()
+		if err := postgres.Rollback(cleanCtx, tx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
 			t.Error(err)
 		}
 	})

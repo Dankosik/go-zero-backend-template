@@ -4,20 +4,27 @@ package authentication_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"uuid"
 
+	"github.com/cenkalti/backoff/v7"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -289,4 +296,86 @@ func csrf(t *testing.T, api http.Handler, c *http.Cookie) string {
 		t.Fatal("expected the linked account and its CSRF token")
 	}
 	return view.CSRF
+}
+
+func cleanupContext(t testing.TB) (context.Context, context.CancelFunc) {
+	t.Helper()
+	return context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+}
+
+type authEvent struct {
+	Action  string
+	Outcome string
+}
+
+func authEvents(t *testing.T, raw string) []authEvent {
+	t.Helper()
+	var events []authEvent
+	for line := range strings.Lines(raw) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var entry struct {
+			Msg     string `json:"msg"`
+			Action  string `json:"action"`
+			Outcome string `json:"outcome"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &entry); err != nil {
+			t.Fatalf("invalid structured log line %q: %v", trimmed, err)
+		}
+		if entry.Msg == "browser authentication" {
+			events = append(events, authEvent{Action: entry.Action, Outcome: entry.Outcome})
+		}
+	}
+	return events
+}
+
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func awaitLockWaiters(t *testing.T, q rowQuerier, label string, want int, query string, args ...any) {
+	t.Helper()
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer waitCancel()
+	pending := errors.New("lock waiter not yet observed")
+	var observed int
+	_, err := backoff.Retry(waitCtx, func() (struct{}, error) {
+		if err := q.QueryRow(waitCtx, query, args...).Scan(&observed); err != nil {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		if observed >= want {
+			return struct{}{}, nil
+		}
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("timed out waiting for %s (saw %d, want >= %d): %v", label, observed, want, err)
+	}
+}
+
+func pausedLookupHandler(t *testing.T, f *fixture, accountID uuid.UUID) (http.Handler, <-chan struct{}, func()) {
+	t.Helper()
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	signalStarted := sync.OnceFunc(func() { close(started) })
+	unblock := sync.OnceFunc(func() { close(resume) })
+	paused, err := browser.New(f.cfg, f.trust(t), f.pool, func(ctx context.Context, _ browser.AccountQuery) (uuid.UUID, error) {
+		signalStarted()
+		select {
+		case <-ctx.Done():
+			return uuid.Nil(), ctx.Err()
+		case <-resume:
+			return accountID, nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := web.New(local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}.Server(), paused.Handler(http.NotFoundHandler()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, started, unblock
 }

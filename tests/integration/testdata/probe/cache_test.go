@@ -95,16 +95,23 @@ func TestValkey(t *testing.T) {
 	if value, err := client.Get(ctx, k).Result(); err != nil || value != "" {
 		t.Fatal("empty value is not a miss")
 	}
-	if op.PTTL(ctx, k).Val() <= 0 || client.Del(ctx, k).Val() != 1 {
-		t.Fatal("expiration or deletion failed")
+	if ttl, err := op.PTTL(ctx, k).Result(); err != nil || ttl <= 0 {
+		t.Fatal("expiration failed")
+	}
+	if deleted, err := client.Del(ctx, k).Result(); err != nil || deleted != 1 {
+		t.Fatal("deletion failed")
 	}
 	dnsCfg := cacheConfig()
 	dnsCfg.Address = "valkey.test:6380"
 	dnsClient := openCache(t, dnsCfg)
 	if !errors.Is(dnsClient.Get(ctx, key(101)).Err(), redis.Nil) ||
-		dnsClient.Set(ctx, key(101), "dns", time.Second).Err() != nil ||
-		dnsClient.Get(ctx, key(101)).Val() != "dns" ||
-		dnsClient.Del(ctx, key(101)).Val() != 1 {
+		dnsClient.Set(ctx, key(101), "dns", time.Second).Err() != nil {
+		t.Fatal("DNS TLS round-trip failed")
+	}
+	if got, err := dnsClient.Get(ctx, key(101)).Result(); err != nil || got != "dns" {
+		t.Fatal("DNS TLS round-trip failed")
+	}
+	if deleted, err := dnsClient.Del(ctx, key(101)).Result(); err != nil || deleted != 1 {
 		t.Fatal("DNS TLS round-trip failed")
 	}
 	checkACL(t, op)
@@ -161,14 +168,19 @@ func TestNoCache(t *testing.T) {
 	get(ctx, api, "/readyz").expect(t, 200, "")
 }
 
-func reads(t *testing.T, c *pgx.Conn) int {
+func readsCtx(t *testing.T, ctx context.Context, c *pgx.Conn) int {
 	t.Helper()
 	var n int
-	if err := c.QueryRow(t.Context(), `SELECT coalesce(sum(calls),0)::bigint FROM public.pg_stat_statements
+	if err := c.QueryRow(ctx, `SELECT coalesce(sum(calls),0)::bigint FROM public.pg_stat_statements
  WHERE userid='notes_app'::regrole AND query ILIKE 'SELECT title, revision%FROM app.note%'`).Scan(&n); err != nil {
 		t.Fatal("read accounting unavailable")
 	}
 	return n
+}
+
+func reads(t *testing.T, c *pgx.Conn) int {
+	t.Helper()
+	return readsCtx(t, t.Context(), c)
 }
 
 func item(id int) string           { return fmt.Sprintf(`{"id":%d}`, id) }
@@ -196,6 +208,7 @@ func TestDisplay(t *testing.T) {
 		t.Fatal("missing bounded fill")
 	}
 	execSQL(t, observer, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
+	defer execCleanupSQL(t, observer, "ROLLBACK")
 	warm := request(ctx, replica, display, item(1))
 	warm.expect(t, 200, representation(1))
 	if warm.header.Get("Cache-Control") != "no-store" {
@@ -290,7 +303,9 @@ func TestCacheWriteFailure(t *testing.T) {
 		t.Fatal("could not withhold cache writes")
 	}
 	defer func() {
-		if op.Do(ctx, "ACL", "SETUSER", "notes_display", "+del", "+set").Err() != nil || op.Do(ctx, "ACL", "LOG", "RESET").Err() != nil {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if op.Do(cleanCtx, "ACL", "SETUSER", "notes_display", "+del", "+set").Err() != nil || op.Do(cleanCtx, "ACL", "LOG", "RESET").Err() != nil {
 			t.Error("could not restore cache writes")
 		}
 	}()
@@ -300,7 +315,7 @@ func TestCacheWriteFailure(t *testing.T) {
 	if got, err := op.Get(ctx, key(75)).Result(); err != nil || got != old {
 		t.Fatal("expected a retained old snapshot after denied DEL")
 	}
-	if !op.Expire(ctx, key(75), time.Minute).Val() {
+	if ok, err := op.Expire(ctx, key(75), time.Minute).Result(); err != nil || !ok {
 		t.Fatal("could not retain old entry for the age test")
 	}
 	var record struct {
@@ -356,12 +371,16 @@ func TestCacheRecovery(t *testing.T) {
 	for i, endpoint := range []string{api, replica} {
 		id := 81 + i
 		if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
-			before := reads(t, observer)
-			request(ctx, endpoint, display, item(id)).expect(t, 200, representation(id))
-			if reads(t, observer) != before+1 {
+			before := readsCtx(t, waitCtx, observer)
+			request(waitCtx, endpoint, display, item(id)).expect(t, 200, representation(id))
+			if readsCtx(t, waitCtx, observer) != before+1 {
 				t.Fatal("expected one source read per cold request during recovery")
 			}
-			if op.PTTL(ctx, key(id)).Val() > 0 {
+			ttl, err := op.PTTL(waitCtx, key(id)).Result()
+			if err != nil {
+				return struct{}{}, backoff.Permanent(err)
+			}
+			if ttl > 0 {
 				return struct{}{}, nil
 			}
 			return struct{}{}, errors.New("application connection pool did not recover")
@@ -370,15 +389,16 @@ func TestCacheRecovery(t *testing.T) {
 		}
 		get(ctx, endpoint, "/readyz").expect(t, 200, "")
 	}
-	if op.Exists(ctx, key(80)).Val() != 0 {
-		t.Fatal("recovery control was already warm")
+	if exists, err := op.Exists(ctx, key(80)).Result(); err != nil || exists != 0 {
+		t.Fatalf("recovery control was already warm or check failed: exists=%d err=%v", exists, err)
 	}
 	before := reads(t, observer)
 	request(ctx, api, display, item(80)).expect(t, 200, representation(80))
-	if op.PTTL(ctx, key(80)).Val() <= 0 {
+	if ttl, err := op.PTTL(ctx, key(80)).Result(); err != nil || ttl <= 0 {
 		t.Fatal("process did not resume filling cache")
 	}
 	execSQL(t, observer, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
+	defer execCleanupSQL(t, observer, "ROLLBACK")
 	request(ctx, replica, display, item(80)).expect(t, 200, representation(80))
 	execSQL(t, observer, "ROLLBACK")
 	if reads(t, observer) != before+1 {

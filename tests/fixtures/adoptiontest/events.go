@@ -110,14 +110,7 @@ func VerifyGoTestResult(stdout, stderr []byte, runErr error, required ...Require
 		case "build-output":
 			buildOutput.WriteString(ev.Output)
 		case "build-fail":
-			target := ev.ImportPath
-			if target == "" {
-				target = ev.Package
-			}
-			if target == "" {
-				target = "<unknown>"
-			}
-			buildFailures = append(buildFailures, target)
+			buildFailures = append(buildFailures, cmp.Or(ev.ImportPath, ev.Package, "<unknown>"))
 		case "start":
 			if ev.Package == "" {
 				parseErr = fmt.Errorf("start event missing Package: %q", string(trimmed))

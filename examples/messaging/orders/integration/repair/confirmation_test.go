@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,7 +62,11 @@ func TestLostPublishConfirmation(t *testing.T) {
 	check(t, rehearsal.Save(ctx, app, uuid.New().String()))
 	db, err := pgx.Connect(ctx, c.DSN("orders_worker"))
 	check(t, err)
-	defer db.Close(ctx)
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_ = db.Close(cleanCtx)
+	})
 	var original outbox.PublishEventV1
 	check(t, db.QueryRow(ctx, "SELECT args FROM app.river_job WHERE kind=$1", outbox.Kind).Scan(&original))
 	want, err := original.Message()
@@ -73,9 +78,10 @@ func TestLostPublishConfirmation(t *testing.T) {
 	first := jobs.NewRegistry()
 	rehearsal.RegisterExpiry(first, worker)
 	entered := make(chan struct{})
+	signalEntered := sync.OnceFunc(func() { close(entered) })
 	jobs.Register(first, outbox.Queue, 1, &relay.Worker{
 		Authorize: func(ctx context.Context, _ int64, _ outbox.PublishEventV1) error {
-			close(entered)
+			signalEntered()
 			<-ctx.Done()
 			return fmt.Errorf("private-marker: %w", ctx.Err())
 		},
@@ -85,18 +91,26 @@ func TestLostPublishConfirmation(t *testing.T) {
 		},
 	})
 	before, interrupt := context.WithCancel(ctx)
-	defer interrupt()
-	stopped := make(chan error, 1)
-	go func() { stopped <- jobs.Run(before, worker, first) }()
+	firstDone := make(chan struct{})
+	var firstErr error
+	go func() {
+		firstErr = jobs.Run(before, worker, first)
+		close(firstDone)
+	}()
+	stopFirst := sync.OnceValue(func() error {
+		interrupt()
+		<-firstDone
+		return firstErr
+	})
+	defer func() { _ = stopFirst() }()
 	select {
 	case <-entered:
 	case <-ctx.Done():
 		t.Fatal("authorization not reached")
-	case err := <-stopped:
-		t.Fatalf("first worker exited before authorization: %v", err)
+	case <-firstDone:
+		t.Fatalf("first worker exited before authorization: %v", firstErr)
 	}
-	interrupt()
-	check(t, <-stopped)
+	check(t, stopFirst())
 	waitFor(t, db, `SELECT state='available' AND attempt=0 AND coalesce(cardinality(errors),0)=0
 		FROM app.river_job WHERE kind=$1`, outbox.Kind)
 	firstLog := log.String()

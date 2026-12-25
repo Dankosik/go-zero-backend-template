@@ -3,12 +3,8 @@
 package adoption_test
 
 import (
-	"encoding/json/v2"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"slices"
-	"strings"
 	"testing"
 
 	"example.com/backend/tests/fixtures/adoptiontest"
@@ -42,8 +38,8 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 	check(t, os.RemoveAll(filepath.Join(dir, "services", "payments", "events", "gen")))
 
 	rewriteProduct(t, dir,
-		"example.com/backend/examples/inventory", "example.org/acme/services/inventory",
-		"example.com/backend/examples/payments", "example.org/acme/services/payments",
+		pathRewrite{old: "example.com/backend/examples/inventory", new: "example.org/acme/services/inventory"},
+		pathRewrite{old: "example.com/backend/examples/payments", new: "example.org/acme/services/payments"},
 	)
 
 	run(t, filepath.Join(dir, "services", "payments", "events"), "buf", "generate", "api/events")
@@ -60,119 +56,129 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/subscriber", Test: "TestConstructorsAndAuthorizerFailClosed"},
 	)
 
-	checks := []struct {
-		name     string
-		pkg      string
-		required []string
-		forbid   []string
-	}{
+	verifyAdoptedCommands(t, dir, binDir, []adoptedCommandSpec{
 		{
-			name:     "payments-api",
-			pkg:      "./services/payments/cmd/api",
-			required: []string{"github.com/riverqueue/river"},
-			forbid:   []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/inventory"},
+			name:       "payments-api",
+			pkg:        "./services/payments/cmd/api",
+			reqMods:    []string{"github.com/riverqueue/river"},
+			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbidPkgs: []string{
+				"example.org/acme/internal/platform/providerhttp",
+				"example.org/acme/services/payments/httpprovider",
+				"example.org/acme/services/payments/worker",
+				"example.org/acme/services/payments/recover",
+				"example.org/acme/services/inventory",
+			},
 		},
 		{
-			name:     "payments-worker",
-			pkg:      "./services/payments/events/cmd/worker",
-			required: []string{"github.com/riverqueue/river"},
-			forbid:   []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "example.org/acme/services/inventory"},
+			name:       "payments-worker",
+			pkg:        "./services/payments/events/cmd/worker",
+			reqMods:    []string{"github.com/riverqueue/river"},
+			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbidPkgs: []string{"example.org/acme/services/inventory"},
 		},
 		{
-			name:     "payments-relay",
-			pkg:      "./services/payments/events/cmd/relay",
-			required: []string{"github.com/riverqueue/river", "github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/recover", "example.org/acme/services/inventory"},
+			name:       "payments-relay",
+			pkg:        "./services/payments/events/cmd/relay",
+			reqMods:    []string{"github.com/riverqueue/river", "github.com/nats-io/nats.go"},
+			forbidMods: []string{"github.com/pressly/goose/v3"},
+			forbidPkgs: []string{
+				"example.org/acme/internal/platform/providerhttp",
+				"example.org/acme/services/payments/httpprovider",
+				"example.org/acme/services/payments/recover",
+				"example.org/acme/services/inventory",
+			},
 		},
 		{
-			name:     "payment-recover",
-			pkg:      "./services/payments/events/cmd/payment-recover",
-			required: []string{"github.com/riverqueue/river"},
-			forbid:   []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "example.org/acme/services/inventory"},
+			name:       "payment-recover",
+			pkg:        "./services/payments/events/cmd/payment-recover",
+			reqMods:    []string{"github.com/riverqueue/river"},
+			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbidPkgs: []string{
+				"example.org/acme/services/inventory",
+			},
 		},
 		{
-			name:     "payments-migrate",
-			pkg:      "./services/payments/events/cmd/migrate",
-			required: []string{"github.com/pressly/goose/v3", "github.com/riverqueue/river"},
-			forbid:   []string{"github.com/nats-io/", "example.org/acme/internal/platform/providerhttp", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/inventory"},
+			name:       "payments-migrate",
+			pkg:        "./services/payments/events/cmd/migrate",
+			reqMods:    []string{"github.com/pressly/goose/v3", "github.com/riverqueue/river"},
+			forbidMods: []string{"github.com/nats-io/"},
+			forbidPkgs: []string{
+				"example.org/acme/internal/platform/providerhttp",
+				"example.org/acme/services/payments/httpprovider",
+				"example.org/acme/services/inventory",
+			},
 		},
 		{
-			name:     "inventory-migrate",
-			pkg:      "./services/inventory/events/cmd/migrate",
-			required: []string{"github.com/pressly/goose/v3"},
-			forbid:   []string{"github.com/riverqueue/", "github.com/nats-io/", "example.org/acme/internal/platform/providerhttp", "example.org/acme/services/payments"},
+			name:       "inventory-migrate",
+			pkg:        "./services/inventory/events/cmd/migrate",
+			reqMods:    []string{"github.com/pressly/goose/v3"},
+			forbidMods: []string{"github.com/riverqueue/", "github.com/nats-io/"},
+			forbidPkgs: []string{
+				"example.org/acme/internal/platform/providerhttp",
+				"example.org/acme/services/payments",
+			},
 		},
 		{
-			name:     "inventory-subscriber",
-			pkg:      "./services/inventory/events/cmd/subscriber",
-			required: []string{"github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/recovery", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			name:       "inventory-subscriber",
+			pkg:        "./services/inventory/events/cmd/subscriber",
+			reqMods:    []string{"github.com/nats-io/nats.go"},
+			forbidMods: []string{"github.com/riverqueue/", "github.com/pressly/goose/v3"},
+			forbidPkgs: []string{
+				"example.org/acme/internal/platform/providerhttp",
+				"example.org/acme/internal/platform/recovery",
+				"example.org/acme/services/payments/httpprovider",
+				"example.org/acme/services/payments/worker",
+				"example.org/acme/services/payments/recover",
+				"example.org/acme/services/payments/enqueue",
+			},
 		},
 		{
-			name:     "inventory-inbox-redrive",
-			pkg:      "./services/inventory/events/cmd/inbox-redrive",
-			required: []string{"github.com/jackc/pgx/v5"},
-			forbid:   []string{"github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			name:       "inventory-inbox-redrive",
+			pkg:        "./services/inventory/events/cmd/inbox-redrive",
+			reqMods:    []string{"github.com/jackc/pgx/v5"},
+			forbidMods: []string{"github.com/riverqueue/", "github.com/pressly/goose/v3"},
+			forbidPkgs: []string{
+				"example.org/acme/internal/platform/providerhttp",
+				"example.org/acme/internal/platform/inbox/runner",
+				"example.org/acme/services/payments/httpprovider",
+				"example.org/acme/services/payments/worker",
+				"example.org/acme/services/payments/recover",
+				"example.org/acme/services/payments/enqueue",
+			},
 		},
 		{
-			name:     "inventory-inbox-reconcile",
-			pkg:      "./services/inventory/events/cmd/inbox-reconcile",
-			required: []string{"github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			name:       "inventory-inbox-reconcile",
+			pkg:        "./services/inventory/events/cmd/inbox-reconcile",
+			reqMods:    []string{"github.com/nats-io/nats.go"},
+			forbidMods: []string{"github.com/riverqueue/", "github.com/pressly/goose/v3"},
+			forbidPkgs: []string{
+				"example.org/acme/internal/platform/providerhttp",
+				"example.org/acme/internal/platform/inbox/runner",
+				"example.org/acme/services/payments/httpprovider",
+				"example.org/acme/services/payments/worker",
+				"example.org/acme/services/payments/recover",
+				"example.org/acme/services/payments/enqueue",
+			},
 		},
-	}
+	})
 
-	for _, tc := range checks {
-		deps := adoptiontest.Paths(strings.Fields(run(t, dir, "go", "list", "-mod=readonly", "-deps", tc.pkg)))
-		deps.Reject(t, "example.com/backend", "example.com/backend/")
-		for _, bad := range tc.forbid {
-			if strings.HasSuffix(bad, "/") {
-				deps.Reject(t, bad)
-			} else {
-				deps.Reject(t, bad, bad+"/")
-			}
-		}
-		outBin := filepath.Join(binDir, tc.name)
-		run(t, dir, "go", "build", "-mod=readonly", "-o", outBin, tc.pkg)
-		info := adoptiontest.Binary(t, outBin)
-		for _, req := range tc.required {
-			if !info.Has(req) {
-				t.Fatalf("%s missing required module %s", tc.name, req)
-			}
-		}
-		for _, bad := range tc.forbid {
-			if !strings.HasPrefix(bad, "example.org/") {
-				info.Reject(t, bad)
-			}
-		}
-	}
-	invPlan := strings.TrimSpace(run(t, filepath.Join(dir, "services", "inventory"), filepath.Join(binDir, "inventory-migrate"), "--plan"))
-	if invPlan != `{"roles":["app","worker"]}` {
-		t.Fatalf("unexpected inventory-migrate --plan output: %s", invPlan)
-	}
-	var payPlan struct {
-		Roles []string `json:"roles"`
-		River *struct {
-			Line   string `json:"line"`
-			Target int    `json:"target"`
-		} `json:"river"`
-	}
-	payPlanRaw := strings.TrimSpace(run(t, filepath.Join(dir, "services", "payments"), filepath.Join(binDir, "payments-migrate"), "--plan"))
-	if err := json.Unmarshal([]byte(payPlanRaw), &payPlan); err != nil ||
-		!slices.Equal(payPlan.Roles, []string{"app", "worker"}) ||
-		payPlan.River == nil || payPlan.River.Line != "main" || payPlan.River.Target < 1 {
-		t.Fatalf("unexpected payments-migrate --plan output: %s (err=%v)", payPlanRaw, err)
-	}
+	assertMigrationPlan(t, filepath.Join(dir, "services", "inventory"), filepath.Join(binDir, "inventory-migrate"), []string{"app", "worker"}, false)
+	assertMigrationPlan(t, filepath.Join(dir, "services", "payments"), filepath.Join(binDir, "payments-migrate"), []string{"app", "worker"}, true)
 
 	cluster := pgtest.StartFrom(t, dir)
-	for _, owner := range []string{"inventory", "payments"} {
-		cluster.Prepare(t, owner, "app,worker")
-		cfg := cluster.Config(owner + "_migrator")
-		cmd := exec.CommandContext(t.Context(), filepath.Join(binDir, owner+"-migrate"))
-		cmd.Dir = filepath.Join(dir, "services", owner)
-		cmd.Env = []string{"DATA_ADDRESS=" + cfg.Address, "DATA_PASSWORD_FILE=" + cfg.PasswordFile, "DATA_CA_FILE=" + cfg.CAFile}
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%s migration failed: %v: %s", owner, err, out)
-		}
+	for _, tc := range []struct {
+		owner   string
+		applied string
+	}{
+		{owner: "inventory", applied: "applied=2"},
+		{owner: "payments", applied: "applied=6"},
+	} {
+		cluster.Prepare(t, tc.owner, "app,worker")
+		cfg := cluster.Config(tc.owner + "_migrator")
+		migrateBin := filepath.Join(binDir, tc.owner+"-migrate")
+		serviceDir := filepath.Join(dir, "services", tc.owner)
+		runAdoptedMigrate(t, migrateBin, serviceDir, cfg, tc.applied)
+		runAdoptedMigrate(t, migrateBin, serviceDir, cfg, "applied=0")
 	}
 }

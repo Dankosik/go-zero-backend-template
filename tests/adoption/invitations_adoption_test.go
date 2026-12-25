@@ -25,10 +25,10 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	l.copyInvitations(t, profile)
 
 	dir := l.checkout
-	service := dir + "/" + productService
-	invitationBindings(t, l.root, service)
+	service := filepath.Join(dir, productService)
+	invitationBindings(t, l.root, dir, productService)
 	if profile == "events" {
-		run(t, service+"/events", "buf", "generate", "api/events")
+		run(t, filepath.Join(service, "events"), "buf", "generate", "api/events")
 	}
 	run(t, dir, "go", "mod", "tidy")
 	mod := adoptiontest.Product(t, dir)
@@ -104,9 +104,10 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	rewriteProduct(t, l.checkout)
 }
 
-func invitationBindings(t *testing.T, root, service string) {
+func invitationBindings(t *testing.T, root, productDir, serviceRel string) {
 	t.Helper()
-	write(t, service+"/internal/svc/email.go", []byte(`package svc
+	service := filepath.Join(productDir, serviceRel)
+	write(t, filepath.Join(service, "internal", "svc", "email.go"), []byte(`package svc
 
 import "strings"
 
@@ -116,7 +117,7 @@ func CanInviteEmail(email string) bool {
 		(!strings.Contains(local, "+") || strings.HasSuffix(local, "+invite"))
 }
 `))
-	specFile := service + "/api/openapi.yaml"
+	specFile := filepath.Join(service, "api", "openapi.yaml")
 	const emailField = "        email:\n          type: string\n          format: email\n          x-go-type: '*string'"
 	original := read(t, specFile)
 	if bytes.Count(original, []byte(emailField)) != 1 {
@@ -124,7 +125,7 @@ func CanInviteEmail(email string) bool {
 	}
 	updated := bytes.Replace(original, []byte(emailField), []byte(emailField+"\n        source:\n          type: string"), 1)
 	write(t, specFile, updated)
-	run(t, service+"/api", oapiCodegenBin(root), "-config", "oapi-codegen.yaml", "openapi.yaml")
+	run(t, filepath.Join(service, "api"), oapiCodegenBin(root), "-config", "oapi-codegen.yaml", "openapi.yaml")
 }
 
 func oapiCodegenBin(root string) string {

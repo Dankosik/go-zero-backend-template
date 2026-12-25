@@ -147,6 +147,7 @@ func TestRolloutRecoverPreCommit(t *testing.T) {
 			RAISE EXCEPTION 'rollout precommit fault' USING ERRCODE='57014';
 		END; $$;
 		CREATE TRIGGER fail_precommit BEFORE INSERT ON app.invitations FOR EACH ROW EXECUTE FUNCTION app.fail_precommit()`)
+	defer execCleanupSQL(t, admin, "DROP TRIGGER IF EXISTS fail_precommit ON app.invitations; DROP FUNCTION IF EXISTS app.fail_precommit()")
 	v1.request(ctx, invitationsPath, rolloutKeyC, invitationEmail).expect(t, 504, "timeout")
 	assertSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.request_receipt WHERE idempotency_key=$1)
 		AND (SELECT count(*)=2 FROM app.invitations) AND (SELECT count(*)=2 FROM app.request_receipt)`, rolloutKeyC)

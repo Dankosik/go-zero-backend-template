@@ -246,7 +246,11 @@ func (p *process) kill(t *testing.T) {
 	t.Helper()
 	check(t, p.cmd.Process.Kill())
 	err := p.wait(t)
-	if status, ok := p.cmd.ProcessState.Sys().(syscall.WaitStatus); err == nil || !ok || status.Signal() != syscall.SIGKILL {
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if !ok {
+		t.Fatalf("expected process death by SIGKILL, got %v", err)
+	}
+	if status, ok := exitErr.Sys().(syscall.WaitStatus); !ok || status.Signal() != syscall.SIGKILL {
 		t.Fatal("expected process death by SIGKILL")
 	}
 }
@@ -311,7 +315,11 @@ func (l *lab) admin(t *testing.T, owner string) *pgx.Conn {
 	t.Helper()
 	conn, err := pgx.Connect(t.Context(), l.pg.AdminDSN(owner))
 	check(t, err)
-	t.Cleanup(func() { conn.Close(context.Background()) })
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(cleanCtx)
+	})
 	return conn
 }
 

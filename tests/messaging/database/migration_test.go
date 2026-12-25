@@ -3,7 +3,6 @@
 package database_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json/v2"
@@ -23,6 +22,7 @@ import (
 
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 const observeDDL = `CREATE TABLE public.observed(pid integer, command text);
@@ -119,6 +119,14 @@ func ordersRelease(t *testing.T, c *pgtest.Cluster, root, rev string) func() *ex
 	return releaseBundle(t, c, fixture+"/orders", root, "orders", rev, "orders-image-"+rev)
 }
 
+func startMigrationProc(t *testing.T, cmd *exec.Cmd) *probe.Process {
+	t.Helper()
+	return probe.StartProcess(t, probe.ProcessConfig{
+		Dir: cmd.Dir,
+		Env: cmd.Env,
+	}, cmd.Path, cmd.Args[1:]...)
+}
+
 func TestRiverMigration(t *testing.T) {
 	c := pgtest.Start(t)
 	root := t.TempDir()
@@ -143,25 +151,22 @@ func TestRiverMigration(t *testing.T) {
 	} {
 		if !t.Run(step.label, func(t *testing.T) {
 			sql(t, admin, "INSERT INTO public.barrier VALUES ('"+step.needle+"')")
-			cmd := run()
-			var out bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &out, &out
-			check(t, cmd.Start())
+			defer sqlCleanup(t, admin, "DELETE FROM public.barrier")
+			proc := startMigrationProc(t, run())
 			pid := waitFor(t, admin, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE usename='orders_migrator' AND wait_event='PgSleep'`)
 			assert(t, admin, fmt.Sprintf("SELECT count(*)=1 AND bool_and(pid=%d) FROM pg_locks WHERE locktype='advisory' AND granted AND objid=4097083626", pid))
 			if step.version == 4 {
-				other := run()
-				check(t, other.Start())
+				other := startMigrationProc(t, run())
 				waitFor(t, admin, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE usename='orders_migrator' AND query LIKE '%pg_try_advisory_lock%' AND state='idle'`)
 				assert(t, admin, "SELECT count(*)=1 FROM pg_locks WHERE locktype='advisory' AND granted AND objid=4097083626")
-				check(t, other.Process.Kill())
+				check(t, other.Kill())
 				if other.Wait() == nil {
 					t.Fatal("competing release passed protected DDL")
 				}
 			}
 			assert(t, admin, fmt.Sprintf("SELECT pg_terminate_backend(%d, 1000)", pid))
-			if cmd.Wait() == nil || !strings.Contains(out.String(), "migration_session") {
-				t.Fatalf("lost backend unexpectedly continued: %s", out.String())
+			if proc.Wait() == nil || !strings.Contains(proc.Output(), "migration_session") {
+				t.Fatalf("lost backend unexpectedly continued: %s", proc.Output())
 			}
 			sql(t, admin, "DELETE FROM public.barrier")
 			fresh := connect(t, c.AdminDSN("orders"))
@@ -199,9 +204,18 @@ func TestRiverMigration(t *testing.T) {
 		{"GRANT SELECT ON app.river_queue TO PUBLIC", "REVOKE SELECT ON app.river_queue FROM PUBLIC", "migration_postconditions"},
 		{"REVOKE SELECT ON app.initial FROM orders_app", "GRANT SELECT ON app.initial TO orders_app", "migration_postconditions"},
 	} {
-		sql(t, admin, change.apply)
-		migration(t, run(), change.expected)
-		sql(t, admin, change.restore)
+		func() {
+			sql(t, admin, change.apply)
+			restored := false
+			defer func() {
+				if !restored {
+					sqlCleanup(t, admin, change.restore)
+				}
+			}()
+			migration(t, run(), change.expected)
+			sql(t, admin, change.restore)
+			restored = true
+		}()
 	}
 	migration(t, run(), "applied=0")
 	t.Run("populated", populated)

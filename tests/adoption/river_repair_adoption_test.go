@@ -5,7 +5,6 @@ package adoption_test
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"example.com/backend/tests/fixtures/adoptiontest"
@@ -89,49 +88,32 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.org/acme/examples/payments/recover", Test: "TestLoadApprovalSecurityGuards"},
 	)
 
-	cmds := []struct {
-		name   string
-		pkg    string
-		forbid []string
-	}{
-		{
-			name:   "orders-repair",
-			pkg:    "./examples/messaging/orders/cmd/orders-repair",
-			forbid: []string{"example.org/acme/internal/platform/jobs/migrate", "example.org/acme/internal/platform/providerhttp", "github.com/pressly/goose/v3"},
-		},
-		{
-			name:   "mail-recover",
-			pkg:    "./examples/invitations/jobs/cmd/mail-recover",
-			forbid: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
-		},
-		{
-			name:   "payment-recover",
-			pkg:    "./examples/payments/cmd/payment-recover",
-			forbid: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
-		},
+	commonExact := []string{
+		"example.org/acme/internal/platform/jobs",
+		"example.org/acme/internal/platform/runtime",
 	}
-
-	for _, tc := range cmds {
-		deps := adoptiontest.Paths(strings.Fields(run(t, dir, "go", "list", "-mod=readonly", "-deps", tc.pkg)))
-		deps.Reject(t,
-			"example.com/backend",
-			"example.com/backend/",
-			"example.org/acme/internal/platform/jobs",
-			"example.org/acme/internal/platform/runtime",
-		)
-		for _, bad := range tc.forbid {
-			if strings.HasSuffix(bad, "/") {
-				deps.Reject(t, bad)
-			} else {
-				deps.Reject(t, bad, bad+"/")
-			}
-		}
-		outBin := filepath.Join(binDir, tc.name)
-		run(t, dir, "go", "build", "-mod=readonly", "-o", outBin, tc.pkg)
-		info := adoptiontest.Binary(t, outBin)
-		if !info.Has("github.com/riverqueue/river") {
-			t.Fatalf("%s missing github.com/riverqueue/river", tc.name)
-		}
-		info.Reject(t, "github.com/pressly/goose/v3")
-	}
+	verifyAdoptedCommands(t, dir, binDir, []adoptedCommandSpec{
+		{
+			name:            "orders-repair",
+			pkg:             "./examples/messaging/orders/cmd/orders-repair",
+			reqMods:         []string{"github.com/riverqueue/river"},
+			forbidMods:      []string{"github.com/pressly/goose/v3"},
+			forbidPkgs:      []string{"example.org/acme/internal/platform/jobs/migrate", "example.org/acme/internal/platform/providerhttp"},
+			forbidExactPkgs: commonExact,
+		},
+		{
+			name:            "mail-recover",
+			pkg:             "./examples/invitations/jobs/cmd/mail-recover",
+			reqMods:         []string{"github.com/riverqueue/river"},
+			forbidMods:      []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbidExactPkgs: commonExact,
+		},
+		{
+			name:            "payment-recover",
+			pkg:             "./examples/payments/cmd/payment-recover",
+			reqMods:         []string{"github.com/riverqueue/river"},
+			forbidMods:      []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbidExactPkgs: commonExact,
+		},
+	})
 }
