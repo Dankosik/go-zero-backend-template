@@ -2,6 +2,8 @@ package local
 
 import (
 	"bytes"
+	jsonv1 "encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"os"
@@ -11,23 +13,26 @@ import (
 
 	"github.com/zeromicro/go-zero/core/conf"
 	"go.yaml.in/yaml/v2"
-	kyaml "sigs.k8s.io/yaml"
 )
 
 func Load(file string, config any) error {
-	data, err := readYAML(file, config)
+	data, err := readYAMLAsJSON(file, config)
 	if err != nil {
 		return err
 	}
-	return conf.LoadFromYamlBytes(data, config)
+	probe := reflect.New(reflect.TypeOf(config).Elem()).Interface()
+	if err := strictUnmarshal(data, probe); err != nil {
+		return err
+	}
+	return conf.LoadFromJsonBytes(data, config)
 }
 
 func LoadWithOptional(file string, config any) error {
-	data, err := readYAML(file, config)
+	data, err := readYAMLAsJSON(file, config)
 	if err != nil {
 		return err
 	}
-	if err := kyaml.UnmarshalStrict(data, config); err != nil {
+	if err := strictUnmarshal(data, config); err != nil {
 		return err
 	}
 	if v, ok := config.(interface{ Validate() error }); ok {
@@ -36,7 +41,17 @@ func LoadWithOptional(file string, config any) error {
 	return nil
 }
 
-func readYAML(file string, config any) ([]byte, error) {
+func strictUnmarshal(data []byte, dst any) error {
+	return jsonv2.Unmarshal(
+		data,
+		dst,
+		jsonv2.RejectUnknownMembers(true),
+		jsonv2.MatchCaseInsensitiveNames(true),
+		jsonv1.MatchCaseSensitiveDelimiter(true),
+	)
+}
+
+func readYAMLAsJSON(file string, config any) ([]byte, error) {
 	if rv := reflect.ValueOf(config); !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return nil, errors.New("expected a non-nil pointer configuration target")
 	}
@@ -57,61 +72,46 @@ func readYAML(file string, config any) ([]byte, error) {
 	if err := dec.Decode(&fields); err != nil || fields == nil || !errors.Is(dec.Decode(new(any)), io.EOF) {
 		return nil, errors.New("expected one YAML mapping with unique keys")
 	}
-	if !validKeys(reflect.TypeOf(config), fields) {
-		return nil, errors.New("unknown or ambiguous configuration field")
+	normalized, err := yamlToJSON(fields)
+	if err != nil {
+		return nil, err
 	}
-	return data, nil
+	return jsonv2.Marshal(normalized)
 }
 
-func validKeys(t reflect.Type, value any) bool {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
+func yamlToJSON(value any) (any, error) {
 	switch v := value.(type) {
 	case map[any]any:
+		out := make(map[string]any, len(v))
 		seen := make(map[string]bool, len(v))
 		for raw, child := range v {
 			name, ok := raw.(string)
+			if !ok {
+				return nil, errors.New("unknown or ambiguous configuration field")
+			}
 			key := strings.ToLower(name)
-			if !ok || seen[key] {
-				return false
+			if seen[key] {
+				return nil, errors.New("unknown or ambiguous configuration field")
 			}
 			seen[key] = true
-			if field := fieldType(t, key); field == nil || !validKeys(field, child) {
-				return false
+			converted, err := yamlToJSON(child)
+			if err != nil {
+				return nil, err
 			}
+			out[name] = converted
 		}
+		return out, nil
 	case []any:
-		if t.Kind() != reflect.Slice && t.Kind() != reflect.Array {
-			return false
-		}
-		for _, child := range v {
-			if !validKeys(t.Elem(), child) {
-				return false
+		out := make([]any, len(v))
+		for i, child := range v {
+			converted, err := yamlToJSON(child)
+			if err != nil {
+				return nil, err
 			}
+			out[i] = converted
 		}
+		return out, nil
+	default:
+		return value, nil
 	}
-	return true
-}
-
-func fieldType(t reflect.Type, key string) reflect.Type {
-	if t.Kind() == reflect.Map {
-		return t.Elem()
-	}
-	if t.Kind() != reflect.Struct {
-		return nil
-	}
-	for _, field := range reflect.VisibleFields(t) {
-		if !field.IsExported() || field.Anonymous {
-			continue
-		}
-		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-		if name == "" {
-			name = field.Name
-		}
-		if name != "-" && strings.ToLower(name) == key {
-			return field.Type
-		}
-	}
-	return nil
 }

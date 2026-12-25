@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel"
@@ -334,7 +335,8 @@ func TestOTLPExportAssignsDistinctOpaqueInstanceIDs(t *testing.T) {
 	}
 	host, _ := os.Hostname()
 	for id := range metricIDs {
-		if !isLowerHex32(id) || !traceIDs[id] {
+		parsed, err := uuid.Parse(id)
+		if err != nil || parsed == uuid.Nil() || parsed.String() != id || parsed[6]>>4 != 4 || parsed[8]>>6 != 2 || !traceIDs[id] {
 			t.Fatalf("invalid or mismatched service.instance.id %q (traces=%v)", id, traceIDs)
 		}
 		if host != "" && strings.Contains(id, strings.ToLower(host)) {
@@ -381,19 +383,6 @@ func resourceInstanceIDs(t *testing.T, capture *collectorCapture, wantService st
 		}
 	}
 	return traceIDs, metricIDs
-}
-
-func isLowerHex32(s string) bool {
-	if len(s) != 32 {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 func newLoopbackCert(t *testing.T) (tls.Certificate, string) {

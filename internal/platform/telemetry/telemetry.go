@@ -2,23 +2,22 @@ package telemetry
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"math"
 	"net"
 	"net/http"
 	"sync"
 	"time"
+	"uuid"
 
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/runtime"
@@ -115,13 +114,12 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 		interval = time.Duration(cfg.ExportIntervalMs) * time.Millisecond
 	}
 	res := resource.NewSchemaless(
-		attribute.String("service.name", serviceName),
-		attribute.String("service.instance.id", newInstanceID()),
+		semconv.ServiceName(serviceName),
+		semconv.ServiceInstanceID(uuid.New().String()),
 	)
 	traceExp, err := otlptracehttp.New(ctx,
 		otlptracehttp.WithEndpoint(cfg.Endpoint),
 		otlptracehttp.WithHTTPClient(client),
-		otlptracehttp.WithTimeout(exportTimeout),
 		otlptracehttp.WithRetry(otlptracehttp.RetryConfig{Enabled: false}),
 		otlptracehttp.WithMaxResponseSize(maxCollectorResponse),
 	)
@@ -132,7 +130,6 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 	metricExp, err := otlpmetrichttp.New(ctx,
 		otlpmetrichttp.WithEndpoint(cfg.Endpoint),
 		otlpmetrichttp.WithHTTPClient(client),
-		otlpmetrichttp.WithTimeout(exportTimeout),
 		otlpmetrichttp.WithRetry(otlpmetrichttp.RetryConfig{Enabled: false}),
 		otlpmetrichttp.WithMaxResponseSize(maxCollectorResponse),
 	)
@@ -208,10 +205,4 @@ func ValidServiceName(name string) bool {
 		}
 	}
 	return true
-}
-
-func newInstanceID() string {
-	var raw [16]byte
-	_, _ = rand.Read(raw[:])
-	return hex.EncodeToString(raw[:])
 }

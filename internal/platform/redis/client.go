@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"regexp"
-	"sync"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -26,9 +25,8 @@ type Config struct {
 }
 
 var (
-	ErrConfig   = errors.New("redis_config")
-	ownerName   = regexp.MustCompile("^[a-z][a-z0-9]{0,30}$")
-	disableLogs = sync.OnceFunc(logging.Disable)
+	ErrConfig = errors.New("redis_config")
+	ownerName = regexp.MustCompile("^[a-z][a-z0-9]{0,30}$")
 )
 
 func NewClient(owner string, cfg Config) (*goredis.Client, error) {
@@ -48,7 +46,7 @@ func NewClient(owner string, cfg Config) (*goredis.Client, error) {
 		return nil, ErrConfig
 	}
 
-	disableLogs()
+	logging.Disable()
 	return goredis.NewClient(&goredis.Options{
 		Addr:     cfg.Address,
 		Username: cfg.User,
