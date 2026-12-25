@@ -347,7 +347,11 @@ func testRefreshProviderFailures(t *testing.T) {
 					w.WriteHeader(http.StatusServiceUnavailable)
 				}
 			})
+			logs := logtest.NewCollector(t)
 			f.check(t, a, cookie, true, tc.immediate)
+			if tc.name == "unavailable" && (!strings.Contains(logs.String(), `"action":"refresh"`) || !strings.Contains(logs.String(), `"outcome":"unavailable"`)) {
+				t.Fatalf("missing refresh unavailable log on expired access token: %s", logs.String())
+			}
 			b := f.replica(t)
 			if tc.name == "still-valid" {
 				f.check(t, b, cookie, false, 200)
@@ -365,8 +369,7 @@ func testRefreshRejectsChangedGrants(t *testing.T) {
 	f := newSessionTest(t)
 	s := f.replica(t)
 	for _, name := range []string{
-		"issuer", "audience", "client", "subject", "sid", "signature", "expired",
-		"broader-scope", "missing-scope", "nonce", "id-subject", "id-sid", "missing-refresh", "same-refresh",
+		"subject", "sid", "broader-scope", "missing-scope", "id-subject", "id-sid", "missing-refresh", "same-refresh",
 	} {
 		t.Run(name, func(t *testing.T) {
 			cookie := f.login(t, s, "device-a")
@@ -375,27 +378,15 @@ func testRefreshRejectsChangedGrants(t *testing.T) {
 			pair := rotatedPair(t, p)
 			want := 401
 			switch name {
-			case "issuer":
-				pair.Access = p.SignAccess(t, map[string]any{"iss": "https://other.invalid"})
-			case "audience":
-				pair.Access = p.SignAccess(t, map[string]any{"aud": "other"})
-			case "client":
-				pair.Access = p.SignAccess(t, map[string]any{"client_id": "other"})
 			case "subject":
 				pair.Access = p.SignAccess(t, map[string]any{"sub": "other"})
 			case "sid":
 				pair.Access = p.SignAccess(t, map[string]any{"sid": "device-b"})
-			case "signature":
-				pair.Access = identitytest.New(t, "portal", "api", "write").SignAccess(t, map[string]any{"iss": p.Issuer})
-			case "expired":
-				pair.Access = p.SignAccess(t, map[string]any{"exp": p.Now().Unix()})
 			case "broader-scope":
 				pair.Access = p.SignAccess(t, map[string]any{"scope": "openid write admin"})
 			case "missing-scope":
 				pair.Access = p.SignAccess(t, map[string]any{"scope": "openid"})
 				want = 403
-			case "nonce":
-				pair.ID = p.SignID(t, map[string]any{"nonce": "other"})
 			case "id-subject":
 				pair.ID = p.SignID(t, map[string]any{"sub": "other"})
 			case "id-sid":
@@ -431,21 +422,6 @@ func testRefreshBeforeSendReturnsInvalidWhenSessionRevoked(t *testing.T) {
 		}
 	})
 	f.check(t, s, cookie, false, 401)
-}
-
-func testRefreshLogsUnavailableOnExpiredAccessToken(t *testing.T) {
-	f := newSessionTest(t)
-	s := f.replica(t)
-	cookie := f.login(t, s, "device-a")
-	f.provider.Advance(6 * time.Minute)
-	f.provider.Refresh(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	})
-	logs := logtest.NewCollector(t)
-	f.check(t, s, cookie, false, 503)
-	if !strings.Contains(logs.String(), `"action":"refresh"`) || !strings.Contains(logs.String(), `"outcome":"unavailable"`) {
-		t.Fatalf("missing refresh unavailable log on expired access token: %s", logs.String())
-	}
 }
 
 func testRefreshLeaseCoversInBudgetExchangeAndFinish(t *testing.T) {

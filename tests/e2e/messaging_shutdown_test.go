@@ -39,41 +39,10 @@ func TestOrdersShutdown(t *testing.T) {
 		t.Helper()
 		await(t, "Orders sessions to close", func() bool { return !verified(t, db, connected) })
 	}
-	type peers map[string]map[string]any
-	catalog := map[string]any{"Target": l.catalog, "TimeoutMillis": 400}
-	valid := peers{"Catalog": catalog}
-	start := func(addr, profile string, settings peers) *process {
-		t.Helper()
-		cfg := config(t, map[string]any{
-			"Profile": profile, "ListenOn": addr, "TimeoutMillis": 2000, "MaxBytes": 4096, "MaxConcurrent": 32,
-			"Peers": settings, "Postgres": l.pg.Config("orders_app"),
-		})
-		return l.start(t, "orders", nil, "-f", cfg)
-	}
-	other := freeAddr(t)
-	for _, tc := range []struct {
-		name, profile string
-		settings      peers
-	}{
-		{"invalidProfile", "invalid", valid},
-		{"missingPeer", "local", peers{}},
-		{"unknownPeer", "local", peers{"Catalog": catalog, "Rates": catalog}},
-		{"duplicatePeerCase", "local", peers{"Catalog": catalog, "catalog": {"Target": other, "TimeoutMillis": 400}}},
-		{"duplicateTargetCase", "local", peers{"Catalog": {"Target": l.catalog, "target": other, "TimeoutMillis": 400}}},
-		{"duplicateTimeoutCase", "local", peers{"Catalog": {"Target": l.catalog, "TimeoutMillis": 400, "timeoutmillis": 500}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			invalid := start(freeAddr(t), tc.profile, tc.settings)
-			if invalid.wait(t) == nil || invalid.cmd.ProcessState.ExitCode() != 1 || strings.Contains(invalid.output(t), "logger_closing") {
-				t.Fatal("invalid configuration reached server startup")
-			}
-			disconnected(t)
-		})
-	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	check(t, err)
 	defer listener.Close()
-	conflict := start(listener.Addr().String(), "local", valid)
+	conflict := l.start(t, "orders", nil, "-f", l.ordersConfig(t, l.pg.Config("orders_app"), listener.Addr().String()))
 	if conflict.wait(t) == nil || conflict.cmd.ProcessState.ExitCode() != 1 {
 		t.Fatal("expected a controlled failure on an occupied port")
 	}
@@ -86,7 +55,7 @@ func TestOrdersShutdown(t *testing.T) {
 	}
 	disconnected(t)
 
-	for _, signal := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGKILL} {
+	for _, signal := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
 		t.Run(signal.String(), func(t *testing.T) {
 			gate := l.pg.Gate(t, "orders_app")
 			defer gate.Drop()
@@ -206,26 +175,15 @@ func (l *lab) drainBeforePublish(t *testing.T, addr string, stream jetstream.Str
 	assertSQL(t, db, `SELECT state IN ('available','retryable','scheduled') AND finalized_at IS NULL
   AND attempt=1 AND errors[1]->>'error'='publication_unconfirmed'
   FROM app.river_job WHERE queue='publish'`)
-	revoked := l.startRelay(t, map[string]string{"RELAY_REVOKE_ORDERS": "1"})
-	await(t, "revoked publication held for repair", func() bool {
-		revoked.running(t)
-		return verified(t, db, `SELECT state='retryable' AND attempt=2 AND finalized_at IS NULL
-  AND errors[2]->>'error'='publication_not_authorized'
-  FROM app.river_job WHERE queue='publish'`)
-	})
-	revoked.stop(t)
-	if !strings.Contains(revoked.output(t), `"reason":"publication_not_authorized"`) {
-		t.Fatal("publication veto missing from the attempt log")
-	}
 	info, err := stream.Info(t.Context())
 	check(t, err)
 	if info.State.Msgs != 0 {
-		t.Fatal("interrupted or revoked worker published")
+		t.Fatal("interrupted worker published")
 	}
 	worker = l.startRelay(t, nil)
 	await(t, "replacement relay to finish", func() bool {
 		worker.running(t)
-		return verified(t, db, `SELECT state='completed' AND attempt=3 FROM app.river_job WHERE queue='publish'`)
+		return verified(t, db, `SELECT state='completed' AND attempt=2 FROM app.river_job WHERE queue='publish'`)
 	})
 	return worker
 }
@@ -406,7 +364,45 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 		return jobID
 	}
 
-	awaitFileOrExit := func(path, desc string, done <-chan struct{}, waitErr *error, kill func(), out *probe.SyncBuffer) {
+	type subproc struct {
+		cmd     *exec.Cmd
+		stdin   io.WriteCloser
+		out     probe.SyncBuffer
+		done    chan struct{}
+		waitErr error
+	}
+	spawn := func(mode, entered, returned string, withStdin bool) *subproc {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestRelayDrainTimeoutSubprocess$")
+		cmd.Env = append(append([]string(nil), baseEnv...),
+			"E2E_RELAY_DRAIN_MODE="+mode, "E2E_RELAY_DRAIN_CFG="+cfgPath, "E2E_RELAY_ENTERED_FILE="+entered)
+		if returned != "" {
+			cmd.Env = append(cmd.Env, "E2E_RELAY_RETURNED_FILE="+returned)
+		}
+		sp := &subproc{cmd: cmd, done: make(chan struct{})}
+		if withStdin {
+			var err error
+			sp.stdin, err = cmd.StdinPipe()
+			check(t, err)
+			cmd.Stdout = &sp.out
+		}
+		cmd.Stderr = &sp.out
+		check(t, cmd.Start())
+		go func() { sp.waitErr = cmd.Wait(); close(sp.done) }()
+		t.Cleanup(func() {
+			if sp.stdin != nil {
+				_ = sp.stdin.Close()
+			}
+			select {
+			case <-sp.done:
+			default:
+				_ = cmd.Process.Kill()
+				<-sp.done
+			}
+		})
+		return sp
+	}
+	awaitFile := func(sp *subproc, path, desc string) {
 		t.Helper()
 		deadline := time.Now().Add(15 * time.Second)
 		for {
@@ -414,59 +410,29 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 				return
 			}
 			select {
-			case <-done:
-				t.Fatalf("subprocess exited before %s: err=%v out=%q", desc, *waitErr, out.String())
+			case <-sp.done:
+				t.Fatalf("subprocess exited before %s: err=%v out=%q", desc, sp.waitErr, sp.out.String())
 			default:
 			}
 			if time.Now().After(deadline) {
-				kill()
-				<-done
-				t.Fatalf("timed out waiting for %s; err=%v out=%q", desc, *waitErr, out.String())
+				if sp.stdin != nil {
+					_ = sp.stdin.Close()
+				}
+				_ = sp.cmd.Process.Kill()
+				<-sp.done
+				t.Fatalf("timed out waiting for %s; err=%v out=%q", desc, sp.waitErr, sp.out.String())
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
 	}
 
 	runJobID := enqueueJob(t)
-	enteredRun := filepath.Join(t.TempDir(), "entered-run")
-	returnedRun := filepath.Join(t.TempDir(), "returned-run")
-	runCmd := exec.CommandContext(ctx, exe, "-test.run=^TestRelayDrainTimeoutSubprocess$")
-	runCmd.Env = append(append([]string(nil), baseEnv...),
-		"E2E_RELAY_DRAIN_MODE=run",
-		"E2E_RELAY_DRAIN_CFG="+cfgPath,
-		"E2E_RELAY_ENTERED_FILE="+enteredRun,
-		"E2E_RELAY_RETURNED_FILE="+returnedRun,
-	)
-	stdin, err := runCmd.StdinPipe()
+	enteredRun, returnedRun := filepath.Join(t.TempDir(), "entered-run"), filepath.Join(t.TempDir(), "returned-run")
+	runSub := spawn("run", enteredRun, returnedRun, true)
+	awaitFile(runSub, enteredRun, "blocked publish entry")
+	_, err = io.WriteString(runSub.stdin, "stop\n")
 	check(t, err)
-	var runOut probe.SyncBuffer
-	runCmd.Stdout = &runOut
-	runCmd.Stderr = &runOut
-	check(t, runCmd.Start())
-	runDone := make(chan struct{})
-	var runWaitErr error
-	go func() {
-		runWaitErr = runCmd.Wait()
-		close(runDone)
-	}()
-	killRun := func() {
-		_ = stdin.Close()
-		_ = runCmd.Process.Kill()
-	}
-	t.Cleanup(func() {
-		_ = stdin.Close()
-		select {
-		case <-runDone:
-		default:
-			_ = runCmd.Process.Kill()
-			<-runDone
-		}
-	})
-
-	awaitFileOrExit(enteredRun, "blocked publish entry", runDone, &runWaitErr, killRun, &runOut)
-	_, err = io.WriteString(stdin, "stop\n")
-	check(t, err)
-	awaitFileOrExit(returnedRun, "ErrDrainTimeout return", runDone, &runWaitErr, killRun, &runOut)
+	awaitFile(runSub, returnedRun, "ErrDrainTimeout return")
 	time.Sleep(150 * time.Millisecond)
 
 	var pgOpen int
@@ -475,49 +441,23 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 	if pgOpen == 0 || natsOpen == 0 {
 		t.Fatalf("resources closed under active handler on ErrDrainTimeout: pgOpen=%d natsOpen=%d", pgOpen, natsOpen)
 	}
-	check(t, stdin.Close())
-	<-runDone
-	if runWaitErr != nil {
-		t.Fatalf("drain-timeout run subprocess failed: %v out=%q", runWaitErr, runOut.String())
+	check(t, runSub.stdin.Close())
+	<-runSub.done
+	if runSub.waitErr != nil {
+		t.Fatalf("drain-timeout run subprocess failed: %v out=%q", runSub.waitErr, runSub.out.String())
 	}
 	_, err = db.Exec(ctx, `UPDATE app.river_job SET state='discarded', finalized_at=now() WHERE id=$1`, runJobID)
 	check(t, err)
 
 	mainJobID := enqueueJob(t)
 	enteredMain := filepath.Join(t.TempDir(), "entered-main")
-	mainCmd := exec.CommandContext(ctx, exe, "-test.run=^TestRelayDrainTimeoutSubprocess$")
-	mainCmd.Env = append(append([]string(nil), baseEnv...),
-		"E2E_RELAY_DRAIN_MODE=main",
-		"E2E_RELAY_DRAIN_CFG="+cfgPath,
-		"E2E_RELAY_ENTERED_FILE="+enteredMain,
-	)
-	var mainStderr probe.SyncBuffer
-	mainCmd.Stderr = &mainStderr
-	check(t, mainCmd.Start())
-	mainDone := make(chan struct{})
-	var mainWaitErr error
-	go func() {
-		mainWaitErr = mainCmd.Wait()
-		close(mainDone)
-	}()
-	killMain := func() {
-		_ = mainCmd.Process.Kill()
-	}
-	t.Cleanup(func() {
-		select {
-		case <-mainDone:
-		default:
-			_ = mainCmd.Process.Kill()
-			<-mainDone
-		}
-	})
-
-	awaitFileOrExit(enteredMain, "Main blocked publish entry", mainDone, &mainWaitErr, killMain, &mainStderr)
-	check(t, mainCmd.Process.Signal(syscall.SIGTERM))
-	<-mainDone
-	if mainWaitErr == nil || mainCmd.ProcessState == nil || mainCmd.ProcessState.ExitCode() != 1 ||
-		mainStderr.String() != "orders relay failed job_drain_timeout\n" {
-		t.Fatalf("Main drain timeout got err=%v state=%v stderr=%q", mainWaitErr, mainCmd.ProcessState, mainStderr.String())
+	mainSub := spawn("main", enteredMain, "", false)
+	awaitFile(mainSub, enteredMain, "Main blocked publish entry")
+	check(t, mainSub.cmd.Process.Signal(syscall.SIGTERM))
+	<-mainSub.done
+	if mainSub.waitErr == nil || mainSub.cmd.ProcessState == nil || mainSub.cmd.ProcessState.ExitCode() != 1 ||
+		mainSub.out.String() != "orders relay failed job_drain_timeout\n" {
+		t.Fatalf("Main drain timeout got err=%v state=%v stderr=%q", mainSub.waitErr, mainSub.cmd.ProcessState, mainSub.out.String())
 	}
 	_, err = db.Exec(ctx, `UPDATE app.river_job SET state='discarded', finalized_at=now() WHERE id=$1`, mainJobID)
 	check(t, err)

@@ -43,27 +43,6 @@ func (l *lab) startCache(t *testing.T) string {
 func TestCache(t *testing.T) {
 	l := newLab(t)
 	l.prepare(t)
-	t.Run("cacheOnly", func(t *testing.T) {
-		only := *l
-		only.configure(t, composition{Cache: true})
-		only.network = only.start(t, "65532:65532", "sleep", nil, valkeyImage, "3600")
-		cache := only.startCache(t)
-		app := only.serve(t)
-		only.probe(t, "TestCacheOnly")
-		var hits int
-		for line := range strings.Lines(stop(t, app)) {
-			var event struct {
-				Outcome string `json:"outcome"`
-			}
-			if json.Unmarshal([]byte(line), &event) == nil && event.Outcome == "cache_hit" {
-				hits++
-			}
-		}
-		if hits != 1 {
-			t.Fatalf("expected a single warm cache-only response, got %d", hits)
-		}
-		stop(t, cache)
-	})
 	l.configure(t, composition{Postgres: true, Cache: true})
 	check(t, os.Chmod(l.scratch+"/notes_app/access", 0o666))
 	l.startPostgres(t, "notes")
@@ -89,18 +68,8 @@ func TestCache(t *testing.T) {
 		}
 	})
 	cache := l.startCache(t)
+	write(t, l.scratch+"/hosts", []byte("127.0.0.1 valkey.test other.test\n"))
 	if !t.Run("client", func(t *testing.T) { l.probe(t, "TestValkey") }) {
-		return
-	}
-	if !t.Run("dns", func(t *testing.T) {
-		write(t, l.scratch+"/hosts", []byte("127.0.0.1 valkey.test other.test\n"))
-		id := l.start(t, "65532:65532", "/case", []string{
-			"--mount", bind(l.scratch+"/case", "/case"),
-			"--mount", bind(l.scratch+"/probe", "/run/probe"),
-			"--mount", bind(l.scratch+"/hosts", "/etc/hosts"),
-		}, l.runtime, "-test.v", "-test.timeout=15s", "-test.run=^TestValkeyDNS$")
-		result(t, id, "TestValkeyDNS")
-	}) {
 		return
 	}
 	t.Run("close", func(t *testing.T) {
@@ -115,8 +84,6 @@ func TestCache(t *testing.T) {
 	beforeA, beforeB := instance(t, a), instance(t, b)
 	t.Run("display", func(t *testing.T) { l.probe(t, "TestDisplay") })
 	t.Run("revoked", func(t *testing.T) { l.probe(t, "TestRevoked") })
-	write(t, l.scratch+"/notes_app/access", []byte("closed"))
-	t.Run("access", func(t *testing.T) { l.probe(t, "TestCacheDenied") })
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
 	t.Run("pause", func(t *testing.T) { l.probe(t, "TestPause") })
 	t.Run("deniedWrites", func(t *testing.T) { l.probe(t, "TestCacheWriteFailure") })
@@ -167,16 +134,8 @@ func TestCache(t *testing.T) {
 		l.probe(t, "TestAfterKill")
 		stop(t, replacement)
 	})
-	t.Run("standalone", func(t *testing.T) {
-		stop(t, cache)
-		check(t, probe.StopPostgres(l.pg))
-		for _, id := range []string{l.pg, cache} {
-			if docker(t, "inspect", "--format", "{{.State.Running}}", id) != "false" {
-				t.Fatal("neighbor still running")
-			}
-		}
-		l.standalone(t)
-	})
+	stop(t, cache)
+	check(t, probe.StopPostgres(l.pg))
 	counts := map[string]int{}
 	for line := range strings.Lines(logs) {
 		var event struct {

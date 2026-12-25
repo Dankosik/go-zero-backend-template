@@ -65,7 +65,7 @@ Both binaries share [worker grants](migrations/00002_river.sql) and [jobregistry
 
 - **[orders-jobs](cmd/orders-jobs/main.go) ([orders-jobs.yaml](etc/orders-jobs.yaml)):** PG-only expiry on `default`; checks draft read/update grants pre-start; rescues stranded publications while JetStream is offline.
 - **[orders-worker](cmd/orders-worker/main.go) ([orders-worker.yaml](etc/orders-worker.yaml)):** PG + JetStream `publish`; checks binding access at startup and route/payload/digest per send; exhausted jobs use [orders-repair](cmd/orders-repair/main.go). JetStream drain failure/`1s` timeout exits `1` reporting `jetstream_drain` separately from startup errors ([shutdown rehearsal](../../../tests/e2e/messaging_shutdown_test.go); verify recorded publication pre-retry).
-- **Fixture-only fault hooks ([integration/cmd](integration/cmd)):** `EXPIRY_HOLD_FIRST=1`, `RELAY_BEFORE_PUBLISH_FILE`, `RELAY_PUBACK_FILE`, `RELAY_REVOKE_ORDERS=1`.
+- **Fixture-only fault hooks ([integration/cmd](integration/cmd)):** `EXPIRY_HOLD_FIRST=1`, `RELAY_BEFORE_PUBLISH_FILE`, `RELAY_PUBACK_FILE`.
 - Run `just generate` to rebuild [Catalog](../../rpc/api/proto/catalog/v1/catalog.proto) and [event](../api/events/orders/events/v1/order_drafted.proto) bindings.
 
 ## Draft expiry

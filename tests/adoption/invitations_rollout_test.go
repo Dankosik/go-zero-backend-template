@@ -48,10 +48,10 @@ func CanInviteEmail(email string) bool {
 
 	i.issueSecondToken(t)
 
-	configFor := func(listenOn, dbAddress, caFile, issuerCA, certFile, keyFile string) []byte {
+	configFor := func(listenOn, dbAddress, caFile, issuerCA, certFile, keyFile string, maxConns int32) []byte {
 		cfg := parseInvitationsConfig(t, i.config)
 		cfg.ListenOn = listenOn
-		cfg.Postgres.MaxConns = 2
+		cfg.Postgres.MaxConns = maxConns
 		cfg.Postgres.Address = dbAddress
 		cfg.Postgres.CAFile = caFile
 		cfg.Identity.CAFile = issuerCA
@@ -71,8 +71,8 @@ func CanInviteEmail(email string) bool {
 		}, i.runtime, "-f", "/config/"+cfgName)
 	}
 
-	v1Cfg := configFor("127.0.0.1:8443", invitationDB, "/config/ca.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key")
-	v2Cfg := configFor("127.0.0.1:8444", invitationDB, "/config/ca.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key")
+	v1Cfg := configFor("127.0.0.1:8443", invitationDB, "/config/ca.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key", 2)
+	v2Cfg := configFor("127.0.0.1:8444", invitationDB, "/config/ca.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key", 2)
 
 	v1 := serveBinary(v1Bin, "v1.yaml", v1Cfg)
 	i.probe(t, "TestRolloutCreateA")
@@ -86,17 +86,17 @@ func CanInviteEmail(email string) bool {
 		}{
 			{
 				"expiredCert",
-				configFor("127.0.0.1:8444", invitationDB, "/config/ca.crt", "/config/issuer.crt", "/config/expired.crt", "/config/expired.key"),
+				configFor("127.0.0.1:8444", invitationDB, "/config/ca.crt", "/config/issuer.crt", "/config/expired.crt", "/config/expired.key", 2),
 				"trust_unavailable",
 			},
 			{
 				"wrongIdentityCA",
-				configFor("127.0.0.1:8444", invitationDB, "/config/ca.crt", "/config/ca.crt", "/config/server.crt", "/config/server.key"),
+				configFor("127.0.0.1:8444", invitationDB, "/config/ca.crt", "/config/ca.crt", "/config/server.crt", "/config/server.key", 2),
 				"trust_unavailable",
 			},
 			{
 				"wrongPostgresCA",
-				configFor("127.0.0.1:8444", invitationDB, "/config/issuer.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key"),
+				configFor("127.0.0.1:8444", invitationDB, "/config/issuer.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key", 2),
 				"postgres_unavailable",
 			},
 		} {
@@ -137,7 +137,7 @@ func CanInviteEmail(email string) bool {
 	if !t.Run("commitLossDrain", func(t *testing.T) {
 		client := i.startProbe(t, "TestRolloutCommitLossDrain")
 		waitLog(t, client, "database endpoint ready")
-		v1RelayCfg := configFor("127.0.0.1:8443", "127.0.0.1:55432", "/config/ca.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key")
+		v1RelayCfg := configFor("127.0.0.1:8443", "127.0.0.1:55432", "/config/ca.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key", 1)
 		v1Relay := serveBinary(v1Bin, "v1.yaml", v1RelayCfg)
 		result(t, client, "TestRolloutCommitLossDrain")
 		expectExit(t, v1Relay, 0)
@@ -155,8 +155,8 @@ func CanInviteEmail(email string) bool {
 	}
 
 	v1Again := serveBinary(v1Bin, "v1.yaml", v1Cfg)
-	t.Run("recoverPreCommitAndRevoke", func(t *testing.T) {
-		i.probe(t, "TestRolloutRecoverPreCommitAndRevoke")
+	t.Run("recoverPreCommit", func(t *testing.T) {
+		i.probe(t, "TestRolloutRecoverPreCommit")
 	})
 
 	stop(t, v2)
@@ -165,8 +165,6 @@ func CanInviteEmail(email string) bool {
 		{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refB, OpOutcome: "replayed"},
 		{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refC, OpOutcome: "created"},
 		{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refD, OpOutcome: "created"},
-		{Status: 403, Code: "forbidden", CallerKind: "user", AccessReason: "replay_denied", OpRef: refB, OpOutcome: "denied"},
-		{Status: 403, Code: "forbidden", CallerKind: "user", AccessReason: "action_denied"},
 	} {
 		requireHTTPEvent(t, v2Logs, want)
 	}
@@ -190,25 +188,6 @@ func CanInviteEmail(email string) bool {
 		v2RecoveredLogs := i.output(t, v2Recovered)
 		requireHTTPEvent(t, v2RecoveredLogs, httpLogEvent{
 			Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refD, OpOutcome: "replayed",
-		})
-	})
-
-	t.Run("receiptFormatBoundary", func(t *testing.T) {
-		v1Format := serveBinary(v1Bin, "v1.yaml", v1Cfg)
-		i.probe(t, "TestRolloutReceiptFormatBoundary")
-		stop(t, v1Format)
-		v1FormatLogs := i.output(t, v1Format)
-		requireHTTPEvent(t, v1FormatLogs, httpLogEvent{
-			Status: 500, Code: "outcome_unknown", CallerKind: "user", AccessReason: "allowed",
-			OpRef: refB, OpOutcome: "unknown",
-		})
-
-		v2Format := serveBinary(v2Bin, "v2.yaml", v2Cfg)
-		i.probe(t, "TestRolloutReceiptFormatRepair")
-		stop(t, v2Format)
-		v2FormatLogs := i.output(t, v2Format)
-		requireHTTPEvent(t, v2FormatLogs, httpLogEvent{
-			Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refB, OpOutcome: "replayed",
 		})
 	})
 

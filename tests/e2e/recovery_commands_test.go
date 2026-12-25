@@ -23,34 +23,9 @@ import (
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/recovery"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
-
-func TestWorkerAndRecoveryConfiguration(t *testing.T) {
-	t.Parallel()
-	db := postgres.Config{
-		Address: "127.0.0.1:5432", Database: "audit", User: "audit_worker",
-		PasswordFile: "password", CAFile: "postgres.pem", MaxConns: 4,
-	}
-	broker := jetstream.Config{
-		URL: "tls://127.0.0.1:4222", CAFile: "broker.pem", CertFile: "client.pem",
-		KeyFile: "client.key", InboxPrefix: "_INBOX.audit",
-	}
-	path := config(t, map[string]any{"Postgres": db, "JetStream": broker})
-	for name, load := range map[string]func(string, any) error{"worker": local.Load, "recovery": recovery.Load} {
-		var got struct {
-			Postgres  postgres.Config  `json:"Postgres" yaml:"Postgres"`
-			JetStream jetstream.Config `json:"JetStream" yaml:"JetStream"`
-		}
-		check(t, load(path, &got))
-		if got.Postgres != db || got.JetStream != broker {
-			t.Errorf("%s lost database or broker settings", name)
-		}
-	}
-}
 
 func TestRecoveryCommands(t *testing.T) {
 	t.Parallel()

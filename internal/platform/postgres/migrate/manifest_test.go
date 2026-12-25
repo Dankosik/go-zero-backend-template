@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -178,5 +179,182 @@ func TestManifestRejectsSymlinksAndNonRegularFiles(t *testing.T) {
 	}
 	if _, _, err := relOpts.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {
 		t.Fatal("symlink manifest.json accepted in release mode")
+	}
+}
+
+func TestReleaseAdmissionRejectsTamperedDelivery(t *testing.T) {
+	binary, err := executableDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseDir := t.TempDir()
+	migDir := filepath.Join(baseDir, "migrations")
+	if err := os.MkdirAll(migDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []struct{ name, sql string }{
+		{"00001_init.sql", "-- +goose Up\nSELECT 1;\n"},
+		{"00002_edits.sql", "-- +goose Up\nSELECT 2;\n"},
+		{"00003_subtitle.sql", "-- +goose Up\nSELECT 3;\n"},
+	} {
+		write(filepath.Join(migDir, file.name), []byte(file.sql))
+	}
+	verifySQL := []byte("SELECT true;")
+	write(filepath.Join(baseDir, "verify.sql"), verifySQL)
+
+	base := Options{
+		Owner:      "notes",
+		Roles:      []string{"app"},
+		Dir:        migDir,
+		VerifyFile: filepath.Join(baseDir, "verify.sql"),
+	}
+	plan, err := base.Plan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sources, err := base.sources()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := manifest{
+		Profile:  plan,
+		Owner:    base.Owner,
+		Target:   "notes/notes",
+		Revision: strings.Repeat("a", 40),
+		Image:    digest([]byte("image")),
+		Binary:   binary,
+		Check:    digest(verifySQL),
+		Files:    sources,
+	}
+	manifestBytes, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(baseDir, "manifest.json"), manifestBytes)
+	base.Release = &Release{
+		Image:    m.Image,
+		Revision: m.Revision,
+		Manifest: digest(manifestBytes),
+	}
+	if _, queries, err := base.admit(plan, sources); err != nil || len(queries) != 1 {
+		t.Fatalf("valid release bundle rejected: queries=%v err=%v", queries, err)
+	}
+
+	copyBundle := func(t *testing.T) (string, Options) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.CopyFS(dir, os.DirFS(baseDir)); err != nil {
+			t.Fatal(err)
+		}
+		rel := *base.Release
+		return dir, Options{
+			Owner:      base.Owner,
+			Roles:      slices.Clone(base.Roles),
+			Dir:        filepath.Join(dir, "migrations"),
+			VerifyFile: filepath.Join(dir, "verify.sql"),
+			Release:    &rel,
+		}
+	}
+
+	cases := []struct {
+		name   string
+		tamper func(t *testing.T, dir string, o *Options)
+	}{
+		{
+			name: "wrong_image",
+			tamper: func(_ *testing.T, _ string, o *Options) {
+				o.Release.Image = "sha256:" + strings.Repeat("a", 64)
+			},
+		},
+		{
+			name: "wrong_revision",
+			tamper: func(_ *testing.T, _ string, o *Options) {
+				o.Release.Revision = strings.Repeat("b", 40)
+			},
+		},
+		{
+			name: "wrong_manifest",
+			tamper: func(_ *testing.T, _ string, o *Options) {
+				o.Release.Manifest = "sha256:" + strings.Repeat("c", 64)
+			},
+		},
+		{
+			name: "modified_migration",
+			tamper: func(t *testing.T, dir string, _ *Options) {
+				path := filepath.Join(dir, "migrations", "00003_subtitle.sql")
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(path, append(data, '\n'))
+			},
+		},
+		{
+			name: "missing_migration",
+			tamper: func(t *testing.T, dir string, _ *Options) {
+				if err := os.Remove(filepath.Join(dir, "migrations", "00003_subtitle.sql")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "extra_migration",
+			tamper: func(_ *testing.T, dir string, _ *Options) {
+				write(filepath.Join(dir, "migrations", "00004_extra.sql"), []byte("-- +goose Up\nSELECT 4;\n"))
+			},
+		},
+		{
+			name: "reordered_manifest",
+			tamper: func(t *testing.T, dir string, o *Options) {
+				reordered := m
+				reordered.Files = slices.Clone(m.Files)
+				slices.Reverse(reordered.Files)
+				data, err := json.Marshal(reordered)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(dir, "manifest.json"), data)
+				o.Release.Manifest = digest(data)
+			},
+		},
+		{
+			name: "modified_verification",
+			tamper: func(_ *testing.T, dir string, _ *Options) {
+				write(filepath.Join(dir, "verify.sql"), []byte("SELECT 1 = 1;"))
+			},
+		},
+		{
+			name: "wrong_binary",
+			tamper: func(t *testing.T, dir string, o *Options) {
+				other := m
+				other.Binary = digest([]byte("other-binary"))
+				data, err := json.Marshal(other)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(dir, "manifest.json"), data)
+				o.Release.Manifest = digest(data)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, opts := copyBundle(t)
+			tc.tamper(t, dir, &opts)
+			_, gotSources, err := opts.sources()
+			if err != nil {
+				t.Fatalf("unexpected source scan error for %s: %v", tc.name, err)
+			}
+			if _, _, err := opts.admit(plan, gotSources); !errors.Is(err, ErrBundle) {
+				t.Fatalf("%s: admit got %v, want ErrBundle", tc.name, err)
+			}
+		})
 	}
 }

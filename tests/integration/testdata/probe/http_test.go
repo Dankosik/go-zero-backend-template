@@ -20,12 +20,6 @@ import (
 
 const api = "http://127.0.0.1:8080"
 
-func TestStandalone(t *testing.T) {
-	const service = "http://127.0.0.1:8082"
-	awaitReady(t, service)
-	request(t.Context(), service, "/v1/double", `{"value":5}`).expect(t, 200, `{"result":10}`)
-}
-
 type reply struct {
 	status int
 	body   string

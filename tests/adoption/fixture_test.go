@@ -3,10 +3,7 @@
 package adoption_test
 
 import (
-	"io/fs"
 	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v2"
@@ -14,18 +11,7 @@ import (
 
 func rewriteProduct(t *testing.T, dir string, moves ...string) {
 	t.Helper()
-	run(t, dir, "go", "mod", "edit", "-module=example.org/acme")
-	paths := strings.NewReplacer(append(moves, "example.com/backend", "example.org/acme")...)
-	check(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || entry.Name() == "go.mod" || entry.Name() == "go.sum" {
-			return err
-		}
-		src := string(read(t, path))
-		if updated := paths.Replace(src); updated != src {
-			write(t, path, []byte(updated))
-		}
-		return nil
-	}))
+	rewriteProductModule(t, dir, "example.org/acme", moves...)
 }
 
 func (l *lab) prepare(t *testing.T) {
@@ -71,16 +57,4 @@ func (l *lab) configure(t *testing.T, c composition) {
 	check(t, err)
 	l.config = l.scratch + "/notes.yaml"
 	write(t, l.config, data)
-}
-
-func (l *lab) standalone(t *testing.T) {
-	t.Helper()
-	l.compile(t, l.root, l.scratch+"/standalone", "build", "./examples/standalone/cmd/standalone")
-	write(t, l.scratch+"/standalone.yaml", read(t, l.root+"/examples/standalone/etc/standalone.yaml"))
-	id := l.start(t, "65532:65532", "/app", []string{
-		"--mount", bind(l.scratch+"/standalone", "/app"),
-		"--mount", bind(l.scratch+"/standalone.yaml", "/config/service.yaml"),
-	}, l.runtime, "-f", "/config/service.yaml")
-	l.probe(t, "TestStandalone")
-	stop(t, id)
 }

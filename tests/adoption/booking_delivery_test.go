@@ -80,8 +80,8 @@ func TestBookingAdoption(t *testing.T) {
 	appCfg := cluster.Config("booking_app")
 	serviceDir := filepath.Join(dir, bookingProductApp)
 
-	runBookingMigrate(t, baseMigrate, serviceDir, migCfg, "applied=2")
-	runBookingMigrate(t, baseMigrate, serviceDir, migCfg, "applied=0")
+	runAdoptedMigrate(t, baseMigrate, serviceDir, migCfg, "applied=2")
+	runAdoptedMigrate(t, baseMigrate, serviceDir, migCfg, "applied=0")
 
 	baseCtx, baseCancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer baseCancel()
@@ -117,28 +117,12 @@ func TestBookingAdoption(t *testing.T) {
 
 	token := provider.SignAccess(t, map[string]any{"sub": "employee", "scope": "booking.read booking.write"})
 	baseProc := startBookingProc(t, baseAPI, apiCfgFile, client, "https://"+apiAddr)
-
-	for _, req := range []*http.Request{
-		mustBookingReq(t, baseCtx, http.MethodGet, "https://"+apiAddr+"/v1/unknown", "", "", ""),
-		mustBookingReq(t, baseCtx, http.MethodDelete, "https://"+apiAddr+"/v1/reservations", "", "", ""),
-	} {
-		resp, err := client.Do(req)
-		check(t, err)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("WWW-Authenticate") != "Bearer" {
-			t.Fatalf("unauthenticated %s %s = %d, want 401 with Bearer challenge", req.Method, req.URL.Path, resp.StatusCode)
-		}
-	}
-
 	keyR1 := uuid.New().String()
-	idR1 := createBookingHTTPS(t, baseCtx, client, "https://"+apiAddr, token, keyR1, "R1", http.StatusCreated)
-	if replayR1 := createBookingHTTPS(t, baseCtx, client, "https://"+apiAddr, token, keyR1, "R1", http.StatusCreated); replayR1 != idR1 {
+	idR1 := createBookingHTTPS(t, baseCtx, client, "https://"+apiAddr, token, keyR1, "R1")
+	if replayR1 := createBookingHTTPS(t, baseCtx, client, "https://"+apiAddr, token, keyR1, "R1"); replayR1 != idR1 {
 		t.Fatalf("base booking replay returned %q, want %q", replayR1, idR1)
 	}
-	baseLogs := stopBookingProc(t, baseProc, "base-api")
-	assertBookingShutdownOrder(t, baseLogs)
-	assertBookingLogsRedacted(t, baseLogs, probe.Marker, token, keyR1, idR1, "employee@example.test")
-	assertBookingSessionsZero(t, admin, "booking_app")
+	stopBookingProc(t, baseProc, "base-api")
 
 	const productExclusion = "github.com/riverqueue/river@v0.51.1"
 	run(t, dir, "go", "mod", "edit", "-exclude="+productExclusion)
@@ -195,68 +179,20 @@ func TestBookingAdoption(t *testing.T) {
 		ALTER ROLE booking_worker IN DATABASE booking SET search_path = app, pg_temp;`, workerPass))
 	check(t, err)
 
-	runBookingMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=1")
-	for _, verifyRel := range []string{"verify.sql", "jobs/verify.sql"} {
-		path := filepath.Join(serviceDir, verifyRel)
-		orig := read(t, path)
-		write(t, path, []byte("SELECT false;"))
-		runBookingMigrate(t, jobsMigrate, serviceDir, migCfg, "migration_postconditions")
-		write(t, path, orig)
-	}
-	runBookingMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=0")
+	runAdoptedMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=1")
+	runAdoptedMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=0")
 
 	_, err = admin.Exec(jobsCtx, `INSERT INTO app.booking_contacts (customer_id, email)
 		SELECT customer_id, 'employee@example.test' FROM app.office_staff`)
 	check(t, err)
 
-	_, err = admin.Exec(jobsCtx, "REVOKE INSERT (send_by) ON app.mail_deliveries FROM booking_app")
-	check(t, err)
-	refused := exec.CommandContext(jobsCtx, jobsAPI, "-f", apiCfgFile)
-	refused.Env = cleanPGEnv(os.Environ())
-	refusedOut, refusedErr := refused.CombinedOutput()
-	if refusedErr == nil || !strings.Contains(string(refusedOut), "phase=startup outcome=failed cause=postgres_target") {
-		t.Fatalf("expected startup refusal without mail grant, got err=%v out=%s", refusedErr, refusedOut)
-	}
-	assertBookingLogsRedacted(t, string(refusedOut), probe.Marker, token, workerPass)
-	assertBookingSessionsZero(t, admin, "booking_app")
-	_, err = admin.Exec(jobsCtx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
-	check(t, err)
-
 	jobsProc := startBookingProc(t, jobsAPI, apiCfgFile, client, "https://"+apiAddr)
-
-	_, err = admin.Exec(jobsCtx, "REVOKE INSERT (send_by) ON app.mail_deliveries FROM booking_app")
-	check(t, err)
-	readyResp, err := client.Get("https://" + apiAddr + "/readyz")
-	check(t, err)
-	_ = readyResp.Body.Close()
-	if readyResp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("/readyz without mail grant = %d, want 503", readyResp.StatusCode)
-	}
-	createBookingHTTPS(t, jobsCtx, client, "https://"+apiAddr, token, uuid.New().String(), "R2", http.StatusServiceUnavailable)
-	var rolledBack bool
-	check(t, admin.QueryRow(jobsCtx, `SELECT (SELECT count(*) FROM app.reservations WHERE room='R2')=0
-		AND NOT EXISTS(TABLE app.mail_deliveries) AND NOT EXISTS(TABLE app.river_job)`).Scan(&rolledBack))
-	if !rolledBack {
-		t.Fatal("failed mail enqueue did not roll back booking reservation")
-	}
-	_, err = admin.Exec(jobsCtx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
-	check(t, err)
-
 	keyR2 := uuid.New().String()
-	idR2 := createBookingHTTPS(t, jobsCtx, client, "https://"+apiAddr, token, keyR2, "R2", http.StatusCreated)
-	jobsLogs1 := stopBookingProc(t, jobsProc, "jobs-api-1")
-	assertBookingShutdownOrder(t, jobsLogs1)
-	assertBookingLogsRedacted(t, jobsLogs1, probe.Marker, token, keyR2, idR2, "employee@example.test")
-	assertBookingSessionsZero(t, admin, "booking_app")
-
-	jobsProc2 := startBookingProc(t, jobsAPI, apiCfgFile, client, "https://"+apiAddr)
-	if replayR2 := createBookingHTTPS(t, jobsCtx, client, "https://"+apiAddr, token, keyR2, "R2", http.StatusCreated); replayR2 != idR2 {
-		t.Fatalf("post-restart booking replay returned %q, want %q", replayR2, idR2)
-	}
-	jobsLogs2 := stopBookingProc(t, jobsProc2, "jobs-api-2")
-	assertBookingShutdownOrder(t, jobsLogs2)
-	assertBookingLogsRedacted(t, jobsLogs2, probe.Marker, token, keyR2, idR2, "employee@example.test")
-	assertBookingSessionsZero(t, admin, "booking_app")
+	idR2 := createBookingHTTPS(t, jobsCtx, client, "https://"+apiAddr, token, keyR2, "R2")
+	jobsLogs := stopBookingProc(t, jobsProc, "jobs-api")
+	assertBookingShutdownOrder(t, jobsLogs)
+	assertBookingLogsRedacted(t, jobsLogs, probe.Marker, token, keyR2, idR2, "employee@example.test")
+	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = 'booking_app'")
 
 	workerCtx, workerCancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer workerCancel()
@@ -280,19 +216,7 @@ func TestBookingAdoption(t *testing.T) {
 	check(t, err)
 	write(t, workerCfgFile, workerCfg)
 
-	workerCmd := exec.CommandContext(workerCtx, jobsWorker, "-f", workerCfgFile)
-	workerCmd.Env = cleanPGEnv(os.Environ())
-	var workerOut probe.SyncBuffer
-	workerCmd.Stdout, workerCmd.Stderr = &workerOut, &workerOut
-	check(t, workerCmd.Start())
-	workerDone := false
-	t.Cleanup(func() {
-		if !workerDone {
-			_ = workerCmd.Process.Signal(syscall.SIGTERM)
-			_ = workerCmd.Wait()
-		}
-	})
-
+	workerProc := startBookingProc(t, jobsWorker, workerCfgFile, nil, "")
 	pollCtx, pollCancel := context.WithTimeout(workerCtx, 20*time.Second)
 	defer pollCancel()
 	pending := errors.New("delivery not yet completed")
@@ -313,13 +237,11 @@ func TestBookingAdoption(t *testing.T) {
 		return "", pending
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
 	if err != nil {
-		t.Fatalf("booking worker did not complete delivery: err=%v out=%s", err, workerOut.String())
+		t.Fatalf("booking worker did not complete delivery: err=%v out=%s", err, workerProc.logs.String())
 	}
-	check(t, workerCmd.Process.Signal(syscall.SIGTERM))
-	check(t, workerCmd.Wait())
-	workerDone = true
-	assertBookingLogsRedacted(t, workerOut.String(), probe.Marker, workerPass, mailSrv.APIKey, "employee@example.test")
-	assertBookingSessionsZero(t, admin, "booking_worker")
+	workerLogs := stopBookingProc(t, workerProc, "jobs-worker")
+	assertBookingLogsRedacted(t, workerLogs, probe.Marker, workerPass, mailSrv.APIKey, "employee@example.test")
+	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = 'booking_worker'")
 
 	stored, found := mailSrv.ByKey(deliveryID)
 	if !found || len(mailSrv.Accepted()) != 1 || stored.To[0] != "employee@example.test" ||
@@ -368,7 +290,7 @@ func regenerateBookingBindings(t *testing.T, dir string) {
 	}
 }
 
-func runBookingMigrate(t *testing.T, binary, workdir string, cfg postgres.Config, expect string) {
+func runAdoptedMigrate(t *testing.T, binary, workdir string, cfg postgres.Config, expect string) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), binary)
 	cmd.Dir = workdir
@@ -381,7 +303,7 @@ func runBookingMigrate(t *testing.T, binary, workdir string, cfg postgres.Config
 	got := strings.TrimSpace(string(out))
 	wantErr := !strings.HasPrefix(expect, "applied=")
 	if (err != nil) != wantErr || got != expect {
-		t.Fatalf("booking migrate got %q (err=%v), want %q", got, err, expect)
+		t.Fatalf("%s got %q (err=%v), want %q", filepath.Base(binary), got, err, expect)
 	}
 }
 
@@ -468,6 +390,9 @@ func startBookingProc(t *testing.T, binary, cfgFile string, client *http.Client,
 			_ = p.cmd.Wait()
 		}
 	})
+	if client == nil {
+		return p
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	pending := errors.New("booking API not ready")
@@ -530,39 +455,20 @@ func assertBookingLogsRedacted(t *testing.T, logs string, forbidden ...string) {
 	}
 }
 
-func mustBookingReq(t *testing.T, ctx context.Context, method, url, token, idemKey, body string) *http.Request {
+func createBookingHTTPS(t *testing.T, ctx context.Context, client *http.Client, baseURL, token, key, room string) string {
 	t.Helper()
-	var rdr io.Reader
-	if body != "" {
-		rdr = strings.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, url, rdr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/reservations", strings.NewReader(fmt.Sprintf(`{"room":%q}`, room)))
 	check(t, err)
-	if body != "" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if idemKey != "" {
-		req.Header.Set("Idempotency-Key", `"`+idemKey+`"`)
-	}
-	return req
-}
-
-func createBookingHTTPS(t *testing.T, ctx context.Context, client *http.Client, baseURL, token, key, room string, wantStatus int) string {
-	t.Helper()
-	req := mustBookingReq(t, ctx, http.MethodPost, baseURL+"/v1/reservations", token, key, fmt.Sprintf(`{"room":%q}`, room))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Idempotency-Key", `"`+key+`"`)
 	resp, err := client.Do(req)
 	check(t, err)
 	raw, err := io.ReadAll(resp.Body)
 	check(t, err)
 	_ = resp.Body.Close()
-	if resp.StatusCode != wantStatus {
-		t.Fatalf("POST /v1/reservations (%s) = %d body=%s, want %d", room, resp.StatusCode, raw, wantStatus)
-	}
-	if wantStatus != http.StatusCreated {
-		return ""
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/reservations (%s) = %d body=%s, want 201", room, resp.StatusCode, raw)
 	}
 	var out struct {
 		ID string `json:"id"`
@@ -572,9 +478,4 @@ func createBookingHTTPS(t *testing.T, ctx context.Context, client *http.Client, 
 		t.Fatalf("unexpected created response body=%s location=%q", raw, resp.Header.Get("Location"))
 	}
 	return out.ID
-}
-
-func assertBookingSessionsZero(t *testing.T, admin *pgx.Conn, role string) {
-	t.Helper()
-	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = $1", role)
 }

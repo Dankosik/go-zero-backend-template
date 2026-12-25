@@ -194,6 +194,9 @@ func (l *lab) prepareProbe(t *testing.T, name string) string {
 		path = l.scratch + "/repository"
 	}
 	mounts := []string{"--mount", bind(path, "/case"), "--mount", bind(l.scratch+"/probe", "/run/probe")}
+	if name == "TestSessions" || name == "TestValkey" {
+		mounts = append(mounts, "--mount", bind(l.scratch+"/hosts", "/etc/hosts"))
+	}
 	if name == "TestRevoked" {
 		mounts = append(mounts, "--mount", "type=bind,src="+l.scratch+"/notes_app/access,dst=/grant")
 	}
@@ -279,6 +282,7 @@ func TestData(t *testing.T) {
 	if !t.Run("roles", func(t *testing.T) { l.probe(t, "TestRoles") }) {
 		return
 	}
+	write(t, l.scratch+"/hosts", []byte("127.0.0.1 postgres.test other.test\n"))
 	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions") })
 	t.Run("rollback", func(t *testing.T) { l.probe(t, "TestRollback") })
 	api := l.serve(t)

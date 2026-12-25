@@ -53,7 +53,7 @@ Register `relay.Worker` on `outbox.Queue` with bounded concurrency; both `Author
 
 ## Service author experience
 
-Start with [TestPublicationDecisions](../../../tests/e2e/publication_test.go) (winning insert → `Routes.Record`, missing-grant rollback, replay, relay registration).
+Start with [TestPublicationDecisions](../../../tests/messaging/database/platform_boundary_test.go) (winning insert → `Routes.Record`, missing-grant rollback, replay, relay registration).
 
 * **Schema:** Follow [Jobs role plan](../jobs/README.md#enqueue-and-execute) and [River migrations](../jobs/migrate/README.md); add [record/schema.sql](record/schema.sql) (`app.outbox_publication`, `__APP__` writing login, `__OWNER__` DB owner); keep rows/readers through recovery window.
 * **Relay & consumer:** Call `Runner.Main(defaultConfig)` in `cmd/relay/main.go` ([settings](../../../examples/messaging/orders/etc/orders-worker.yaml), [broker rights](../../../deploy/nats/README.md); keep synthetic IDs, `RELAY_*` barriers, shop rules in fixtures). Consumers commit [Inbox receipt](../inbox/README.md) + effect before ACK ([Audit](../../../examples/messaging/audit/internal/consumer/audit.go), [e2e](../../../tests/e2e/README.md)).

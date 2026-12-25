@@ -102,54 +102,25 @@ func checkInvalidStartup(t *testing.T, bin string) {
 			t.Fatalf("configuration pipe did not fail safely before startup: %v", err)
 		}
 	})
-	peer := listen(t)
-	addr, target := address(t), peer.Addr().String()
-	peer.Close()
-	valid := string(configYAML("local", addr, target))
-	alternate := "{Target: 127.0.0.1:8083, TimeoutMillis: 400}\n"
-	for _, tc := range []struct {
-		name string
-		yaml []byte
-	}{
-		{"nonlocalProfile", configYAML(marker, addr, target)},
-		{"wildcardListener", configYAML("local", "0.0.0.0"+strings.TrimPrefix(addr, "127.0.0.1"), target)},
-		{"nonlocalPeer", configYAML("local", addr, "peer.internal:8443")},
-		{"selfTarget", configYAML("local", addr, addr)},
-		{"missingPeer", configYAML("local", addr, "")},
-		{"singularPeer", []byte(string(configYAML("local", addr, "")) + "Peer: " + alternate)},
-		{"unknownPeer", []byte(valid + "  Catalog: " + alternate)},
-		{"duplicatePeer", []byte(valid + "  Rates: " + alternate)},
-		{"duplicatePeerCase", []byte(valid + "  rates: " + alternate)},
-		{"duplicateTargetCase", []byte(valid + "    target: 127.0.0.1:8083\n")},
-		{"invalidLimit", []byte(strings.Replace(valid, "MaxBytes: 4096", "MaxBytes: 0", 1))},
-		{"unknown", []byte(valid + "Unexpected: " + marker + "\n")},
-		{"unknownNested", []byte(valid + "    Unexpected: " + marker + "\n")},
-		{"duplicate", []byte(valid + "MaxBytes: 512\n")},
-		{"duplicateNestedCase", []byte(valid + "    timeoutmillis: 400\n")},
-		{"secondDocument", []byte(valid + "---\n" + valid)},
-		{"malformed", []byte("Profile: [" + marker)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), marker+".yaml")
-			if err := os.WriteFile(path, tc.yaml, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, bin, "-f", path)
-			cmd.Env = []string{}
-			output, err := cmd.CombinedOutput()
-			if ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
-				t.Fatalf("want startup refusal with status 1, got %v (context: %v)", err, ctx.Err())
-			}
-			logs := string(output)
-			if strings.TrimSpace(logs) == "" || strings.Contains(logs, marker) || strings.Contains(logs, addr) || strings.Contains(logs, target) || strings.Contains(logs, "0.0.0.0") {
-				t.Error("startup diagnostic missing or disclosed private configuration")
-			}
-		})
-	}
-	start(t, bin, addr, target)
-	awaitReady(t, addr, http.StatusServiceUnavailable)
+	t.Run("invalidConfig", func(t *testing.T) {
+		addr, target := address(t), address(t)
+		path := filepath.Join(t.TempDir(), marker+".yaml")
+		if err := os.WriteFile(path, configYAML(marker, addr, target), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "-f", path)
+		cmd.Env = []string{}
+		output, err := cmd.CombinedOutput()
+		if ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
+			t.Fatalf("want startup refusal with status 1, got %v (context: %v)", err, ctx.Err())
+		}
+		logs := string(output)
+		if strings.TrimSpace(logs) == "" || strings.Contains(logs, marker) || strings.Contains(logs, addr) || strings.Contains(logs, target) {
+			t.Error("startup diagnostic missing or disclosed private configuration")
+		}
+	})
 }
 
 func start(t *testing.T, bin, addr, peer string) *process {

@@ -185,6 +185,12 @@ func TestNewLogins(t *testing.T) {
 
 func appPID(t *testing.T) int {
 	t.Helper()
+	return appPIDForConfig(t, "/config/service.yaml")
+}
+
+func appPIDForConfig(t *testing.T, configPath string) int {
+	t.Helper()
+	want := "/app\x00-f\x00" + configPath + "\x00"
 	matches, err := filepath.Glob("/proc/[0-9]*/cmdline")
 	if err != nil {
 		t.Fatal("cannot inspect test PID namespace")
@@ -192,17 +198,17 @@ func appPID(t *testing.T) int {
 	pid := 0
 	for _, path := range matches {
 		cmd, err := os.ReadFile(path)
-		if err != nil || string(cmd) != "/app\x00-f\x00/config/service.yaml\x00" {
+		if err != nil || string(cmd) != want {
 			continue
 		}
 		found, err := strconv.Atoi(filepath.Base(filepath.Dir(path)))
 		if err != nil || found <= 1 || pid != 0 {
-			t.Fatal("unexpected application processes in private namespace")
+			t.Fatal("unexpected application processes for config")
 		}
 		pid = found
 	}
 	if pid == 0 {
-		t.Fatal("missing application in private namespace")
+		t.Fatalf("missing application for %s", configPath)
 	}
 	return pid
 }

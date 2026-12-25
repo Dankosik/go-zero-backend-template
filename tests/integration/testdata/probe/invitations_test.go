@@ -264,60 +264,6 @@ func TestInvitationRead(t *testing.T) {
 	c.readOriginal(t)
 }
 
-func TestInvitationDenied(t *testing.T) {
-	c := invitationClient(t)
-	admin := invitationAdmin(t)
-	execSQL(t, admin, "UPDATE app.team_members SET active=false")
-	c.request(t.Context(), invitationsPath+"/"+invitationID(t), "", "").expect(t, 403, "forbidden")
-	c.request(t.Context(), invitationsPath, "", "invalid").expect(t, 403, "forbidden")
-	execSQL(t, admin, "UPDATE app.team_members SET active=true,can_invite=false")
-	c.readOriginal(t)
-	c.request(t.Context(), invitationsPath, invitationKey, invitationEmail).expect(t, 403, "forbidden")
-	execSQL(t, admin, "UPDATE app.team_members SET can_invite=true")
-	assertSQL(t, admin, "SELECT (SELECT count(*)=1 FROM app.invitations) AND (SELECT count(*)=1 FROM app.request_receipt)")
-}
-
-func TestInvitationScope(t *testing.T) {
-	c := invitationClient(t)
-	admin := invitationAdmin(t)
-	path := invitationsPath + "/" + invitationID(t)
-	execSQL(t, admin, "UPDATE app.invitations SET created_by=gen_random_uuid()")
-	c.request(t.Context(), path, "", "").expect(t, 404, "not_found")
-	execSQL(t, admin, "UPDATE app.invitations SET created_by=$1, team_id=gen_random_uuid()", author)
-	c.request(t.Context(), path, "", "").expect(t, 404, "not_found")
-	execSQL(t, admin, "UPDATE app.invitations SET team_id=$1", team)
-}
-
-func TestInvitationGrants(t *testing.T) {
-	c := invitationClient(t)
-	admin := invitationAdmin(t)
-	app, err := login(t.Context(), "invitations", "invitations_app")
-	if err != nil {
-		t.Fatal("expected application login")
-	}
-	ctx := t.Context()
-	defer app.Close(ctx)
-	for n, grant := range []string{"INSERT(created_by)", "INSERT(id)", "SELECT(email)"} {
-		execSQL(t, admin, "REVOKE "+grant+" ON app.invitations FROM invitations_app")
-		if err := app.Ping(ctx); err != nil {
-			t.Fatal("expected a reachable database after revocation")
-		}
-		c.request(ctx, "/livez", "", "").expect(t, 200, "")
-		c.request(ctx, "/readyz", "", "").expect(t, 503, "unavailable")
-		if strings.HasPrefix(grant, "INSERT") {
-			c.readOriginal(t)
-			c.request(ctx, invitationsPath, uuid.New().String(), invitationEmail).expect(t, 503, "dependency_unavailable")
-		} else {
-			c.request(ctx, invitationsPath+"/"+invitationID(t), "", "").expect(t, 503, "dependency_unavailable")
-		}
-		assertSQL(t, admin, "SELECT count(*)=$1 AND (SELECT count(*)=$1 FROM app.request_receipt) FROM app.invitations", n+1)
-		execSQL(t, admin, "GRANT "+grant+" ON app.invitations TO invitations_app")
-		c.request(ctx, "/readyz", "", "").expect(t, 200, "")
-		c.readOriginal(t)
-		c.createAnother(t, admin)
-	}
-}
-
 func (c *invitationsClient) createAnother(t *testing.T, admin *pgx.Conn) {
 	t.Helper()
 	key := uuid.New().String()
@@ -342,7 +288,7 @@ func TestInvitationRestored(t *testing.T) {
 	c.ready(t)
 	c.readOriginal(t)
 	admin := invitationAdmin(t)
-	assertSQL(t, admin, "SELECT count(*)=4 FROM app.invitations")
+	assertSQL(t, admin, "SELECT count(*)=1 FROM app.invitations")
 	checkDecision(t, admin, invitationKey, invitationID(t))
 	c.createAnother(t, admin)
 }

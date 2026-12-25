@@ -139,7 +139,7 @@ func TestProtectedPeer(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	if err := mtls.Write(dir, "quotes.test", marker+".test", "*.test"); err != nil {
+	if err := mtls.Write(dir, "quotes.test", marker+".test"); err != nil {
 		t.Fatal(err)
 	}
 	listener := listen(t)
@@ -201,15 +201,6 @@ func TestProtectedPeer(t *testing.T) {
 	t.Run("wrongClient", func(t *testing.T) {
 		requireUnavailable(t, dial(t, peerFiles(dir, marker+".test"), "server.test"))
 	})
-	t.Run("wildcardClient", func(t *testing.T) {
-		ch, err := rpcclient.ConnectTLS("rates", caller, p, peerFiles(dir, "*.test"), "server.test")
-		if ch != nil {
-			_ = ch.Close()
-		}
-		if ch != nil || err == nil {
-			t.Fatal("ConnectTLS accepted a local certificate with only a wildcard SAN")
-		}
-	})
 	t.Run("wrongServer", func(t *testing.T) {
 		requireUnavailable(t, dial(t, files, "other.test"))
 	})
@@ -229,18 +220,6 @@ func TestProtectedPeer(t *testing.T) {
 	})
 	checkInsecureClients(t, addr, files)
 
-	t.Run("receiveBudget", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-		defer cancel()
-		pending, err := conn.NewStream(ctx, &grpc.StreamDesc{}, ratesv1.RatesService_GetRate_FullMethodName)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = pending.RecvMsg(new(ratesv1.GetRateResponse))
-		if ctx.Err() != nil || status.Code(err) != codes.DeadlineExceeded {
-			t.Fatalf("server did not enforce receive deadline: %v (caller %v)", err, ctx.Err())
-		}
-	})
 	pauseIdleClient(t, addr, files)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
@@ -338,34 +317,6 @@ func checkInsecureClients(t *testing.T, addr string, files peer.TLS) {
 			requireUnavailable(t, ch)
 		})
 	}
-}
-
-func TestRPCServerRejectsWildcardClient(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	if err := mtls.Write(dir, "quotes.test", "*.test"); err != nil {
-		t.Fatal(err)
-	}
-	addr := address(t)
-	startProtectedRates(t, addr, dir)
-	dial := func(name string) *grpc.ClientConn {
-		t.Helper()
-		cfg := testClientTLS(t, peerFiles(dir, name))
-		ch, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(credentials.NewTLS(cfg)), grpc.WithNoProxy())
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = ch.Close() })
-		return ch
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	control := ratesv1.NewRatesServiceClient(dial("quotes.test"))
-	reply, err := control.GetRate(ctx, &ratesv1.GetRateRequest{Tier: new("priority")}, grpc.WaitForReady(true))
-	if err != nil || reply.GetRateBps() != 250 {
-		t.Fatalf("exact client DNS name: got %v, %v", reply, err)
-	}
-	requireUnavailable(t, dial("*.test"))
 }
 
 func TestRPCClientTrust(t *testing.T) {

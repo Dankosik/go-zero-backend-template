@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +36,7 @@ import (
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/inbox/reconcile"
 	"example.com/backend/internal/platform/inbox/redrive"
+	"example.com/backend/internal/platform/inbox/runner"
 	"example.com/backend/internal/platform/jetstream"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
@@ -1548,5 +1550,133 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 			t.Fatalf("historical consumer receipt and release mismatch: applied=%v err=%v", applied, err)
 		}
 		e.assertStock(t, ctx, tenant, sku, 1, 1)
+	})
+
+	e.testSubscriberStartupConnectionCleanup(t)
+}
+
+func (e *sagaEnv) testSubscriberStartupConnectionCleanup(t *testing.T) {
+	t.Helper()
+	invSub := runner.Subscriber{
+		Owner:       "inventory",
+		ServiceName: "inventory-subscriber",
+		Stream:      subscriber.Stream,
+		Subject:     subscriber.PaymentOutcome.Subject,
+		CheckAccess: subscriber.CheckStockAccess,
+		Apply:       subscriber.NewConsumerApply,
+	}
+	baseConfig := func() runner.Config {
+		return runner.Config{
+			Postgres:        e.cluster.Config("inventory_worker"),
+			JetStream:       e.brk.Config(broker.Subscriber),
+			LogicalConsumer: subscriber.LogicalConsumer,
+			Durable:         subscriber.DefaultDurable,
+			Generation:      "g1",
+		}
+	}
+	natsConnections := func(t *testing.T, ctx context.Context) (int, int64) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.brk.MonitorURL+"/varz", http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := (&http.Client{Timeout: time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var stats struct {
+			Active int   `json:"connections"`
+			Total  int64 `json:"total_connections"`
+		}
+		if err := json.UnmarshalRead(resp.Body, &stats); err != nil {
+			t.Fatal(err)
+		}
+		return stats.Active, stats.Total
+	}
+	waitNATSIdle := func(t *testing.T, ctx context.Context) int64 {
+		t.Helper()
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			open, total := natsConnections(t, ctx)
+			if open == 0 {
+				return total
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("NATS did not settle to 0 open connections before test: %d open", open)
+			}
+		}
+	}
+	pgObserver := func(t *testing.T, ctx context.Context) (func() (int, int64), int64) {
+		t.Helper()
+		var existingPIDs []int32
+		if err := e.invAdmin.QueryRow(ctx, `SELECT COALESCE(array_agg(pid), ARRAY[]::int[])
+			FROM pg_stat_activity WHERE datname = 'inventory' AND usename = 'inventory_worker'`).Scan(&existingPIDs); err != nil {
+			t.Fatal(err)
+		}
+		read := func() (int, int64) {
+			var active int
+			var total int64
+			err := e.invAdmin.QueryRow(ctx, `SELECT
+				(SELECT count(*) FROM pg_stat_activity WHERE datname = 'inventory' AND usename = 'inventory_worker' AND NOT (pid = ANY($1))),
+				sessions FROM pg_stat_database WHERE datname = 'inventory'`, existingPIDs).Scan(&active, &total)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return active, total
+		}
+		_, before := read()
+		return read, before
+	}
+
+	t.Run("subscriber_startup_access_failure_closes_connections", func(t *testing.T) {
+		subCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		if _, err := e.invAdmin.Exec(subCtx, "REVOKE UPDATE (available) ON app.stock_item FROM inventory_worker"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = e.invAdmin.Exec(context.Background(), "GRANT UPDATE (available) ON app.stock_item TO inventory_worker")
+		})
+		pgSessions, pgBefore := pgObserver(t, subCtx)
+		natsBefore := waitNATSIdle(t, subCtx)
+
+		if err := invSub.Run(subCtx, baseConfig()); !errors.Is(err, subscriber.ErrAccess) {
+			t.Fatalf("run with revoked stock update grant: got %v, want ErrAccess", err)
+		}
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			pgOpen, pgTotal := pgSessions()
+			natsOpen, natsTotal := natsConnections(t, subCtx)
+			if pgOpen == 0 && natsOpen == 0 && pgTotal > pgBefore && natsTotal == natsBefore {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("after revoked grant run: PostgreSQL %d open, %d new sessions, NATS %d open, %d new connections (want 0)",
+					pgOpen, pgTotal-pgBefore, natsOpen, natsTotal-natsBefore)
+			}
+		}
+	})
+
+	t.Run("subscriber_startup_bind_failure_closes_both_connections", func(t *testing.T) {
+		subCtx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		pgSessions, pgBefore := pgObserver(t, subCtx)
+		natsBefore := waitNATSIdle(t, subCtx)
+		cfg := baseConfig()
+		cfg.Durable = "DOES_NOT_EXIST"
+
+		if err := invSub.Run(subCtx, cfg); !errors.Is(err, jetstream.ErrUnavailable) {
+			t.Fatalf("run with missing durable: got %v, want jetstream.ErrUnavailable", err)
+		}
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			pgOpen, pgTotal := pgSessions()
+			natsOpen, natsTotal := natsConnections(t, subCtx)
+			if pgOpen == 0 && natsOpen == 0 && pgTotal > pgBefore && natsTotal > natsBefore {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("after bind failure run: PostgreSQL %d open, %d new sessions, NATS %d open, %d new connections",
+					pgOpen, pgTotal-pgBefore, natsOpen, natsTotal-natsBefore)
+			}
+		}
 	})
 }

@@ -20,7 +20,7 @@ go test -count=1 -tags=integration -timeout 30m -v ./tests/adoption
 
 | Test / File | Scope & key mechanics |
 | --- | --- |
-| [`TestPostgresDNS`](adoption/postgres_dns_test.go), [DNS probe](integration/testdata/probe/postgres_dns_test.go) | Maps 2 DNS names -> 1 isolated address with separate cred dirs; checks TLS identity, wrong SAN/CA, bad password, role mismatch, ambient config; rotates trust/passwords, restarts PG, re-tests logins. |
+| [`TestData`](adoption/data_test.go), [sessions & DNS probe](integration/testdata/probe/postgres_test.go) | Maps 2 DNS names -> 1 isolated address with separate cred dirs; checks TLS identity, wrong SAN/CA, bad password, role mismatch, ambient config; rotates trust/passwords, restarts PG, re-tests logins. |
 | Provisioning -> HTTP | Isolated PG **18.7** (SCRAM/TLS, 2 DBs, separate app/operator/migrator/probes). Refuses missing schema and overprivileged migrator (0 objects); runs SQL + 0-change repeat; verifies ownership; rejects DDL, `TEMP`, ledger, future objects, `MAINTAIN`, neighboring DB (`SQLSTATE 42501`). New session per changed setting; distinct CA vs IP-SAN errors; `pg_stat_activity` checks live rejected migrator. `POST /v1/notes/get` (`{"id":1}`, space 1): revoking `SELECT` on predicate-only `space_id` flips ready `200 -> 503 -> 200` (`live 200`, no restart); table lock proves bounded refusal + recovery read. |
 
 ## Durable Invitations

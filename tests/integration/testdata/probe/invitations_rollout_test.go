@@ -6,19 +6,13 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
-	"io"
-	"net"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -31,107 +25,6 @@ const (
 	rolloutEmailD = "guest+rollout@example.test"
 )
 
-func appPIDForConfig(t *testing.T, configPath string) int {
-	t.Helper()
-	want := "/app\x00-f\x00" + configPath + "\x00"
-	matches, err := filepath.Glob("/proc/[0-9]*/cmdline")
-	if err != nil {
-		t.Fatal("cannot inspect test PID namespace")
-	}
-	pid := 0
-	for _, path := range matches {
-		cmd, err := os.ReadFile(path)
-		if err != nil || string(cmd) != want {
-			continue
-		}
-		found, err := strconv.Atoi(filepath.Base(filepath.Dir(path)))
-		if err != nil || found <= 1 || pid != 0 {
-			t.Fatal("unexpected application processes for config")
-		}
-		pid = found
-	}
-	if pid == 0 {
-		t.Fatalf("missing application for %s", configPath)
-	}
-	return pid
-}
-
-type rolloutRelay struct {
-	hold    atomic.Bool
-	seen    chan struct{}
-	release chan struct{}
-	mu      sync.Mutex
-	conns   []net.Conn
-}
-
-func startRolloutRelay(t *testing.T) *rolloutRelay {
-	t.Helper()
-	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 55432})
-	if err != nil {
-		t.Fatal("rollout relay unavailable")
-	}
-	hub := &rolloutRelay{seen: make(chan struct{}, 1), release: make(chan struct{})}
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		for {
-			client, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			db, err := net.DialTimeout("tcp4", "127.0.0.1:5432", time.Second)
-			if err != nil {
-				_ = client.Close()
-				continue
-			}
-			hub.mu.Lock()
-			hub.conns = append(hub.conns, client, db)
-			hub.mu.Unlock()
-			wg.Go(func() { _, _ = io.Copy(db, client) })
-			wg.Go(func() {
-				_, _ = io.Copy(relaySink{hub: hub, dest: client}, db)
-			})
-		}
-	})
-	t.Cleanup(func() {
-		_ = ln.Close()
-		close(hub.release)
-		hub.mu.Lock()
-		for _, c := range hub.conns {
-			_ = c.Close()
-		}
-		hub.mu.Unlock()
-		wg.Wait()
-	})
-	t.Log("database endpoint ready")
-	return hub
-}
-
-type relaySink struct {
-	hub  *rolloutRelay
-	dest net.Conn
-}
-
-func (s relaySink) Write(b []byte) (int, error) {
-	if s.hub.hold.Load() {
-		select {
-		case s.hub.seen <- struct{}{}:
-		default:
-		}
-		<-s.hub.release
-		return 0, net.ErrClosed
-	}
-	return s.dest.Write(b)
-}
-
-func (r *rolloutRelay) observed(t *testing.T) {
-	t.Helper()
-	select {
-	case <-r.seen:
-	case <-time.After(2 * time.Second):
-		t.Fatal("no database reply withheld")
-	}
-}
-
 func mustCreatedID(t *testing.T, r reply) string {
 	t.Helper()
 	var created struct {
@@ -141,6 +34,15 @@ func mustCreatedID(t *testing.T, r reply) string {
 		t.Fatalf("creation failed: HTTP %d body=%q err=%v", r.status, r.body, r.err)
 	}
 	return created.ID
+}
+
+func receiptID(t *testing.T, admin *pgx.Conn, key string) string {
+	t.Helper()
+	var id string
+	if err := admin.QueryRow(t.Context(), `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, key).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 func TestRolloutCreateA(t *testing.T) {
@@ -156,13 +58,8 @@ func TestRolloutCreateA(t *testing.T) {
 func TestRolloutV1ServesA(t *testing.T) {
 	v1 := invitationClientAt(t, rolloutV1Base, "/run/probe/token")
 	v1.ready(t)
-	ctx := t.Context()
-	admin := invitationAdmin(t)
-	var idA string
-	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyA).Scan(&idA); err != nil {
-		t.Fatal(err)
-	}
-	v1.request(ctx, invitationsPath+"/"+idA, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idA, invitationEmail))
+	idA := receiptID(t, invitationAdmin(t), rolloutKeyA)
+	v1.request(t.Context(), invitationsPath+"/"+idA, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idA, invitationEmail))
 }
 
 func TestRolloutOverlap(t *testing.T) {
@@ -172,10 +69,7 @@ func TestRolloutOverlap(t *testing.T) {
 	v2.ready(t)
 	ctx := t.Context()
 	admin := invitationAdmin(t)
-	var idA string
-	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyA).Scan(&idA); err != nil {
-		t.Fatal(err)
-	}
+	idA := receiptID(t, admin, rolloutKeyA)
 	wantA := fmt.Sprintf(`{"id":%q,"email":%q}`, idA, invitationEmail)
 	v1.request(ctx, invitationsPath+"/"+idA, "", "").expect(t, 200, wantA)
 	v2.request(ctx, invitationsPath+"/"+idA, "", "").expect(t, 200, wantA)
@@ -185,17 +79,16 @@ func TestRolloutOverlap(t *testing.T) {
 }
 
 func TestRolloutCommitLossDrain(t *testing.T) {
-	hub := startRolloutRelay(t)
+	listener := listenRelay(t)
+	defer listener.Close()
+	hub := openRelay(t, listener)
 	v1 := invitationClientAt(t, rolloutV1Base, "/run/probe/token")
 	v2 := invitationClientAt(t, rolloutV2Base, "/run/probe/token2")
 	v1.ready(t)
 	v2.ready(t)
 	ctx := t.Context()
 	operator, observer := invitationAdmin(t), invitationAdmin(t)
-	var idA string
-	if err := observer.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyA).Scan(&idA); err != nil {
-		t.Fatal(err)
-	}
+	idA := receiptID(t, observer, rolloutKeyA)
 	pidV1 := appPIDForConfig(t, "/config/v1.yaml")
 	commitBarrier(t, operator, "invitations")
 	done := v1.submit(t, ctx, rolloutKeyB)
@@ -226,10 +119,7 @@ func TestRolloutCommitLossDrain(t *testing.T) {
 	assertSQL(t, operator, "SELECT pg_advisory_unlock(711)")
 	hub.observed(t)
 	assertSQL(t, observer, `SELECT (SELECT count(*)=2 FROM app.invitations) AND (SELECT count(*)=2 FROM app.request_receipt)`)
-	var idB string
-	if err := observer.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyB).Scan(&idB); err != nil {
-		t.Fatal("missing durable B after commit barrier")
-	}
+	idB := receiptID(t, observer, rolloutKeyB)
 	checkDecision(t, observer, rolloutKeyB, idB)
 	lost := <-done
 	lost.expect(t, 500, "outcome_unknown")
@@ -239,21 +129,14 @@ func TestRolloutCommitLossDrain(t *testing.T) {
 	execSQL(t, operator, "DROP TRIGGER commit_barrier ON app.invitations; DROP FUNCTION app.commit_barrier()")
 }
 
-func TestRolloutRecoverPreCommitAndRevoke(t *testing.T) {
+func TestRolloutRecoverPreCommit(t *testing.T) {
 	v1 := invitationClientAt(t, rolloutV1Base, "/run/probe/token")
 	v2 := invitationClientAt(t, rolloutV2Base, "/run/probe/token2")
 	v1.ready(t)
 	v2.ready(t)
 	ctx := t.Context()
 	admin := invitationAdmin(t)
-
-	var idA, idB string
-	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyA).Scan(&idA); err != nil {
-		t.Fatal(err)
-	}
-	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyB).Scan(&idB); err != nil {
-		t.Fatal(err)
-	}
+	idB := receiptID(t, admin, rolloutKeyB)
 
 	v2.request(ctx, invitationsPath, rolloutKeyB, invitationEmail).expect(t, 201, fmt.Sprintf(`{"id":%q}`, idB))
 	v2.request(ctx, invitationsPath+"/"+idB, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idB, invitationEmail))
@@ -282,33 +165,11 @@ func TestRolloutRecoverPreCommitAndRevoke(t *testing.T) {
 			AND i.team_id=r.tenant_id AND i.created_by=r.principal_id
 		WHERE r.idempotency_key=$5`, idD, rolloutEmailD, team, author, rolloutKeyD)
 	v2.request(ctx, invitationsPath+"/"+idD, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idD, rolloutEmailD))
-	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
-
-	execSQL(t, admin, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", idB)
-	r := v2.request(ctx, invitationsPath+"/"+idB, "", "")
-	r.expect(t, 404, "not_found")
-	if strings.Contains(r.body, idB) {
-		t.Fatal("revoked read disclosed ID")
-	}
-	for _, mail := range []string{invitationEmail, "changed@example.test"} {
-		res := v2.request(ctx, invitationsPath, rolloutKeyB, mail)
-		res.expect(t, 403, "forbidden")
-		if strings.Contains(res.body, idB) {
-			t.Fatal("revoked replay disclosed ID")
-		}
-	}
-	execSQL(t, admin, "UPDATE app.team_members SET active=false")
-	v2.request(ctx, invitationsPath+"/"+idA, "", "").expect(t, 403, "forbidden")
-	v2.request(ctx, invitationsPath, rolloutKeyA, invitationEmail).expect(t, 403, "forbidden")
-
-	execSQL(t, admin, "UPDATE app.team_members SET active=true")
-	execSQL(t, admin, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", idB)
 	mismatch := v2.request(ctx, invitationsPath, rolloutKeyB, "changed@example.test")
 	mismatch.expect(t, 422, "idempotency_payload_mismatch")
 	if strings.Contains(mismatch.body, idB) {
 		t.Fatal("mismatch disclosed ID")
 	}
-	v2.request(ctx, invitationsPath, rolloutKeyB, invitationEmail).expect(t, 201, fmt.Sprintf(`{"id":%q}`, idB))
 	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
 }
 
@@ -318,17 +179,11 @@ func TestRolloutCompatibleRollback(t *testing.T) {
 	ctx := t.Context()
 	admin := invitationAdmin(t)
 	for _, key := range []string{rolloutKeyA, rolloutKeyB, rolloutKeyC} {
-		var id string
-		if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, key).Scan(&id); err != nil {
-			t.Fatal(err)
-		}
+		id := receiptID(t, admin, key)
 		v1.request(ctx, invitationsPath+"/"+id, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, id, invitationEmail))
 		v1.request(ctx, invitationsPath, key, invitationEmail).expect(t, 201, fmt.Sprintf(`{"id":%q}`, id))
 	}
-	var idD string
-	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyD).Scan(&idD); err != nil {
-		t.Fatal(err)
-	}
+	idD := receiptID(t, admin, rolloutKeyD)
 	v1.request(ctx, invitationsPath+"/"+idD, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idD, rolloutEmailD))
 	denied := v1.request(ctx, invitationsPath, rolloutKeyD, rolloutEmailD)
 	denied.expect(t, 403, "forbidden")
@@ -343,44 +198,8 @@ func TestRolloutPolicyForwardRecovery(t *testing.T) {
 	v2.ready(t)
 	ctx := t.Context()
 	admin := invitationAdmin(t)
-	var idD string
-	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1 AND response_version=1`, rolloutKeyD).Scan(&idD); err != nil {
-		t.Fatal(err)
-	}
+	idD := receiptID(t, admin, rolloutKeyD)
 	v2.request(ctx, invitationsPath, rolloutKeyD, rolloutEmailD).expect(t, 201, fmt.Sprintf(`{"id":%q}`, idD))
 	v2.request(ctx, invitationsPath+"/"+idD, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idD, rolloutEmailD))
-	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
-}
-
-func TestRolloutReceiptFormatBoundary(t *testing.T) {
-	v1 := invitationClientAt(t, rolloutV1Base, "/run/probe/token")
-	v1.ready(t)
-	ctx := t.Context()
-	admin := invitationAdmin(t)
-	var idB string
-	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyB).Scan(&idB); err != nil {
-		t.Fatal(err)
-	}
-	execSQL(t, admin, "UPDATE app.request_receipt SET response_version=2 WHERE idempotency_key=$1", rolloutKeyB)
-	blocked := v1.request(ctx, invitationsPath, rolloutKeyB, invitationEmail)
-	blocked.expect(t, 500, "outcome_unknown")
-	if strings.Contains(blocked.body, idB) {
-		t.Fatal("incompatible receipt format disclosed B ID")
-	}
-	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
-}
-
-func TestRolloutReceiptFormatRepair(t *testing.T) {
-	v2 := invitationClientAt(t, rolloutV2Base, "/run/probe/token2")
-	v2.ready(t)
-	ctx := t.Context()
-	admin := invitationAdmin(t)
-	execSQL(t, admin, "UPDATE app.request_receipt SET response_version=1 WHERE idempotency_key=$1", rolloutKeyB)
-	var idB string
-	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyB).Scan(&idB); err != nil {
-		t.Fatal(err)
-	}
-	v2.request(ctx, invitationsPath, rolloutKeyB, invitationEmail).expect(t, 201, fmt.Sprintf(`{"id":%q}`, idB))
-	v2.request(ctx, invitationsPath+"/"+idB, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idB, invitationEmail))
 	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
 }

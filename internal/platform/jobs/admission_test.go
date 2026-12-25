@@ -544,3 +544,363 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		}
 	})
 }
+
+func runBoundedAttempt(t *testing.T, worker *testBoundedWorker) (*logtest.Buffer, error) {
+	t.Helper()
+	log := logtest.NewCollector(t)
+	local.InstallSafeLogger()
+	bw := boundedWorker[testBoundedArgs]{
+		Worker:    worker,
+		admission: &admission{done: t.Context().Done()},
+	}
+	err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(nextCtx context.Context) error {
+		return bw.Work(nextCtx, &river.Job[testBoundedArgs]{})
+	})
+	return log, err
+}
+
+func assertAttemptLog(t *testing.T, log *logtest.Buffer, wantOutcome, wantReason, forbidden string) {
+	t.Helper()
+	var entry struct {
+		Outcome string `json:"outcome"`
+		Reason  string `json:"reason"`
+	}
+	if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != wantOutcome || entry.Reason != wantReason ||
+		(forbidden != "" && strings.Contains(log.String(), forbidden)) {
+		t.Fatalf("unexpected attempt log %s, want outcome=%q reason=%q", log.String(), wantOutcome, wantReason)
+	}
+}
+
+func TestBoundedWorkerMiddlewareReconciliation(t *testing.T) {
+	const privateMarker = "PRIVATE_UNIT_MARKER_9173"
+
+	t.Run("failure_before_next_redacted_and_accounted", func(t *testing.T) {
+		workCalls := 0
+		log, err := runBoundedAttempt(t, &testBoundedWorker{
+			mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+				return []rivertype.WorkerMiddleware{
+					river.WorkerMiddlewareFunc(func(context.Context, *rivertype.JobRow, func(context.Context) error) error {
+						return fmt.Errorf("pre-next denied: %s", privateMarker)
+					}),
+				}
+			},
+			work: func(context.Context, *river.Job[testBoundedArgs]) error {
+				workCalls++
+				return nil
+			},
+		})
+		if workCalls != 0 || !errors.Is(err, errFailed) || strings.Contains(fmt.Sprintf("%#v", err), privateMarker) {
+			t.Fatalf("pre-next failure got err=%v workCalls=%d, want errFailed/0", err, workCalls)
+		}
+		assertAttemptLog(t, log, "failed", "job_failed", privateMarker)
+	})
+
+	t.Run("outer_retry_cannot_reenter_inner_after_refusal", func(t *testing.T) {
+		innerCalls, workCalls := 0, 0
+		log, err := runBoundedAttempt(t, &testBoundedWorker{
+			mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+				return []rivertype.WorkerMiddleware{
+					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+						if err := next(ctx); err != nil {
+							return next(ctx)
+						}
+						return nil
+					}),
+					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+						innerCalls++
+						if innerCalls == 1 {
+							return errors.New(privateMarker)
+						}
+						return next(ctx)
+					}),
+				}
+			},
+			work: func(context.Context, *river.Job[testBoundedArgs]) error {
+				workCalls++
+				return nil
+			},
+		})
+		if innerCalls != 1 || workCalls != 0 || !errors.Is(err, errFailed) {
+			t.Fatalf("outer retry after refusal got innerCalls=%d workCalls=%d err=%v, want 1/0/errFailed", innerCalls, workCalls, err)
+		}
+		assertAttemptLog(t, log, "failed", "job_failed", privateMarker)
+	})
+
+	t.Run("middleware_skipping_next_with_nil_fails_closed", func(t *testing.T) {
+		workCalls := 0
+		log, err := runBoundedAttempt(t, &testBoundedWorker{
+			mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+				return []rivertype.WorkerMiddleware{
+					river.WorkerMiddlewareFunc(func(context.Context, *rivertype.JobRow, func(context.Context) error) error {
+						return nil
+					}),
+				}
+			},
+			work: func(context.Context, *river.Job[testBoundedArgs]) error {
+				workCalls++
+				return nil
+			},
+		})
+		if workCalls != 0 || !errors.Is(err, errFailed) {
+			t.Fatalf("skip-next got workCalls=%d err=%v, want 0/errFailed", workCalls, err)
+		}
+		assertAttemptLog(t, log, "failed", "job_failed", "")
+	})
+
+	t.Run("panic_before_next_and_in_middleware_getter", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mw   func(*rivertype.JobRow) []rivertype.WorkerMiddleware
+		}{
+			{
+				name: "panic_in_middleware_work",
+				mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+					return []rivertype.WorkerMiddleware{
+						river.WorkerMiddlewareFunc(func(context.Context, *rivertype.JobRow, func(context.Context) error) error {
+							panic("pre-next panic " + privateMarker)
+						}),
+					}
+				},
+			},
+			{
+				name: "panic_in_middleware_getter",
+				mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+					panic("getter panic " + privateMarker)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				workCalls := 0
+				log, err := runBoundedAttempt(t, &testBoundedWorker{
+					mw: tc.mw,
+					work: func(context.Context, *river.Job[testBoundedArgs]) error {
+						workCalls++
+						return nil
+					},
+				})
+				if workCalls != 0 || !errors.Is(err, errPanic) || strings.Contains(fmt.Sprintf("%#v", err), privateMarker) {
+					t.Fatalf("%s got workCalls=%d err=%v, want 0/errPanic", tc.name, workCalls, err)
+				}
+				assertAttemptLog(t, log, "panic", "job_panic", privateMarker)
+			})
+		}
+	})
+
+	t.Run("middleware_swallows_handler_failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			panicInWork bool
+			wantErr     error
+			wantOutcome string
+			wantReason  string
+		}{
+			{"error", false, errFailed, "failed", "job_failed"},
+			{"panic", true, errPanic, "panic", "job_panic"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				workCalls := 0
+				log, err := runBoundedAttempt(t, &testBoundedWorker{
+					mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+						return []rivertype.WorkerMiddleware{
+							river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) (err error) {
+								defer func() {
+									if recover() != nil {
+										err = nil
+									}
+								}()
+								_ = next(ctx)
+								return nil
+							}),
+						}
+					},
+					work: func(context.Context, *river.Job[testBoundedArgs]) error {
+						workCalls++
+						if tc.panicInWork {
+							panic("handler panic " + privateMarker)
+						}
+						return fmt.Errorf("handler boom: %s", privateMarker)
+					},
+				})
+				if workCalls != 1 || !errors.Is(err, tc.wantErr) || strings.Contains(fmt.Sprintf("%#v", err), privateMarker) {
+					t.Fatalf("swallowed %s got workCalls=%d err=%v, want 1/%v", tc.name, workCalls, err, tc.wantErr)
+				}
+				assertAttemptLog(t, log, tc.wantOutcome, tc.wantReason, privateMarker)
+			})
+		}
+	})
+
+	t.Run("post_next_panic_cancels_without_replay", func(t *testing.T) {
+		workCalls := 0
+		log, err := runBoundedAttempt(t, &testBoundedWorker{
+			mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+				return []rivertype.WorkerMiddleware{
+					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+						if err := next(ctx); err != nil {
+							return err
+						}
+						panic("post-next panic " + privateMarker)
+					}),
+				}
+			},
+			work: func(context.Context, *river.Job[testBoundedArgs]) error {
+				workCalls++
+				return nil
+			},
+		})
+		if workCalls != 1 {
+			t.Fatalf("workCalls = %d, want 1", workCalls)
+		}
+		if cancelErr, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(cancelErr, errPanic) || strings.Contains(fmt.Sprintf("%#v", err), privateMarker) {
+			t.Fatalf("post-next panic got %v, want JobCancel(errPanic)", err)
+		}
+		assertAttemptLog(t, log, "cancelled", "job_panic", privateMarker)
+	})
+
+	t.Run("outer_middleware_swallowing_inner_post_work_failure_cancels", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			innerPanic bool
+			wantInner  error
+			wantReason string
+		}{
+			{"inner_error", false, errFailed, "job_failed"},
+			{"inner_panic", true, errPanic, "job_panic"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				workCalls := 0
+				log, err := runBoundedAttempt(t, &testBoundedWorker{
+					mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+						return []rivertype.WorkerMiddleware{
+							river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) (err error) {
+								defer func() {
+									if recover() != nil {
+										err = nil
+									}
+								}()
+								_ = next(ctx)
+								return nil
+							}),
+							river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+								if err := next(ctx); err != nil {
+									return err
+								}
+								if tc.innerPanic {
+									panic("inner post-work panic " + privateMarker)
+								}
+								return fmt.Errorf("inner post-work error: %s", privateMarker)
+							}),
+						}
+					},
+					work: func(context.Context, *river.Job[testBoundedArgs]) error {
+						workCalls++
+						return nil
+					},
+				})
+				if workCalls != 1 {
+					t.Fatalf("workCalls = %d, want 1", workCalls)
+				}
+				if cancelErr, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(cancelErr, tc.wantInner) {
+					t.Fatalf("%s got %v, want JobCancel(%v)", tc.name, err, tc.wantInner)
+				}
+				assertAttemptLog(t, log, "cancelled", tc.wantReason, privateMarker)
+			})
+		}
+	})
+
+	t.Run("middleware_panic_preserves_worker_cancellation", func(t *testing.T) {
+		workCalls := 0
+		log, err := runBoundedAttempt(t, &testBoundedWorker{
+			mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+				return []rivertype.WorkerMiddleware{
+					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+						defer func() { panic(privateMarker) }()
+						return next(ctx)
+					}),
+				}
+			},
+			work: func(context.Context, *river.Job[testBoundedArgs]) error {
+				workCalls++
+				return river.JobCancel(testReasonError("payment_unconfirmed"))
+			},
+		})
+		if workCalls != 1 {
+			t.Fatalf("workCalls = %d, want 1", workCalls)
+		}
+		if cancelErr, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(cancelErr, safeTokenError("payment_unconfirmed")) {
+			t.Fatalf("middleware panic after work cancel got %v, want JobCancel(payment_unconfirmed)", err)
+		}
+		assertAttemptLog(t, log, "cancelled", "payment_unconfirmed", privateMarker)
+	})
+
+	t.Run("post_work_error_classification_cancels_without_replay", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			postErr    error
+			wantInner  error
+			wantReason string
+		}{
+			{"wrapped_safe_reason", fmt.Errorf("post-work %s: %w", privateMarker, testReasonError("billing_post_commit_failed")), safeTokenError("billing_post_commit_failed"), "billing_post_commit_failed"},
+			{"joined_safe_reason", errors.Join(testReasonError("billing_post_commit_failed"), errors.New(privateMarker)), errFailed, "job_failed"},
+			{"wrapped_typed_nil_cancel", fmt.Errorf("post-work %s: %w", privateMarker, (*river.JobCancelError)(nil)), errFailed, "job_failed"},
+			{"direct_job_cancel", river.JobCancel(testReasonError("billing_post_commit_failed")), safeTokenError("billing_post_commit_failed"), "billing_post_commit_failed"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				workCalls := 0
+				log, err := runBoundedAttempt(t, &testBoundedWorker{
+					mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+						return []rivertype.WorkerMiddleware{
+							river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+								if err := next(ctx); err != nil {
+									return err
+								}
+								return tc.postErr
+							}),
+						}
+					},
+					work: func(context.Context, *river.Job[testBoundedArgs]) error {
+						workCalls++
+						return nil
+					},
+				})
+				if workCalls != 1 {
+					t.Fatalf("workCalls = %d, want 1", workCalls)
+				}
+				if cancelErr, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(cancelErr, tc.wantInner) || strings.Contains(fmt.Sprintf("%#v", err), privateMarker) {
+					t.Fatalf("%s got %v, want JobCancel(%v)", tc.name, err, tc.wantInner)
+				}
+				assertAttemptLog(t, log, "cancelled", tc.wantReason, privateMarker)
+			})
+		}
+	})
+
+	t.Run("wrap_attempt_next_reinjects_state_on_nil_or_replaced_ctx", func(t *testing.T) {
+		var nilCtx context.Context
+		for _, tc := range []struct {
+			name    string
+			nextCtx context.Context
+		}{
+			{"nil_ctx", nilCtx},
+			{"background_ctx", context.Background()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				log, err := runBoundedAttempt(t, &testBoundedWorker{
+					mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+						return []rivertype.WorkerMiddleware{
+							river.WorkerMiddlewareFunc(func(_ context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+								_ = next(tc.nextCtx)
+								return errors.New(privateMarker)
+							}),
+						}
+					},
+					work: func(context.Context, *river.Job[testBoundedArgs]) error {
+						return river.JobCancel(testReasonError("mail_conflict"))
+					},
+				})
+				if cancelErr, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(cancelErr, safeTokenError("mail_conflict")) {
+					t.Fatalf("%s got %v, want JobCancel(mail_conflict)", tc.name, err)
+				}
+				assertAttemptLog(t, log, "cancelled", "mail_conflict", privateMarker)
+			})
+		}
+	})
+}

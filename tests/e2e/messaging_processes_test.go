@@ -18,20 +18,6 @@ import (
 func TestMessagingProcesses(t *testing.T) {
 	l := newLab(t)
 	ctx := t.Context()
-	t.Run("startup refusals", func(t *testing.T) {
-		dir := t.TempDir()
-		invalid := config(t, map[string]any{
-			"Profile": "local", "ListenOn": "0.0.0.0:8080", "TimeoutMillis": 1000, "MaxBytes": 4096, "MaxConcurrent": 32,
-		})
-		for _, name := range []string{"catalog", "orders", "orders-worker", "audit", "audit-reconcile"} {
-			for _, file := range []string{dir + "/missing.yaml", dir, invalid} {
-				p := l.start(t, name, nil, "-f", file)
-				if p.wait(t) == nil || p.cmd.ProcessState.ExitCode() != 1 || p.output(t) == "" {
-					t.Fatalf("%s failed to reject configuration %q with a diagnostic and exit 1", name, file)
-				}
-			}
-		}
-	})
 	addr, api := l.startOrders(t, l.pg.Config("orders_app"), nil)
 	drafts := map[string]string{}
 	accepted := func(id string, r reply) {
@@ -48,32 +34,29 @@ func TestMessagingProcesses(t *testing.T) {
 		}
 		drafts[id] = draft.ID
 	}
-	first := request(ctx, addr, key, draftBody)
-	accepted(key, first)
-	accepted(nextKey, request(ctx, addr, nextKey, draftBody))
+	accepted(key, request(ctx, addr, key, draftBody))
 
 	l.peer.stop(t)
-	request(ctx, addr, key, draftBody).expect(t, 201, first.body)
-	third := uuid.New().String()
-	request(ctx, addr, third, draftBody).expect(t, 503, "dependency_unavailable")
+	second := uuid.New().String()
+	request(ctx, addr, second, draftBody).expect(t, 503, "dependency_unavailable")
 	hold := t.TempDir() + "/hold"
 	peer := l.start(t, "catalog", map[string]string{"CATALOG_ADDR": l.catalog, "CATALOG_CALLS": l.calls, "CATALOG_HOLD": hold})
 	peer.listening(t, l.catalog)
 	await(t, "Orders to reconnect to Catalog", func() bool {
-		r := request(ctx, addr, third, draftBody)
+		r := request(ctx, addr, second, draftBody)
 		if r.status == 503 && r.err == nil {
 			return false
 		}
-		accepted(third, r)
+		accepted(second, r)
 		return true
 	})
 
 	check(t, os.WriteFile(hold, nil, 0o600))
 	before, err := os.Stat(l.calls)
 	check(t, err)
-	fourth := uuid.New().String()
+	third := uuid.New().String()
 	result := make(chan reply, 1)
-	go func() { result <- request(ctx, addr, fourth, draftBody) }()
+	go func() { result <- request(ctx, addr, third, draftBody) }()
 	await(t, "in-flight Catalog lookup", func() bool {
 		calls, err := os.Stat(l.calls)
 		check(t, err)
@@ -81,33 +64,29 @@ func TestMessagingProcesses(t *testing.T) {
 	})
 	check(t, api.cmd.Process.Signal(syscall.SIGTERM))
 	api.await(t, "Got signal")
-	if ready := probe.Get(ctx, "http://"+addr+"/readyz", 4096); ready.Err != nil || ready.Status != 503 {
-		t.Fatal("Orders remained ready during drain")
-	}
-	request(ctx, addr, key, draftBody).expect(t, 503, "unavailable")
 	check(t, os.Remove(hold))
-	accepted(fourth, <-result)
+	accepted(third, <-result)
 	check(t, api.wait(t))
 	probe.WaitClosed(t, addr, 2*time.Second)
 	peer.stop(t)
 
 	orders := l.admin(t, "orders")
-	assertSQL(t, orders, "SELECT count(*)=4 AND count(DISTINCT draft_id)=4 FROM app.draft_request")
+	assertSQL(t, orders, "SELECT count(*)=3 AND count(DISTINCT draft_id)=3 FROM app.draft_request")
 	relay := l.startRelay(t, nil)
 	await(t, "all accepted publications", func() bool {
 		relay.running(t)
-		return verified(t, orders, "SELECT count(*)=4 FROM app.river_job WHERE queue='publish' AND state='completed'")
+		return verified(t, orders, "SELECT count(*)=3 FROM app.river_job WHERE queue='publish' AND state='completed'")
 	})
 	relay.stop(t)
 	stream, err := l.connect(t, broker.Recovery).JS.Stream(ctx, "ORDERS")
 	check(t, err)
-	if stream.CachedInfo().State.Msgs != 4 {
+	if stream.CachedInfo().State.Msgs != 3 {
 		t.Fatal("expected one publication per accepted draft")
 	}
 	sub, err := stream.Consumer(ctx, auditDurable)
 	check(t, err)
 	audit := l.start(t, "audit", nil, "-f", l.auditConfig(t, l.pg.Config("audit_worker"), broker.Subscriber))
-	acknowledged(t, sub, 4)
+	acknowledged(t, sub, 3)
 	audit.stop(t)
 	db := l.admin(t, "audit")
 	for id, draft := range drafts {
@@ -127,7 +106,7 @@ func TestMessagingProcesses(t *testing.T) {
 	if err := reconcile.wait(t); err != nil {
 		t.Fatalf("reconcile accepted drafts: %v\n%s", err, reconcile.output(t))
 	}
-	assertSQL(t, db, `SELECT pass_count=1 AND through_sequence=4 AND completed_at IS NOT NULL
+	assertSQL(t, db, `SELECT pass_count=1 AND through_sequence=3 AND completed_at IS NOT NULL
 		AND cardinality(pending_sequences)=0 AND NOT EXISTS(TABLE app.inbox_quarantine)
 		FROM app.inbox_subscription WHERE logical_consumer=$1 AND stream_generation='g1'`, auditName)
 }

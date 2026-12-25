@@ -5,8 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"slices"
@@ -17,7 +15,6 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/zeromicro/go-zero/rest"
 	"golang.org/x/net/dns/dnsmessage"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -28,8 +25,6 @@ import (
 
 	"example.com/backend/examples/rpc/gen/ratesv1"
 	"example.com/backend/internal/platform/peer/rpcclient"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 )
 
@@ -129,10 +124,6 @@ func routeResponder(t *testing.T, listener net.Listener, dir string) (*grpc.Serv
 }
 
 func TestPeerRestart(t *testing.T) {
-	if target := os.Getenv("TEST_RATES_TARGET"); target != "" {
-		callRates(t, target, os.Getenv("TEST_RATES_DIR"))
-		return
-	}
 	t.Parallel()
 	dir, next := t.TempDir(), t.TempDir()
 	var overlap []byte
@@ -154,71 +145,20 @@ func TestPeerRestart(t *testing.T) {
 	old, replacement := listen(t), listen(t)
 	_, before := routeResponder(t, old, dir)
 	_, after := routeResponder(t, replacement, next)
+	caller := rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096}
 	for _, step := range []struct {
 		listener      net.Listener
 		first, second int32
-	}{
-		{old, 1, 0},
-		{replacement, 1, 1},
-		{old, 2, 1},
-	} {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPeerRestart$")
-		cmd.Env = append(os.Environ(), "TEST_RATES_DIR="+dir, "TEST_RATES_TARGET="+step.listener.Addr().String())
-		logs, err := cmd.CombinedOutput()
-		cancel()
-		if strings.Contains(string(logs), marker) {
-			t.Fatal("HTTP credentials in caller logs")
-		}
+	}{{old, 1, 0}, {replacement, 1, 1}, {old, 2, 1}} {
+		conn, err := rpcclient.ConnectTLS("rates", caller, rpcclient.Target{Target: step.listener.Addr().String(), TimeoutMillis: 1000}, peerFiles(dir, "quotes.test"), "server.test")
 		if err != nil {
-			t.Fatalf("caller failed: %v\n%s", err, logs)
+			t.Fatal(err)
 		}
-		if !strings.Contains(string(logs), "http request") {
-			t.Fatal("missing HTTP completion log")
+		rate, err := ratesv1.NewRatesServiceClient(conn).GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("priority")})
+		conn.Close()
+		if err != nil || rate.GetRateBps() != 250 || before.calls.Load() != step.first || after.calls.Load() != step.second {
+			t.Fatalf("step (%d,%d): rate=%v err=%v calls=(%d,%d)", step.first, step.second, rate, err, before.calls.Load(), after.calls.Load())
 		}
-		if a, b := before.calls.Load(), after.calls.Load(); a != step.first || b != step.second {
-			t.Fatalf("expected calls (%d, %d), got (%d, %d)", step.first, step.second, a, b)
-		}
-	}
-}
-
-func callRates(t *testing.T, target, dir string) {
-	t.Helper()
-	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 2, MaxBytes: 4096}
-	conn, err := rpcclient.ConnectTLS("rates",
-		rpcclient.Caller{ListenOn: c.ListenOn, TimeoutMillis: c.TimeoutMillis, MaxBytes: c.MaxBytes},
-		rpcclient.Target{Target: target, TimeoutMillis: 1000},
-		peerFiles(dir, "quotes.test"), "server.test",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	s, err := web.New("caller", c, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := ratesv1.NewRatesServiceClient(conn)
-	s.Routes.AddRoute(rest.Route{Method: "GET", Path: "/rate", Handler: func(w http.ResponseWriter, r *http.Request) {
-		for _, name := range []string{"Authorization", "Cookie", "Idempotency-Key"} {
-			if !strings.Contains(r.Header.Get(name), marker) {
-				t.Errorf("missing %s test input", name)
-			}
-		}
-		rate, err := client.GetRate(r.Context(), &ratesv1.GetRateRequest{Tier: new("priority")})
-		if err != nil || rate.GetRateBps() != 250 {
-			t.Errorf("missing rate: %v, %v", rate, err)
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}})
-	routes, err := rest.NewServerless(s.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	routes.Serve(w, request(t, c.ListenOn, "GET", "/rate", ""))
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("lookup returned HTTP %d", w.Code)
 	}
 }
 

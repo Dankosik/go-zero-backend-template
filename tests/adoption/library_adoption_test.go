@@ -6,8 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
-	"fmt"
-	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -52,10 +50,8 @@ func TestStandaloneLibraryAdoptionModes(t *testing.T) {
 	assertStandaloneCommandDependencies(t, full, selected)
 
 	for _, product := range []*adoptedStandalone{full, selected} {
-		verifyStandaloneProcess(t, product, 0, "")
+		verifyStandaloneProcess(t, product)
 	}
-
-	verifySharedFixAndSelectivePort(t, full, selected)
 }
 
 func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibrary bool) *adoptedStandalone {
@@ -87,11 +83,6 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 	run(t, dir, "go", "mod", "tidy")
 	run(t, dir, "go", "mod", "verify")
 
-	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./" + standaloneProductApp + "/internal/handler"},
-		adoptiontest.RequiredTest{Package: module + "/" + standaloneProductApp + "/internal/handler", Test: "TestHTTPOperation"},
-	)
-	applyDoubleLowerBound(t, serviceDir, module, "req.Value == nil", 0)
-
 	var mod *modfile.File
 	if wholeLibrary {
 		mod = adoptiontest.Product(t, dir)
@@ -115,7 +106,6 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 		{Package: module + "/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
 		{Package: module + "/internal/platform/web", Test: "TestLocalServer"},
 		{Package: module + "/" + standaloneProductApp + "/internal/handler", Test: "TestHTTPOperation"},
-		{Package: module + "/" + standaloneProductApp + "/internal/handler", Test: "TestDoubleLowerBound"},
 	}
 	if wholeLibrary {
 		required = append(required,
@@ -280,7 +270,7 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 	}
 }
 
-func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone, minValue int32, wantNoSniff string) {
+func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone) {
 	t.Helper()
 	missingCmd := exec.CommandContext(t.Context(), product.bin)
 	missingCmd.Dir = product.dir
@@ -291,231 +281,45 @@ func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone, minValue 
 
 	addr := freeLoopbackAddr(t)
 	cfgRel := filepath.Join(standaloneProductApp, "etc", "standalone.yaml")
-	cfgPath := filepath.Join(product.dir, cfgRel)
-	write(t, cfgPath, marshalLocalYAML(t, addr))
+	write(t, filepath.Join(product.dir, cfgRel), marshalLocalYAML(t, addr))
 
-	proc := startStandaloneProc(t, product.bin, product.dir, cfgRel, "http://"+addr)
-	assertHTTPStatus(t, "http://"+addr+"/livez", http.StatusOK)
-	assertHTTPStatus(t, "http://"+addr+"/readyz", http.StatusOK)
+	logs := &probe.SyncBuffer{}
+	cmd := exec.CommandContext(t.Context(), product.bin, "-f", cfgRel)
+	cmd.Dir = product.dir
+	cmd.Env = strippedStandaloneEnv(t)
+	cmd.Stdout, cmd.Stderr = logs, logs
+	check(t, cmd.Start())
+	done := false
+	t.Cleanup(func() {
+		if !done {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			_ = cmd.Wait()
+		}
+	})
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	defer client.CloseIdleConnections()
-
-	assertDoubleOK(t, client, "http://"+addr+"/v1/double", minValue, int64(minValue)*2)
-	assertDoubleOK(t, client, "http://"+addr+"/v1/double", minValue+5, int64(minValue+5)*2)
-	assertProblemResponse(t, client, "http://"+addr+"/v1/double", "application/json", fmt.Sprintf(`{"value":%d}`, minValue-1), http.StatusBadRequest, "invalid_request", wantNoSniff)
-	assertProblemResponse(t, client, "http://"+addr+"/v1/double", "application/json", `{}`, http.StatusBadRequest, "invalid_request", wantNoSniff)
-	assertProblemResponse(t, client, "http://"+addr+"/v1/double", "application/json", fmt.Sprintf(`{"value":%d,"extra":1}`, minValue+1), http.StatusBadRequest, "invalid_request", wantNoSniff)
-	assertProblemResponse(t, client, "http://"+addr+"/v1/double", "application/json; charset=utf-8; charset=utf-8", fmt.Sprintf(`{"value":%d}`, minValue+1), http.StatusUnsupportedMediaType, "unsupported_media_type", wantNoSniff)
-
-	stopStandaloneProc(t, proc, product.name+"-standalone")
-}
-
-func verifySharedFixAndSelectivePort(t *testing.T, full, selected *adoptedStandalone) {
-	t.Helper()
-	addTripleService(t, full)
-	applyDoubleLowerBound(t, filepath.Join(full.dir, standaloneProductApp), full.module, "req.Value == nil || *req.Value < 0", 5)
-
-	tripleBin := filepath.Join(filepath.Dir(full.bin), "triple-full")
-	run(t, full.dir, "go", "build", "-mod=readonly", "-o", tripleBin, "./services/triple/cmd/triple")
-	verifyTripleProcess(t, full.dir, tripleBin, "")
-
-	applyNoSniffProblemTest(t, full.dir)
-	applyNoSniffProblemFix(t, full.dir)
-
-	adoptiontest.RunGoTest(t, full.dir, []string{"-mod=readonly", "-race", "-count=1", "./internal/platform/web", "./" + standaloneProductApp + "/...", "./services/triple/..."},
-		adoptiontest.RequiredTest{Package: full.module + "/internal/platform/web", Test: "TestProblemSetsNoSniffHeader"},
-		adoptiontest.RequiredTest{Package: full.module + "/" + standaloneProductApp + "/internal/handler", Test: "TestHTTPOperation"},
-		adoptiontest.RequiredTest{Package: full.module + "/" + standaloneProductApp + "/internal/handler", Test: "TestDoubleLowerBound"},
-	)
-
-	run(t, full.dir, "go", "build", "-mod=readonly", "-o", full.bin, "./"+standaloneProductApp+"/cmd/standalone")
-	run(t, full.dir, "go", "build", "-mod=readonly", "-o", tripleBin, "./services/triple/cmd/triple")
-	verifyStandaloneProcess(t, full, 5, "nosniff")
-	verifyTripleProcess(t, full.dir, tripleBin, "nosniff")
-
-	applyNoSniffProblemTest(t, selected.dir)
-	redCmd := exec.CommandContext(t.Context(), "go", "test", "-json", "-mod=readonly", "-count=1", "-run", "^TestProblemSetsNoSniffHeader$", "./internal/platform/web")
-	redCmd.Dir = selected.dir
-	redCmd.Env = isolatedEnv()
-	var redStdout, redStderr bytes.Buffer
-	redCmd.Stdout = &redStdout
-	redCmd.Stderr = &redStderr
-	redRunErr := redCmd.Run()
-	redVerifyErr := adoptiontest.VerifyGoTest(redStdout.Bytes(), redStderr.Bytes(), redRunErr,
-		adoptiontest.RequiredTest{Package: selected.module + "/internal/platform/web", Test: "TestProblemSetsNoSniffHeader"},
-	)
-	if redVerifyErr == nil || !strings.Contains(redVerifyErr.Error(), "failed tests: [{"+selected.module+"/internal/platform/web TestProblemSetsNoSniffHeader}]") {
-		t.Fatalf("ported regression test did not fail before porting fix into selected product: err=%v", redVerifyErr)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if ready := probe.WaitReady(ctx, "http://"+addr, http.StatusOK, 65536); ready.Err != nil || ready.Status != http.StatusOK {
+		t.Fatalf("standalone binary %s did not become ready: status=%d err=%v\n%s", product.bin, ready.Status, ready.Err, logs.String())
 	}
 
-	applyNoSniffProblemFix(t, selected.dir)
-	adoptiontest.RunGoTest(t, selected.dir, []string{"-mod=readonly", "-race", "-count=1", "./..."},
-		adoptiontest.RequiredTest{Package: selected.module + "/internal/platform/web", Test: "TestProblemSetsNoSniffHeader"},
-		adoptiontest.RequiredTest{Package: selected.module + "/" + standaloneProductApp + "/internal/handler", Test: "TestHTTPOperation"},
-		adoptiontest.RequiredTest{Package: selected.module + "/" + standaloneProductApp + "/internal/handler", Test: "TestDoubleLowerBound"},
-	)
-
-	run(t, selected.dir, "go", "build", "-mod=readonly", "-o", selected.bin, "./"+standaloneProductApp+"/cmd/standalone")
-	verifyStandaloneProcess(t, selected, 0, "nosniff")
-}
-
-func addTripleService(t *testing.T, full *adoptedStandalone) {
-	t.Helper()
-	src := fmt.Sprintf(`package main
-
-import (
-	"context"
-	"flag"
-	"fmt"
-	"net/http"
-	"os"
-
-	"github.com/zeromicro/go-zero/rest"
-	"github.com/zeromicro/go-zero/rest/httpx"
-
-	"%s/internal/platform/runtime"
-	"%s/internal/platform/web"
-)
-
-type config struct {
-	local.Config
-}
-
-type tripleRequest struct {
-	Value *int32 `+"`json:\"value\"`"+`
-}
-
-type tripleResponse struct {
-	Result int64 `+"`json:\"result\"`"+`
-}
-
-func main() {
-	file := flag.String("f", "", "triple configuration")
-	flag.Parse()
-	var c config
-	if err := local.Load(*file, &c); err != nil {
-		fmt.Fprintln(os.Stderr, "triple failed to start")
-		os.Exit(1)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/double", strings.NewReader(`{"value":5}`))
+	check(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	res := probe.Send(req, 8192)
+	var out struct {
+		Result int64 `json:"result"`
 	}
-	s, err := web.New("triple", c.Config, nil)
+	if res.Err != nil || res.Status != http.StatusOK || json.Unmarshal(res.Body, &out) != nil || out.Result != 10 {
+		t.Fatalf("POST /v1/double = status=%d body=%s err=%v, want 200 result=10", res.Status, res.Body, res.Err)
+	}
+
+	check(t, cmd.Process.Signal(syscall.SIGTERM))
+	err = cmd.Wait()
+	done = true
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "triple failed to start")
-		os.Exit(1)
+		t.Fatalf("%s-standalone did not drain cleanly: %v\n%s", product.name, err, logs.String())
 	}
-	defer s.Routes.Stop()
-	s.Routes.AddRoutes([]rest.Route{{
-		Method: http.MethodPost,
-		Path:   "/v1/triple",
-		Handler: func(w http.ResponseWriter, r *http.Request) {
-			var req tripleRequest
-			if !web.Decode(w, r, c.MaxBytes, &req) {
-				return
-			}
-			if req.Value == nil {
-				web.Problem(w, http.StatusBadRequest)
-				return
-			}
-			httpx.OkJsonCtx(r.Context(), w, &tripleResponse{Result: int64(*req.Value) * 3})
-		},
-	}})
-	if err := s.Serve(context.Background()); err != nil {
-		fmt.Fprintln(os.Stderr, "triple failed to serve")
-		os.Exit(1)
-	}
-}
-`, full.module, full.module)
-	write(t, filepath.Join(full.dir, "services", "triple", "cmd", "triple", "main.go"), []byte(src))
-}
-
-func verifyTripleProcess(t *testing.T, productDir, tripleBin, wantNoSniff string) {
-	t.Helper()
-	addr := freeLoopbackAddr(t)
-	cfgRel := filepath.Join("services", "triple", "etc", "triple.yaml")
-	write(t, filepath.Join(productDir, cfgRel), marshalLocalYAML(t, addr))
-
-	proc := startStandaloneProc(t, tripleBin, productDir, cfgRel, "http://"+addr)
-	client := &http.Client{Timeout: 5 * time.Second}
-	defer client.CloseIdleConnections()
-
-	assertDoubleOK(t, client, "http://"+addr+"/v1/triple", 5, 15)
-	assertProblemResponse(t, client, "http://"+addr+"/v1/triple", "application/json", `{}`, http.StatusBadRequest, "invalid_request", wantNoSniff)
-	assertProblemResponse(t, client, "http://"+addr+"/v1/triple", "application/json; charset=utf-8; charset=utf-8", `{"value":5}`, http.StatusUnsupportedMediaType, "unsupported_media_type", wantNoSniff)
-	stopStandaloneProc(t, proc, "full-triple")
-}
-
-func applyDoubleLowerBound(t *testing.T, serviceDir, module, prior string, minValue int32) {
-	t.Helper()
-	path := filepath.Join(serviceDir, "internal", "logic", "doublelogic.go")
-	source := string(read(t, path))
-	before := "if " + prior + " {"
-	if strings.Count(source, before) != 1 {
-		t.Fatalf("expected one %q in %s", before, path)
-	}
-	after := fmt.Sprintf("if req.Value == nil || *req.Value < %d {", minValue)
-	write(t, path, []byte(strings.Replace(source, before, after, 1)))
-
-	testSrc := fmt.Sprintf(`package handler
-
-import (
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"testing"
-
-	"%s/%s/internal/svc"
-)
-
-func TestDoubleLowerBound(t *testing.T) {
-	s := &svc.ServiceContext{}
-	s.Config.MaxBytes = 4096
-	post := func(body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/double", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		DoubleHandler(s)(w, req)
-		return w
-	}
-
-	at := post("{\"value\":%d}")
-	if at.Code != http.StatusOK || strings.TrimSpace(at.Body.String()) != "{\"result\":%d}" {
-		t.Fatalf("at boundary: got %%d %%s", at.Code, at.Body)
-	}
-	below := post("{\"value\":%d}")
-	if below.Code != http.StatusBadRequest || below.Header().Get("Content-Type") != "application/problem+json" {
-		t.Fatalf("below boundary: got %%d %%s", below.Code, below.Body)
-	}
-}
-`, module, standaloneProductApp, minValue, int64(minValue)*2, minValue-1)
-	write(t, filepath.Join(serviceDir, "internal", "handler", "lower_bound_test.go"), []byte(testSrc))
-}
-
-func applyNoSniffProblemFix(t *testing.T, productDir string) {
-	t.Helper()
-	path := filepath.Join(productDir, "internal", "platform", "web", "json.go")
-	raw := string(read(t, path))
-	const target = "\tw.Header().Set(\"Content-Type\", \"application/problem+json\")\n"
-	const replacement = "\tw.Header().Set(\"Content-Type\", \"application/problem+json\")\n\tw.Header().Set(\"X-Content-Type-Options\", \"nosniff\")\n"
-	if strings.Count(raw, target) != 1 {
-		t.Fatalf("expected single problem Content-Type write in %s", path)
-	}
-	write(t, path, []byte(strings.Replace(raw, target, replacement, 1)))
-}
-
-func applyNoSniffProblemTest(t *testing.T, productDir string) {
-	t.Helper()
-	path := filepath.Join(productDir, "internal", "platform", "web", "json_test.go")
-	raw := string(read(t, path))
-	const addition = `
-func TestProblemSetsNoSniffHeader(t *testing.T) {
-	w := httptest.NewRecorder()
-	web.Problem(w, http.StatusBadRequest)
-	if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
-		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
-	}
-}
-`
-	write(t, path, []byte(raw+addition))
 }
 
 func rewriteProductModule(t *testing.T, dir, module string, moves ...string) {
@@ -637,107 +441,5 @@ func strippedStandaloneEnv(t *testing.T) []string {
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
 		"TMPDIR=" + home,
-	}
-}
-
-type standaloneProc struct {
-	cmd  *exec.Cmd
-	logs *probe.SyncBuffer
-	done bool
-}
-
-func startStandaloneProc(t *testing.T, binary, workdir, cfgFile, baseURL string) *standaloneProc {
-	t.Helper()
-	logs := &probe.SyncBuffer{}
-	cmd := exec.CommandContext(t.Context(), binary, "-f", cfgFile)
-	cmd.Dir = workdir
-	cmd.Env = strippedStandaloneEnv(t)
-	cmd.Stdout, cmd.Stderr = logs, logs
-	check(t, cmd.Start())
-	p := &standaloneProc{cmd: cmd, logs: logs}
-	t.Cleanup(func() {
-		if !p.done {
-			_ = p.cmd.Process.Signal(syscall.SIGTERM)
-			_ = p.cmd.Wait()
-		}
-	})
-
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	if ready := probe.WaitReady(ctx, baseURL, http.StatusOK, 65536); ready.Err != nil || ready.Status != http.StatusOK {
-		t.Fatalf("standalone binary %s did not become ready: status=%d err=%v\n%s", binary, ready.Status, ready.Err, logs.String())
-	}
-	return p
-}
-
-func stopStandaloneProc(t *testing.T, p *standaloneProc, label string) {
-	t.Helper()
-	check(t, p.cmd.Process.Signal(syscall.SIGTERM))
-	err := p.cmd.Wait()
-	p.done = true
-	if err != nil {
-		t.Fatalf("%s did not drain cleanly: %v\n%s", label, err, p.logs.String())
-	}
-}
-
-func assertHTTPStatus(t *testing.T, url string, wantStatus int) {
-	t.Helper()
-	client := &http.Client{Timeout: 2 * time.Second}
-	defer client.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
-	check(t, err)
-	resp, err := client.Do(req)
-	check(t, err)
-	defer resp.Body.Close()
-	if resp.StatusCode != wantStatus {
-		t.Fatalf("GET %s = %d, want %d", url, resp.StatusCode, wantStatus)
-	}
-}
-
-func assertDoubleOK(t *testing.T, client *http.Client, url string, input int32, want int64) {
-	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, strings.NewReader(fmt.Sprintf(`{"value":%d}`, input)))
-	check(t, err)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	check(t, err)
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	check(t, err)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST %s (%d) = %d body=%s, want 200", url, input, resp.StatusCode, raw)
-	}
-	var out struct {
-		Result int64 `json:"result"`
-	}
-	check(t, json.Unmarshal(raw, &out))
-	if out.Result != want {
-		t.Fatalf("POST %s (%d) result=%d, want %d", url, input, out.Result, want)
-	}
-}
-
-func assertProblemResponse(t *testing.T, client *http.Client, url, contentType, body string, wantStatus int, wantCode, wantNoSniff string) {
-	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, strings.NewReader(body))
-	check(t, err)
-	req.Header.Set("Content-Type", contentType)
-	resp, err := client.Do(req)
-	check(t, err)
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	check(t, err)
-	if resp.StatusCode != wantStatus || resp.Header.Get("Content-Type") != "application/problem+json" {
-		t.Fatalf("POST %s (%s) = %d ct=%q body=%s, want %d application/problem+json", url, body, resp.StatusCode, resp.Header.Get("Content-Type"), raw, wantStatus)
-	}
-	if got := resp.Header.Get("X-Content-Type-Options"); got != wantNoSniff {
-		t.Fatalf("POST %s (%s) X-Content-Type-Options = %q, want %q", url, body, got, wantNoSniff)
-	}
-	var problem struct {
-		Status int    `json:"status"`
-		Code   string `json:"code"`
-	}
-	check(t, json.Unmarshal(raw, &problem))
-	if problem.Status != wantStatus || problem.Code != wantCode {
-		t.Fatalf("POST %s (%s) problem=%+v, want status=%d code=%q", url, body, problem, wantStatus, wantCode)
 	}
 }

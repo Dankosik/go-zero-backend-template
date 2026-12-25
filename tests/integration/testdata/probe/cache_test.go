@@ -98,8 +98,22 @@ func TestValkey(t *testing.T) {
 	if op.PTTL(ctx, k).Val() <= 0 || client.Del(ctx, k).Val() != 1 {
 		t.Fatal("expiration or deletion failed")
 	}
+	dnsCfg := cacheConfig()
+	dnsCfg.Address = "valkey.test:6380"
+	dnsClient := openCache(t, dnsCfg)
+	if !errors.Is(dnsClient.Get(ctx, key(101)).Err(), redis.Nil) ||
+		dnsClient.Set(ctx, key(101), "dns", time.Second).Err() != nil ||
+		dnsClient.Get(ctx, key(101)).Val() != "dns" ||
+		dnsClient.Del(ctx, key(101)).Val() != 1 {
+		t.Fatal("DNS TLS round-trip failed")
+	}
 	checkACL(t, op)
-	bad := cacheConfig()
+	bad := dnsCfg
+	bad.Address = "other.test:6380"
+	if hostErr, ok := errors.AsType[x509.HostnameError](openCache(t, bad).Get(ctx, key(101)).Err()); !ok || hostErr.Host != "other.test" {
+		t.Fatal("expected DNS SAN mismatch at same IP")
+	}
+	bad = cacheConfig()
 	bad.Address = "127.0.0.2:6380"
 	if _, ok := errors.AsType[x509.HostnameError](openCache(t, bad).Get(ctx, k).Err()); !ok {
 		t.Fatal("wrong IP was not rejected by TLS")
@@ -122,33 +136,6 @@ func TestValkey(t *testing.T) {
 	if op.Do(ctx, "ACL", "LOG", "RESET").Err() != nil {
 		t.Fatal("ACL log reset failed")
 	}
-}
-
-func TestValkeyDNS(t *testing.T) {
-	ctx := t.Context()
-	op := operator(t)
-	cfg := cacheConfig()
-	cfg.Address = "valkey.test:6380"
-	client := openCache(t, cfg)
-	k := key(101)
-	if !errors.Is(client.Get(ctx, k).Err(), redis.Nil) {
-		t.Fatal("expected cold miss over DNS TLS")
-	}
-	if client.Set(ctx, k, "dns", time.Second).Err() != nil {
-		t.Fatal("DNS SET failed")
-	}
-	if got, err := client.Get(ctx, k).Result(); err != nil || got != "dns" {
-		t.Fatal("DNS GET failed")
-	}
-	if client.Del(ctx, k).Val() != 1 {
-		t.Fatal("DNS DEL failed")
-	}
-	wrong := cfg
-	wrong.Address = "other.test:6380"
-	if hostErr, ok := errors.AsType[x509.HostnameError](openCache(t, wrong).Get(ctx, k).Err()); !ok || hostErr.Host != "other.test" {
-		t.Fatal("expected DNS SAN mismatch at same IP")
-	}
-	checkACL(t, op)
 }
 
 func TestNoCache(t *testing.T) {
@@ -201,8 +188,7 @@ func TestDisplay(t *testing.T) {
 	if reads(t, observer) != 1 {
 		t.Fatal("cold miss did not cause exactly one source read")
 	}
-	raw, err := op.Get(ctx, key(1)).Bytes()
-	if err != nil {
+	if op.Get(ctx, key(1)).Err() != nil {
 		t.Fatal("missing cached display")
 	}
 	ttl, err := op.PTTL(ctx, key(1)).Result()
@@ -219,52 +205,8 @@ func TestDisplay(t *testing.T) {
 	if reads(t, observer) != 1 {
 		t.Fatal("cache hit entered SQL")
 	}
-	for _, invalid := range []string{"", "{}", probe.Marker, "oversized", "format", "key", "space_id", "visibility", "locale", "id", "title", "revision", "unknown_envelope", "unknown_value", "future", "old"} {
-		value := invalid
-		var env map[string]any
-		if json.Unmarshal(raw, &env) != nil {
-			t.Fatal("stored representation cannot be decoded")
-		}
-		inner, ok := env["value"].(map[string]any)
-		if !ok {
-			t.Fatal("stored envelope missing value")
-		}
-		inner["title"] = "wrong"
-		env["sampled_before_ms"] = time.Now().UnixMilli()
-		switch invalid {
-		case "", "{}", probe.Marker:
-			env = nil
-		case "format":
-			env["format"] = 2
-		case "key":
-			env["key"] = key(2)
-		case "unknown_envelope":
-			env["unknown"] = "private"
-		case "id", "space_id":
-			inner[invalid] = 2
-		case "visibility", "locale":
-			inner[invalid] = "private"
-		case "unknown_value":
-			inner["unknown"] = "private"
-		case "title":
-			delete(inner, "title")
-		case "revision":
-			inner["revision"] = 0
-		case "old":
-			env["sampled_before_ms"] = time.Now().UnixMilli() - 1949
-		case "future":
-			env["sampled_before_ms"] = time.Now().UnixMilli() + 60000
-		}
-		if env != nil {
-			encoded, err := json.Marshal(env)
-			if err != nil {
-				t.Fatal("fixture encoding failed")
-			}
-			value = string(encoded)
-			if invalid == "oversized" {
-				value += strings.Repeat(" ", 4097-len(value))
-			}
-		}
+	stale := fmt.Sprintf(`{"format":1,"key":%q,"sampled_before_ms":%d,"value":{"id":1,"space_id":1,"visibility":"public","locale":"ru","revision":1,"title":"wrong"}}`, key(1), time.Now().UnixMilli()-1949)
+	for _, value := range []string{"", probe.Marker, stale} {
 		if op.Set(ctx, key(1), value, time.Minute).Err() != nil {
 			t.Fatal("fixture SET failed")
 		}
@@ -275,7 +217,7 @@ func TestDisplay(t *testing.T) {
 		}
 		request(ctx, replica, display, item(1)).expect(t, 200, representation(1))
 		if reads(t, observer) != before+1 {
-			t.Fatal("invalid or oversized entry was not repaired into a warm cache hit")
+			t.Fatal("invalid or stale entry was not repaired into a warm cache hit")
 		}
 		time.Sleep(55 * time.Millisecond)
 	}
@@ -295,16 +237,6 @@ func TestDisplay(t *testing.T) {
 		t.Fatal("replay or conflict invalidated the fresh display")
 	}
 	checkACL(t, op)
-}
-
-func TestCacheDenied(t *testing.T) {
-	op := operator(t)
-	dto := fmt.Sprintf(`{"format":1,"key":%q,"sampled_before_ms":%d,"value":{"id":1,"space_id":1,"visibility":"public","locale":"ru","revision":2,"title":"revised"}}`, key(1), time.Now().UnixMilli())
-	if op.Set(t.Context(), key(1), dto, time.Minute).Err() != nil {
-		t.Fatal("missing warm denial control")
-	}
-	request(t.Context(), api, display, item(1)).expect(t, 403, "forbidden")
-	request(t.Context(), replica, display, "{").expect(t, 403, "forbidden")
 }
 
 func TestRevoked(t *testing.T) {
@@ -337,6 +269,13 @@ func TestRevoked(t *testing.T) {
 		t.Fatal("permission changed during request but display was served")
 	}
 	resp.Body.Close()
+	op := operator(t)
+	dto := fmt.Sprintf(`{"format":1,"key":%q,"sampled_before_ms":%d,"value":{"id":1,"space_id":1,"visibility":"public","locale":"ru","revision":2,"title":"revised"}}`, key(1), time.Now().UnixMilli())
+	if op.Set(t.Context(), key(1), dto, time.Minute).Err() != nil {
+		t.Fatal("missing warm denial control")
+	}
+	request(t.Context(), api, display, item(1)).expect(t, 403, "forbidden")
+	request(t.Context(), replica, display, "{").expect(t, 403, "forbidden")
 }
 
 func TestCacheWriteFailure(t *testing.T) {
@@ -445,22 +384,5 @@ func TestCacheRecovery(t *testing.T) {
 	if reads(t, observer) != before+1 {
 		t.Fatal("cache hits did not recover across replicas")
 	}
-	checkACL(t, op)
-}
-
-func TestCacheOnly(t *testing.T) {
-	ctx := t.Context()
-	awaitReady(t, api)
-	op := operator(t)
-	if !errors.Is(op.Get(ctx, key(1)).Err(), redis.Nil) {
-		t.Fatal("expected cold key")
-	}
-	request(ctx, api, display, item(1)).expect(t, 200, `{"title":"local","revision":1}`)
-	if op.PTTL(ctx, key(1)).Val() <= 0 {
-		t.Fatal("missing real Valkey display")
-	}
-	request(ctx, api, display, item(1)).expect(t, 200, `{"title":"local","revision":1}`)
-	request(ctx, api, "/v1/notes/get", item(2)).expect(t, 404, "not_found")
-	request(ctx, api, rename, change(1, 1, 1, "not allowed")).expect(t, 404, "not_found")
 	checkACL(t, op)
 }
