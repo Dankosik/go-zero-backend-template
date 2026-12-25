@@ -96,8 +96,8 @@ func producerHeaders(h map[string][]string, id string) bool {
 
 // Binding returns the deterministic SHA-256 digest of pub excluding ApprovedTraceparent.
 // The encoding/json/v2 options pin canonical formatting (including v1-compatible escaping,
-// nil-as-null, and AllowInvalidUTF8 so non-UTF8 inputs cannot cause Marshal errors) so
-// digests remain byte-stable across Go toolchain upgrades.
+// nil-as-null, and AllowInvalidUTF8 so non-UTF8 inputs cannot cause Marshal errors).
+// Verify that upgrades preserve the digests of previously recorded publications.
 func (pub PublishEventV1) Binding() [32]byte {
 	canonical := pub
 	canonical.ApprovedTraceparent = ""

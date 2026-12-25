@@ -38,8 +38,8 @@ type Config struct {
 }
 
 // Runner wires an outbox relay process over the shared worker lifecycle.
-// CheckAccess and Authorize are optional; when nil, only River worker privileges
-// and immutable envelope validation are enforced.
+// CheckAccess can verify additional database privileges at startup. Authorize
+// can verify each job before it is published. Both hooks are optional.
 type Runner struct {
 	Owner       string
 	ServiceName string

@@ -127,7 +127,8 @@ func classifyStartupError(parent, startup context.Context, err error) error {
 }
 
 // Main runs a standard CLI worker process with structured stdout logging,
-// SIGINT/SIGTERM cancellation, and redacted non-zero error exit.
+// SIGINT/SIGTERM cancellation, and the exit code returned by exec.
+// The exec callback is responsible for writing only safe diagnostics to stderr.
 func Main(exec func(ctx context.Context, args []string, stderr io.Writer) int) {
 	slog.SetDefault(local.NewLogger(os.Stdout))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -142,8 +143,10 @@ func Main(exec func(ctx context.Context, args []string, stderr io.Writer) int) {
 	}
 }
 
-// ReportFailure writes a single redacted failure line to stderr when err != nil
-// and returns the process exit code (1 on error, 0 on nil).
+// ReportFailure writes one failure line to stderr and returns 1 for a non-nil
+// error. It returns 0 without writing for a nil error. Supply a safe label and,
+// for a non-nil error, a reason function that returns safe text. Both strings
+// are written verbatim.
 func ReportFailure(stderr io.Writer, label string, err error, reason func(error) string) int {
 	if err == nil {
 		return 0

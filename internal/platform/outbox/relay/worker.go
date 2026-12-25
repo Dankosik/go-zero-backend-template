@@ -21,7 +21,7 @@ import (
 var errConfiguration = errors.New("publication_worker_incomplete")
 
 // Worker executes outbox PublishEventV1 River jobs by publishing immutable bytes to JetStream.
-// Authorize is optional; when set, it verifies the publication before dialing the broker.
+// When provided, Authorize verifies the job before publication.
 type Worker struct {
 	river.WorkerDefaults[outbox.PublishEventV1]
 	Authorize func(ctx context.Context, jobID int64, pub outbox.PublishEventV1) error
@@ -52,16 +52,15 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 	if err := w.ValidateWorker(); err != nil {
 		return err
 	}
+	var authErr error
 	if w.Authorize != nil {
-		err = w.Authorize(ctx, job.ID, pub)
-		if ctx.Err() == context.Canceled && (err == nil || errors.Is(err, context.Canceled)) {
-			return context.Canceled
-		}
-		if err != nil {
-			return ErrNotAuthorized
-		}
-	} else if ctx.Err() == context.Canceled {
+		authErr = w.Authorize(ctx, job.ID, pub)
+	}
+	if ctx.Err() == context.Canceled && (authErr == nil || errors.Is(authErr, context.Canceled)) {
 		return context.Canceled
+	}
+	if authErr != nil {
+		return ErrNotAuthorized
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
