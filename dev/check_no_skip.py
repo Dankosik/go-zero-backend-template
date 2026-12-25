@@ -7,6 +7,28 @@ import sys
 from pathlib import Path
 
 TEST_FUNC_PATTERN = re.compile(r"^func (Test(?:[^a-z]\w*)?)\s*\(\s*\w+\s+\*testing\.T\s*\)", re.MULTILINE)
+TEST_WEIGHTS = {
+    "tests/adoption": {
+        "TestInvitationObligations": 4,
+        "TestStandaloneLibraryAdoptionModes": 4,
+        "TestBookingAdoption": 3,
+        "TestData": 3,
+        "TestInvitationsRollout": 3,
+        "TestCache": 2,
+        "TestInvitationEventMailAdoption": 2,
+        "TestInvitations": 2,
+        "TestInventoryPaymentsSagaAdoption": 2,
+    },
+    "examples/invitations/integration": {
+        "TestEventMailReconcileAndRedrive": 3,
+        "TestInvitationEventMailDelivery": 3,
+        "TestInvitationMailDiagnosticSignalsAndRecovery": 3,
+        "TestInvitationMailProcessCrashAndNetworkRecovery": 3,
+        "TestInvitationMailRecovery": 3,
+        "TestInvitationRelayRunnerLifecycle": 3,
+        "TestInvitationsPublicationRepair": 3,
+    },
+}
 
 
 def list_packages(extra):
@@ -59,7 +81,15 @@ def select_test_shard(shard, pkg, parallel):
     if total < 1 or index >= total:
         sys.exit(f"Invalid test shard: {shard}")
     tests = list_package_tests(f"./{pkg}")
-    selected = [name for i, name in enumerate(tests) if i % total == index]
+    weights = TEST_WEIGHTS.get(pkg, {})
+    ordered = sorted(tests, key=lambda name: (-weights.get(name, 1), name))
+    buckets = [[] for _ in range(total)]
+    loads = [0] * total
+    for name in ordered:
+        bucket = min(range(total), key=lambda idx: (loads[idx], len(buckets[idx]), idx))
+        buckets[bucket].append(name)
+        loads[bucket] += weights.get(name, 1)
+    selected = sorted(buckets[index])
     if not selected:
         sys.exit(f"Shard {shard} matched no tests in {pkg}")
     pattern = "^(" + "|".join(re.escape(name) for name in selected) + ")$"
