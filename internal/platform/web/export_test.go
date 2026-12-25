@@ -1,3 +1,6 @@
 package web
 
-var ConfigureServerForTest = configureServer
+var (
+	ConfigureServerForTest   = configureServer
+	WriteTestCertPairForTest = writeTestCertPair
+)

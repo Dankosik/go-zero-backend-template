@@ -57,37 +57,49 @@ func TestOperationContextRespectsCallerReserve(t *testing.T) {
 }
 
 func TestParseTraceparentMatchesOTelExtractor(t *testing.T) {
-	cases := []string{
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-00",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-02",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-03",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-04",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-ff",
-		"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa01234567-01",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA01234567-01",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-0A",
-		"00-00000000000000000000000000000000-00f067aa01234567-01",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
-		"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01",
-		"00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736_00f067aa01234567-01",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567_01",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01-extra",
-		"",
-		"invalid",
+	cases := []struct {
+		raw   string
+		valid bool
+	}{
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01", true},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-00", true},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-02", true},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-03", true},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-04", false},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-ff", false},
+		{"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa01234567-01", false},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA01234567-01", false},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-0A", false},
+		{"00-00000000000000000000000000000000-00f067aa01234567-01", false},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", false},
+		{"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01", false},
+		{"00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01", false},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736_00f067aa01234567-01", false},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567_01", false},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01-extra", false},
+		{"", false},
+		{"invalid", false},
 	}
-	for _, raw := range cases {
-		got := correlation.ParseTraceparent(raw)
+	for _, tc := range cases {
+		got := correlation.ParseTraceparent(tc.raw)
+		if got.IsValid() != tc.valid {
+			t.Errorf("ParseTraceparent(%q).IsValid() = %t, want %t", tc.raw, got.IsValid(), tc.valid)
+		}
 		var want trace.SpanContext
-		if len(raw) == 55 && raw[:3] == "00-" {
+		if len(tc.raw) == 55 && tc.raw[:3] == "00-" {
 			want = trace.SpanContextFromContext(
-				propagation.TraceContext{}.Extract(t.Context(), propagation.MapCarrier{"traceparent": raw}),
+				propagation.TraceContext{}.Extract(t.Context(), propagation.MapCarrier{"traceparent": tc.raw}),
 			)
 		}
 		if !got.Equal(want) {
-			t.Errorf("ParseTraceparent(%q) = %+v, want %+v", raw, got, want)
+			t.Errorf("ParseTraceparent(%q) = %+v, want %+v", tc.raw, got, want)
 		}
+	}
+	parsed := correlation.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01")
+	if !parsed.IsRemote() || !parsed.IsSampled() ||
+		parsed.TraceID().String() != "4bf92f3577b34da6a3ce929d0e0e4736" ||
+		parsed.SpanID().String() != "00f067aa01234567" {
+		t.Fatalf("parsed traceparent = %+v", parsed)
 	}
 }
 

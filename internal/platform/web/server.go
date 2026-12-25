@@ -28,6 +28,7 @@ import (
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 type sanitizedTraceRouter struct {
@@ -213,7 +214,7 @@ func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, noSt
 		return nil, err
 	}
 	local.ConfigureTrace()
-	local.InstallSafeLogger()
+	safelog.Install()
 	server.Use(admission)
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
@@ -239,7 +240,7 @@ func IsHealthProbe(r *http.Request) bool {
 }
 
 func CloseUnread(w http.ResponseWriter, r *http.Request) {
-	if r.ContentLength != 0 {
+	if r.ProtoMajor == 1 && r.ContentLength != 0 {
 		w.Header().Set("Connection", "close")
 	}
 }
@@ -346,7 +347,7 @@ func ObserveOperation(w http.ResponseWriter, ref string, outcome local.Operation
 		return
 	}
 	if ref != "" {
-		if local.ValidOperationRef(ref) {
+		if correlation.ValidOperationRef(ref) {
 			rw.opRef = ref
 		} else {
 			rw.opRef = ""
@@ -514,7 +515,7 @@ func buildObservationFields(ctx context.Context, rw *response, interrupted error
 		)
 	}
 	if rw.opRef != "" {
-		if local.OperationRef(ctx) == "" {
+		if correlation.OperationRef(ctx) == "" {
 			logger = logger.WithFields(logx.Field("op_ref", rw.opRef))
 		}
 		spanAttrs = append(spanAttrs, attribute.String("operation.ref", rw.opRef))

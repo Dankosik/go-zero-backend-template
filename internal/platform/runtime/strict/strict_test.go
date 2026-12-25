@@ -72,3 +72,70 @@ func TestValidBareEmail(t *testing.T) {
 		}
 	}
 }
+
+func TestEqualFoldASCII(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"", "", true},
+		{"MaxWorkers", "maxworkers", true},
+		{"MAXWORKERS", "maxworkers", true},
+		{"a-z_09", "A-Z_09", true},
+		{"\u017f", "\u017f", true},
+		{"\u017f", "s", false},
+		{"\u017f", "S", false},
+		{"MaxByte\u017f", "MaxBytes", false},
+		{"\u212a", "k", false},
+		{"\u212a", "K", false},
+		{"MaxWor\u212aers", "MaxWorkers", false},
+		{"@", "`", false},
+		{"[", "{", false},
+		{"abc", "abcd", false},
+	} {
+		if got := strict.EqualFoldASCII(tc.a, tc.b); got != tc.want {
+			t.Errorf("EqualFoldASCII(%q, %q) = %t, want %t", tc.a, tc.b, got, tc.want)
+		}
+		if got := strict.EqualFoldASCII(tc.b, tc.a); got != tc.want {
+			t.Errorf("EqualFoldASCII(%q, %q) = %t, want %t", tc.b, tc.a, got, tc.want)
+		}
+	}
+}
+
+func TestLowerASCII(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"", "", true},
+		{"already_lower-09", "already_lower-09", true},
+		{"MaxWorkers", "maxworkers", true},
+		{"AZ@[`{", "az@[`{", true},
+		{"\u017f", "", false},
+		{"\u212a", "", false},
+		{"MaxWor\u212aers", "", false},
+		{"caf\u00e9", "", false},
+		{string([]byte{0x80}), "", false},
+	} {
+		got, ok := strict.LowerASCII(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("LowerASCII(%q) = (%q, %t), want (%q, %t)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestLowerASCIIZeroAllocOnLowercase(t *testing.T) {
+	const input = "already_lowercase_ascii_key"
+	allocs := testing.AllocsPerRun(50, func() {
+		got, ok := strict.LowerASCII(input)
+		if !ok || got != input {
+			t.Fatalf("LowerASCII(%q) = (%q, %t)", input, got, ok)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("LowerASCII(%q) allocated %.1f times, want 0", input, allocs)
+	}
+}

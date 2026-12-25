@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/zeromicro/go-zero/core/logx"
-	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/runtime/correlation"
 )
@@ -25,10 +24,6 @@ const (
 	OutcomeUnavailable  OperationOutcome = "unavailable"
 	OutcomeCanceled     OperationOutcome = "canceled"
 )
-
-func ValidOperationRef(ref string) bool {
-	return correlation.ValidOperationRef(ref)
-}
 
 func ValidOperationOutcome(outcome OperationOutcome) bool {
 	switch outcome {
@@ -70,16 +65,4 @@ func WithOperationRef(ctx context.Context, ref string) context.Context {
 	}
 	ctx = correlation.WithOperationRef(ctx, ref)
 	return logx.ContextWithFields(ctx, logx.Field("op_ref", ref))
-}
-
-func OperationRef(ctx context.Context) string {
-	return correlation.OperationRef(ctx)
-}
-
-func Traceparent(ctx context.Context) string {
-	return correlation.Traceparent(ctx)
-}
-
-func ParseTraceparent(s string) trace.SpanContext {
-	return correlation.ParseTraceparent(s)
 }

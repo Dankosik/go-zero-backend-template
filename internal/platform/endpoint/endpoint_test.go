@@ -2,6 +2,7 @@ package endpoint
 
 import (
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -80,6 +81,51 @@ func TestSameTarget(t *testing.T) {
 		}
 		if got := SameTarget(listen, tc.host, tc.port); got != tc.want {
 			t.Errorf("SameTarget(%s, %q, %d) = %t, want %t", tc.listen, tc.host, tc.port, got, tc.want)
+		}
+	}
+}
+
+func TestURLHost(t *testing.T) {
+	if URLHost(nil) {
+		t.Error("URLHost(nil) = true, want false")
+	}
+	for _, raw := range []string{
+		"https://127.0.0.1/path",
+		"https://192.0.2.10:8443/path",
+		"https://[::1]/path",
+		"https://[2001:db8::1]:8443/path",
+		"https://localhost/path",
+		"https://auth.example.test/realms/demo",
+		"https://peer-2.internal:8443/path",
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", raw, err)
+		}
+		if !URLHost(u) {
+			t.Errorf("URLHost(%q) = false, want true", raw)
+		}
+	}
+	for _, u := range []*url.URL{
+		{Scheme: "https", Host: ""},
+		{Scheme: "https", Host: "[0:0::1]"},
+		{Scheme: "https", Host: "[2001:0db8::1]"},
+		{Scheme: "https", Host: "0.0.0.0"},
+		{Scheme: "https", Host: "[::]"},
+		{Scheme: "https", Host: "[::ffff:127.0.0.1]"},
+		{Scheme: "https", Host: "224.0.0.1"},
+		{Scheme: "https", Host: "[ff02::1]"},
+		{Scheme: "https", Host: "[::1%lo0]"},
+		{Scheme: "https", Host: "[127.0.0.1]"},
+		{Scheme: "https", Host: "::1"},
+		{Scheme: "https", Host: "[example.test]"},
+		{Scheme: "https", Host: "127.00.0.1"},
+		{Scheme: "https", Host: "bad_host"},
+		{Scheme: "https", Host: "example.test."},
+		{Scheme: "https", Host: "Example.test"},
+	} {
+		if URLHost(u) {
+			t.Errorf("URLHost(%q) = true, want false", u.Host)
 		}
 	}
 }

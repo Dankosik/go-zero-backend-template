@@ -14,7 +14,32 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/runtime/safelog"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
+
+func emit(t *testing.T, fn func(logx.Writer)) (string, map[string]any) {
+	t.Helper()
+	var buf bytes.Buffer
+	fn(safelog.NewWriter(logx.NewWriter(&buf)))
+	raw := strings.TrimSpace(buf.String())
+	if raw == "" || strings.Contains(raw, "\n") {
+		t.Fatalf("expected single log line, got %q", buf.String())
+	}
+	var entry map[string]any
+	if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+		t.Fatalf("unmarshal log %q: %v", raw, err)
+	}
+	return raw, entry
+}
+
+func assertNoLeak(t *testing.T, raw string, forbidden ...string) {
+	t.Helper()
+	for _, secret := range forbidden {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("safe log writer leaked %q: %s", secret, raw)
+		}
+	}
+}
 
 func TestWriterFiltersUnknownFieldsAndRawErrors(t *testing.T) {
 	const (
@@ -22,89 +47,126 @@ func TestWriterFiltersUnknownFieldsAndRawErrors(t *testing.T) {
 		nested   = "nested-secret-marker"
 		provider = "provider-body-marker"
 	)
-	var buf bytes.Buffer
-	writer := safelog.NewWriter(logx.NewWriter(&buf))
 
-	writer.Info("http request",
-		logx.Field("method", "POST"),
-		logx.Field("route", "/v1/invitations/:id"),
-		logx.Field("status", 201),
-		logx.Field("op_ref", "0123456789abcdef"),
-		logx.Field("op_outcome", "created"),
-		logx.Field("email", marker),
-		logx.Field("token", "Bearer eyJsecret"),
-		logx.Field("provider_body", provider),
-		logx.Field("reason", marker),
-		logx.Field("cause", "http:"+provider),
-	)
-	writer.Error("listen tcp 127.0.0.1:8443: bind: address already in use")
-	writer.Error(fmt.Errorf("wrap: %w", errors.New(nested)).Error())
-	writer.Error(errors.New(nested))
-	writer.Debug("debug: " + marker)
-	writer.Slow("slow: "+marker, logx.Field("secret", marker), logx.Field("phase", "acquire"))
-	writer.Stat("stat: "+marker, logx.Field("secret", marker), logx.Field("acquired", 1))
-	writer.Info("Got signal terminated, shutting down...")
-	writer.Info("Got signal " + marker + ", shutting down...")
-	writer.Info("Still alive after 4s, going to force kill the process...")
-	writer.Info("Still alive after 0s, going to force kill the process...")
-	writer.Info("Still alive after -4s, going to force kill the process...")
-	writer.Info("Still alive after 4.0s, going to force kill the process...")
-	writer.Info("Still alive after 127.0.0.1, going to force kill the process...")
-	writer.Stack("panic: " + marker)
-	writer.Severe("fatal: " + marker)
-	writer.Alert("alert: " + marker)
+	t.Run("structured_info_keeps_allowlisted_and_drops_disallowed", func(t *testing.T) {
+		raw, entry := emit(t, func(w logx.Writer) {
+			w.Info("http request",
+				logx.Field("method", "POST"),
+				logx.Field("route", "/v1/invitations/:id"),
+				logx.Field("status", 201),
+				logx.Field("op_ref", "0123456789abcdef"),
+				logx.Field("op_outcome", "created"),
+				logx.Field("email", marker),
+				logx.Field("token", "Bearer eyJsecret"),
+				logx.Field("provider_body", provider),
+				logx.Field("reason", marker),
+				logx.Field("cause", "http:"+provider),
+			)
+		})
+		assertNoLeak(t, raw, marker, provider, "eyJsecret", `"email"`, `"token"`, `"provider_body"`)
+		if entry["content"] != "http request" || entry["op_ref"] != "0123456789abcdef" || entry["op_outcome"] != "created" || entry["status"] != float64(201) {
+			t.Fatalf("unexpected filtered record: %v", entry)
+		}
+		for _, dropped := range []string{"reason", "cause", "email", "token", "provider_body"} {
+			if _, present := entry[dropped]; present {
+				t.Fatalf("disallowed field %q survived filter: %v", dropped, entry)
+			}
+		}
+	})
 
-	out := buf.String()
-	for _, forbidden := range []string{
-		marker, nested, provider, "eyJsecret", "127.0.0.1", "8443",
-		"address already in use", `"email"`, `"token"`, `"provider_body"`, `"secret"`,
-	} {
-		if strings.Contains(out, forbidden) {
-			t.Fatalf("safe log writer leaked %q: %s", forbidden, out)
+	t.Run("raw_errors_and_control_levels_redacted", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			write     func(logx.Writer)
+			forbidden []string
+		}{
+			{
+				name:      "bind_error",
+				write:     func(w logx.Writer) { w.Error("listen tcp 127.0.0.1:8443: bind: address already in use") },
+				forbidden: []string{"127.0.0.1", "8443", "address already in use"},
+			},
+			{
+				name:      "wrapped_error_string",
+				write:     func(w logx.Writer) { w.Error(fmt.Errorf("wrap: %w", errors.New(nested)).Error()) },
+				forbidden: []string{nested},
+			},
+			{
+				name:      "error_value",
+				write:     func(w logx.Writer) { w.Error(errors.New(nested)) },
+				forbidden: []string{nested},
+			},
+			{
+				name:      "debug",
+				write:     func(w logx.Writer) { w.Debug("debug: " + marker) },
+				forbidden: []string{marker},
+			},
+			{
+				name:      "stack",
+				write:     func(w logx.Writer) { w.Stack("panic: " + marker) },
+				forbidden: []string{marker},
+			},
+			{
+				name:      "severe",
+				write:     func(w logx.Writer) { w.Severe("fatal: " + marker) },
+				forbidden: []string{marker},
+			},
+			{
+				name:      "alert",
+				write:     func(w logx.Writer) { w.Alert("alert: " + marker) },
+				forbidden: []string{marker},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, entry := emit(t, tc.write)
+				assertNoLeak(t, raw, tc.forbidden...)
+				if entry["content"] != "redacted_log_message" {
+					t.Fatalf("entry was not redacted: %v", entry)
+				}
+			})
 		}
-	}
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 17 {
-		t.Fatalf("got %d log lines, want 17: %s", len(lines), out)
-	}
-	if !strings.Contains(out, "Got signal terminated, shutting down...") || !strings.Contains(out, "Still alive after 4s, going to force kill the process...") {
-		t.Fatalf("safe log writer dropped shutdown lifecycle logs: %s", out)
-	}
-	var first map[string]any
-	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
-		t.Fatal(err)
-	}
-	if first["content"] != "http request" || first["op_ref"] != "0123456789abcdef" || first["op_outcome"] != "created" || first["status"] != float64(201) {
-		t.Fatalf("unexpected filtered record: %v", first)
-	}
-	for _, dropped := range []string{"reason", "cause", "email", "token", "provider_body"} {
-		if _, present := first[dropped]; present {
-			t.Fatalf("disallowed field %q survived filter: %v", dropped, first)
+	})
+
+	t.Run("slow_and_stat_redact_message_but_preserve_safe_fields", func(t *testing.T) {
+		slowRaw, slowEntry := emit(t, func(w logx.Writer) {
+			w.Slow("slow: "+marker, logx.Field("secret", marker), logx.Field("phase", "acquire"))
+		})
+		assertNoLeak(t, slowRaw, marker, `"secret"`)
+		if slowEntry["content"] != "redacted_log_message" || slowEntry["phase"] != "acquire" {
+			t.Fatalf("unexpected slow entry: %v", slowEntry)
 		}
-	}
-	for _, idx := range []int{1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16} {
-		var entry map[string]any
-		if err := json.Unmarshal([]byte(lines[idx]), &entry); err != nil {
-			t.Fatalf("unmarshal line %d: %v", idx, err)
+
+		statRaw, statEntry := emit(t, func(w logx.Writer) {
+			w.Stat("stat: "+marker, logx.Field("secret", marker), logx.Field("acquired", 1))
+		})
+		assertNoLeak(t, statRaw, marker, `"secret"`)
+		if statEntry["content"] != "redacted_log_message" || statEntry["acquired"] != float64(1) {
+			t.Fatalf("unexpected stat entry: %v", statEntry)
 		}
-		if entry["content"] != "redacted_log_message" {
-			t.Fatalf("line %d was not redacted: %v", idx, entry)
+	})
+
+	t.Run("shutdown_lifecycle_messages", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			msg  string
+			want string
+		}{
+			{"valid_signal", "Got signal terminated, shutting down...", "Got signal terminated, shutting down..."},
+			{"invalid_signal", "Got signal " + marker + ", shutting down...", "redacted_log_message"},
+			{"valid_force_kill_duration", "Still alive after 4s, going to force kill the process...", "Still alive after 4s, going to force kill the process..."},
+			{"zero_duration", "Still alive after 0s, going to force kill the process...", "redacted_log_message"},
+			{"negative_duration", "Still alive after -4s, going to force kill the process...", "redacted_log_message"},
+			{"non_canonical_duration", "Still alive after 4.0s, going to force kill the process...", "redacted_log_message"},
+			{"ip_in_duration_slot", "Still alive after 127.0.0.1, going to force kill the process...", "redacted_log_message"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, entry := emit(t, func(w logx.Writer) { w.Info(tc.msg) })
+				assertNoLeak(t, raw, marker, "127.0.0.1")
+				if entry["content"] != tc.want {
+					t.Fatalf("content = %v, want %q", entry["content"], tc.want)
+				}
+			})
 		}
-	}
-	var slowEntry map[string]any
-	if err := json.Unmarshal([]byte(lines[5]), &slowEntry); err != nil {
-		t.Fatal(err)
-	}
-	if slowEntry["phase"] != "acquire" {
-		t.Fatalf("allowed slow field dropped: %v", slowEntry)
-	}
-	var statEntry map[string]any
-	if err := json.Unmarshal([]byte(lines[6]), &statEntry); err != nil {
-		t.Fatal(err)
-	}
-	if statEntry["acquired"] != float64(1) {
-		t.Fatalf("allowed stat field dropped: %v", statEntry)
-	}
+	})
 }
 
 func TestNewWriterIdempotentAndInstallStderr(t *testing.T) {
@@ -114,10 +176,7 @@ func TestNewWriterIdempotentAndInstallStderr(t *testing.T) {
 		t.Fatal("NewWriter wrapped an existing safe writer twice")
 	}
 
-	prevWriter := logx.Reset()
-	t.Cleanup(func() {
-		logx.SetWriter(prevWriter)
-	})
+	t.Cleanup(safelog.Install)
 
 	origOut, origErr := os.Stdout, os.Stderr
 	outR, outW, err := os.Pipe()
@@ -170,56 +229,90 @@ func TestNewWriterIdempotentAndInstallStderr(t *testing.T) {
 	}
 }
 
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 func TestInstallConcurrentAndDefinedStringReason(t *testing.T) {
-	type definedReason string
-	var buf bytes.Buffer
-	writer := safelog.NewWriter(logx.NewWriter(&buf))
-	writer.Info("inbox_quarantined", logx.Field("reason", definedReason("invalid")))
-	writer.Info("inbox_quarantined", logx.Field("reason", string(definedReason("invalid"))))
-	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("got %d lines, want 2: %s", len(lines), buf.String())
-	}
-	if strings.Contains(lines[0], `"reason"`) {
-		t.Fatalf("defined string unexpectedly passed string type check: %s", lines[0])
-	}
-	if !strings.Contains(lines[1], `"reason":"invalid"`) {
-		t.Fatalf("converted string reason was dropped: %s", lines[1])
-	}
-
-	var captured syncBuffer
-	prev := logx.Reset()
-	t.Cleanup(func() { logx.SetWriter(prev) })
-	logx.SetWriter(logx.NewWriter(&captured))
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() {
-			safelog.Install()
+	t.Run("defined_string_type_dropped_until_converted", func(t *testing.T) {
+		type definedReason string
+		_, dropped := emit(t, func(w logx.Writer) {
+			w.Info("inbox_quarantined", logx.Field("reason", definedReason("invalid")))
 		})
-	}
-	wg.Wait()
-	logx.Infow("http request", logx.Field("method", "GET"), logx.Field("secret", "private-leak"))
-	out := captured.String()
-	if !strings.Contains(out, `"method":"GET"`) || strings.Contains(out, "private-leak") {
-		t.Fatalf("concurrent Install lost custom writer or sanitization: %q", out)
-	}
+		if _, present := dropped["reason"]; present {
+			t.Fatalf("defined string unexpectedly passed string type check: %v", dropped)
+		}
+		_, kept := emit(t, func(w logx.Writer) {
+			w.Info("inbox_quarantined", logx.Field("reason", string(definedReason("invalid"))))
+		})
+		if kept["reason"] != "invalid" {
+			t.Fatalf("converted string reason was dropped: %v", kept)
+		}
+	})
+
+	t.Run("concurrent_install_and_logging_preserves_override_and_sanitization", func(t *testing.T) {
+		var captured safelogtest.Buffer
+		t.Cleanup(safelog.InstallWriter(&captured))
+
+		const (
+			workers = 8
+			iters   = 25
+			secret  = "private-concurrent-leak"
+		)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for range iters {
+					safelog.Install()
+				}
+			})
+			wg.Go(func() {
+				for range iters {
+					logx.Infow("http request", logx.Field("method", "GET"), logx.Field("secret", secret))
+				}
+			})
+		}
+		wg.Wait()
+
+		out := captured.String()
+		if strings.Contains(out, secret) {
+			t.Fatalf("concurrent Install leaked secret: %q", out)
+		}
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) != workers*iters {
+			t.Fatalf("captured %d log lines, want %d", len(lines), workers*iters)
+		}
+		for i, line := range lines {
+			if !strings.Contains(line, `"method":"GET"`) {
+				t.Fatalf("line %d lost structured field: %q", i, line)
+			}
+		}
+	})
+
+	t.Run("safelogtest_capture_and_discard_restore_cleanly", func(t *testing.T) {
+		outer := safelogtest.Capture(t)
+		logx.Infow("http request", logx.Field("method", "GET"), logx.Field("secret", "outer-secret"))
+		if got := outer.Content(); !strings.Contains(got, `"method":"GET"`) || strings.Contains(got, "outer-secret") {
+			t.Fatalf("outer capture = %q", got)
+		}
+		if string(outer.Bytes()) != outer.String() {
+			t.Fatalf("Bytes() and String() diverged")
+		}
+		outer.Reset()
+		if outer.String() != "" {
+			t.Fatalf("Reset did not clear buffer: %q", outer.String())
+		}
+
+		t.Run("inner_discard", func(t *testing.T) {
+			safelogtest.Discard(t)
+			safelog.Install()
+			logx.Infow("http request", logx.Field("method", "POST"))
+		})
+		if outer.String() != "" {
+			t.Fatalf("discarded log leaked to outer buffer: %q", outer.String())
+		}
+
+		logx.Infow("http request", logx.Field("method", "DELETE"))
+		if !strings.Contains(outer.String(), `"method":"DELETE"`) {
+			t.Fatalf("outer capture was not restored after inner Discard: %q", outer.String())
+		}
+	})
 }
 
 func TestWriterTightensMessagesCallerDurationAndStructuredFields(t *testing.T) {
@@ -231,188 +324,175 @@ func TestWriterTightensMessagesCallerDurationAndStructuredFields(t *testing.T) {
 		"SELECT * FROM users",
 		"127.0.0.1:8443",
 	}
-
-	var leaked bytes.Buffer
-	writer := safelog.NewWriter(logx.NewWriter(&leaked))
-	for _, secret := range secrets {
-		writer.Info(secret)
-		writer.Info("Got signal " + secret + ", shutting down...")
-		writer.Info("http request",
-			logx.Field("caller", secret),
-			logx.Field("duration", secret),
-			logx.Field("code", secret),
-			logx.Field("grpc_code", secret),
-			logx.Field("caller_kind", secret),
-			logx.Field("access_reason", secret),
-			logx.Field("op_outcome", secret),
-			logx.Field("degraded", secret),
-			logx.Field("peer", secret),
-			logx.Field("phase", secret),
-			logx.Field("outcome", secret),
-			logx.Field("cause", secret),
-			logx.Field("queue", secret),
-			logx.Field("kind", secret),
-			logx.Field("reason", secret),
-			logx.Field("action", secret),
-		)
+	checkedFields := []string{
+		"caller", "duration", "code", "grpc_code", "caller_kind", "access_reason",
+		"op_outcome", "degraded", "peer", "phase", "outcome", "cause", "queue", "kind", "reason", "action",
 	}
-	writer.Info("http request",
-		logx.Field("caller", "../web/server.go:1"),
-		logx.Field("duration", "-4s"),
-		logx.Field("grpc_code", "SecretCode"),
-		logx.Field("code", "SecretCode"),
-	)
-	writer.Info("http request",
-		logx.Field("caller", "web/.go:1"),
-		logx.Field("duration", "0"),
-	)
-	writer.Info("http request",
-		logx.Field("caller", "web/server.go:0"),
-		logx.Field("duration", "1.ms"),
-	)
-	writer.Info("http request",
-		logx.Field("caller", "web/server.go:1:2"),
-		logx.Field("duration", "+4s"),
-	)
 
-	out := leaked.String()
-	for _, forbidden := range append(secrets,
-		"../web/server.go:1", "web/.go:1", "web/server.go:0", "web/server.go:1:2",
-		"-4s", "1.ms", "+4s", "SecretCode",
-	) {
-		if strings.Contains(out, forbidden) {
-			t.Fatalf("safe log writer leaked %q: %s", forbidden, out)
-		}
-	}
-	for i, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		var entry map[string]any
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			t.Fatalf("unmarshal line %d: %v", i, err)
-		}
-		for _, field := range []string{
-			"caller", "duration", "code", "grpc_code", "caller_kind", "access_reason",
-			"op_outcome", "degraded", "peer", "phase", "outcome", "cause", "queue", "kind", "reason", "action",
-		} {
-			if _, ok := entry[field]; ok {
-				t.Fatalf("line %d kept invalid field %q: %v", i, field, entry)
+	t.Run("secrets_redacted_and_dropped_across_fields", func(t *testing.T) {
+		for _, secret := range secrets {
+			rawMsg, msgEntry := emit(t, func(w logx.Writer) { w.Info(secret) })
+			assertNoLeak(t, rawMsg, secret)
+			if msgEntry["content"] != "redacted_log_message" {
+				t.Fatalf("secret message %q not redacted: %v", secret, msgEntry)
+			}
+
+			rawSig, sigEntry := emit(t, func(w logx.Writer) { w.Info("Got signal " + secret + ", shutting down...") })
+			assertNoLeak(t, rawSig, secret)
+			if sigEntry["content"] != "redacted_log_message" {
+				t.Fatalf("secret signal %q not redacted: %v", secret, sigEntry)
+			}
+
+			fields := make([]logx.LogField, 0, len(checkedFields))
+			for _, key := range checkedFields {
+				fields = append(fields, logx.Field(key, secret))
+			}
+			rawFields, fieldEntry := emit(t, func(w logx.Writer) { w.Info("http request", fields...) })
+			assertNoLeak(t, rawFields, secret)
+			for _, key := range checkedFields {
+				if _, present := fieldEntry[key]; present {
+					t.Fatalf("field %q kept secret %q: %v", key, secret, fieldEntry)
+				}
 			}
 		}
-		if i < len(secrets)*3 && i%3 != 2 && entry["content"] != "redacted_log_message" {
-			t.Fatalf("line %d failed to redact secret message: %v", i, entry)
-		}
-	}
+	})
 
-	var valid bytes.Buffer
-	okWriter := safelog.NewWriter(logx.NewWriter(&valid))
-	validMessages := []string{
-		"http request",
-		"rpc",
-		"rpc client",
-		"river attempt",
-		"audit_ready",
-		"http_transport_error",
-		"telemetry delivery failed",
-		"Got signal terminated, shutting down...",
-		"Got signal user defined signal 1, shutting down...",
-		"Got signal 15, shutting down...",
-		"Still alive after 4s, going to force kill the process...",
-	}
-	for _, msg := range validMessages {
-		okWriter.Info(msg)
-	}
-	okWriter.Info("http request",
-		logx.Field("caller", "web/server.go:465"),
-		logx.Field("duration", "3.9ms"),
-		logx.Field("code", "invalid_request"),
-		logx.Field("grpc_code", "DeadlineExceeded"),
-		logx.Field("cause", "42501"),
-		logx.Field("kind", "mail_send_v1"),
-		logx.Field("reason", "context canceled"),
-		logx.Field("peer", "rates"),
-		logx.Field("queue", "mail"),
-	)
-	okWriter.Info("river attempt",
-		logx.Field("caller", "rpcclient/client.go:249"),
-		logx.Field("duration", "0.2ms"),
-		logx.Field("code", "PermissionDenied"),
-		logx.Field("grpc_code", "OK"),
-		logx.Field("cause", "40P01"),
-		logx.Field("kind", "order_draft_expiry_v1"),
-		logx.Field("reason", "payment_unconfirmed"),
-	)
-	for _, dur := range []string{"0.0ms", "100ms", "1000.0ms", "4s", "1m0s", "1µs"} {
-		okWriter.Info("rpc", logx.Field("duration", dur))
-	}
-	for _, sqlstate := range []string{"57014", "23505", "40001", "57P01"} {
-		okWriter.Info("notes postgres", logx.Field("cause", sqlstate))
-	}
+	t.Run("malformed_caller_duration_and_codes_dropped", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			fields    []logx.LogField
+			forbidden []string
+		}{
+			{
+				name: "traversal_negative_and_unknown_code",
+				fields: []logx.LogField{
+					logx.Field("caller", "../web/server.go:1"),
+					logx.Field("duration", "-4s"),
+					logx.Field("grpc_code", "SecretCode"),
+					logx.Field("code", "SecretCode"),
+				},
+				forbidden: []string{"../web/server.go:1", "-4s", "SecretCode"},
+			},
+			{
+				name: "dotfile_and_unitless_duration",
+				fields: []logx.LogField{
+					logx.Field("caller", "web/.go:1"),
+					logx.Field("duration", "0"),
+				},
+				forbidden: []string{"web/.go:1"},
+			},
+			{
+				name: "zero_line_and_trailing_dot_duration",
+				fields: []logx.LogField{
+					logx.Field("caller", "web/server.go:0"),
+					logx.Field("duration", "1.ms"),
+				},
+				forbidden: []string{"web/server.go:0", "1.ms"},
+			},
+			{
+				name: "extra_colon_and_plus_duration",
+				fields: []logx.LogField{
+					logx.Field("caller", "web/server.go:1:2"),
+					logx.Field("duration", "+4s"),
+				},
+				forbidden: []string{"web/server.go:1:2", "+4s"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, entry := emit(t, func(w logx.Writer) { w.Info("http request", tc.fields...) })
+				assertNoLeak(t, raw, tc.forbidden...)
+				for _, f := range tc.fields {
+					if _, present := entry[f.Key]; present {
+						t.Fatalf("kept invalid field %q: %v", f.Key, entry)
+					}
+				}
+			})
+		}
+	})
 
-	validLines := strings.Split(strings.TrimSpace(valid.String()), "\n")
-	wantLines := len(validMessages) + 2 + 6 + 4
-	if len(validLines) != wantLines {
-		t.Fatalf("got %d valid lines, want %d: %s", len(validLines), wantLines, valid.String())
-	}
-	for i, wantMsg := range validMessages {
-		var entry map[string]any
-		if err := json.Unmarshal([]byte(validLines[i]), &entry); err != nil {
-			t.Fatalf("unmarshal valid message %d: %v", i, err)
+	t.Run("valid_messages_preserved", func(t *testing.T) {
+		for _, msg := range []string{
+			"http request",
+			"rpc",
+			"rpc client",
+			"river attempt",
+			"audit_ready",
+			"http_transport_error",
+			"telemetry delivery failed",
+			"Got signal terminated, shutting down...",
+			"Got signal user defined signal 1, shutting down...",
+			"Got signal 15, shutting down...",
+			"Still alive after 4s, going to force kill the process...",
+		} {
+			_, entry := emit(t, func(w logx.Writer) { w.Info(msg) })
+			if entry["content"] != msg {
+				t.Fatalf("valid message got %v, want %q", entry["content"], msg)
+			}
 		}
-		if entry["content"] != wantMsg {
-			t.Fatalf("valid message %d got %q, want %q", i, entry["content"], wantMsg)
+	})
+
+	t.Run("valid_structured_fields_preserved", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			msg  string
+			want map[string]string
+		}{
+			{
+				name: "http_request",
+				msg:  "http request",
+				want: map[string]string{
+					"caller":    "web/server.go:465",
+					"duration":  "3.9ms",
+					"code":      "invalid_request",
+					"grpc_code": "DeadlineExceeded",
+					"cause":     "42501",
+					"kind":      "mail_send_v1",
+					"reason":    "context canceled",
+					"peer":      "rates",
+					"queue":     "mail",
+				},
+			},
+			{
+				name: "river_attempt",
+				msg:  "river attempt",
+				want: map[string]string{
+					"caller":    "rpcclient/client.go:249",
+					"duration":  "0.2ms",
+					"code":      "PermissionDenied",
+					"grpc_code": "OK",
+					"cause":     "40P01",
+					"kind":      "order_draft_expiry_v1",
+					"reason":    "payment_unconfirmed",
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fields := make([]logx.LogField, 0, len(tc.want))
+				for k, v := range tc.want {
+					fields = append(fields, logx.Field(k, v))
+				}
+				_, entry := emit(t, func(w logx.Writer) { w.Info(tc.msg, fields...) })
+				for k, want := range tc.want {
+					if entry[k] != want {
+						t.Fatalf("entry[%q] = %v, want %q", k, entry[k], want)
+					}
+				}
+			})
 		}
-	}
-	var rec1 map[string]any
-	if err := json.Unmarshal([]byte(validLines[len(validMessages)]), &rec1); err != nil {
-		t.Fatal(err)
-	}
-	for k, want := range map[string]string{
-		"caller":    "web/server.go:465",
-		"duration":  "3.9ms",
-		"code":      "invalid_request",
-		"grpc_code": "DeadlineExceeded",
-		"cause":     "42501",
-		"kind":      "mail_send_v1",
-		"reason":    "context canceled",
-		"peer":      "rates",
-		"queue":     "mail",
-	} {
-		if rec1[k] != want {
-			t.Fatalf("rec1[%q] = %v, want %q", k, rec1[k], want)
+	})
+
+	t.Run("valid_durations_and_sqlstates_preserved", func(t *testing.T) {
+		for _, dur := range []string{"0.0ms", "100ms", "1000.0ms", "4s", "1m0s", "1µs"} {
+			_, entry := emit(t, func(w logx.Writer) { w.Info("rpc", logx.Field("duration", dur)) })
+			if entry["duration"] != dur {
+				t.Fatalf("duration %q got %v", dur, entry["duration"])
+			}
 		}
-	}
-	var rec2 map[string]any
-	if err := json.Unmarshal([]byte(validLines[len(validMessages)+1]), &rec2); err != nil {
-		t.Fatal(err)
-	}
-	for k, want := range map[string]string{
-		"caller":    "rpcclient/client.go:249",
-		"duration":  "0.2ms",
-		"code":      "PermissionDenied",
-		"grpc_code": "OK",
-		"cause":     "40P01",
-		"kind":      "order_draft_expiry_v1",
-		"reason":    "payment_unconfirmed",
-	} {
-		if rec2[k] != want {
-			t.Fatalf("rec2[%q] = %v, want %q", k, rec2[k], want)
+		for _, sqlstate := range []string{"57014", "23505", "40001", "57P01"} {
+			_, entry := emit(t, func(w logx.Writer) { w.Info("notes postgres", logx.Field("cause", sqlstate)) })
+			if entry["cause"] != sqlstate {
+				t.Fatalf("cause %q got %v", sqlstate, entry["cause"])
+			}
 		}
-	}
-	for i, wantDur := range []string{"0.0ms", "100ms", "1000.0ms", "4s", "1m0s", "1µs"} {
-		var entry map[string]any
-		if err := json.Unmarshal([]byte(validLines[len(validMessages)+2+i]), &entry); err != nil {
-			t.Fatal(err)
-		}
-		if entry["duration"] != wantDur {
-			t.Fatalf("duration entry %d got %v, want %q", i, entry["duration"], wantDur)
-		}
-	}
-	for i, wantCause := range []string{"57014", "23505", "40001", "57P01"} {
-		var entry map[string]any
-		if err := json.Unmarshal([]byte(validLines[len(validMessages)+8+i]), &entry); err != nil {
-			t.Fatal(err)
-		}
-		if entry["cause"] != wantCause {
-			t.Fatalf("cause entry %d got %v, want %q", i, entry["cause"], wantCause)
-		}
-	}
+	})
 }

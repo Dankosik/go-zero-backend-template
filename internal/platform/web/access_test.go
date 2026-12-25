@@ -12,13 +12,13 @@ import (
 	"testing"
 
 	"github.com/zeromicro/go-zero/core/logx"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -59,7 +59,7 @@ func TestAccessInHTTPCompletion(t *testing.T) {
 				}
 			}})
 			serve := mounted(t, nil, routes...)
-			logs := logtest.NewCollector(t)
+			logs := safelogtest.Capture(t)
 			recorder.Reset()
 			r := httptest.NewRequest(http.MethodPost, "/items/"+marker, strings.NewReader(marker+"@example.test"))
 			r.Header.Set("Authorization", "Bearer "+marker)
@@ -97,7 +97,7 @@ func TestAccessDropsUnrecognizedValues(t *testing.T) {
 			web.ObserveAccess(w, tc.kind, tc.reason)
 			web.Problem(w, 403)
 		}})
-		logs := logtest.NewCollector(t)
+		logs := safelogtest.Capture(t)
 		checkProblem(t, get(serve, "/"), 403, "forbidden")
 		checkAccessFields(t, logs.Bytes(), tc.wantKind, tc.wantReason)
 		if strings.Contains(logs.String(), marker) {
@@ -156,7 +156,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 		web.ObserveOperation(w, "fedcba9876543210", local.OutcomeCreated)
 		web.ObserveDegraded(w, staleRead)
 	}})
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.Capture(t)
 	w := httptest.NewRecorder()
 	serve(w, httptest.NewRequest(http.MethodPost, "/items", http.NoBody))
 	if w.Code != http.StatusCreated {
@@ -215,7 +215,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 
 func TestHTTPMetricsClassification(t *testing.T) {
 	reader := oteltest.RecordMetrics(t)
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 
 	var isReady atomic.Bool
 	isReady.Store(true)

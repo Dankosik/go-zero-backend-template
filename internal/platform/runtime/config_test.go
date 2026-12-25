@@ -270,6 +270,7 @@ MaxBytes: 512
 		{"ignored json tag", valid + "Ignored: secret\n", false, false, 0},
 		{"delimiter mismatch", strings.Replace(valid, "MaxBytes", "max_bytes", 1), false, false, 0},
 		{"unicode fold mismatch", strings.Replace(valid, "MaxBytes", "MaxByte\u017f", 1), false, false, 0},
+		{"kelvin fold map key", valid + "Labels:\n  \u212aey: dev\n", false, false, 0},
 		{"duplicate field", valid + "MaxBytes: 256\n", false, false, 0},
 		{"case collision", valid + "maxbytes: 256\n", false, false, 0},
 		{"map case collision", valid + "Labels:\n  Env: prod\n  env: dev\n", false, false, 0},
@@ -319,6 +320,7 @@ func TestLoadSupportsGoZeroTagsAndRejectsUnicodeFoldMismatch(t *testing.T) {
 	}
 	for _, input := range []string{
 		"Name: demo\nMaxWorker\u017f: 8\n",
+		"Name: demo\nMaxWor\u212aers: 8\n",
 		"Name: demo\nRequestTimeoutMilli\u017f: 500\n",
 	} {
 		if err := os.WriteFile(file, []byte(input), 0o600); err != nil {
@@ -328,5 +330,38 @@ func TestLoadSupportsGoZeroTagsAndRejectsUnicodeFoldMismatch(t *testing.T) {
 		if err := Load(file, &folded); err == nil {
 			t.Fatalf("Load accepted Unicode case-folded key %q: %+v", input, folded)
 		}
+		if err := LoadWithOptional(file, &folded); err == nil {
+			t.Fatalf("LoadWithOptional accepted Unicode case-folded key %q: %+v", input, folded)
+		}
+	}
+}
+
+func TestParseConfigFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		defaultFile string
+		args        []string
+		want        string
+		ok          bool
+	}{
+		{"uses_default", "etc/app.yaml", nil, "etc/app.yaml", true},
+		{"explicit_flag", "etc/app.yaml", []string{"-f", "custom.yaml"}, "custom.yaml", true},
+		{"explicit_equals_no_default", "", []string{"-f=custom.yaml"}, "custom.yaml", true},
+		{"missing_when_no_default", "", nil, "", false},
+		{"blank_default", "   ", nil, "", false},
+		{"blank_flag_value", "etc/app.yaml", []string{"-f", ""}, "", false},
+		{"whitespace_flag_value", "etc/app.yaml", []string{"-f", " \t "}, "", false},
+		{"duplicate_flag", "etc/app.yaml", []string{"-f", "a.yaml", "-f", "b.yaml"}, "", false},
+		{"extra_positional_arg", "etc/app.yaml", []string{"-f", "a.yaml", "extra"}, "", false},
+		{"positional_only", "etc/app.yaml", []string{"extra"}, "", false},
+		{"unknown_flag", "etc/app.yaml", []string{"-x", "1"}, "", false},
+		{"help_flag", "etc/app.yaml", []string{"-h"}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseConfigFlag("sample", tc.defaultFile, tc.args)
+			if (err == nil) != tc.ok || got != tc.want {
+				t.Fatalf("ParseConfigFlag(%q, %q) = (%q, %v), want (%q, ok=%t)", tc.defaultFile, tc.args, got, err, tc.want, tc.ok)
+			}
+		})
 	}
 }

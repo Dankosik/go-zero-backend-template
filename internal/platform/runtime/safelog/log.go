@@ -1,6 +1,7 @@
 package safelog
 
 import (
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -11,7 +12,10 @@ import (
 
 const redactedLogMessage = "redacted_log_message"
 
-var installMu sync.Mutex
+var (
+	installMu sync.Mutex
+	override  logx.Writer
+)
 
 type safeLogWriter struct {
 	inner logx.Writer
@@ -30,13 +34,39 @@ func NewWriter(inner logx.Writer) logx.Writer {
 func Install() {
 	installMu.Lock()
 	defer installMu.Unlock()
-	logx.SetWriter(NewWriter(logx.Reset()))
+	if override != nil {
+		logx.SetWriter(override)
+		return
+	}
+	logx.SetWriter(NewWriter(logx.NewWriter(os.Stdout)))
 }
 
 func InstallStderr() {
 	installMu.Lock()
 	defer installMu.Unlock()
 	logx.SetWriter(NewWriter(logx.NewWriter(os.Stderr)))
+}
+
+func InstallWriter(out io.Writer) func() {
+	if out == nil {
+		out = io.Discard
+	}
+	next := NewWriter(logx.NewWriter(out))
+	installMu.Lock()
+	prev := override
+	override = next
+	logx.SetWriter(next)
+	installMu.Unlock()
+	return sync.OnceFunc(func() {
+		installMu.Lock()
+		defer installMu.Unlock()
+		override = prev
+		if prev != nil {
+			logx.SetWriter(prev)
+			return
+		}
+		logx.SetWriter(NewWriter(logx.NewWriter(os.Stdout)))
+	})
 }
 
 func (w *safeLogWriter) Alert(any) {
@@ -145,25 +175,7 @@ func safeCallerValue(s string) bool {
 }
 
 func safeMessageValue(s string) bool {
-	if s == "" || len(s) > 80 {
-		return false
-	}
-	prevSep := true
-	for i := range len(s) {
-		c := s[i]
-		if c == ' ' || c == '_' {
-			if prevSep {
-				return false
-			}
-			prevSep = true
-			continue
-		}
-		if c < 'a' || c > 'z' {
-			return false
-		}
-		prevSep = false
-	}
-	return !prevSep
+	return isDelimitedLower(s, 80, " _")
 }
 
 func safeSignalValue(s string) bool {
@@ -176,25 +188,7 @@ func safeSignalValue(s string) bool {
 	if len(s) >= 2 && s[len(s)-2] == ' ' && (s[len(s)-1] == '1' || s[len(s)-1] == '2') {
 		s = s[:len(s)-2]
 	}
-	if s == "" {
-		return false
-	}
-	prevSpace := true
-	for i := range len(s) {
-		c := s[i]
-		if c == ' ' {
-			if prevSpace {
-				return false
-			}
-			prevSpace = true
-			continue
-		}
-		if c < 'a' || c > 'z' {
-			return false
-		}
-		prevSpace = false
-	}
-	return !prevSpace
+	return isDelimitedLower(s, 32, " ")
 }
 
 func filterFields(fields []logx.LogField) []logx.LogField {
@@ -298,26 +292,30 @@ func isPositiveDigits(s string, maxLen int) bool {
 	return true
 }
 
-func isLowerSnake(s string) bool {
-	if s == "" || len(s) > 64 {
+func isDelimitedLower(s string, maxLen int, seps string) bool {
+	if s == "" || len(s) > maxLen {
 		return false
 	}
-	prevUnderscore := true
+	prevSep := true
 	for i := range len(s) {
 		c := s[i]
-		if c == '_' {
-			if prevUnderscore {
+		if strings.IndexByte(seps, c) >= 0 {
+			if prevSep {
 				return false
 			}
-			prevUnderscore = true
+			prevSep = true
 			continue
 		}
 		if c < 'a' || c > 'z' {
 			return false
 		}
-		prevUnderscore = false
+		prevSep = false
 	}
-	return !prevUnderscore
+	return !prevSep
+}
+
+func isLowerSnake(s string) bool {
+	return isDelimitedLower(s, 64, "_")
 }
 
 func safeVersionedSnake(s string) bool {

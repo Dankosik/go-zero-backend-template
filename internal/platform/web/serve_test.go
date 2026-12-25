@@ -2,7 +2,6 @@ package web
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -21,11 +20,49 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
-
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
+
+func writeTestCertPair(t *testing.T, dir, name string, notBefore, notAfter time.Time, eku []x509.ExtKeyUsage) (TLS, *x509.CertPool) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           eku,
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	certPath := filepath.Join(dir, name+".crt")
+	keyPath := filepath.Join(dir, name+".key")
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("failed to parse self-signed cert")
+	}
+	return TLS{CertFile: certPath, KeyFile: keyPath}, roots
+}
 
 func TestCanceledBoundListener(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -81,17 +118,21 @@ func TestShutdownServerBoundsStuckHandler(t *testing.T) {
 		close(entered)
 		<-release
 	}))
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	defer srv.Close()
 	defer close(release)
 
-	reqDone := make(chan struct{})
-	go func() {
-		defer close(reqDone)
-		resp, err := srv.Client().Get(srv.URL)
+	wg.Go(func() {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, http.NoBody)
+		if err != nil {
+			return
+		}
+		resp, err := srv.Client().Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
 		}
-	}()
+	})
 	<-entered
 
 	canceled, cancel := context.WithCancel(t.Context())
@@ -105,68 +146,12 @@ func TestShutdownServerBoundsStuckHandler(t *testing.T) {
 	if elapsed > time.Second {
 		t.Fatalf("shutdownServer took %v, expected bounded exit", elapsed)
 	}
-	<-reqDone
-}
-
-type syncLogBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncLogBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncLogBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now()
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.Add(time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-		DNSNames:              []string{"localhost"},
-		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	dir := t.TempDir()
-	certPath := filepath.Join(dir, "server.crt")
-	keyPath := filepath.Join(dir, "server.key")
-	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(certPEM) {
-		t.Fatal("failed to parse self-signed cert")
-	}
-
-	var logs syncLogBuffer
-	prevWriter := logx.Reset()
-	t.Cleanup(func() { logx.SetWriter(prevWriter) })
+	files, roots := writeTestCertPair(t, t.TempDir(), "server", now.Add(-time.Hour), now.Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	logs := safelogtest.Capture(t)
 
 	srv, err := NewProtected(t.Context(), "protected", local.Server{
 		ListenOn:           "127.0.0.1:8443",
@@ -174,7 +159,7 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 		ShutdownWaitMillis: 5000,
 		MaxBytes:           4096,
 		MaxConcurrent:      2,
-	}, TLS{CertFile: certPath, KeyFile: keyPath}, Auth{
+	}, files, Auth{
 		Ready: func(context.Context) bool { return true },
 		Middleware: func(next http.HandlerFunc) http.HandlerFunc {
 			return next
@@ -183,7 +168,6 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logx.SetWriter(safelog.NewWriter(logx.NewWriter(&logs)))
 
 	httpSrv, err := srv.httpServer()
 	if err != nil {
@@ -267,11 +251,6 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 		}
 
 		httpSrv.ErrorLog.Printf("tls handshake failure for %s", secretCanary)
-		shutCtx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(shutCtx); err != nil {
-			t.Fatal(err)
-		}
 		out := logs.String()
 		if !strings.Contains(out, `"content":"http_transport_error"`) {
 			t.Fatalf("missing redacted http_transport_error log: %s", out)

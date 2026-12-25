@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json/jsontext"
@@ -121,7 +120,7 @@ func checkCommandDeps(name, from string, deps []string) error {
 	}
 	if strings.Contains(from, "/cmd/") && !strings.HasSuffix(from, "/cmd/migrate") {
 		for _, dep := range deps {
-			if strings.HasPrefix(dep, "github.com/pressly/goose/") {
+			if matchesModulePrefix(dep, "github.com/pressly/goose") {
 				return fmt.Errorf("%s links %s", name, dep)
 			}
 		}
@@ -137,25 +136,20 @@ func checkCommandDeps(name, from string, deps []string) error {
 }
 
 func isForbiddenServingDep(dep string) bool {
-	for _, prefix := range []string{
-		"github.com/pressly/goose/",
+	return matchesModulePrefix(dep,
+		"github.com/pressly/goose",
 		"github.com/nats-io/nats.go",
-		module + "internal/platform/jobs/repair",
-		module + "internal/platform/mail/template",
-		module + "internal/platform/mail/worker",
-		module + "internal/platform/mail/resend",
-		module + "internal/platform/mail/recover",
-		module + "internal/platform/providerhttp",
-		module + "examples/payments/worker",
-		module + "examples/payments/httpprovider",
-		module + "examples/payments/provider",
-		module + "examples/payments/recover",
-	} {
-		if strings.HasPrefix(dep, prefix) {
-			return true
-		}
-	}
-	return false
+		module+"internal/platform/jobs/repair",
+		module+"internal/platform/mail/template",
+		module+"internal/platform/mail/worker",
+		module+"internal/platform/mail/resend",
+		module+"internal/platform/mail/recover",
+		module+"internal/platform/providerhttp",
+		module+"examples/payments/worker",
+		module+"examples/payments/httpprovider",
+		module+"examples/payments/provider",
+		module+"examples/payments/recover",
+	)
 }
 
 func checkRuntimeDeps(name, from string, deps []string) error {
@@ -373,10 +367,10 @@ func checkGoTree(dir *os.Root) error {
 }
 
 func checkTestFileBuildTags(path string, data []byte) error {
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	for lineNum := 1; scanner.Scan(); lineNum++ {
-		line := strings.TrimSpace(scanner.Text())
+	lineNum := 0
+	for raw := range bytes.Lines(data) {
+		lineNum++
+		line := strings.TrimSpace(string(raw))
 		if line == "" {
 			continue
 		}
@@ -398,7 +392,7 @@ func checkTestFileBuildTags(path string, data []byte) error {
 		}
 		break
 	}
-	return scanner.Err()
+	return nil
 }
 
 func checkBuildExpr(path string, lineNum int, expr constraint.Expr) error {

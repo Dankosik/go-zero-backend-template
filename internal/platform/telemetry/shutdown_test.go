@@ -41,7 +41,10 @@ func TestShutdownStopsBothExporters(t *testing.T) {
 				if r.URL.Path == "/v1/"+blocked {
 					select {
 					case <-r.Context().Done():
-						disconnected <- struct{}{}
+						select {
+						case disconnected <- struct{}{}:
+						default:
+						}
 					case <-time.After(3 * time.Second):
 						t.Error("collector request survived shutdown")
 					}
@@ -55,6 +58,7 @@ func TestShutdownStopsBothExporters(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
 			counter, err := otel.Meter("sample").Int64Counter("probe")
 			if err != nil {
 				t.Fatal(err)
