@@ -16,8 +16,8 @@ import (
 )
 
 type Config struct {
-	Postgres  postgres.Config
-	Telemetry *telemetry.Config
+	Postgres  postgres.Config   `yaml:"Postgres"`
+	Telemetry *telemetry.Config `yaml:"Telemetry"`
 }
 
 func NoTelemetry[C any](*C) *telemetry.Config { return nil }
@@ -94,7 +94,7 @@ func (c Command[C]) serve(ctx context.Context, file string) (err error) {
 		return err
 	}
 	var cfg C
-	if err := local.LoadWithOptional(file, &cfg); err != nil {
+	if err := local.Load(file, &cfg); err != nil {
 		return ErrConfig
 	}
 	if err := ctx.Err(); err != nil {

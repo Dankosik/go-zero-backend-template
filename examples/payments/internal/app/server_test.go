@@ -190,6 +190,16 @@ func TestConfigRejectsTimeoutBelowWriteReserve(t *testing.T) {
 	}
 }
 
+func TestLoadConfigLoadsCheckedInYAML(t *testing.T) {
+	c, err := app.LoadConfig([]string{"-f", "../../cmd/api/api.yaml"})
+	if err != nil {
+		t.Fatalf("LoadConfig(api.yaml) failed: %v", err)
+	}
+	if c.ListenOn != "127.0.0.1:18090" || c.Postgres.Database != "payments" || c.TenantID == "" || c.PrincipalID == "" {
+		t.Fatalf("unexpected api.yaml values: %+v", c)
+	}
+}
+
 func TestFailureRedactsRawErrors(t *testing.T) {
 	cases := []struct {
 		err  error

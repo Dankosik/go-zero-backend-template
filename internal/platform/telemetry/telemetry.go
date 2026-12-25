@@ -38,11 +38,11 @@ const (
 var ErrConfig = errors.New("telemetry_config")
 
 type Config struct {
-	Enabled          bool
-	Endpoint         string
-	CAFile           string
-	SampleRatio      float64
-	ExportIntervalMs int64
+	Enabled          bool    `yaml:"Enabled"`
+	Endpoint         string  `yaml:"Endpoint"`
+	CAFile           string  `yaml:"CAFile"`
+	SampleRatio      float64 `yaml:"SampleRatio"`
+	ExportIntervalMs int64   `yaml:"ExportIntervalMs"`
 }
 
 func (c Config) Validate() error {

@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgerrcode"
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 
 	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/probe"
@@ -52,7 +52,7 @@ func TestCache(t *testing.T) {
  INSERT INTO app.note(space_id,id,title) SELECT 1,id,'item-'||id FROM generate_series(1,120) id;`)
 	t.Run("noCache", func(t *testing.T) {
 		var cfg map[string]any
-		check(t, yaml.UnmarshalStrict(read(t, l.config), &cfg))
+		unmarshalStrictYAML(t, read(t, l.config), &cfg)
 		delete(cfg, "Cache")
 		delete(cfg, "TrustedClock")
 		data, err := yaml.Marshal(cfg)

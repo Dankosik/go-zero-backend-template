@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 
 	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/probe"
@@ -153,10 +153,10 @@ func (l *lab) another(t *testing.T, port string, fault bool) string {
 func (l *lab) prepareReplica(t *testing.T, port string, fault bool) string {
 	t.Helper()
 	var cfg map[string]any
-	check(t, yaml.UnmarshalStrict(read(t, l.config), &cfg))
+	unmarshalStrictYAML(t, read(t, l.config), &cfg)
 	cfg["ListenOn"] = "127.0.0.1:" + port
 	if fault {
-		db, ok := cfg["Postgres"].(map[any]any)
+		db, ok := cfg["Postgres"].(map[string]any)
 		if !ok {
 			t.Fatalf("unexpected Postgres config type %T", cfg["Postgres"])
 		}

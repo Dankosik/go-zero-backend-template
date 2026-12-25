@@ -18,11 +18,11 @@ import (
 )
 
 type config struct {
-	local.Config
-	Peers struct {
-		Rates   local.Peer
-		Catalog local.Peer
-	}
+	local.Config `yaml:",inline"`
+	Peers        struct {
+		Rates   local.Peer `yaml:"Rates"`
+		Catalog local.Peer `yaml:"Catalog"`
+	} `yaml:"Peers"`
 }
 
 func (c config) Validate() error {

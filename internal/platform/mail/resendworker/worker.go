@@ -19,9 +19,9 @@ import (
 const startupAccessTimeout = 5 * time.Second
 
 type Config struct {
-	Postgres  postgres.Config
-	Mail      resend.Config
-	Telemetry *telemetry.Config
+	Postgres  postgres.Config   `yaml:"Postgres"`
+	Mail      resend.Config     `yaml:"Mail"`
+	Telemetry *telemetry.Config `yaml:"Telemetry"`
 }
 
 type Local struct {

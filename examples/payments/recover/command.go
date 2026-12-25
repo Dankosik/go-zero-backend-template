@@ -12,9 +12,9 @@ import (
 )
 
 type Config struct {
-	Postgres     postgres.Config
-	Operator     string
-	ApprovalFile string
+	Postgres     postgres.Config `yaml:"Postgres"`
+	Operator     string          `yaml:"Operator"`
+	ApprovalFile string          `yaml:"ApprovalFile"`
 }
 
 func LoadApproval(path, operator string) (Approval, error) {

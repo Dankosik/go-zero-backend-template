@@ -21,9 +21,11 @@ import (
 )
 
 type config struct {
-	local.Config
-	Peers    struct{ Catalog local.Peer }
-	Postgres postgres.Config
+	local.Config `yaml:",inline"`
+	Peers        struct {
+		Catalog local.Peer `yaml:"Catalog"`
+	} `yaml:"Peers"`
+	Postgres postgres.Config `yaml:"Postgres"`
 }
 
 func (c config) Validate() error {

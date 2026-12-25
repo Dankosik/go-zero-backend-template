@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/probe"
@@ -54,7 +54,7 @@ type invitationsYAMLConfig struct {
 func parseInvitationsConfig(t *testing.T, raw string) invitationsYAMLConfig {
 	t.Helper()
 	var cfg invitationsYAMLConfig
-	check(t, yaml.UnmarshalStrict([]byte(raw), &cfg))
+	unmarshalStrictYAML(t, []byte(raw), &cfg)
 	return cfg
 }
 

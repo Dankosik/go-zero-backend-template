@@ -95,19 +95,19 @@ func redactTraceErrors() {
 }
 
 type Config struct {
-	Profile       string
-	ListenOn      string
-	TimeoutMillis int64
-	MaxBytes      int64
-	MaxConcurrent int
+	Profile       string `yaml:"Profile"`
+	ListenOn      string `yaml:"ListenOn"`
+	TimeoutMillis int64  `yaml:"TimeoutMillis"`
+	MaxBytes      int64  `yaml:"MaxBytes"`
+	MaxConcurrent int    `yaml:"MaxConcurrent"`
 }
 
 type Server struct {
-	ListenOn           string
-	TimeoutMillis      int64
-	MaxBytes           int64
-	MaxConcurrent      int
-	ShutdownWaitMillis int64
+	ListenOn           string `yaml:"ListenOn"`
+	TimeoutMillis      int64  `yaml:"TimeoutMillis"`
+	MaxBytes           int64  `yaml:"MaxBytes"`
+	MaxConcurrent      int    `yaml:"MaxConcurrent"`
+	ShutdownWaitMillis int64  `yaml:"ShutdownWaitMillis"`
 }
 
 func (c Config) Server() Server {
@@ -119,8 +119,8 @@ func (c Config) Server() Server {
 }
 
 type Peer struct {
-	Target        string
-	TimeoutMillis int64
+	Target        string `yaml:"Target"`
+	TimeoutMillis int64  `yaml:"TimeoutMillis"`
 }
 
 var localAddress = netip.AddrFrom4([4]byte{127, 0, 0, 1})

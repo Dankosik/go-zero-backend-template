@@ -21,11 +21,11 @@ import (
 type SourceConfig = mailsource.Config
 
 type Config struct {
-	Postgres    postgres.Config
-	Source      SourceConfig
-	WorkloadTLS rpctls.TLS
-	Mail        resend.Config
-	Telemetry   *telemetry.Config
+	Postgres    postgres.Config   `yaml:"Postgres"`
+	Source      SourceConfig      `yaml:"Source"`
+	WorkloadTLS rpctls.TLS        `yaml:"WorkloadTLS"`
+	Mail        resend.Config     `yaml:"Mail"`
+	Telemetry   *telemetry.Config `yaml:"Telemetry"`
 }
 
 func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {

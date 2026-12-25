@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 )
 
 func main() {
@@ -88,7 +88,6 @@ func checkYAML(path string, data []byte) error {
 		return fmt.Errorf("%s: contains tab character", path)
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.SetStrict(true)
 	var doc any
 	if err := dec.Decode(&doc); err != nil {
 		return fmt.Errorf("%s: invalid YAML: %w", path, err)

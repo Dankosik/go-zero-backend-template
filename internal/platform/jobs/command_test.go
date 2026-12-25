@@ -133,8 +133,8 @@ func startBlackholeCollector(t *testing.T) (endpoint, caFile string) {
 
 func TestServeRejectsInvalidConfigAndNilHooks(t *testing.T) {
 	type custom struct {
-		Postgres postgres.Config
-		Extra    string
+		Postgres postgres.Config `yaml:"Postgres"`
+		Extra    string          `yaml:"Extra"`
 	}
 	pgFn := func(c *custom) postgres.Config { return c.Postgres }
 	runFn := func(context.Context, *pgxpool.Pool, custom) error { return nil }
@@ -198,8 +198,8 @@ func TestServeTelemetrySelectionAndValidation(t *testing.T) {
 
 	t.Run("invalid_enabled_telemetry_rejected_before_run", func(t *testing.T) {
 		type workerCfg struct {
-			Postgres  postgres.Config
-			Telemetry *telemetry.Config
+			Postgres  postgres.Config   `yaml:"Postgres"`
+			Telemetry *telemetry.Config `yaml:"Telemetry"`
 		}
 		cfgFile := writeWorkerYAML(t, "orders", addr, caPath, passPath, "Telemetry:\n  Enabled: true\n  Endpoint: https://bad.example.test:4318\n  SampleRatio: 1\n")
 		entered := false
@@ -222,8 +222,8 @@ func TestServeTelemetrySelectionAndValidation(t *testing.T) {
 
 	t.Run("absent_or_disabled_telemetry_runs_without_collector", func(t *testing.T) {
 		type workerCfg struct {
-			Postgres  postgres.Config
-			Telemetry *telemetry.Config
+			Postgres  postgres.Config   `yaml:"Postgres"`
+			Telemetry *telemetry.Config `yaml:"Telemetry"`
 		}
 		for _, tc := range []struct {
 			name  string
@@ -259,7 +259,7 @@ func TestServeTelemetrySelectionAndValidation(t *testing.T) {
 
 	t.Run("explicit_no_telemetry_runs_without_collector", func(t *testing.T) {
 		type workerCfg struct {
-			Postgres postgres.Config
+			Postgres postgres.Config `yaml:"Postgres"`
 		}
 		cfgFile := writeWorkerYAML(t, "orders", addr, caPath, passPath, "")
 		entered := false

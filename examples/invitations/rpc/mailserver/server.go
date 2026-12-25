@@ -18,14 +18,14 @@ import (
 )
 
 type Config struct {
-	Postgres postgres.Config
-	RPC      ServerConfig
+	Postgres postgres.Config `yaml:"Postgres"`
+	RPC      ServerConfig    `yaml:"RPC"`
 }
 
 type ServerConfig struct {
-	Server       local.Server
-	TLS          peer.TLS
-	AllowedPeers []string
+	Server       local.Server `yaml:"Server"`
+	TLS          peer.TLS     `yaml:"TLS"`
+	AllowedPeers []string     `yaml:"AllowedPeers"`
 }
 
 type Handler struct {

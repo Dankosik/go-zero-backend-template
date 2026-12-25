@@ -41,17 +41,17 @@ const (
 var accountPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 type Config struct {
-	ProviderName            string `json:",optional" yaml:"ProviderName"`
+	ProviderName            string `json:"ProviderName" yaml:"ProviderName"`
 	BaseURL                 string `json:"BaseURL" yaml:"BaseURL"`
 	AccountID               string `json:"AccountID" yaml:"AccountID"`
 	APIKeyFile              string `json:"APIKeyFile" yaml:"APIKeyFile"`
-	CAFile                  string `json:",optional" yaml:"CAFile"`
-	RequestTimeoutMillis    int64  `json:",optional" yaml:"RequestTimeoutMillis"`
-	MaxWorkers              int    `json:",optional" yaml:"MaxWorkers"`
-	IdempotencyWindowMillis int64  `json:",optional" yaml:"IdempotencyWindowMillis"`
-	DisableIdempotency      bool   `json:",optional" yaml:"DisableIdempotency"`
-	DisableLookupByRef      bool   `json:",optional" yaml:"DisableLookupByRef"`
-	LookupLagGraceMillis    int64  `json:",optional" yaml:"LookupLagGraceMillis"`
+	CAFile                  string `json:"CAFile" yaml:"CAFile"`
+	RequestTimeoutMillis    int64  `json:"RequestTimeoutMillis" yaml:"RequestTimeoutMillis"`
+	MaxWorkers              int    `json:"MaxWorkers" yaml:"MaxWorkers"`
+	IdempotencyWindowMillis int64  `json:"IdempotencyWindowMillis" yaml:"IdempotencyWindowMillis"`
+	DisableIdempotency      bool   `json:"DisableIdempotency" yaml:"DisableIdempotency"`
+	DisableLookupByRef      bool   `json:"DisableLookupByRef" yaml:"DisableLookupByRef"`
+	LookupLagGraceMillis    int64  `json:"LookupLagGraceMillis" yaml:"LookupLagGraceMillis"`
 }
 
 func (c Config) WorkerLimit() int {

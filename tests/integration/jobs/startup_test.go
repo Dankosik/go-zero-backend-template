@@ -37,7 +37,7 @@ import (
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/internal/platform/jobs"
@@ -401,9 +401,9 @@ type orderDraftExpiryArgs struct {
 func (orderDraftExpiryArgs) Kind() string { return "order_draft_expiry_v1" }
 
 type workerTelemetryConfig struct {
-	Postgres  postgres.Config
-	Telemetry *telemetry.Config
-	Extra     string
+	Postgres  postgres.Config   `yaml:"Postgres"`
+	Telemetry *telemetry.Config `yaml:"Telemetry"`
+	Extra     string            `yaml:"Extra"`
 }
 
 type otlpCollector struct {

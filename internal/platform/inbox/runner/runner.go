@@ -34,12 +34,12 @@ var (
 )
 
 type Config struct {
-	Postgres        postgres.Config
-	JetStream       jetstream.Config
-	LogicalConsumer string
-	Durable         string
-	Generation      string
-	Telemetry       *telemetry.Config
+	Postgres        postgres.Config   `yaml:"Postgres"`
+	JetStream       jetstream.Config  `yaml:"JetStream"`
+	LogicalConsumer string            `yaml:"LogicalConsumer"`
+	Durable         string            `yaml:"Durable"`
+	Generation      string            `yaml:"Generation"`
+	Telemetry       *telemetry.Config `yaml:"Telemetry"`
 }
 
 func (c Config) Validate() error {
@@ -242,7 +242,7 @@ func (s Subscriber) execute(ctx context.Context, env execEnv) int {
 		return s.fail(stderr, ErrConfig)
 	}
 	var cfg Config
-	if local.LoadWithOptional(file, &cfg) != nil {
+	if local.Load(file, &cfg) != nil {
 		return s.fail(stderr, ErrConfig)
 	}
 	err = env.run(ctx, cfg)

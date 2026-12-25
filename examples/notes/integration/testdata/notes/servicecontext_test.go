@@ -17,7 +17,7 @@ import (
 
 func TestCloseClients(t *testing.T) {
 	var c Config
-	if err := local.LoadWithOptional("/config/service.yaml", &c); err != nil {
+	if err := local.Load("/config/service.yaml", &c); err != nil {
 		t.Fatal("missing service settings")
 	}
 	invalid := c
