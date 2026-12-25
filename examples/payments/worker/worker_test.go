@@ -79,16 +79,18 @@ func TestWorkerValidation(t *testing.T) {
 }
 
 func TestReasonErrorsImplementJobReason(t *testing.T) {
-	sentinels := []error{
-		payworker.ErrRejected,
-		payworker.ErrUnconfirmed,
-		payworker.ErrInvalidReply,
-		payworker.ErrProcessing,
-	}
-	for _, err := range sentinels {
-		re, ok := errors.AsType[jobs.ReasonError](err)
-		if !ok || re.JobReason() == "" || re.JobReason() != err.Error() {
-			t.Fatalf("sentinel %v does not satisfy jobs.ReasonError cleanly", err)
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{payworker.ErrRejected, "payment_rejected"},
+		{payworker.ErrUnconfirmed, "payment_unconfirmed"},
+		{payworker.ErrInvalidReply, "payment_invalid_reply"},
+		{payworker.ErrProcessing, "payment_processing"},
+	} {
+		re, ok := errors.AsType[jobs.ReasonError](tc.err)
+		if !ok || re.JobReason() != tc.want || tc.err.Error() != tc.want {
+			t.Errorf("payment error %q must report %q in both Error and JobReason", tc.err, tc.want)
 		}
 	}
 }
