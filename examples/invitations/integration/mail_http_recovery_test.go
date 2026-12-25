@@ -58,18 +58,13 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 	createInvitation := func(tb *testing.T, email string) (string, string) {
 		tb.Helper()
 		invID := uuid.New().String()
-		tx, err := appPool.Begin(ctx)
-		check(tb, err)
-		_, err = tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
-			VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, email)
-		if err == nil {
-			err = enqueue(ctx, tx, invID)
-		}
-		if err != nil {
-			_ = tx.Rollback(ctx)
-			tb.Fatal(err)
-		}
-		check(tb, tx.Commit(ctx))
+		check(tb, pgx.BeginFunc(ctx, appPool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
+				VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, email); err != nil {
+				return err
+			}
+			return enqueue(ctx, tx, invID)
+		}))
 		var deliveryID string
 		check(tb, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&deliveryID))
 		return invID, deliveryID
@@ -303,8 +298,7 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 		invID, delID := createInvitation(t, email)
 		started := make(chan struct{})
 		release := make(chan struct{})
-		var releaseOnce sync.Once
-		unlock := func() { releaseOnce.Do(func() { close(release) }) }
+		unlock := sync.OnceFunc(func() { close(release) })
 		defer unlock()
 		prov.QueueFor(delID, mailtest.Action{Started: started, Block: release})
 

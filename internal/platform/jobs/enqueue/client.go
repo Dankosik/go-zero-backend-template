@@ -29,15 +29,11 @@ func NewInserter() (*river.Client[pgx.Tx], error) {
 		Schema:      "app",
 		MaxAttempts: MaxAttempts,
 		Logger:      slog.New(slog.DiscardHandler),
-		Plugins:     []rivertype.Plugin{&traceMetadata{}},
+		Plugins:     []rivertype.Plugin{river.JobInsertMiddlewareFunc(injectTraceMetadata)},
 	})
 }
 
-type traceMetadata struct {
-	river.MiddlewareDefaults
-}
-
-func (*traceMetadata) InsertMany(ctx context.Context, manyParams []*rivertype.JobInsertParams, doInner func(context.Context) ([]*rivertype.JobInsertResult, error)) ([]*rivertype.JobInsertResult, error) {
+func injectTraceMetadata(ctx context.Context, manyParams []*rivertype.JobInsertParams, doInner func(context.Context) ([]*rivertype.JobInsertResult, error)) ([]*rivertype.JobInsertResult, error) {
 	tp := correlation.Traceparent(ctx)
 	opRef := correlation.OperationRef(ctx)
 	if tp != "" || opRef != "" {
@@ -79,7 +75,7 @@ func mergeMetadata(raw []byte, traceparent, opRef string) []byte {
 	if !changed {
 		return raw
 	}
-	encoded, err := json.Marshal(data)
+	encoded, err := json.Marshal(data, json.Deterministic(true))
 	if err != nil {
 		return raw
 	}

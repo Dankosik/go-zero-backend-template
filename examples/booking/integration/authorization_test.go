@@ -15,6 +15,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -482,18 +483,28 @@ func (o office) waitingPost(t *testing.T, holder pgx.Tx, room string, status int
 		cancel()
 		<-done
 	}()
-	for {
+	pending := errors.New("waiting for lock")
+	earlyReturn := errors.New("post returned before waiting")
+	if _, err := backoff.Retry(ctx, func() (struct{}, error) {
 		var waiting bool
-		check(t, holder.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks
-			WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`).Scan(&waiting))
+		if err := holder.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks
+			WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`).Scan(&waiting); err != nil {
+			return struct{}{}, backoff.Permanent(err)
+		}
 		if waiting {
-			break
+			return struct{}{}, nil
 		}
 		select {
 		case <-done:
-			t.Fatalf("POST returned %d without waiting for the lock", w.Code)
-		case <-time.After(5 * time.Millisecond):
+			return struct{}{}, backoff.Permanent(earlyReturn)
+		default:
+			return struct{}{}, pending
 		}
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		if errors.Is(err, earlyReturn) {
+			t.Fatalf("POST returned %d without waiting for the lock", w.Code)
+		}
+		t.Fatal(err)
 	}
 	if release == nil {
 		cancel()

@@ -24,6 +24,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -128,19 +129,15 @@ func freePort(t *testing.T) string {
 
 func waitReady(t *testing.T, baseURL string, logs *probe.SyncBuffer) {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
-	client := &http.Client{Timeout: 500 * time.Millisecond}
-	for time.Now().Before(deadline) {
-		resp, err := client.Get(baseURL + "/readyz")
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if r := probe.WaitReady(ctx, baseURL, http.StatusOK, 4096); r.Err != nil || r.Status != http.StatusOK {
+		t.Fatalf("api %s did not become ready (status=%d err=%v):\n%s", baseURL, r.Status, r.Err, logs.String())
 	}
-	t.Fatalf("api %s did not become ready:\n%s", baseURL, logs.String())
+}
+
+func cleanCancelExit(cmd *exec.Cmd, err error) bool {
+	return err == nil || (errors.Is(err, context.Canceled) && cmd.ProcessState != nil && cmd.ProcessState.Success())
 }
 
 func postPayment(t *testing.T, baseURL, idemKey string, body map[string]any) (int, []byte, string) {
@@ -517,18 +514,20 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			t.Fatalf("replay created different payment_id: got %q want %q", accepted2.PaymentID, accepted1.PaymentID)
 		}
 
-		deadline := time.Now().Add(20 * time.Second)
-		var finalView svc.PaymentView
-		for time.Now().Before(deadline) {
+		waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Second)
+		defer cancelWait()
+		pending := errors.New("payment not reconciled")
+		var lastView svc.PaymentView
+		finalView, err := backoff.Retry(waitCtx, func() (svc.PaymentView, error) {
 			code, view := getPayment(t, "http://"+apiAddr2, accepted1.PaymentID)
+			lastView = view
 			if code == http.StatusOK && view.Status == "succeeded" {
-				finalView = view
-				break
+				return view, nil
 			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		if finalView.Status != "succeeded" || finalView.OrderID != orderID {
-			t.Fatalf("payment did not reconcile to succeeded after restart: view=%+v\nworker2 logs:\n%s", finalView, worker2Buf.String())
+			return svc.PaymentView{}, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+		if err != nil || finalView.Status != "succeeded" || finalView.OrderID != orderID {
+			t.Fatalf("payment did not reconcile to succeeded after restart: err=%v view=%+v\nworker2 logs:\n%s", err, lastView, worker2Buf.String())
 		}
 
 		charges, err := sim.ChargesForReference(ctx, accepted1.PaymentID)
@@ -1322,19 +1321,18 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		})
 		check(t, err)
 		lostRec := httptest.NewRecorder()
-		doneCommit := make(chan struct{})
-		go func() {
-			defer close(doneCommit)
+		var wg sync.WaitGroup
+		wg.Go(func() {
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/payments", bytes.NewReader(commitBody))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Idempotency-Key", `"`+commitKey+`"`)
 			gatedServe(lostRec, req)
-		}()
+		})
 		gate.Wait(t)
 		var committedID string
 		check(t, payAdmin.QueryRow(ctx, `SELECT response->>'payment_id' FROM app.request_receipt WHERE idempotency_key = $1`, commitKey).Scan(&committedID))
 		gate.Drop()
-		<-doneCommit
+		wg.Wait()
 		var lostProb struct {
 			Code string `json:"code"`
 		}
@@ -2236,18 +2234,31 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 
 		stdout.Reset()
 		stderr.Reset()
-		intCmd := exec.CommandContext(ctx, recoverBin, "-f", blockCfgPath)
+		intCtx, stopInt := context.WithCancel(ctx)
+		t.Cleanup(stopInt)
+		intCmd := exec.CommandContext(intCtx, recoverBin, "-f", blockCfgPath)
 		intCmd.Stdout, intCmd.Stderr = &stdout, &stderr
+		intCmd.Cancel = func() error { return intCmd.Process.Signal(syscall.SIGTERM) }
+		intCmd.WaitDelay = 10 * time.Second
 		check(t, intCmd.Start())
+		intStopped := false
+		t.Cleanup(func() {
+			stopInt()
+			if !intStopped {
+				_ = intCmd.Wait()
+			}
+		})
 		select {
 		case <-blockStarted:
 		case <-time.After(5 * time.Second):
-			_ = intCmd.Process.Kill()
+			stopInt()
 			_ = intCmd.Wait()
+			intStopped = true
 			t.Fatalf("payment-recover did not reach blocking provider; stderr=%q", stderr.String())
 		}
-		check(t, intCmd.Process.Signal(syscall.SIGTERM))
+		stopInt()
 		intErr := intCmd.Wait()
+		intStopped = true
 		if intErr == nil || intCmd.ProcessState == nil || intCmd.ProcessState.ExitCode() != 1 || stdout.Len() != 0 ||
 			strings.TrimSpace(stderr.String()) != payrecover.ErrUnavailable.Error() ||
 			strings.Contains(stderr.String(), "Got signal") || strings.Contains(stderr.String(), "shutting down...") {
@@ -3858,12 +3869,17 @@ func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {
 		check(t, os.WriteFile(evCfgPath, evCfgRaw, 0o600))
 
 		var evLogs probe.SyncBuffer
-		evCmd := exec.CommandContext(ctx, evWorkerBin, "-f", evCfgPath)
+		evCtx, stopEV := context.WithCancel(ctx)
+		t.Cleanup(stopEV)
+		evCmd := exec.CommandContext(evCtx, evWorkerBin, "-f", evCfgPath)
 		evCmd.Stdout, evCmd.Stderr = &evLogs, &evLogs
+		evCmd.Cancel = func() error { return evCmd.Process.Signal(syscall.SIGTERM) }
+		evCmd.WaitDelay = 10 * time.Second
 		check(t, evCmd.Start())
+		evStopped := false
 		t.Cleanup(func() {
-			if evCmd.ProcessState == nil {
-				_ = evCmd.Process.Kill()
+			stopEV()
+			if !evStopped {
 				_ = evCmd.Wait()
 			}
 		})
@@ -3871,8 +3887,12 @@ func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {
 			EXISTS (SELECT FROM app.river_job WHERE queue='payments' AND args->>'payment_id'=$1 AND state='cancelled' AND attempt=1)
 			AND EXISTS (SELECT FROM app.payments WHERE payment_id=$2 AND status='declined' AND decline_code='payment_token_missing' AND evidence_source='pre_send_rejected')`,
 			legacyNoOrderID, missingTokenID)
-		check(t, evCmd.Process.Signal(syscall.SIGTERM))
-		check(t, evCmd.Wait())
+		stopEV()
+		evErr := evCmd.Wait()
+		evStopped = true
+		if !cleanCancelExit(evCmd, evErr) {
+			t.Fatalf("events worker did not drain cleanly: %v\n%s", evErr, evLogs.String())
+		}
 
 		if providerHits.Load() != 0 || !strings.Contains(evLogs.String(), "payment_reconciliation_required") {
 			t.Fatalf("events worker legacy check failed: providerHits=%d logs:\n%s", providerHits.Load(), evLogs.String())

@@ -47,6 +47,7 @@ import (
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 const portalExchangeSecret = "portal-secret-canary"
@@ -694,17 +695,8 @@ func TestInvitationsDelegation(t *testing.T) {
 			defer close(firstDone)
 			firstSt, firstH, firstBody = portalPost(portalBusyAddr, busyToken, `"`+uuid.New().String()+`"`, payload)
 		}()
-		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			var waiting bool
-			check(t, tx.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_locks
-				WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`).Scan(&waiting))
-			if waiting {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("first request did not reach the membership lock")
-			}
-		}
+		pgtest.AwaitSQL(t, tx.Conn(), 3*time.Second, 10*time.Millisecond, `SELECT EXISTS (SELECT FROM pg_locks
+			WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`)
 
 		st, h, body := portalPost(portalBusyAddr, busyToken, `"`+uuid.New().String()+`"`, payload)
 		checkProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", email)

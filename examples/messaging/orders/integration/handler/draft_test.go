@@ -125,12 +125,17 @@ func serveCatalog(t *testing.T) (*controlledCatalog, string) {
 	check(t, err)
 	server := grpc.NewServer()
 	stopped := make(chan error, 1)
+	var stopOnce sync.Once
 	catalog := &controlledCatalog{
 		next: make(chan func(context.Context) error, 1),
-		stop: sync.OnceFunc(func() {
-			server.Stop()
-			check(t, <-stopped)
-		}),
+		stop: func() {
+			var err error
+			stopOnce.Do(func() {
+				server.Stop()
+				err = <-stopped
+			})
+			check(t, err)
+		},
 	}
 	catalogv1.RegisterCatalogServiceServer(server, catalog)
 	go func() { stopped <- server.Serve(listener) }()

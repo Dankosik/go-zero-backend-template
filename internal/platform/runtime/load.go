@@ -2,6 +2,7 @@ package local
 
 import (
 	"bytes"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"os"
@@ -11,11 +12,10 @@ import (
 
 	"github.com/zeromicro/go-zero/core/conf"
 	"go.yaml.in/yaml/v2"
-	kyaml "sigs.k8s.io/yaml"
 )
 
 func Load(file string, config any) error {
-	data, err := readYAML(file, config)
+	data, _, err := readYAML(file, config)
 	if err != nil {
 		return err
 	}
@@ -23,11 +23,24 @@ func Load(file string, config any) error {
 }
 
 func LoadWithOptional(file string, config any) error {
-	data, err := readYAML(file, config)
+	_, fields, err := readYAML(file, config)
 	if err != nil {
 		return err
 	}
-	if err := kyaml.UnmarshalStrict(data, config); err != nil {
+	normalized, err := yamlToJSON(fields)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(normalized)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(
+		data,
+		config,
+		json.RejectUnknownMembers(true),
+		json.MatchCaseInsensitiveNames(true),
+	); err != nil {
 		return err
 	}
 	if v, ok := config.(interface{ Validate() error }); ok {
@@ -36,31 +49,31 @@ func LoadWithOptional(file string, config any) error {
 	return nil
 }
 
-func readYAML(file string, config any) ([]byte, error) {
+func readYAML(file string, config any) ([]byte, map[any]any, error) {
 	if rv := reflect.ValueOf(config); !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
-		return nil, errors.New("expected a non-nil pointer configuration target")
+		return nil, nil, errors.New("expected a non-nil pointer configuration target")
 	}
 	ext := strings.ToLower(filepath.Ext(file))
 	if ext != ".yaml" && ext != ".yml" {
-		return nil, errors.New("expected a .yaml or .yml configuration")
+		return nil, nil, errors.New("expected a .yaml or .yml configuration")
 	}
 	if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("expected a regular configuration file")
+		return nil, nil, errors.New("expected a regular configuration file")
 	}
 	data, err := os.ReadFile(file) //nolint:gosec // G304: operator-configured YAML file path
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.SetStrict(true)
 	var fields map[any]any
 	if err := dec.Decode(&fields); err != nil || fields == nil || !errors.Is(dec.Decode(new(any)), io.EOF) {
-		return nil, errors.New("expected one YAML mapping with unique keys")
+		return nil, nil, errors.New("expected one YAML mapping with unique keys")
 	}
 	if !validKeys(reflect.TypeOf(config), fields) {
-		return nil, errors.New("unknown or ambiguous configuration field")
+		return nil, nil, errors.New("unknown or ambiguous configuration field")
 	}
-	return data, nil
+	return data, fields, nil
 }
 
 func validKeys(t reflect.Type, value any) bool {
@@ -114,4 +127,35 @@ func fieldType(t reflect.Type, key string) reflect.Type {
 		}
 	}
 	return nil
+}
+
+func yamlToJSON(value any) (any, error) {
+	switch v := value.(type) {
+	case map[any]any:
+		out := make(map[string]any, len(v))
+		for raw, child := range v {
+			name, ok := raw.(string)
+			if !ok {
+				return nil, errors.New("unknown or ambiguous configuration field")
+			}
+			converted, err := yamlToJSON(child)
+			if err != nil {
+				return nil, err
+			}
+			out[name] = converted
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(v))
+		for i, child := range v {
+			converted, err := yamlToJSON(child)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = converted
+		}
+		return out, nil
+	default:
+		return value, nil
+	}
 }

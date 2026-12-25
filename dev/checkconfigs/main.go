@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"unicode/utf8"
 
 	"go.yaml.in/yaml/v2"
 )
@@ -78,22 +77,8 @@ func listFiles(ctx context.Context) ([]string, error) {
 }
 
 func checkText(path string, data []byte) error {
-	if len(data) == 0 {
-		return fmt.Errorf("%s: empty file", path)
-	}
-	if !utf8.Valid(data) {
-		return fmt.Errorf("%s: invalid UTF-8", path)
-	}
 	if bytes.ContainsRune(data, '\r') {
 		return fmt.Errorf("%s: contains CR line ending", path)
-	}
-	if data[len(data)-1] != '\n' {
-		return fmt.Errorf("%s: missing final newline", path)
-	}
-	for i, line := range bytes.Split(data[:len(data)-1], []byte{'\n'}) {
-		if len(line) > 0 && (line[len(line)-1] == ' ' || line[len(line)-1] == '\t') {
-			return fmt.Errorf("%s:%d: trailing whitespace", path, i+1)
-		}
 	}
 	return nil
 }

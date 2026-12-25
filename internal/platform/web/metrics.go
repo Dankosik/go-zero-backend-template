@@ -6,6 +6,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 
 	"example.com/backend/internal/platform/runtime/otelcache"
 )
@@ -49,14 +50,14 @@ type routeInfo struct {
 func recordHTTPMetrics(ctx context.Context, info routeInfo, rw *response, elapsed time.Duration) {
 	m := webInstruments()
 	base := []attribute.KeyValue{
-		attribute.String("http.request.method", info.method),
-		attribute.String("http.route", info.route),
-		attribute.Int("http.response.status_code", rw.status),
+		semconv.HTTPRequestMethodKey.String(info.method),
+		semconv.HTTPRoute(info.route),
+		semconv.HTTPResponseStatusCode(rw.status),
 	}
 	m.duration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(base...))
 	reqAttrs := base
 	if rw.code != "" {
-		reqAttrs = append(reqAttrs, attribute.String("error.type", rw.code))
+		reqAttrs = append(reqAttrs, semconv.ErrorTypeKey.String(rw.code))
 	}
 	m.requests.Add(ctx, 1, metric.WithAttributes(reqAttrs...))
 	if rw.accessReason != "" {
@@ -67,13 +68,13 @@ func recordHTTPMetrics(ctx context.Context, info routeInfo, rw *response, elapse
 	}
 	if rw.opOutcome != "" {
 		m.opOutcomes.Add(ctx, 1, metric.WithAttributes(
-			attribute.String("http.route", info.route),
+			semconv.HTTPRoute(info.route),
 			attribute.String("op_outcome", rw.opOutcome),
 		))
 	}
 	if rw.degraded != "" {
 		m.degraded.Add(ctx, 1, metric.WithAttributes(
-			attribute.String("http.route", info.route),
+			semconv.HTTPRoute(info.route),
 			attribute.String("degraded", rw.degraded),
 		))
 	}

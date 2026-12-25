@@ -8,7 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-func TestJSONTextParamEncodesRawJSONAndNull(t *testing.T) {
+func TestJSONValueEncodesRawJSONAndNull(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
@@ -24,11 +24,7 @@ func TestJSONTextParamEncodesRawJSONAndNull(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			m := pgtype.NewMap()
-			param := jsonTextParam(tc.in)
-			if param == nil {
-				t.Fatalf("jsonTextParam(%q) returned nil", string(tc.in))
-			}
-			encoded, err := m.Encode(0, pgtype.TextFormatCode, param, []byte{})
+			encoded, err := m.Encode(0, pgtype.TextFormatCode, tc.in, []byte{})
 			if err != nil {
 				t.Fatalf("Encode(%q) returned error: %v", string(tc.in), err)
 			}
@@ -47,11 +43,8 @@ func TestJSONTextParamEncodesRawJSONAndNull(t *testing.T) {
 	t.Run("nil_preserves_sql_null", func(t *testing.T) {
 		t.Parallel()
 		m := pgtype.NewMap()
-		param := jsonTextParam(nil)
-		if param != nil {
-			t.Fatalf("jsonTextParam(nil) = %q, want nil", *param)
-		}
-		encoded, err := m.Encode(0, pgtype.TextFormatCode, param, []byte{})
+		var raw jsontext.Value
+		encoded, err := m.Encode(0, pgtype.TextFormatCode, raw, []byte{})
 		if err != nil {
 			t.Fatalf("Encode(nil) returned error: %v", err)
 		}

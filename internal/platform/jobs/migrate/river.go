@@ -62,8 +62,8 @@ func (River) Apply(ctx context.Context, pool *pgxpool.Pool, r *migrate.RiverRele
 	if err != nil {
 		return err
 	}
-	applied, err := m.ExistingVersions(ctx)
-	if err != nil || len(applied) != r.Target {
+	res, err := m.Validate(ctx, &rivermigrate.ValidateOpts{TargetVersion: r.Target})
+	if err != nil || !res.OK {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

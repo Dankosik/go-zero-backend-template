@@ -105,8 +105,8 @@ func Start(t *testing.T, pool *pgxpool.Pool) *Server {
 		chargeActions:  make(map[string][]ChargeAction),
 		inquiryActions: make(map[string][]InquiryAction),
 	}
-	s.srv = httptest.NewTLSServer(s.routes())
-	t.Cleanup(s.srv.Close)
+	s.srv = httptest.NewTestServer(t, s.routes())
+	s.srv.StartTLS()
 	dir := t.TempDir()
 	caPath := filepath.Join(dir, "payment_ca.crt")
 	keyPath := filepath.Join(dir, "payment_api_key")

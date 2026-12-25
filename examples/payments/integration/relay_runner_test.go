@@ -16,6 +16,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
@@ -209,13 +210,18 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 		_, _, pubJobID := recordSettledOutcome(t, r0, o0, provider.StatusSucceeded, "")
 
 		var relayErrBuf bytes.Buffer
-		cmd := exec.CommandContext(ctx, relayBin, "-f", writeCfg(t, brk.Config(broker.Publisher)))
+		relayCtx, stopRelay := context.WithCancel(ctx)
+		t.Cleanup(stopRelay)
+		cmd := exec.CommandContext(relayCtx, relayBin, "-f", writeCfg(t, brk.Config(broker.Publisher)))
 		cmd.Env = []string{}
 		cmd.Stderr = &relayErrBuf
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 10 * time.Second
 		check(t, cmd.Start())
+		relayStopped := false
 		t.Cleanup(func() {
-			if cmd.ProcessState == nil {
-				_ = cmd.Process.Kill()
+			stopRelay()
+			if !relayStopped {
 				_ = cmd.Wait()
 			}
 		})
@@ -238,9 +244,11 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 				pendingState, pendingAttempt, stuckStatus, pendingStatus)
 		}
 
-		check(t, cmd.Process.Signal(syscall.SIGTERM))
-		if err := cmd.Wait(); err != nil || relayErrBuf.Len() != 0 {
-			t.Fatalf("payments-relay clean shutdown failed: err=%v stderr=%q", err, relayErrBuf.String())
+		stopRelay()
+		relayErr := cmd.Wait()
+		relayStopped = true
+		if !cleanCancelExit(cmd, relayErr) || relayErrBuf.Len() != 0 {
+			t.Fatalf("payments-relay clean shutdown failed: err=%v stderr=%q", relayErr, relayErrBuf.String())
 		}
 	})
 
@@ -416,17 +424,22 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 			subDone := make(chan error, 1)
 			go func() { subDone <- invSub.Run(subCtx, invSubCfg()) }()
 			defer func() { stopSub(); check(t, <-subDone) }()
-			deadline := time.Now().Add(15 * time.Second)
-			for {
-				info, err := obsCons.Info(ctx)
-				check(t, err)
+			ackCtx, cancelAck := context.WithTimeout(ctx, 15*time.Second)
+			defer cancelAck()
+			pending := errors.New("redelivered sequence not acknowledged")
+			var lastInfo *js.ConsumerInfo
+			if _, err := backoff.Retry(ackCtx, func() (struct{}, error) {
+				info, infoErr := obsCons.Info(ackCtx)
+				if infoErr != nil {
+					return struct{}{}, backoff.Permanent(infoErr)
+				}
+				lastInfo = info
 				if info.AckFloor.Stream >= secondSeq && info.NumPending == 0 && info.NumAckPending == 0 {
-					break
+					return struct{}{}, nil
 				}
-				if time.Now().After(deadline) {
-					t.Fatalf("subscriber did not acknowledge redelivered sequence %d: %+v", secondSeq, info)
-				}
-				time.Sleep(25 * time.Millisecond)
+				return struct{}{}, pending
+			}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+				t.Fatalf("subscriber did not acknowledge redelivered sequence %d: err=%v info=%+v", secondSeq, err, lastInfo)
 			}
 
 			var (

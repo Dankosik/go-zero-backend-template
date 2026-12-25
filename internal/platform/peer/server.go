@@ -257,7 +257,6 @@ func (s *Server) abortLocked() {
 
 func (s *Server) serveBound(startup context.Context, lis net.Listener) error {
 	h := health.NewServer()
-	h.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 
 	opts := make([]grpc.ServerOption, 0, len(s.options)+3)
 	opts = append(opts, grpc.KeepaliveParams(keepalive.ServerParameters{

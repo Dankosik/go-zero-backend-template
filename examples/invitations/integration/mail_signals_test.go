@@ -28,39 +28,34 @@ import (
 )
 
 type mailBacklogRow struct {
-	deliveryID         string
-	sourceKind         string
-	status             string
-	cancelReason       *string
-	hadUncertain       bool
-	effectiveUncertain *time.Time
-	uncertainSince     *time.Time
-	jobState           *string
-	matchedJobID       *int64
+	DeliveryID         string
+	SourceKind         string
+	Status             string
+	CancelReason       *string
+	HadUncertain       bool
+	EffectiveUncertain *time.Time
+	UncertainSince     *time.Time
+	JobState           *string
+	MatchedJobID       *int64
 }
 
 func queryMailBacklogRO(t *testing.T, ctx context.Context, roConn *pgx.Conn, mandatoryKinds string) []mailBacklogRow {
 	t.Helper()
-	tx, err := roConn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-	check(t, err)
-	defer func() { _ = tx.Rollback(ctx) }()
-	if mandatoryKinds != "" {
-		_, err = tx.Exec(ctx, "SELECT set_config('app.mandatory_mail_source_kinds', $1, true)", mandatoryKinds)
-		check(t, err)
-	}
-	rows, err := tx.Query(ctx, `SELECT delivery_id, source_kind, status, cancel_reason, had_uncertain,
-		effective_uncertain, uncertain_since, job_state, matched_job_id FROM diagnostics.mail_backlog`)
-	check(t, err)
-	defer rows.Close()
 	var out []mailBacklogRow
-	for rows.Next() {
-		var row mailBacklogRow
-		check(t, rows.Scan(&row.deliveryID, &row.sourceKind, &row.status, &row.cancelReason, &row.hadUncertain,
-			&row.effectiveUncertain, &row.uncertainSince, &row.jobState, &row.matchedJobID))
-		out = append(out, row)
-	}
-	check(t, rows.Err())
-	check(t, tx.Commit(ctx))
+	check(t, pgx.BeginTxFunc(ctx, roConn, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		if mandatoryKinds != "" {
+			if _, err := tx.Exec(ctx, "SELECT set_config('app.mandatory_mail_source_kinds', $1, true)", mandatoryKinds); err != nil {
+				return err
+			}
+		}
+		rows, err := tx.Query(ctx, `SELECT delivery_id, source_kind, status, cancel_reason, had_uncertain,
+			effective_uncertain, uncertain_since, job_state, matched_job_id FROM diagnostics.mail_backlog`)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowToStructByPos[mailBacklogRow])
+		return err
+	}))
 	return out
 }
 
@@ -79,20 +74,14 @@ func collectJobAttempts(t *testing.T, ctx context.Context, reader *sdkmetric.Man
 				continue
 			}
 			for _, dp := range sum.DataPoints {
-				var queue, kind, outcome, exhausted string
-				for _, attr := range dp.Attributes.ToSlice() {
-					switch attr.Key {
-					case "job.queue":
-						queue = attr.Value.AsString()
-					case "job.kind":
-						kind = attr.Value.AsString()
-					case "job.outcome":
-						outcome = attr.Value.AsString()
-					case "job.exhausted":
-						exhausted = attr.Value.String()
-					}
+				queue, _ := dp.Attributes.Value("job.queue")
+				kind, _ := dp.Attributes.Value("job.kind")
+				outcome, _ := dp.Attributes.Value("job.outcome")
+				var exhausted string
+				if v, ok := dp.Attributes.Value("job.exhausted"); ok {
+					exhausted = v.String()
 				}
-				counts[queue+"|"+kind+"|"+outcome+"|"+exhausted] += dp.Value
+				counts[queue.AsString()+"|"+kind.AsString()+"|"+outcome.AsString()+"|"+exhausted] += dp.Value
 			}
 		}
 	}
@@ -168,18 +157,13 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 	createInvitation := func(tb *testing.T, email string) (string, string) {
 		tb.Helper()
 		invID := uuid.New().String()
-		tx, err := appPool.Begin(ctx)
-		check(tb, err)
-		_, err = tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
-			VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, email)
-		if err == nil {
-			err = enqueueMail(ctx, tx, invID)
-		}
-		if err != nil {
-			_ = tx.Rollback(ctx)
-			tb.Fatal(err)
-		}
-		check(tb, tx.Commit(ctx))
+		check(tb, pgx.BeginFunc(ctx, appPool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
+				VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, email); err != nil {
+				return err
+			}
+			return enqueueMail(ctx, tx, invID)
+		}))
 		var deliveryID string
 		check(tb, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&deliveryID))
 		return invID, deliveryID
@@ -280,8 +264,8 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("expected 1 stranded dispatching backlog row, got %+v", backlog)
 		}
 		row := backlog[0]
-		if row.deliveryID != delID || row.status != "dispatching" || !row.hadUncertain ||
-			row.uncertainSince != nil || row.effectiveUncertain == nil {
+		if row.DeliveryID != delID || row.Status != "dispatching" || !row.HadUncertain ||
+			row.UncertainSince != nil || row.EffectiveUncertain == nil {
 			t.Fatalf("unexpected stranded dispatching row: %+v", row)
 		}
 
@@ -318,9 +302,9 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("expected optional backlog query to ignore expired notice without mandatory filter, got %+v", rows)
 		}
 		backlog := queryMailBacklogRO(t, ctx, roConn, "invitation")
-		if len(backlog) != 1 || backlog[0].deliveryID != delID || backlog[0].status != "cancelled" ||
-			backlog[0].hadUncertain || backlog[0].cancelReason == nil || *backlog[0].cancelReason != "expired" ||
-			backlog[0].jobState == nil || *backlog[0].jobState != "completed" {
+		if len(backlog) != 1 || backlog[0].DeliveryID != delID || backlog[0].Status != "cancelled" ||
+			backlog[0].HadUncertain || backlog[0].CancelReason == nil || *backlog[0].CancelReason != "expired" ||
+			backlog[0].JobState == nil || *backlog[0].JobState != "completed" {
 			t.Fatalf("expected mandatory expired notice in backlog SQL, got %+v", backlog)
 		}
 
@@ -365,14 +349,14 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("expected exhausted mail job metric, got %v", counts)
 		}
 		backlog := queryMailBacklogRO(t, ctx, roConn, "invitation")
-		if len(backlog) != 1 || backlog[0].deliveryID != delID || backlog[0].status != "retryable" ||
-			backlog[0].hadUncertain || backlog[0].jobState == nil || *backlog[0].jobState != "discarded" ||
-			backlog[0].matchedJobID == nil {
+		if len(backlog) != 1 || backlog[0].DeliveryID != delID || backlog[0].Status != "retryable" ||
+			backlog[0].HadUncertain || backlog[0].JobState == nil || *backlog[0].JobState != "discarded" ||
+			backlog[0].MatchedJobID == nil {
 			t.Fatalf("unexpected exhausted 429 backlog row: %+v", backlog)
 		}
 		expect(t, roConn, `SELECT queue = 'mail' AND kind = 'mail_send_v1'
 			AND job_state = 'discarded' AND attempt = max_attempts FROM diagnostics.river_jobs
-			WHERE job_id = $1`, *backlog[0].matchedJobID)
+			WHERE job_id = $1`, *backlog[0].MatchedJobID)
 		expect(t, roConn, `SELECT oldest_due IS NULL FROM diagnostics.river_backlog
 			WHERE queue='mail' AND kind='mail_send_v1' AND job_state='discarded'`)
 		retried, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{

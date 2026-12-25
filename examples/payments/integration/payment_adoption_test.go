@@ -288,15 +288,19 @@ Postgres:
 `, apiAddr, tenantID, principalID, appCfg.Address, appCfg.Database, appCfg.User, appCfg.PasswordFile, appCfg.CAFile)), 0o600))
 
 	apiLogs := &probe.SyncBuffer{}
-	apiCmd := exec.CommandContext(t.Context(), apiBin, "-f", apiCfgFile)
+	apiCtx, stopAPI := context.WithCancel(t.Context())
+	t.Cleanup(stopAPI)
+	apiCmd := exec.CommandContext(apiCtx, apiBin, "-f", apiCfgFile)
 	apiCmd.Dir = productDir
 	apiCmd.Env = cleanPGEnv(os.Environ())
 	apiCmd.Stdout, apiCmd.Stderr = apiLogs, apiLogs
+	apiCmd.Cancel = func() error { return apiCmd.Process.Signal(syscall.SIGTERM) }
+	apiCmd.WaitDelay = 10 * time.Second
 	check(t, apiCmd.Start())
 	apiStopped := false
 	t.Cleanup(func() {
+		stopAPI()
 		if !apiStopped {
-			_ = apiCmd.Process.Signal(syscall.SIGTERM)
 			_ = apiCmd.Wait()
 		}
 	})
@@ -359,18 +363,22 @@ Provider:
 		simCfg.ProviderName, simCfg.BaseURL, simCfg.AccountID, simCfg.APIKeyFile, simCfg.CAFile)), 0o600))
 
 	workerLogs := &probe.SyncBuffer{}
-	workerCmd := exec.CommandContext(t.Context(), workerBin, "-f", workerCfgFile)
+	workerCtx, stopWorker := context.WithCancel(t.Context())
+	t.Cleanup(stopWorker)
+	workerCmd := exec.CommandContext(workerCtx, workerBin, "-f", workerCfgFile)
 	workerCmd.Dir = productDir
 	workerCmd.Env = cleanPGEnv(os.Environ())
 	workerCmd.Stdout, workerCmd.Stderr = workerLogs, workerLogs
+	workerCmd.Cancel = func() error { return workerCmd.Process.Signal(syscall.SIGTERM) }
+	workerCmd.WaitDelay = 10 * time.Second
 	check(t, workerCmd.Start())
 	workerStopped := false
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("worker logs:\n%s", workerLogs.String())
 		}
+		stopWorker()
 		if !workerStopped {
-			_ = workerCmd.Process.Signal(syscall.SIGTERM)
 			_ = workerCmd.Wait()
 		}
 	})
@@ -379,17 +387,17 @@ Provider:
 		AND EXISTS (SELECT 1 FROM app.payment_facts f WHERE f.payment_id = p.payment_id AND f.outcome = 'succeeded')
 		FROM app.payments p WHERE p.payment_id = $1`, accepted.PaymentID)
 
-	check(t, workerCmd.Process.Signal(syscall.SIGTERM))
+	stopWorker()
 	workerErr := workerCmd.Wait()
 	workerStopped = true
-	if workerErr != nil {
+	if !cleanCancelExit(workerCmd, workerErr) {
 		t.Fatalf("adopted payments-worker did not drain cleanly: %v\n%s", workerErr, workerLogs.String())
 	}
 
-	check(t, apiCmd.Process.Signal(syscall.SIGTERM))
+	stopAPI()
 	apiErr := apiCmd.Wait()
 	apiStopped = true
-	if apiErr != nil {
+	if !cleanCancelExit(apiCmd, apiErr) {
 		t.Fatalf("adopted payments-api did not drain cleanly: %v\n%s", apiErr, apiLogs.String())
 	}
 

@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgtype"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
@@ -29,7 +29,7 @@ var (
 
 type Edit struct {
 	Actor, ID, Expected int64
-	Op                  [16]byte
+	Op                  uuid.UUID
 	Title               string
 }
 
@@ -56,11 +56,10 @@ func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
 }
 
 func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult, error) {
-	op := pgtype.UUID{Bytes: edit.Op, Valid: true}
 	tag, err := tx.Exec(ctx, `INSERT INTO app.edit (space_id, actor, op, note_id, expected, title)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (space_id, actor, op) DO NOTHING`,
-		spaceID, edit.Actor, op, edit.ID, edit.Expected, edit.Title)
+		spaceID, edit.Actor, edit.Op, edit.ID, edit.Expected, edit.Title)
 	if err != nil {
 		return EditResult{}, err
 	}
@@ -68,7 +67,7 @@ func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult,
 		var id, expected int64
 		var title string
 		err := tx.QueryRow(ctx, `SELECT note_id, expected, title FROM app.edit
-			WHERE space_id = $1 AND actor = $2 AND op = $3`, spaceID, edit.Actor, op).Scan(&id, &expected, &title)
+			WHERE space_id = $1 AND actor = $2 AND op = $3`, spaceID, edit.Actor, edit.Op).Scan(&id, &expected, &title)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return EditResult{}, ErrOutcomeUnknown
 		}

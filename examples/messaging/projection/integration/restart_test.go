@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"os"
 	"os/exec"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 
@@ -61,12 +63,16 @@ func (s subscriber) start(t *testing.T) func() {
 
 func eventually(t *testing.T, condition func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for !condition() {
-		if time.Now().After(deadline) {
-			t.Fatal("condition did not hold within 10 seconds")
+	waitCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pending := errors.New("condition is still false")
+	if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
+		if condition() {
+			return struct{}{}, nil
 		}
-		time.Sleep(25 * time.Millisecond)
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatal("condition did not hold within 10 seconds")
 	}
 }
 

@@ -127,15 +127,12 @@ func startRates(t *testing.T, dir string, profile rpc.Profile, logs io.Writer) (
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(t.Context()) }()
-	var once sync.Once
-	stop := func() {
-		once.Do(func() {
-			server.Stop()
-			if err := <-done; err != nil {
-				t.Error(err)
-			}
-		})
-	}
+	stop := sync.OnceFunc(func() {
+		server.Stop()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
 	t.Cleanup(stop)
 	return addr, svc, stop
 }
