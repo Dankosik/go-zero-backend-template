@@ -1,7 +1,6 @@
 package contract_test
 
 import (
-	"bufio"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -14,13 +13,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 	"unicode"
 
+	"github.com/VictoriaMetrics/metricsql"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/yuin/goldmark"
+	mdast "github.com/yuin/goldmark/ast"
+	mdtext "github.com/yuin/goldmark/text"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel"
@@ -116,119 +120,66 @@ func checkPrivateLabels(t *testing.T, name, expr string) {
 }
 
 var (
-	mdLinkPattern    = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
-	mdTagPattern     = regexp.MustCompile(`<[^>]+>`)
 	legendVarPattern = regexp.MustCompile(`\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}`)
 	labelTplPattern  = regexp.MustCompile(`\$labels\.([a-zA-Z_][a-zA-Z0-9_]*)`)
 )
 
 func parseMarkdownAnchors(t *testing.T, path string) map[string]bool {
 	t.Helper()
-	f, err := os.Open(path)
+	src, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-
+	doc := goldmark.DefaultParser().Parse(mdtext.NewReader(src))
 	anchors := map[string]bool{}
 	seen := map[string]int{}
-	var fenceChar byte
-	var fenceLen int
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		trimmed := strings.TrimLeft(line, " ")
-		indent := len(line) - len(trimmed)
-		if fenceChar != 0 {
-			if indent <= 3 && isClosingFence(trimmed, fenceChar, fenceLen) {
-				fenceChar = 0
-				fenceLen = 0
+	err = mdast.Walk(doc, func(n mdast.Node, entering bool) (mdast.WalkStatus, error) {
+		if !entering {
+			return mdast.WalkContinue, nil
+		}
+		heading, ok := n.(*mdast.Heading)
+		if !ok {
+			return mdast.WalkContinue, nil
+		}
+		var b strings.Builder
+		if err := mdast.Walk(heading, func(child mdast.Node, childEntering bool) (mdast.WalkStatus, error) {
+			if !childEntering {
+				return mdast.WalkContinue, nil
 			}
-			continue
-		}
-		if indent <= 3 {
-			if ch, n := openingFence(trimmed); n >= 3 {
-				fenceChar = ch
-				fenceLen = n
-				continue
+			switch v := child.(type) {
+			case *mdast.Text:
+				b.Write(v.Value(src))
+				if v.SoftLineBreak() || v.HardLineBreak() {
+					b.WriteByte(' ')
+				}
+			case *mdast.String:
+				b.Write(v.Value)
+			case *mdast.AutoLink:
+				b.Write(v.Label(src))
 			}
+			return mdast.WalkContinue, nil
+		}); err != nil {
+			return mdast.WalkStop, err
 		}
-		if indent > 3 || !strings.HasPrefix(trimmed, "#") {
-			continue
+		slug := githubHeadingSlug(b.String())
+		if slug != "" {
+			if count := seen[slug]; count > 0 {
+				anchors[slug+"-"+strconv.Itoa(count)] = true
+			} else {
+				anchors[slug] = true
+			}
+			seen[slug]++
 		}
-		hashes := 0
-		for hashes < len(trimmed) && trimmed[hashes] == '#' {
-			hashes++
-		}
-		if hashes == 0 || hashes > 6 {
-			continue
-		}
-		if hashes < len(trimmed) && trimmed[hashes] != ' ' && trimmed[hashes] != '\t' {
-			continue
-		}
-		heading := strings.TrimSpace(trimmed[hashes:])
-		heading = stripClosingATXHashes(heading)
-		slug := githubHeadingSlug(heading)
-		if slug == "" {
-			continue
-		}
-		if count := seen[slug]; count > 0 {
-			anchors[slug+"-"+strconv.Itoa(count)] = true
-		} else {
-			anchors[slug] = true
-		}
-		seen[slug]++
-	}
-	if err := scanner.Err(); err != nil {
+		return mdast.WalkSkipChildren, nil
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	return anchors
 }
 
-func openingFence(s string) (byte, int) {
-	if s == "" || (s[0] != '`' && s[0] != '~') {
-		return 0, 0
-	}
-	ch := s[0]
-	n := 0
-	for n < len(s) && s[n] == ch {
-		n++
-	}
-	if ch == '`' && strings.ContainsRune(s[n:], '`') {
-		return 0, 0
-	}
-	return ch, n
-}
-
-func isClosingFence(s string, ch byte, minLen int) bool {
-	n := 0
-	for n < len(s) && s[n] == ch {
-		n++
-	}
-	return n >= minLen && strings.TrimSpace(s[n:]) == ""
-}
-
-func stripClosingATXHashes(s string) string {
-	trimmed := strings.TrimRight(s, " \t")
-	i := len(trimmed)
-	for i > 0 && trimmed[i-1] == '#' {
-		i--
-	}
-	if i == len(trimmed) {
-		return trimmed
-	}
-	if i == 0 || trimmed[i-1] == ' ' || trimmed[i-1] == '\t' {
-		return strings.TrimRight(trimmed[:i], " \t")
-	}
-	return trimmed
-}
-
 func githubHeadingSlug(heading string) string {
-	clean := mdLinkPattern.ReplaceAllString(heading, "$1")
-	clean = mdTagPattern.ReplaceAllString(clean, "")
-	clean = strings.ReplaceAll(clean, "`", "")
-	clean = strings.ToLower(strings.TrimSpace(clean))
+	clean := strings.ToLower(strings.TrimSpace(heading))
 	var b strings.Builder
 	for _, r := range clean {
 		switch {
@@ -239,101 +190,6 @@ func githubHeadingSlug(heading string) string {
 		}
 	}
 	return b.String()
-}
-
-type promTokenKind int
-
-const (
-	tokIdent promTokenKind = iota
-	tokString
-	tokSymbol
-)
-
-type promToken struct {
-	kind promTokenKind
-	val  string
-}
-
-func lexPromQL(expr string) []promToken {
-	var tokens []promToken
-	for i := 0; i < len(expr); {
-		c := expr[i]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-			i++
-			continue
-		}
-		if c == '"' || c == '\'' || c == '`' {
-			quote := c
-			start := i + 1
-			i++
-			for i < len(expr) && expr[i] != quote {
-				if quote != '`' && expr[i] == '\\' && i+1 < len(expr) {
-					i += 2
-					continue
-				}
-				i++
-			}
-			val := expr[start:i]
-			if i < len(expr) {
-				i++
-			}
-			tokens = append(tokens, promToken{kind: tokString, val: val})
-			continue
-		}
-		if c == '[' {
-			i++
-			for i < len(expr) && expr[i] != ']' {
-				i++
-			}
-			if i < len(expr) {
-				i++
-			}
-			continue
-		}
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
-			start := i
-			for i < len(expr) {
-				ch := expr[i]
-				if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == ':' {
-					i++
-					continue
-				}
-				break
-			}
-			tokens = append(tokens, promToken{kind: tokIdent, val: expr[start:i]})
-			continue
-		}
-		if (c >= '0' && c <= '9') || c == '.' {
-			for i < len(expr) {
-				ch := expr[i]
-				if (ch >= '0' && ch <= '9') || ch == '.' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
-					i++
-					continue
-				}
-				break
-			}
-			continue
-		}
-		if i+1 < len(expr) {
-			two := expr[i : i+2]
-			if two == "!=" || two == "=~" || two == "!~" || two == "<=" || two == ">=" || two == "==" {
-				tokens = append(tokens, promToken{kind: tokSymbol, val: two})
-				i += 2
-				continue
-			}
-		}
-		tokens = append(tokens, promToken{kind: tokSymbol, val: expr[i : i+1]})
-		i++
-	}
-	return tokens
-}
-
-var promKeywords = map[string]bool{
-	"and": true, "avg": true, "bool": true, "bottomk": true, "by": true,
-	"count": true, "count_values": true, "group": true, "group_left": true, "group_right": true,
-	"ignoring": true, "max": true, "min": true, "offset": true, "on": true, "or": true,
-	"quantile": true, "stddev": true, "stdvar": true, "sum": true, "topk": true,
-	"unless": true, "without": true,
 }
 
 type promGroupBy struct {
@@ -349,105 +205,92 @@ type promExprUsage struct {
 	nameRegexes   []string
 }
 
-func parsePromQLExpr(expr string) promExprUsage {
-	return parsePromQLTokens(lexPromQL(expr))
+func normalizeGrafanaPromQL(expr string) string {
+	expr = strings.ReplaceAll(expr, "[$__rate_interval]", "[5m]")
+	trimmed := strings.TrimSpace(expr)
+	if inner, ok := strings.CutPrefix(trimmed, "label_values("); ok {
+		if inner, ok = strings.CutSuffix(inner, ")"); ok {
+			if idx := strings.LastIndex(inner, ","); idx >= 0 {
+				return strings.TrimSpace(inner[:idx])
+			}
+		}
+	}
+	return expr
 }
 
-func parsePromQLTokens(tokens []promToken) promExprUsage {
+func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
+	t.Helper()
+	parsed, err := metricsql.Parse(normalizeGrafanaPromQL(expr))
+	if err != nil {
+		t.Fatalf("parse PromQL %q: %v", expr, err)
+	}
 	usage := promExprUsage{
 		metrics:       map[string]map[string]bool{},
 		groupByLabels: map[string]bool{},
 		alertNames:    map[string]bool{},
 	}
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok.kind == tokSymbol && tok.val == "{" {
-			i = parseSelectorBraces(tokens, i, "", &usage)
-			continue
-		}
-		if tok.kind != tokIdent {
-			continue
-		}
-		lower := strings.ToLower(tok.val)
-		if lower == "by" || lower == "without" {
-			if i+1 < len(tokens) && tokens[i+1].kind == tokSymbol && tokens[i+1].val == "(" {
-				var labels []string
-				i += 2
-				for i < len(tokens) && (tokens[i].kind != tokSymbol || tokens[i].val != ")") {
-					if tokens[i].kind == tokIdent && lower == "by" {
-						labels = append(labels, tokens[i].val)
-						usage.groupByLabels[tokens[i].val] = true
+	metricsql.VisitAll(parsed, func(e metricsql.Expr) {
+		switch n := e.(type) {
+		case *metricsql.MetricExpr:
+			for _, group := range n.LabelFilterss {
+				var metricName string
+				for _, lf := range group {
+					if lf.Label != "__name__" {
+						continue
 					}
-					i++
+					switch {
+					case !lf.IsNegative && !lf.IsRegexp:
+						metricName = lf.Value
+						if usage.metrics[metricName] == nil {
+							usage.metrics[metricName] = map[string]bool{}
+						}
+					case !lf.IsNegative && lf.IsRegexp:
+						usage.nameRegexes = append(usage.nameRegexes, lf.Value)
+					}
 				}
-				if lower == "by" && i+1 < len(tokens) && tokens[i+1].kind == tokSymbol && tokens[i+1].val == "(" {
-					end := matchParen(tokens, i+1)
-					inner := parsePromQLTokens(tokens[i+2 : end])
-					innerMetrics := map[string]bool{}
-					for m := range inner.metrics {
-						innerMetrics[m] = true
+				if metricName == "" {
+					continue
+				}
+				for _, lf := range group {
+					if lf.Label == "__name__" {
+						continue
 					}
-					usage.groupBys = append(usage.groupBys, promGroupBy{labels: labels, metrics: innerMetrics})
+					usage.metrics[metricName][lf.Label] = true
+					if metricName == "ALERTS" && lf.Label == "alertname" && !lf.IsNegative && !lf.IsRegexp {
+						usage.alertNames[lf.Value] = true
+					}
 				}
 			}
-			continue
+		case *metricsql.AggrFuncExpr:
+			if !strings.EqualFold(n.Modifier.Op, "by") {
+				return
+			}
+			for _, lbl := range n.Modifier.Args {
+				usage.groupByLabels[lbl] = true
+			}
+			innerMetrics := map[string]bool{}
+			for _, arg := range n.Args {
+				metricsql.VisitAll(arg, func(child metricsql.Expr) {
+					me, ok := child.(*metricsql.MetricExpr)
+					if !ok {
+						return
+					}
+					for _, group := range me.LabelFilterss {
+						for _, lf := range group {
+							if lf.Label == "__name__" && !lf.IsNegative && !lf.IsRegexp {
+								innerMetrics[lf.Value] = true
+							}
+						}
+					}
+				})
+			}
+			usage.groupBys = append(usage.groupBys, promGroupBy{
+				labels:  slices.Clone(n.Modifier.Args),
+				metrics: innerMetrics,
+			})
 		}
-		if promKeywords[lower] {
-			continue
-		}
-		if i+1 < len(tokens) && tokens[i+1].kind == tokSymbol && tokens[i+1].val == "(" {
-			continue
-		}
-		metricName := tok.val
-		if usage.metrics[metricName] == nil {
-			usage.metrics[metricName] = map[string]bool{}
-		}
-		if i+1 < len(tokens) && tokens[i+1].kind == tokSymbol && tokens[i+1].val == "{" {
-			i = parseSelectorBraces(tokens, i+1, metricName, &usage)
-		}
-	}
+	})
 	return usage
-}
-
-func matchParen(tokens []promToken, openIdx int) int {
-	depth := 0
-	for i := openIdx; i < len(tokens); i++ {
-		if tokens[i].kind == tokSymbol {
-			switch tokens[i].val {
-			case "(":
-				depth++
-			case ")":
-				depth--
-				if depth == 0 {
-					return i
-				}
-			}
-		}
-	}
-	return len(tokens)
-}
-
-func parseSelectorBraces(tokens []promToken, openIdx int, metricName string, usage *promExprUsage) int {
-	i := openIdx + 1
-	for i < len(tokens) && (tokens[i].kind != tokSymbol || tokens[i].val != "}") {
-		if tokens[i].kind == tokIdent && i+2 < len(tokens) && tokens[i+1].kind == tokSymbol && tokens[i+2].kind == tokString {
-			key := tokens[i].val
-			op := tokens[i+1].val
-			val := tokens[i+2].val
-			if key == "__name__" && op == "=~" {
-				usage.nameRegexes = append(usage.nameRegexes, val)
-			} else if metricName != "" {
-				usage.metrics[metricName][key] = true
-				if metricName == "ALERTS" && key == "alertname" && op == "=" {
-					usage.alertNames[val] = true
-				}
-			}
-			i += 3
-			continue
-		}
-		i++
-	}
-	return i
 }
 
 func emitPlatformMetricsSchema(t *testing.T, root string) map[string]map[string]bool {
@@ -587,7 +430,7 @@ func emitWebMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	router.Serve(w, httptest.NewRequest(http.MethodPost, "/items/123", http.NoBody))
+	router.Serve(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items/123", http.NoBody))
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("web emission returned %d, want 500", w.Code)
 	}
@@ -620,8 +463,8 @@ func emitRPCMetrics(t *testing.T) {
 	}()
 
 	conn, err := rpcclient.ConnectLocal("contract",
-		rpcclient.Caller{ListenOn: callerAddr, TimeoutMillis: 1000, MaxBytes: 4096},
-		rpcclient.Target{Target: peerAddr, TimeoutMillis: 500},
+		rpcclient.Caller{ListenOn: callerAddr, TimeoutMillis: 2000, MaxBytes: 4096},
+		rpcclient.Target{Target: peerAddr, TimeoutMillis: 1500},
 	)
 	if err != nil {
 		srv.Stop()
@@ -629,26 +472,13 @@ func emitRPCMetrics(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := healthpb.NewHealthClient(conn)
-	deadline := time.Now().Add(3 * time.Second)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		callCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		resp, err := client.Check(callCtx, &healthpb.HealthCheckRequest{})
-		cancel()
-		if err == nil && resp.GetStatus() == healthpb.HealthCheckResponse_SERVING {
-			lastErr = nil
-			break
-		}
-		lastErr = err
-		time.Sleep(10 * time.Millisecond)
-	}
+	resp, checkErr := healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
 	srv.Stop()
 	if err := <-serveErr; err != nil {
 		t.Fatalf("peer server stopped with error: %v", err)
 	}
-	if lastErr != nil {
-		t.Fatalf("rpc health check failed: %v", lastErr)
+	if checkErr != nil || resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("rpc health check failed: resp=%v err=%v", resp, checkErr)
 	}
 }
 
@@ -798,7 +628,7 @@ func extractJobsMetricsSchema(t *testing.T, filePath string) map[string]map[stri
 
 func validatePromQLAgainstSchema(t *testing.T, origin, expr string, schema map[string]map[string]bool, alertRules map[string]bool) promExprUsage {
 	t.Helper()
-	usage := parsePromQLExpr(expr)
+	usage := parsePromQLExpr(t, expr)
 	if len(usage.metrics) == 0 {
 		t.Errorf("%s references no metrics in %q", origin, expr)
 		return usage
@@ -867,7 +697,7 @@ func TestOperationsArtifactsContract(t *testing.T) {
 	alertRuleLabels := map[string]map[string]bool{}
 	for _, r := range rulesDoc.Groups[0].Rules {
 		alertRules[r.Alert] = true
-		alertRuleLabels[r.Alert] = parsePromQLExpr(r.Expr).groupByLabels
+		alertRuleLabels[r.Alert] = parsePromQLExpr(t, r.Expr).groupByLabels
 	}
 
 	t.Run("prometheus_rules", func(t *testing.T) {
@@ -956,7 +786,7 @@ func TestOperationsArtifactsContract(t *testing.T) {
 			}
 			if v.Name == "job" && v.Type == "query" {
 				hasJobVar = true
-				usage := parsePromQLExpr(v.Definition)
+				usage := parsePromQLExpr(t, v.Definition)
 				if len(usage.nameRegexes) == 0 {
 					t.Errorf("job variable definition missing __name__ matcher: %q", v.Definition)
 				}

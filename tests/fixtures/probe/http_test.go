@@ -20,7 +20,7 @@ func TestLocalOperationDuringPeerOutage(t *testing.T) {
 	}
 	var offline atomic.Bool
 	var local, remote, checks atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+Marker || r.Header.Get("Cookie") != "session="+Marker {
 			t.Error("missing smoke markers")
 		}
@@ -59,7 +59,7 @@ func TestLocalOperationDuringPeerOutage(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer server.Close()
+	server.Start()
 	t.Setenv("SMOKE_ADDR", strings.TrimPrefix(server.URL, "http://"))
 	t.Setenv("SMOKE_PEERS", `{"rates/rates":"127.0.0.1:8081"}`)
 	deps := map[string]Dependency{"rates/rates": {Ready: 503, Outage: []Post{positive, outage}}}
@@ -80,7 +80,7 @@ func TestLocalOperationDuringPeerOutage(t *testing.T) {
 func TestOptionalPeerRecovery(t *testing.T) {
 	var calls atomic.Int32
 	var previews atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/readyz", "/livez":
 			w.WriteHeader(http.StatusOK)
@@ -101,7 +101,7 @@ func TestOptionalPeerRecovery(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer server.Close()
+	server.Start()
 	t.Setenv("SMOKE_ADDR", strings.TrimPrefix(server.URL, "http://"))
 	t.Setenv("SMOKE_PEERS", `{"rates/rates":"127.0.0.1:8081","catalog/catalog":"127.0.0.1:8082"}`)
 	deps := map[string]Dependency{

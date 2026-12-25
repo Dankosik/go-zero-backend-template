@@ -17,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -282,7 +281,16 @@ func regenerateBookingBindings(t *testing.T, dir string) {
 	check(t, err)
 	spec := read(t, filepath.Join(dir, bookingProductApp, "booking.api"))
 	write(t, filepath.Join(stage, bookingProductApp, "booking.api"), spec)
-	write(t, filepath.Join(stage, "go.mod"), []byte("module example.org/acme\n\ngo "+strings.TrimPrefix(runtime.Version(), "go")+"\n"))
+	parsed, err := modfile.Parse("go.mod", read(t, filepath.Join(dir, "go.mod")), nil)
+	check(t, err)
+	stageMod := &modfile.File{}
+	check(t, stageMod.AddModuleStmt(parsed.Module.Mod.Path))
+	if parsed.Go != nil {
+		check(t, stageMod.AddGoStmt(parsed.Go.Version))
+	}
+	formatted, err := stageMod.Format()
+	check(t, err)
+	write(t, filepath.Join(stage, "go.mod"), formatted)
 	run(t, stage, "go", "work", "init", ".")
 	run(t, stage, "env", "HOME="+stage, "TMPDIR="+stage, "GOWORK="+stage+"/go.work", "goctl", "api", "go", "--api", bookingProductApp+"/booking.api", "--dir", bookingProductApp)
 	for _, name := range []string{"internal/handler/routes.go", "internal/types/types.go"} {

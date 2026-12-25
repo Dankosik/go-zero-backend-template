@@ -5,6 +5,7 @@ package broker
 import (
 	"bytes"
 	"context"
+	jsonv1 "encoding/json"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
+	natsjs "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/fixtures/mtls"
@@ -57,10 +59,8 @@ func StartProjection(t testing.TB) *Server {
 func prepare(t testing.TB, projection bool) *Server {
 	t.Helper()
 	s := &Server{dir: t.TempDir()}
-	for name, version := range map[string]string{"nats-server": "nats-server: v2.15.4", "nats": "0.5.2"} {
-		if output, err := s.run(t, name, "--version"); err != nil || strings.TrimPrefix(strings.TrimSpace(string(output)), "v") != version {
-			t.Fatalf("require %s %s on PATH, run mise install --locked: %v", name, version, err)
-		}
+	if output, err := s.run(t, "nats-server", "--version"); err != nil || strings.TrimSpace(string(output)) != "nats-server: v2.15.4" {
+		t.Fatalf("require nats-server v2.15.4 on PATH, run mise install --locked: %v", err)
 	}
 	mod, err := exec.CommandContext(t.Context(), "go", "env", "GOMOD").Output()
 	if err != nil {
@@ -107,10 +107,12 @@ func StartInvitations(t testing.TB) *Server {
 		}
 	}
 	s.Restart(t)
-	s.provision(t, "stream", "add", "--config=orders.json")
-	s.provision(t, "stream", "add", "--config=advisories.json")
-	s.provision(t, "consumer", "add", "INVITATIONS", "--config=audit.json")
-	s.provision(t, "consumer", "add", "INVITATIONS", "--config=mail.json")
+	c := s.openProvisioner(t)
+	defer c.Conn.Close()
+	s.createStream(t, c, "orders.json")
+	s.createStream(t, c, "advisories.json")
+	s.createConsumer(t, c, "INVITATIONS", "audit.json")
+	s.createConsumer(t, c, "INVITATIONS", "mail.json")
 	return s
 }
 
@@ -136,9 +138,11 @@ func StartPayments(t testing.TB) *Server {
 		}
 	}
 	s.Restart(t)
-	s.provision(t, "stream", "add", "--config=orders.json")
-	s.provision(t, "stream", "add", "--config=advisories.json")
-	s.provision(t, "consumer", "add", "PAYMENTS", "--config=audit.json")
+	c := s.openProvisioner(t)
+	defer c.Conn.Close()
+	s.createStream(t, c, "orders.json")
+	s.createStream(t, c, "advisories.json")
+	s.createConsumer(t, c, "PAYMENTS", "audit.json")
 	return s
 }
 
@@ -146,16 +150,13 @@ func start(t testing.TB, projection bool) *Server {
 	t.Helper()
 	s := prepare(t, projection)
 	s.Restart(t)
-	s.provision(t, "stream", "add", "--config=orders.json")
-	s.provision(t, "stream", "add", "--config=advisories.json")
-	s.provision(t, "consumer", "add", "ORDERS", "--config=audit.json")
-	s.provision(t, "consumer", "add", "ORDERS", "--config=second.json")
+	c := s.openProvisioner(t)
+	defer c.Conn.Close()
+	s.createStream(t, c, "orders.json")
+	s.createStream(t, c, "advisories.json")
+	s.createConsumer(t, c, "ORDERS", "audit.json")
+	s.createConsumer(t, c, "ORDERS", "second.json")
 	if projection {
-		c, err := jetstream.Open(t.Context(), s.Config(Provisioner))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Conn.Close()
 		stream, err := c.JS.Stream(t.Context(), "ORDERS")
 		if err != nil {
 			t.Fatal(err)
@@ -165,8 +166,8 @@ func start(t testing.TB, projection bool) *Server {
 		if _, err := c.JS.UpdateStream(t.Context(), cfg); err != nil {
 			t.Fatal(err)
 		}
-		s.provision(t, "stream", "add", "--config=projections.json")
-		s.provision(t, "consumer", "add", "ORDERS", "--config=projection.json")
+		s.createStream(t, c, "projections.json")
+		s.createConsumer(t, c, "ORDERS", "projection.json")
 	}
 	return s
 }
@@ -189,12 +190,42 @@ func (s *Server) run(t testing.TB, name string, args ...string) ([]byte, error) 
 	return cmd.CombinedOutput()
 }
 
-func (s *Server) provision(t testing.TB, args ...string) {
+func (s *Server) openProvisioner(t testing.TB) *jetstream.Client {
 	t.Helper()
-	cfg := s.Config(Provisioner)
-	flags := []string{"--no-context", "--server", cfg.URL, "--tlscert", cfg.CertFile, "--tlskey", cfg.KeyFile, "--tlsca", cfg.CAFile, "--inbox-prefix", cfg.InboxPrefix}
-	if out, err := s.run(t, "nats", append(flags, args...)...); err != nil {
-		t.Fatalf("provision %v: %v %s", args, err, out)
+	c, err := jetstream.Open(t.Context(), s.Config(Provisioner))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (s *Server) createStream(t testing.TB, c *jetstream.Client, file string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(s.dir, file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg natsjs.StreamConfig
+	if err := json.Unmarshal(data, &cfg, jsonv1.FormatDurationAsNano(true)); err != nil {
+		t.Fatalf("parse stream config %s: %v", file, err)
+	}
+	if _, err := c.JS.CreateStream(t.Context(), cfg); err != nil {
+		t.Fatalf("create stream %s: %v", file, err)
+	}
+}
+
+func (s *Server) createConsumer(t testing.TB, c *jetstream.Client, stream, file string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(s.dir, file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg natsjs.ConsumerConfig
+	if err := json.Unmarshal(data, &cfg, jsonv1.FormatDurationAsNano(true)); err != nil {
+		t.Fatalf("parse consumer config %s: %v", file, err)
+	}
+	if _, err := c.JS.CreateConsumer(t.Context(), stream, cfg); err != nil {
+		t.Fatalf("create consumer %s/%s: %v", stream, file, err)
 	}
 }
 

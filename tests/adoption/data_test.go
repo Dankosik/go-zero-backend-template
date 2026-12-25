@@ -18,6 +18,7 @@ import (
 
 	"go.yaml.in/yaml/v2"
 
+	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/probe"
 )
 
@@ -203,26 +204,38 @@ func (l *lab) prepareProbe(t *testing.T, name string) string {
 	if name == "TestTerm" || name == "TestKill" || name == "TestInvitationsTerm" || name == "TestRolloutCommitLossDrain" || name == "TestInvitationsCollectorOutage" {
 		mounts = append(mounts, "--pid", "container:"+l.network)
 	}
-	return l.create(t, "65532:65532", "/case", mounts, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
+	return l.create(t, "65532:65532", "/case", mounts, l.runtime, "-test.v=test2json", "-test.timeout=45s", "-test.run=^"+name+"$")
 }
 
 func result(t *testing.T, id, name string) {
 	t.Helper()
 	out, logs, err := waitOutput(t.Context(), id)
 	check(t, err)
-	if out != "0" || bytes.Count(logs, []byte("=== RUN   "+name+"\n")) != 1 || bytes.Count(logs, []byte("--- PASS: "+name+" (")) != 1 ||
-		bytes.Contains(logs, []byte("--- SKIP:")) || !bytes.HasSuffix(bytes.TrimSpace(logs), []byte("PASS")) {
-		t.Fatalf("required isolated probe %s failed: %s", name, logs)
+	var runErr error
+	if out != "0" {
+		runErr = fmt.Errorf("probe exit status %s", out)
+	}
+	cmd := exec.CommandContext(t.Context(), "go", "tool", "test2json", "-p", "probe")
+	cmd.Stdin = bytes.NewReader(logs)
+	cmd.Env = isolatedEnv()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("convert isolated probe %s output with test2json: %v\nstderr:\n%s\nlogs:\n%s", name, err, stderr.String(), logs)
 	}
 	required := map[string][]string{
 		"TestAdjacent": {"cold", "warm"},
 		"TestRollback": {"panic", "cancel", "cancel_after_acquire", "cancel_after_write", "stale", "update", "timeout", "aborted"},
 		"TestPreview":  {"late_set", "oversized_repair", "contention", "contention/valkey_unavailable", "contention/no_cache", "pools"},
 	}
+	want := make([]adoptiontest.RequiredTest, 0, 1+len(required[name]))
+	want = append(want, adoptiontest.RequiredTest{Package: "probe", Test: name})
 	for _, sub := range required[name] {
-		if bytes.Count(logs, []byte("--- PASS: "+name+"/"+sub+" (")) != 1 {
-			t.Fatalf("missing required isolated case %s/%s", name, sub)
-		}
+		want = append(want, adoptiontest.RequiredTest{Package: "probe", Test: name + "/" + sub})
+	}
+	if _, err := adoptiontest.VerifyGoTestResult(stdout.Bytes(), stderr.Bytes(), runErr, want...); err != nil {
+		t.Fatalf("required isolated probe %s failed: %v\n%s", name, err, logs)
 	}
 	if name == "TestOffline" {
 		reports := regexp.MustCompile(`display load many=(true|false) sent=\d+ ok=\d+ shed=\d+ sql=\d+ elapsed_ms=\d+ p95_ms=\d+ p99_ms=\d+`).FindAllString(string(logs), -1)

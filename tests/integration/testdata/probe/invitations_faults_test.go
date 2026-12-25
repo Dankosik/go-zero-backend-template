@@ -127,14 +127,25 @@ func TestInvitationsTerm(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
 	defer cancel()
-	for {
+	pending := errors.New("drain not yet active")
+	drained, err := backoff.Retry(ctx, func() (reply, error) {
 		r := anonymous.request(ctx, invitationsPath, late, "invalid")
-		if r.status == 503 {
-			r.expect(t, 503, "unavailable")
-			break
+		if r.err != nil {
+			return reply{}, backoff.Permanent(fmt.Errorf("expected HTTP 503 or 401 while draining, got %d (%T)", r.status, r.err))
 		}
-		r.expect(t, 401, "unauthorized")
+		if r.status == http.StatusServiceUnavailable {
+			return r, nil
+		}
+		if r.status != http.StatusUnauthorized {
+			return reply{}, backoff.Permanent(fmt.Errorf("expected HTTP 503 or 401 while draining, got %d", r.status))
+		}
+		r.expect(t, http.StatusUnauthorized, "unauthorized")
+		return reply{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatal(err)
 	}
+	drained.expect(t, http.StatusServiceUnavailable, "unavailable")
 	c.request(ctx, "/readyz", "", "").expect(t, 503, "unavailable")
 	c.request(ctx, "/livez", "", "").expect(t, 200, "")
 	c.request(ctx, invitationsPath, late, invitationEmail).expect(t, 503, "unavailable")
