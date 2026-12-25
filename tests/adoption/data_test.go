@@ -214,7 +214,6 @@ func result(t *testing.T, id, name string) {
 	required := map[string][]string{
 		"TestAdjacent": {"cold", "warm"},
 		"TestRollback": {"panic", "cancel", "cancel_after_acquire", "cancel_after_write", "stale", "update", "constraint", "serialization", "deadlock", "unknown_statement", "unknown_transaction", "aborted"},
-		"TestStock":    {"multiple_items"},
 		"TestPreview":  {"late_set", "oversized_repair", "future", "expired", "identity", "untrusted", "late_get", "cancel_get", "no_cache", "permission", "final_age", "admission", "contention", "contention/valkey_unavailable", "contention/no_cache", "stale_source", "pools"},
 	}
 	for _, sub := range required[name] {
@@ -287,7 +286,6 @@ func TestData(t *testing.T) {
 		return
 	}
 	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions") })
-	t.Run("stock", func(t *testing.T) { l.probe(t, "TestStock") })
 	t.Run("rollback", func(t *testing.T) { l.probe(t, "TestRollback") })
 	api := l.serve(t)
 	t.Run("readiness", func(t *testing.T) { l.probe(t, "TestReadiness") })

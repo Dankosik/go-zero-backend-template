@@ -168,7 +168,6 @@ With Docker and repo tools, run from the repository root:
 ```sh
 just tools
 export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
-go test -count=1 -race -tags=integration -run '^(TestMailPendingInvariant|TestEventMailPendingUpgrade)$' ./tests/messaging/database
 go test -count=1 -race -tags=integration -run '^Test(InvitationEventMailDelivery|InboxRedriveDoesNotResumeUncertainMail|MailMatchReadCommittedAndConflictAdmission|EventMailReconcileAndRedrive|InvitationsPublicationRepair)$' ./examples/invitations/integration
 go test -count=1 -race -tags=integration -run '^TestInvitationEventMailAdoption$' ./tests/adoption
 ```

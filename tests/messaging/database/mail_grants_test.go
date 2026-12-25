@@ -27,6 +27,69 @@ import (
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
+const (
+	eventMailRoot        = "../../../examples/invitations/events/mail"
+	pendingConstraintDef = "CHECK (((status <> 'pending'::text) OR ((attempt_count = 0) AND (uncertain_since IS NULL))))"
+)
+
+type mailSchemaVariant struct {
+	name       string
+	owner      string
+	roles      string
+	roleList   []string
+	dir        string
+	verifyFile string
+	extension  string
+	inserter   string
+	worker     string
+}
+
+func mailSchemaVariants() []mailSchemaVariant {
+	return []mailSchemaVariant{
+		{
+			name:       "booking_jobs",
+			owner:      "booking",
+			roles:      "app,worker",
+			roleList:   []string{"app", "worker"},
+			dir:        "../../../examples/booking/migrations",
+			verifyFile: "../../../examples/booking/verify.sql",
+			extension:  "../../../examples/booking/jobs",
+			inserter:   "booking_app",
+			worker:     "booking_worker",
+		},
+		{
+			name:       "invitations_jobs",
+			owner:      "invitations",
+			roles:      "app,worker",
+			roleList:   []string{"app", "worker"},
+			dir:        "../../../examples/invitations/migrations",
+			verifyFile: "../../../examples/invitations/verify.sql",
+			extension:  "../../../examples/invitations/jobs",
+			inserter:   "invitations_app",
+			worker:     "invitations_worker",
+		},
+		{
+			name:       "invitations_event_mail",
+			owner:      "mail",
+			roles:      "worker",
+			roleList:   []string{"worker"},
+			dir:        eventMailRoot + "/migrations",
+			verifyFile: eventMailRoot + "/verify.sql",
+			inserter:   "mail_worker",
+			worker:     "mail_worker",
+		},
+	}
+}
+
+func assertSQL(t *testing.T, ctx context.Context, c *pgx.Conn, query string, args ...any) {
+	t.Helper()
+	var ok bool
+	check(t, c.QueryRow(ctx, query, args...).Scan(&ok))
+	if !ok {
+		t.Fatalf("failed assertion: %s", query)
+	}
+}
+
 func platformSchema(t *testing.T, parts ...string) string {
 	t.Helper()
 	elems := append([]string{"..", "..", "..", "internal", "platform"}, parts...)

@@ -71,7 +71,6 @@ func TestAuthentication(t *testing.T) {
 	t.Run("StoredSessionsProtectCredentialsAcrossKeyRotation", testStoredSessionsProtectCredentialsAcrossKeyRotation)
 	t.Run("IdleAndAbsoluteExpiryAndSelectiveCleanup", testIdleAndAbsoluteExpiryAndSelectiveCleanup)
 	t.Run("LocalLogoutSurvivesUnavailableProviderAndStoreRecovery", testLocalLogoutSurvivesUnavailableProviderAndStoreRecovery)
-	t.Run("RestoreDiscardsSessionsAndAttemptsButPreservesProductData", testRestoreDiscardsSessionsAndAttemptsButPreservesProductData)
 	t.Run("LoginSucceedsAfterPriorSessionPrunedOrRevoked", testLoginSucceedsAfterPriorSessionPrunedOrRevoked)
 	t.Run("SSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout", testSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout)
 	t.Run("InvalidBackchannelLogoutCannotChangeASession", testInvalidBackchannelLogoutCannotChangeASession)

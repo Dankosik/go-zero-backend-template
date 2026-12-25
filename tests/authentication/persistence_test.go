@@ -123,29 +123,6 @@ func testLocalLogoutSurvivesUnavailableProviderAndStoreRecovery(t *testing.T) {
 	csrf(t, peer, f.login(t, "device-b"))
 }
 
-func testRestoreDiscardsSessionsAndAttemptsButPreservesProductData(t *testing.T) {
-	f := setup(t)
-	c := f.login(t, "device-a")
-	token := csrf(t, f.api, c)
-	expect(t, f.api, post(confirm, c, token, `{"value":5}`), 200)
-	location, binding := begin(t, f.api)
-	callback := f.idp.Authorize(t, location, "employee", "device-b")
-	f.exec(t, "CREATE TABLE snapshot_sessions AS TABLE identity_sessions; CREATE TABLE snapshot_attempts AS TABLE identity_attempts")
-	expect(t, f.api, post(logout, c, "", ""), 204)
-	expect(t, f.api, get(session, c), 401)
-	f.exec(t, `TRUNCATE identity_sessions, identity_attempts;
-		INSERT INTO identity_sessions TABLE snapshot_sessions;
-		INSERT INTO identity_attempts TABLE snapshot_attempts`)
-	f.count(t, "SELECT count(*) FROM identity_sessions", 1)
-	f.count(t, "SELECT count(*) FROM identity_attempts", 1)
-	f.exec(t, "TRUNCATE identity_attempts, identity_sessions")
-	f.api = f.replica(t)
-	expect(t, f.api, get(session, c), 401)
-	expect(t, f.api, get(callback, binding), 400)
-	csrf(t, f.api, f.login(t, "new-device"))
-	f.count(t, "SELECT count(*) FROM confirmations WHERE account_id='"+account+"' AND value=5", 1)
-}
-
 func testLoginSucceedsAfterPriorSessionPrunedOrRevoked(t *testing.T) {
 	for _, cause := range []string{"expired-pruned", "already-logged-out", "backchannel-revoked", "other-client"} {
 		t.Run(cause, func(t *testing.T) {

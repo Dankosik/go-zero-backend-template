@@ -22,6 +22,40 @@ import (
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
+const (
+	shop     = "../../../examples/messaging"
+	oldEvent = "019b9523-d718-7871-9e50-8abedb47bcb7"
+)
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func inspect(t *testing.T, c *pgtest.Cluster, owner string) *pgx.Conn {
+	t.Helper()
+	conn, err := pgx.Connect(t.Context(), c.AdminDSN(owner))
+	check(t, err)
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	return conn
+}
+
+func assert(t *testing.T, db *pgx.Conn, sql string, args ...any) {
+	t.Helper()
+	var ok bool
+	check(t, db.QueryRow(t.Context(), sql, args...).Scan(&ok))
+	if !ok {
+		t.Fatalf("unexpected state: %s", sql)
+	}
+}
+
+func await(t *testing.T, db *pgx.Conn, sql string, args ...any) {
+	t.Helper()
+	pgtest.AwaitSQL(t, db, 20*time.Second, 25*time.Millisecond, sql, args...)
+}
+
 type review struct {
 	EventID string `json:"event_id"`
 }
