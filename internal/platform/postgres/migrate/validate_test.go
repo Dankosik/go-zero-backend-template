@@ -21,9 +21,6 @@ func TestMigrationInput(t *testing.T) {
 		"-- +goose Up\nSELECT E'it\\'s; END;' AS \"a; BEGIN;\";\n",
 		"-- +goose Up\nSELECT 1; -- not SQL; COMMIT;\n",
 		"-- +goose Up\r\nSELECT 1;\r\n-- +goose Down\r\nSELECT '/*';\r\n",
-		"-- +goose Up\n/* BEGIN; */ SELECT 1;\n",
-		"-- +goose Up\n/* outer /* inner */ */ SELECT 1;\n",
-		"-- +goose Up\nSELECT 1;\n-- +goose Down\n/* note */ SELECT 1;\n",
 		"-- +goose Up\nSELECT U&'BEGIN\\003B';\n",
 		"-- +goose Up\nCREATE TABLE app.t (lock_anchor boolean GENERATED ALWAYS AS (true) VIRTUAL);\n",
 		"-- +goose Up\nSET LOCAL lock_timeout = '1s';\nSELECT 1;\n",
@@ -66,6 +63,12 @@ func TestMigrationInput(t *testing.T) {
 		"-- +goose Up\nSELECT 1; -- note\rCOMMIT;",
 		"-- +goose Up\nSELECT 'unfinished;",
 		"-- +goose Up\n/* ok */ BEGIN;",
+		"-- +goose Up\n/* BEGIN; */ SELECT 1;\n",
+		"-- +goose Up\n/* outer /* inner */ */ SELECT 1;\n",
+		"-- +goose Up\nSELECT 1; /* trailing */\n",
+		"-- +goose Up\nSELECT 1;\n/* trailing comment */\n",
+		"-- +goose Up\n/*\nnote;\n*/\nSELECT 1;\n",
+		"-- +goose Up\nSELECT 1;\n-- +goose Down\n/* note */ SELECT 1;\n",
 		"-- +goose Up\n/* unclosed SELECT 1;",
 		"-- +goose Up\nSELECT 1;\n-- +goose Down\n/* unclosed",
 		"-- +goose Up\nSELECT 1;\n-- +goose Down\nSELECT 'unfinished;",
@@ -110,6 +113,7 @@ func TestMigrationInput(t *testing.T) {
 		concurrent + "CREATE INDEX CONCURRENTLY ON app.example(id);",
 		concurrent + "CREATE INDEX CONCURRENTLY by_id ON cat.app.example(id);",
 		concurrent + "CREATE INDEX CONCURRENTLY by_id ON app.example(id)",
+		concurrent + "CREATE INDEX CONCURRENTLY by_id ON app.example(id); /* note */\n",
 	} {
 		if _, ok := validateUp([]byte(invalid)); ok {
 			t.Errorf("accepted unsafe or empty migration: %q", invalid)

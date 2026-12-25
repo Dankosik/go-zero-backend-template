@@ -86,7 +86,7 @@ func validateUp(data []byte) (string, bool) {
 	}
 	if !state.down {
 		state.sections = append(state.sections, state.body.String())
-	} else if _, err := pgquery.Scan(state.body.String()); err != nil {
+	} else if _, ok := scanSQLTokens(state.body.String()); !ok {
 		return "", false
 	}
 	return validateSections(state.sections, state.concurrent)
@@ -135,8 +135,10 @@ func scanSQLTokens(sql string) ([]*pg_query.ScanToken, bool) {
 	tokens := make([]*pg_query.ScanToken, 0, len(raw))
 	for _, tok := range raw {
 		switch tok.GetToken() {
-		case pg_query.Token_SQL_COMMENT, pg_query.Token_C_COMMENT:
+		case pg_query.Token_SQL_COMMENT:
 			continue
+		case pg_query.Token_C_COMMENT:
+			return nil, false
 		default:
 			tokens = append(tokens, tok)
 		}

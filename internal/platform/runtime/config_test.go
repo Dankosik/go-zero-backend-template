@@ -269,6 +269,7 @@ MaxBytes: 512
 		{"embedded struct name", valid + "Config: {}\n", false, false, 0},
 		{"ignored json tag", valid + "Ignored: secret\n", false, false, 0},
 		{"delimiter mismatch", strings.Replace(valid, "MaxBytes", "max_bytes", 1), false, false, 0},
+		{"unicode fold mismatch", strings.Replace(valid, "MaxBytes", "MaxByte\u017f", 1), false, false, 0},
 		{"duplicate field", valid + "MaxBytes: 256\n", false, false, 0},
 		{"case collision", valid + "maxbytes: 256\n", false, false, 0},
 		{"map case collision", valid + "Labels:\n  Env: prod\n  env: dev\n", false, false, 0},
@@ -296,5 +297,36 @@ MaxBytes: 512
 				t.Fatalf("Optional = %+v, want Enabled=true Limit=%d", c.Optional, tc.wantLimit)
 			}
 		})
+	}
+}
+
+func TestLoadSupportsGoZeroTagsAndRejectsUnicodeFoldMismatch(t *testing.T) {
+	type taggedConfig struct {
+		Name                 string
+		MaxWorkers           int `json:",default=4,range=[1:16]"` //nolint:staticcheck // SA5008: go-zero conf tag options
+		RequestTimeoutMillis int `json:",optional"`
+	}
+	file := filepath.Join(t.TempDir(), "tagged.yaml")
+	if err := os.WriteFile(file, []byte("Name: demo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var loaded taggedConfig
+	if err := Load(file, &loaded); err != nil {
+		t.Fatalf("Load with default/range tags failed: %v", err)
+	}
+	if loaded.Name != "demo" || loaded.MaxWorkers != 4 || loaded.RequestTimeoutMillis != 0 {
+		t.Fatalf("loaded = %+v, want Name=demo MaxWorkers=4 RequestTimeoutMillis=0", loaded)
+	}
+	for _, input := range []string{
+		"Name: demo\nMaxWorker\u017f: 8\n",
+		"Name: demo\nRequestTimeoutMilli\u017f: 500\n",
+	} {
+		if err := os.WriteFile(file, []byte(input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var folded taggedConfig
+		if err := Load(file, &folded); err == nil {
+			t.Fatalf("Load accepted Unicode case-folded key %q: %+v", input, folded)
+		}
 	}
 }

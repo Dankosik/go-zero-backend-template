@@ -5,7 +5,7 @@ package broker
 import (
 	"bytes"
 	"context"
-	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -199,6 +199,15 @@ func (s *Server) openProvisioner(t testing.TB) *jetstream.Client {
 	return c
 }
 
+var nanoDuration = json.WithUnmarshalers(json.UnmarshalFromFunc(func(dec *jsontext.Decoder, d *time.Duration) error {
+	var n int64
+	if err := json.UnmarshalDecode(dec, &n); err != nil {
+		return err
+	}
+	*d = time.Duration(n)
+	return nil
+}))
+
 func (s *Server) createStream(t testing.TB, c *jetstream.Client, file string) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(s.dir, file))
@@ -206,7 +215,7 @@ func (s *Server) createStream(t testing.TB, c *jetstream.Client, file string) {
 		t.Fatal(err)
 	}
 	var cfg natsjs.StreamConfig
-	if err := json.Unmarshal(data, &cfg, jsonv1.FormatDurationAsNano(true)); err != nil {
+	if err := json.Unmarshal(data, &cfg, nanoDuration); err != nil {
 		t.Fatalf("parse stream config %s: %v", file, err)
 	}
 	if _, err := c.JS.CreateStream(t.Context(), cfg); err != nil {
@@ -221,7 +230,7 @@ func (s *Server) createConsumer(t testing.TB, c *jetstream.Client, stream, file 
 		t.Fatal(err)
 	}
 	var cfg natsjs.ConsumerConfig
-	if err := json.Unmarshal(data, &cfg, jsonv1.FormatDurationAsNano(true)); err != nil {
+	if err := json.Unmarshal(data, &cfg, nanoDuration); err != nil {
 		t.Fatalf("parse consumer config %s: %v", file, err)
 	}
 	if _, err := c.JS.CreateConsumer(t.Context(), stream, cfg); err != nil {
