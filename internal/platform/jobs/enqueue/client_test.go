@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"testing"
 
+	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
@@ -26,7 +27,7 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 
 	existing := &rivertype.JobInsertParams{Metadata: []byte(`{"traceparent":"keep","custom":1,"sequence":9007199254740993,"nested":{"count":9007199254740993,"u64":18446744073709551615,"tag":"preserve"}}`)}
 	empty := &rivertype.JobInsertParams{}
-	mw := &traceMetadata{}
+	mw := river.JobInsertMiddlewareFunc(injectTraceMetadata)
 	called := false
 	_, err := mw.InsertMany(ctx, []*rivertype.JobInsertParams{existing, empty}, func(context.Context) ([]*rivertype.JobInsertResult, error) {
 		called = true
@@ -41,6 +42,18 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 	}
 	if gotEmpty["traceparent"] != wantTP || gotEmpty["op_ref"] != "0123456789abcdef" {
 		t.Fatalf("empty metadata = %v, want traceparent %q and op_ref", gotEmpty, wantTP)
+	}
+	wantDeterministic := []byte(`{"op_ref":"0123456789abcdef","traceparent":"` + wantTP + `"}`)
+	for range 16 {
+		p := &rivertype.JobInsertParams{}
+		if _, err := mw.InsertMany(ctx, []*rivertype.JobInsertParams{p}, func(context.Context) ([]*rivertype.JobInsertResult, error) {
+			return nil, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(p.Metadata, wantDeterministic) {
+			t.Fatalf("metadata = %s, want deterministic %s", p.Metadata, wantDeterministic)
+		}
 	}
 	var gotExisting map[string]jsontext.Value
 	if err := json.Unmarshal(existing.Metadata, &gotExisting); err != nil {

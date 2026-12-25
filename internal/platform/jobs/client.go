@@ -105,8 +105,7 @@ func config() *river.Config {
 }
 
 type Registry struct {
-	seen     map[string]struct{}
-	add      []func(*river.Workers, *admission)
+	add      []func(*river.Workers, *admission) error
 	queues   map[string]river.QueueConfig
 	kinds    []string
 	checks   []func() error
@@ -116,7 +115,6 @@ type Registry struct {
 
 func NewRegistry() *Registry {
 	return &Registry{
-		seen:   make(map[string]struct{}),
 		queues: make(map[string]river.QueueConfig),
 	}
 }
@@ -167,10 +165,9 @@ func (boundedWorker[T]) NextRetry(*river.Job[T]) time.Time { return time.Time{} 
 
 func (w boundedWorker[T]) Middleware(*rivertype.JobRow) []rivertype.WorkerMiddleware {
 	return []rivertype.WorkerMiddleware{
-		&attemptMiddleware{
-			admission: w.admission,
-			workerMW:  w.Worker.Middleware,
-		},
+		river.WorkerMiddlewareFunc(func(ctx context.Context, job *rivertype.JobRow, next func(context.Context) error) error {
+			return w.admission.work(ctx, job, w.Worker.Middleware, next)
+		}),
 	}
 }
 
@@ -231,38 +228,19 @@ func RegisterMaintenance[T river.JobArgs](r *Registry) {
 }
 
 func registerKind[T river.JobArgs](r *Registry, worker river.Worker[T]) {
-	if r.seen == nil {
-		r.seen = make(map[string]struct{})
-	}
 	var args T
-	kinds := []string{args.Kind()}
+	r.kinds = append(r.kinds, args.Kind())
 	if aliases, ok := any(args).(river.JobArgsWithKindAliases); ok {
-		kinds = append(kinds, aliases.KindAliases()...)
+		r.kinds = append(r.kinds, aliases.KindAliases()...)
 	}
-	batch := make(map[string]struct{}, len(kinds))
-	for _, kind := range kinds {
-		if _, dup := r.seen[kind]; dup {
-			r.checks = append(r.checks, func() error { return ErrRegistry })
-			return
-		}
-		if _, dup := batch[kind]; dup {
-			r.checks = append(r.checks, func() error { return ErrRegistry })
-			return
-		}
-		batch[kind] = struct{}{}
-	}
-	for _, kind := range kinds {
-		r.seen[kind] = struct{}{}
-	}
-	r.kinds = append(r.kinds, kinds...)
 	if _, ok := any(args).(river.JobArgsWithHooks); ok {
 		r.checks = append(r.checks, func() error { return ErrRegistry })
 	}
 	if _, ok := any(args).(river.JobArgsWithPlugins); ok {
 		r.checks = append(r.checks, func() error { return ErrRegistry })
 	}
-	r.add = append(r.add, func(workers *river.Workers, adm *admission) {
-		river.AddWorker(workers, boundedWorker[T]{Worker: worker, admission: adm})
+	r.add = append(r.add, func(workers *river.Workers, adm *admission) error {
+		return river.AddWorkerSafely(workers, boundedWorker[T]{Worker: worker, admission: adm})
 	})
 }
 
@@ -310,11 +288,6 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if r == nil || len(r.queues) == 0 {
 		return ErrRegistry
 	}
-	for _, check := range r.checks {
-		if check() != nil {
-			return ErrRegistry
-		}
-	}
 	softStop, drain := softStopTimeout, drainTimeout
 	if r.softStop != 0 || r.drain != 0 {
 		if r.softStop <= 0 || r.drain <= r.softStop {
@@ -325,7 +298,14 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	adm := &admission{done: ctx.Done(), stopWait: softStop + (drain-softStop)/2}
 	workers := river.NewWorkers()
 	for _, add := range r.add {
-		add(workers, adm)
+		if err := add(workers, adm); err != nil {
+			return ErrRegistry
+		}
+	}
+	for _, check := range r.checks {
+		if check() != nil {
+			return ErrRegistry
+		}
 	}
 	cfg := config()
 	cfg.SoftStopTimeout = softStop
@@ -379,16 +359,6 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	case <-timer.C:
 		return ErrDrainTimeout
 	}
-}
-
-type attemptMiddleware struct {
-	river.MiddlewareDefaults
-	admission *admission
-	workerMW  func(*rivertype.JobRow) []rivertype.WorkerMiddleware
-}
-
-func (m *attemptMiddleware) Work(ctx context.Context, job *rivertype.JobRow, next func(context.Context) error) error {
-	return m.admission.work(ctx, job, m.workerMW, next)
 }
 
 type admission struct {

@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +21,13 @@ func TestMigrationInput(t *testing.T) {
 		"-- +goose Up\nSELECT E'it\\'s; END;' AS \"a; BEGIN;\";\n",
 		"-- +goose Up\nSELECT 1; -- not SQL; COMMIT;\n",
 		"-- +goose Up\r\nSELECT 1;\r\n-- +goose Down\r\nSELECT '/*';\r\n",
+		"-- +goose Up\n/* BEGIN; */ SELECT 1;\n",
+		"-- +goose Up\n/* outer /* inner */ */ SELECT 1;\n",
+		"-- +goose Up\nSELECT 1;\n-- +goose Down\n/* note */ SELECT 1;\n",
+		"-- +goose Up\nSELECT U&'BEGIN\\003B';\n",
+		"-- +goose Up\nCREATE TABLE app.t (lock_anchor boolean GENERATED ALWAYS AS (true) VIRTUAL);\n",
+		"-- +goose Up\nSET LOCAL lock_timeout = '1s';\nSELECT 1;\n",
+		"-- +goose Up\nPREPARE p AS SELECT 1;\n",
 	} {
 		if index, ok := validateUp([]byte(valid)); !ok || index != "" {
 			t.Errorf("valid ordinary migration rejected: %q", valid)
@@ -29,10 +37,18 @@ func TestMigrationInput(t *testing.T) {
 	for _, valid := range []string{
 		"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS by_id ON app.example(id);",
 		"CREATE INDEX CONCURRENTLY by_id ON app.example(id) WHERE title <> 'a;b';",
+		"CREATE INDEX CONCURRENTLY \"by_id\" ON \"app\".\"example\"(id);",
+		"CREATE INDEX CONCURRENTLY BY_ID ON APP.EXAMPLE(id);",
 	} {
 		if index, ok := validateUp([]byte(concurrent + valid)); !ok || index != "app.by_id" {
 			t.Errorf("missing pending-index identity for %q", valid)
 		}
+	}
+	if index, ok := validateUp([]byte(concurrent + `CREATE INDEX CONCURRENTLY "By_ID" ON app.example(id);`)); !ok || index != `app."By_ID"` {
+		t.Errorf("quoted mixed-case pending-index identity = %q, %v", index, ok)
+	}
+	if index, ok := validateUp([]byte(concurrent + "CREATE INDEX CONCURRENTLY " + strings.Repeat("a", 64) + " ON app.example(id);")); !ok || index != "app."+strings.Repeat("a", 63) {
+		t.Errorf("truncated pending-index identity = %q, %v", index, ok)
 	}
 	for _, invalid := range []string{
 		"-- +goose Up\n-- nothing",
@@ -44,11 +60,15 @@ func TestMigrationInput(t *testing.T) {
 		"-- +goose Up\nSELECT 1; -- +goose Down\nCOMMIT;",
 		"-- +goose Up\nSTART TRANSACTION;\nSELECT 1;",
 		"-- +goose Up\nSELECT 1;\nEND;",
+		"-- +goose Up\nSELECT 1;\nROLLBACK;",
 		"-- +goose Up\nSELECT 1;\nABORT;",
 		"-- +goose Up\nSELECT 1; START -- note\nTRANSACTION;",
 		"-- +goose Up\nSELECT 1; -- note\rCOMMIT;",
 		"-- +goose Up\nSELECT 'unfinished;",
-		"-- +goose Up\nSELECT 1;\n-- +goose Down\n/* note */ SELECT 1;",
+		"-- +goose Up\n/* ok */ BEGIN;",
+		"-- +goose Up\n/* unclosed SELECT 1;",
+		"-- +goose Up\nSELECT 1;\n-- +goose Down\n/* unclosed",
+		"-- +goose Up\nSELECT 1;\n-- +goose Down\nSELECT 'unfinished;",
 		"-- +goose Up\nSELECT 1; /* note */ COMMIT;",
 		"-- +goose Up\nSELECT '/*'; COMMIT;",
 		"-- +goose Up\nSELECT $bad$; COMMIT; $other$;",
@@ -56,7 +76,26 @@ func TestMigrationInput(t *testing.T) {
 		"-- +goose Up\n-- +goose StatementBegin\nSELECT 1; COMMIT;\n-- +goose StatementEnd",
 		"-- +goose Up\n-- +goose StatementBegin\nSELECT 1\n-- +goose StatementEnd\nCOMMIT;",
 		"-- +goose Up\n-- +goose StatementBegin\nDO $$ BEGIN PERFORM 1; END; $$;\n-- +goose StatementEnd\nBEGIN;",
+		"-- +goose Up\nSET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE;",
+		"-- +goose Up\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;",
+		"-- +goose Up\nSET LOCAL transaction_isolation = 'serializable';",
+		"-- +goose Up\nSET SESSION transaction_read_only = on;",
+		"-- +goose Up\nSET default_transaction_deferrable = on;",
+		"-- +goose Up\nSET \"transaction_isolation\" = 'serializable';",
+		"-- +goose Up\nSET U&\"transaction_\\0069solation\" = 'serializable';",
+		"-- +goose Up\nRESET transaction_isolation;",
+		"-- +goose Up\nRESET ALL;",
+		"-- +goose Up\nSAVEPOINT sp1;",
+		"-- +goose Up\nRELEASE SAVEPOINT sp1;",
+		"-- +goose Up\nPREPARE TRANSACTION 'gid';",
+		"-- +goose Up\nCOMMIT PREPARED 'gid';",
+		"-- +goose Up\nROLLBACK PREPARED 'gid';",
+		"-- +goose Up\nCREATE SCHEMA app CREATE INDEX CONCURRENTLY by_id ON app.example(id);",
+		"-- +goose Up\nSELECT 1;\x00COMMIT;",
+		"-- +goose Up\nSELECT 1",
+		"-- +goose Up\n;",
 		"-- +goose Up\nCREATE INDEX CONCURRENTLY by_id ON app.example(id);",
+		"-- +goose Up\nCREATE UNIQUE INDEX CONCURRENTLY by_id ON app.example(id);",
 		"-- +goose Up\nDROP INDEX CONCURRENTLY app.by_id;",
 		"-- +goose Up\nREINDEX INDEX CONCURRENTLY app.by_id;",
 		"-- +goose Up\nDROP INDEX app.by_id;",
@@ -68,6 +107,9 @@ func TestMigrationInput(t *testing.T) {
 		concurrent + "CREATE INDEX CONCURRENTLY by_id ON app.example(id) WHERE title <> 'a;b'; SELECT 2;",
 		concurrent + "CREATE INDEX CONCURRENTLY by_id ON app.example(id);\nSELECT 1;",
 		concurrent + "CREATE INDEX CONCURRENTLY by_id ON other.example(id);",
+		concurrent + "CREATE INDEX CONCURRENTLY ON app.example(id);",
+		concurrent + "CREATE INDEX CONCURRENTLY by_id ON cat.app.example(id);",
+		concurrent + "CREATE INDEX CONCURRENTLY by_id ON app.example(id)",
 	} {
 		if _, ok := validateUp([]byte(invalid)); ok {
 			t.Errorf("accepted unsafe or empty migration: %q", invalid)
