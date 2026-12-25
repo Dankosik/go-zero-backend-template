@@ -19,10 +19,7 @@ import (
 	"example.com/backend/internal/platform/worker"
 )
 
-const (
-	drainTimeout          = time.Second
-	defaultStartupTimeout = worker.StartupTimeout
-)
+const defaultStartupTimeout = worker.StartupTimeout
 
 var (
 	// ErrConfig reports invalid subscriber CLI flags, YAML, or specification fields.
@@ -105,6 +102,8 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 	if apply == nil {
 		return ErrConfig
 	}
+	// NewSubscriber checks inbox privileges under the worker's startup deadline.
+	// The run callback uses the same subscriber after all access checks pass.
 	var subscriber *inbox.Subscriber
 	err = worker.Run(ctx, worker.Options{
 		Owner:          s.Owner,
@@ -131,11 +130,7 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 			return classifyStartupError(runCtx, startup, err)
 		}
 		defer func() {
-			drain, done := context.WithTimeout(context.WithoutCancel(runCtx), drainTimeout)
-			defer done()
-			if client.Drain(drain) != nil {
-				runErr = errors.Join(runErr, jetstream.ErrDrain)
-			}
+			runErr = client.DrainAfterRun(runCtx, runErr)
 		}()
 		consumer, err := client.Bind(startup, jetstream.ConsumerSpec{
 			Stream:        s.Stream,

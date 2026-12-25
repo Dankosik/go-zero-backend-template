@@ -29,19 +29,19 @@ func ValidSubscriptionName(name string) bool {
 }
 
 // ValidConsumer reports whether consumer carries cached JetStream configuration
-// meeting the inbox pull-loop bounds (MaxDeliver >= 1, positive MaxRequestMaxBytes,
-// and MaxRequestExpires >= jetstream.PullExpiry).
+// meeting the minimum pull limits checked by [jetstream.ValidPullLimits].
 func ValidConsumer(consumer js.Consumer) bool {
 	if consumer == nil {
 		return false
 	}
 	info := consumer.CachedInfo()
-	return info != nil && info.Config.MaxDeliver >= 1 &&
-		info.Config.MaxRequestMaxBytes > 0 && info.Config.MaxRequestExpires >= jetstream.PullExpiry
+	return info != nil && jetstream.ValidPullLimits(info.Config)
 }
 
 // Run consumes deliveries sequentially from consumer using native Consumer.Messages
 // until ctx is canceled or an unrecoverable subscription error occurs.
+// Cancellation stops new reads. Run waits for any delivery already being handled
+// to finish within [HandlerBudget], which includes time reserved for acknowledgement.
 func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, apply Apply) error {
 	if s == nil || s.pool == nil || !ValidConsumer(consumer) || apply == nil ||
 		!ValidSubscriptionName(logicalConsumer) || !ValidSubscriptionName(generation) {
@@ -124,6 +124,7 @@ func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg
 	log := slog.Default().With(
 		slog.String("logical_consumer", d.LogicalConsumer),
 		slog.String("stream", d.Stream),
+		slog.String("stream_generation", d.Generation),
 		slog.Uint64("sequence", d.Sequence),
 		slog.Uint64("attempt", attempt),
 	)

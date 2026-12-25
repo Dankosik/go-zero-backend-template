@@ -149,6 +149,9 @@ func (pub PublishEventV1) message(parse func(event.Message) (event.Identity, err
 	return msg, id, nil
 }
 
+// Record enqueues a publication to the caller's chosen destination in tx.
+// The returned Recording identifies the event and job for callers that persist
+// their own publication receipts. Other callers may discard it.
 func Record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], destination string, msg event.Message) (Recording, error) {
 	pub, err := New(destination, msg)
 	if err != nil {

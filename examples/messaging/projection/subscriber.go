@@ -86,16 +86,16 @@ func decideRepairError(ctx context.Context, err error) (repairAction, string) {
 		return retryRepair, "uncertain"
 	}
 	kind, cause := postgres.Classify(context.WithoutCancel(ctx), err)
-	if interrupted != nil && (kind == postgres.Timeout || kind == postgres.Unavailable && cause == "connection") {
-		return stopRepair, ""
-	}
-	switch kind {
-	case postgres.Timeout:
+	switch {
+	case kind == postgres.Timeout, kind == postgres.Unavailable && cause == postgres.CauseConnection:
+		if interrupted != nil {
+			return stopRepair, ""
+		}
 		return retryRepair, cause
-	case postgres.Unavailable:
+	case kind == postgres.Unavailable:
 		switch cause {
 		case pgerrcode.InsufficientPrivilege, pgerrcode.UndefinedTable, pgerrcode.UndefinedColumn,
-			pgerrcode.InvalidPassword, pgerrcode.InvalidAuthorizationSpecification, pgerrcode.InvalidCatalogName, "trust":
+			pgerrcode.InvalidPassword, pgerrcode.InvalidAuthorizationSpecification, pgerrcode.InvalidCatalogName, postgres.CauseTrust:
 			return failRepair, ""
 		default:
 			return retryRepair, cause

@@ -18,10 +18,12 @@ var (
 )
 
 // RedriveTx locks one open app.inbox_quarantine row under FOR UPDATE inside tx,
-// validates its stored headers, payload digest, and event identity, applies it
-// atomically (skipping apply when an identical inbox receipt already exists),
-// ensures the deduplication receipt in app.inbox is present, and marks the
-// quarantine row resolved_redriven. Any error leaves tx for the caller to roll back.
+// validates its stored headers, payload digest, and event identity, and marks
+// the row resolved_redriven once a matching inbox receipt is present.
+// The caller chooses apply for the stored LogicalConsumer. A matching receipt
+// is sufficient to skip apply. Otherwise, apply must return nil only when
+// the receipt can be recorded in the same transaction.
+// The caller owns commit on success and rollback on error.
 func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply Apply) error {
 	if quarantineID == uuid.Nil() || apply == nil {
 		return ErrConfig
@@ -34,11 +36,11 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 		return err
 	}
 	d, id := target.delivery, target.identity
-	applied, err := Match(ctx, tx, d.LogicalConsumer, id)
+	matchingReceipt, err := Match(ctx, tx, d.LogicalConsumer, id)
 	if err != nil {
 		return err
 	}
-	if !applied {
+	if !matchingReceipt {
 		if err := apply(ctx, tx, d); err != nil {
 			return err
 		}

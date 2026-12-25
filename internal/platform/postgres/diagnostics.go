@@ -30,6 +30,13 @@ const (
 	UniqueViolation
 )
 
+const (
+	// CauseConnection identifies a connection or network failure.
+	CauseConnection = "connection"
+	// CauseTrust identifies a TLS certificate verification failure.
+	CauseTrust = "trust"
+)
+
 // Classify maps ctx/err to a coarse PostgreSQL failure Kind and a redacted low-cardinality
 // cause string (such as a SQLSTATE code or "deadline"/"connection"/"trust").
 func Classify(ctx context.Context, err error) (kind Kind, cause string) {
@@ -56,7 +63,7 @@ func classifyError(err error) (Kind, string) {
 	case errors.Is(err, ErrTarget):
 		return Target, "target"
 	case errors.Is(err, pgconn.ErrConnClosed), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		return Unavailable, "connection"
+		return Unavailable, CauseConnection
 	}
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg != nil {
 		switch pg.Code {
@@ -73,13 +80,13 @@ func classifyError(err error) (Kind, string) {
 		}
 	}
 	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
-		return Unavailable, "trust"
+		return Unavailable, CauseTrust
 	}
 	if _, ok := errors.AsType[*pgconn.ConnectError](err); ok {
-		return Unavailable, "connection"
+		return Unavailable, CauseConnection
 	}
 	if _, ok := errors.AsType[net.Error](err); ok {
-		return Unavailable, "connection"
+		return Unavailable, CauseConnection
 	}
 	return Other, "failed"
 }

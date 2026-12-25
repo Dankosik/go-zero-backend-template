@@ -22,8 +22,10 @@ import (
 )
 
 // Config configures a mutually authenticated TLS JetStream client.
-// URL must use the tls:// scheme with a canonical host:port, CAFile/CertFile/KeyFile
-// must be regular files, and InboxPrefix must match ^_INBOX\.[a-zA-Z0-9_-]+$.
+// URL must specify a single tls:// address with an explicit nonzero port.
+// Address validation lowercases the host and strips leading zeros from the port.
+// CAFile, CertFile, and KeyFile must be regular files, and InboxPrefix must
+// match ^_INBOX\.[a-zA-Z0-9_-]+$.
 type Config struct {
 	URL         string `json:"URL" yaml:"URL"`
 	CAFile      string `json:"CAFile" yaml:"CAFile"`
@@ -242,4 +244,15 @@ func (c *Client) Drain(ctx context.Context) error {
 		}
 		return nil
 	}
+}
+
+// DrainAfterRun gives Drain one second independently of ctx cancellation.
+// It returns runErr unchanged on success and joins ErrDrain to it on failure.
+func (c *Client) DrainAfterRun(ctx context.Context, runErr error) error {
+	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if c.Drain(drain) != nil {
+		return errors.Join(runErr, ErrDrain)
+	}
+	return runErr
 }

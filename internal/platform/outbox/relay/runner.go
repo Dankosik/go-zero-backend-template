@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -23,10 +22,7 @@ import (
 	"example.com/backend/internal/platform/worker"
 )
 
-const (
-	startupTimeout = worker.StartupTimeout
-	drainTimeout   = time.Second
-)
+const startupTimeout = worker.StartupTimeout
 
 var errStartup = errors.New("job_startup_failed")
 
@@ -38,8 +34,9 @@ type Config struct {
 }
 
 // Runner wires an outbox relay process over the shared worker lifecycle.
-// CheckAccess can verify additional database privileges at startup. Authorize
-// can verify each job before it is published. Both hooks are optional.
+// CheckAccess can verify additional database privileges at startup. The relay
+// always validates the publication envelope. If set, Authorize also verifies
+// the job against application rules before publication.
 type Runner struct {
 	Owner       string
 	ServiceName string
@@ -94,11 +91,7 @@ func (r Runner) runProcess(ctx context.Context, cfg Config) error {
 		}
 		defer func() {
 			if !errors.Is(runErr, jobs.ErrDrainTimeout) {
-				drain, stop := context.WithTimeout(context.WithoutCancel(runCtx), drainTimeout)
-				defer stop()
-				if client.Drain(drain) != nil {
-					runErr = errors.Join(runErr, broker.ErrDrain)
-				}
+				runErr = client.DrainAfterRun(runCtx, runErr)
 			}
 		}()
 		if err := runCtx.Err(); err != nil {

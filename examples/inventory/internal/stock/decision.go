@@ -224,19 +224,14 @@ func readDecision(ctx context.Context, db idempotency.RowQuerier, actor Actor, o
 	if target.OrderID != req.OrderID {
 		return Decision{}, false, ErrNotFound
 	}
-	if target.State != StateReserved {
-		return Decision{}, false, matchClosedReservation(target)
-	}
-	return Decision{}, false, nil
-}
-
-func matchClosedReservation(target Reservation) error {
 	switch target.State {
+	case StateReserved:
+		return Decision{}, false, nil
 	case StateConfirmed:
-		return ErrAlreadyConfirmed
+		return Decision{}, false, ErrAlreadyConfirmed
 	case StateReleased:
-		return ErrAlreadyReleased
+		return Decision{}, false, ErrAlreadyReleased
 	default:
-		return idempotency.ErrUnresolved
+		return Decision{}, false, idempotency.ErrUnresolved
 	}
 }

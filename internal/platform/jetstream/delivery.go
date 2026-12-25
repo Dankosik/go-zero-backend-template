@@ -94,6 +94,11 @@ func (c *Client) Bind(ctx context.Context, spec ConsumerSpec) (js.Consumer, erro
 	return consumer, nil
 }
 
+// ValidPullLimits reports whether cfg meets the minimum delivery, byte, and expiration limits for a pull subscription.
+func ValidPullLimits(cfg js.ConsumerConfig) bool {
+	return cfg.MaxDeliver >= 1 && cfg.MaxRequestMaxBytes > 0 && cfg.MaxRequestExpires >= PullExpiry
+}
+
 func validLimits(cfg js.ConsumerConfig, spec ConsumerSpec) bool {
 	if spec.HandlerBudget <= 0 || spec.MaxAckPending < 0 || spec.MaxRequestBytes < 0 {
 		return false
@@ -106,9 +111,9 @@ func validLimits(cfg js.ConsumerConfig, spec ConsumerSpec) bool {
 	if maxRequestBytes == 0 {
 		maxRequestBytes = DefaultMaxRequestBytes
 	}
-	if cfg.MaxDeliver < 1 || len(cfg.BackOff) > cfg.MaxDeliver ||
-		cfg.MaxRequestBatch < 1 || cfg.MaxRequestMaxBytes < 1 || cfg.MaxRequestMaxBytes > maxRequestBytes ||
-		cfg.MaxRequestExpires < PullExpiry || cfg.MaxAckPending < 1 || cfg.MaxAckPending > maxAckPending {
+	if !ValidPullLimits(cfg) || len(cfg.BackOff) > cfg.MaxDeliver ||
+		cfg.MaxRequestBatch < 1 || cfg.MaxRequestMaxBytes > maxRequestBytes ||
+		cfg.MaxAckPending < 1 || cfg.MaxAckPending > maxAckPending {
 		return false
 	}
 	if len(cfg.BackOff) != 0 && cfg.AckWait != cfg.BackOff[0] {

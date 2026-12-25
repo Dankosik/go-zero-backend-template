@@ -40,6 +40,8 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 		if ctx.Err() != nil {
 			return repository.Response{}, ctx.Err()
 		}
+		// active is process-local. Another process may have saved the response
+		// during the catalog call, so prefer a saved result or a lookup error.
 		if saved, found, lookupErr := d.Store.Lookup(ctx, req); lookupErr != nil || found {
 			return saved, lookupErr
 		}

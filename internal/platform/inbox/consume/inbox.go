@@ -50,6 +50,7 @@ func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effe
 	slog.InfoContext(ctx, "inbox_duplicate",
 		slog.String("logical_consumer", d.LogicalConsumer),
 		slog.String("stream", d.Stream),
+		slog.String("stream_generation", d.Generation),
 		slog.Uint64("sequence", d.Sequence))
 	return nil
 }
