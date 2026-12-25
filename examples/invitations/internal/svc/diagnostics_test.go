@@ -3,6 +3,7 @@ package svc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -15,6 +16,24 @@ import (
 
 	"example.com/backend/internal/platform/postgres"
 )
+
+func assertRedactedSourceError(t *testing.T, err error, forbidden ...string) {
+	t.Helper()
+	rendered := []string{err.Error(), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)}
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg != nil {
+		rendered = append(rendered, pg.Error(), pg.Message, pg.Detail, pg.Hint, pg.SchemaName, pg.TableName, pg.ColumnName, pg.ConstraintName)
+	}
+	if _, ok := errors.AsType[*pgconn.ConnectError](err); ok {
+		t.Fatalf("source failure exposed raw *pgconn.ConnectError: %#v", err)
+	}
+	for _, text := range rendered {
+		for _, needle := range forbidden {
+			if strings.Contains(text, needle) {
+				t.Fatalf("source failure leaked %q in %q", needle, text)
+			}
+		}
+	}
+}
 
 func TestSourceFailurePreservesSQLSTATEAndRedacts(t *testing.T) {
 	const (
@@ -30,14 +49,18 @@ func TestSourceFailurePreservesSQLSTATEAndRedacts(t *testing.T) {
 	}
 
 	t.Run("query_canceled_57014", func(t *testing.T) {
-		pgErr := &pgconn.PgError{Code: pgerrcode.QueryCanceled, Message: "secret statement timeout on app.team_members"}
+		pgErr := &pgconn.PgError{
+			Code:       pgerrcode.QueryCanceled,
+			Message:    "secret statement timeout on app.team_members",
+			Detail:     "secret detail",
+			SchemaName: "app",
+			TableName:  "team_members",
+		}
 		err := runAuthorize(t.Context(), pgErr)
 		if !errors.Is(err, ErrSourceTimeout) || !errors.Is(err, ErrDependencyTimeout) || errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("57014 returned %v, want ErrSourceTimeout without DeadlineExceeded", err)
 		}
-		if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "team_members") {
-			t.Fatalf("57014 leaked raw PG text: %q", err.Error())
-		}
+		assertRedactedSourceError(t, err, "secret", "team_members")
 		res := mapError(t.Context(), err)
 		if res.Outcome != "timeout" || res.Cause != pgerrcode.QueryCanceled || !errors.Is(res.Err, ErrSourceTimeout) {
 			t.Fatalf("mapError(57014) = %+v, want timeout/57014/ErrSourceTimeout", res)
@@ -57,15 +80,33 @@ func TestSourceFailurePreservesSQLSTATEAndRedacts(t *testing.T) {
 			t.Fatalf("expected driver timeout independent of caller deadline, got %v", timeout)
 		}
 		err = runAuthorize(t.Context(), timeout)
-		if !errors.Is(err, ErrSourceTimeout) || !errors.Is(err, ErrDependencyTimeout) {
-			t.Fatalf("pgconn.Timeout returned %v, want ErrSourceTimeout", err)
+		if !errors.Is(err, ErrSourceTimeout) || !errors.Is(err, ErrDependencyTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("pgconn.Timeout returned %v, want ErrSourceTimeout without DeadlineExceeded", err)
 		}
-		if strings.Contains(err.Error(), "secret_db") || strings.Contains(err.Error(), "127.0.0.1") {
-			t.Fatalf("pgconn.Timeout leaked connection detail: %q", err.Error())
-		}
+		assertRedactedSourceError(t, err, "secret_db", "127.0.0.1")
 		res := mapError(t.Context(), err)
 		if res.Outcome != "timeout" || res.Cause != "deadline" || !errors.Is(res.Err, ErrSourceTimeout) {
 			t.Fatalf("mapError(pgconn timeout) = %+v, want timeout/deadline/ErrSourceTimeout", res)
+		}
+	})
+
+	t.Run("pgconn_connect_unavailable_scrubbed", func(t *testing.T) {
+		cfg, err := pgconn.ParseConfig("postgres://user:supersecret@127.0.0.1/secret_db?sslmode=disable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("connection refused on secret_host")
+		}
+		_, connErr := pgconn.ConnectConfig(t.Context(), cfg)
+		err = runAuthorize(t.Context(), connErr)
+		if !errors.Is(err, ErrSourceUnavailable) || !errors.Is(err, ErrDependencyUnavailable) {
+			t.Fatalf("connect error returned %v, want ErrSourceUnavailable", err)
+		}
+		assertRedactedSourceError(t, err, "supersecret", "secret_db", "secret_host", "127.0.0.1")
+		res := mapError(t.Context(), err)
+		if res.Outcome != "unavailable" || res.Cause != "connection" || !errors.Is(res.Err, ErrSourceUnavailable) {
+			t.Fatalf("mapError(connect error) = %+v, want unavailable/connection/ErrSourceUnavailable", res)
 		}
 	})
 
@@ -85,14 +126,17 @@ func TestSourceFailurePreservesSQLSTATEAndRedacts(t *testing.T) {
 
 	t.Run("sqlstate_unavailable_preserved", func(t *testing.T) {
 		for _, code := range []string{pgerrcode.LockNotAvailable, pgerrcode.InsufficientPrivilege} {
-			pgErr := &pgconn.PgError{Code: code, Message: "secret detail on app.invitations"}
+			pgErr := &pgconn.PgError{
+				Code:       code,
+				Message:    "secret detail on app.invitations",
+				SchemaName: "app",
+				TableName:  "invitations",
+			}
 			err := runAuthorize(t.Context(), pgErr)
 			if !errors.Is(err, ErrSourceUnavailable) || !errors.Is(err, ErrDependencyUnavailable) || errors.Is(err, ErrSourceTimeout) {
 				t.Fatalf("%s returned %v, want ErrSourceUnavailable only", code, err)
 			}
-			if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "invitations") {
-				t.Fatalf("%s leaked raw PG text: %q", code, err.Error())
-			}
+			assertRedactedSourceError(t, err, "secret", "invitations")
 			if kind, cause := postgres.Classify(t.Context(), err); kind != postgres.Unavailable || cause != code {
 				t.Fatalf("Classify(%s) = (%v, %q), want (Unavailable, %q)", code, kind, cause, code)
 			}
@@ -113,10 +157,12 @@ func TestSourceFailurePreservesSQLSTATEAndRedacts(t *testing.T) {
 	})
 
 	t.Run("unclassified_source_failure", func(t *testing.T) {
-		err := runAuthorize(t.Context(), errors.New("secret raw failure"))
-		if !errors.Is(err, ErrSourceUnavailable) || strings.Contains(err.Error(), "secret") {
-			t.Fatalf("raw failure returned %v", err)
+		rawErr := errors.New("secret raw failure")
+		err := runAuthorize(t.Context(), rawErr)
+		if !errors.Is(err, ErrSourceUnavailable) || errors.Is(err, rawErr) {
+			t.Fatalf("raw failure returned %v, want ErrSourceUnavailable without raw cause", err)
 		}
+		assertRedactedSourceError(t, err, "secret")
 		res := mapError(t.Context(), err)
 		if res.Outcome != "unavailable" || res.Cause != "source" || !errors.Is(res.Err, ErrSourceUnavailable) {
 			t.Fatalf("mapError(raw source failure) = %+v, want unavailable/source/ErrSourceUnavailable", res)

@@ -78,6 +78,7 @@ func TestRepairLoopShutdownSuppression(t *testing.T) {
 	}{
 		{"query_canceled_57014", &pgconn.PgError{Code: pgerrcode.QueryCanceled}},
 		{"conn_closed", pgconn.ErrConnClosed},
+		{"work_deadline_exceeded", context.DeadlineExceeded},
 	} {
 		t.Run("suppresses_"+tc.name+"_during_shutdown", func(t *testing.T) {
 			logs := safelogtest.Capture(t)

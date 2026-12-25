@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
+	"math"
 	"strings"
 	"time"
 	"uuid"
@@ -38,7 +39,15 @@ const (
 	DefaultSoftStop           = 6 * time.Second
 	DefaultDrain              = 8 * time.Second
 	DefaultShutdown           = 10 * time.Second
+	maxDurationMillis         = math.MaxInt64 / int64(time.Millisecond)
 )
+
+func ParseDispatchConfig(settleWaitMillis, maxAttempts int64) (time.Duration, bool) {
+	if settleWaitMillis < 0 || settleWaitMillis > maxDurationMillis || maxAttempts < 0 {
+		return 0, false
+	}
+	return time.Duration(settleWaitMillis) * time.Millisecond, true
+}
 
 const (
 	EvidenceProviderDirect   = "provider_direct"

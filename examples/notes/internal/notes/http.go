@@ -38,7 +38,11 @@ func writeDisplayNote(w http.ResponseWriter, note Note) {
 }
 
 func (s *ServiceContext) get(w http.ResponseWriter, r *http.Request) {
-	s.serveRead(w, r, s.Notes.Get, writeNote)
+	s.serveRead(w, r, s.fetchNote, writeNote)
+}
+
+func (s *ServiceContext) fetchNote(ctx context.Context, id int64) (Note, error) {
+	return s.Notes.Get(ctx, id)
 }
 
 func (s *ServiceContext) display(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +87,11 @@ func (s *ServiceContext) serveRead(
 }
 
 func (s *ServiceContext) rename(w http.ResponseWriter, r *http.Request) {
-	s.serveRename(w, r, s.Notes.Rename)
+	s.serveRename(w, r, s.applyRename)
+}
+
+func (s *ServiceContext) applyRename(ctx context.Context, edit Edit) (EditResult, error) {
+	return s.Notes.Rename(ctx, edit)
 }
 
 func (s *ServiceContext) serveRename(

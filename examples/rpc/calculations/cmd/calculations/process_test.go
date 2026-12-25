@@ -135,7 +135,7 @@ func (s *catalog) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) 
 	return &catalogv1.GetOfferResponse{ProductId: product, AmountMinor: new(int64(12345)), Currency: "USD", OfferRevision: new(int64(7))}, nil
 }
 
-func serve(t *testing.T, addr string, register func(*grpc.Server)) *grpc.Server {
+func serve(t, cleanupT *testing.T, addr string, register func(*grpc.Server)) *grpc.Server {
 	t.Helper()
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -145,10 +145,10 @@ func serve(t *testing.T, addr string, register func(*grpc.Server)) *grpc.Server 
 	register(g)
 	stopped := make(chan error, 1)
 	go func() { stopped <- g.Serve(l) }()
-	t.Cleanup(func() {
+	cleanupT.Cleanup(func() {
 		g.Stop()
 		if err := <-stopped; err != nil {
-			t.Error(err)
+			cleanupT.Error(err)
 		}
 	})
 	return g
@@ -307,15 +307,17 @@ type calcHarness struct {
 	procLogs      *bytes.Buffer
 }
 
-func (h *calcHarness) startRates() *grpc.Server {
-	return serve(h.rootT, h.ratesAddr, func(g *grpc.Server) {
+func (h *calcHarness) startRates(t *testing.T) *grpc.Server {
+	t.Helper()
+	return serve(t, h.rootT, h.ratesAddr, func(g *grpc.Server) {
 		healthpb.RegisterHealthServer(g, &h.rates.control)
 		ratesv1.RegisterRatesServiceServer(g, h.rates)
 	})
 }
 
-func (h *calcHarness) startCatalog() *grpc.Server {
-	return serve(h.rootT, h.catalogAddr, func(g *grpc.Server) {
+func (h *calcHarness) startCatalog(t *testing.T) *grpc.Server {
+	t.Helper()
+	return serve(t, h.rootT, h.catalogAddr, func(g *grpc.Server) {
 		healthpb.RegisterHealthServer(g, &h.catalog.control)
 		catalogv1.RegisterCatalogServiceServer(g, h.catalog)
 	})
@@ -387,7 +389,7 @@ func (h *calcHarness) testInitialStartup(t *testing.T) {
 	postBody(t.Context(), h.base, "/final", "{}").check(t, 400, "invalid_request")
 	postBody(t.Context(), h.base, "/final", `{"tier":"priority","product_id":""}`).check(t, 400, "invalid_request")
 	h.both(t, 503, "dependency_unavailable")
-	h.ratesServer, h.catalogServer = h.startRates(), h.startCatalog()
+	h.ratesServer, h.catalogServer = h.startRates(t), h.startCatalog(t)
 	h.recovered(t)
 	postBody(t.Context(), h.base, "/final", `{"tier":"standard","product_id":"`+product+`"}`).check(t, 200, `{"amount_minor":12345,"rate_bps":100,"fee_minor":123}`)
 }
@@ -397,13 +399,13 @@ func (h *calcHarness) testStartupAndRecovery(t *testing.T) {
 	ready(t, h.base, 200)
 	post(t.Context(), h.base, "/final").check(t, 503, "dependency_unavailable")
 	post(t.Context(), h.base, "/preview").check(t, 200, partial)
-	h.catalogServer = h.startCatalog()
+	h.catalogServer = h.startCatalog(t)
 	h.recovered(t)
 
 	h.ratesServer.Stop()
 	ready(t, h.base, 503)
 	h.both(t, 503, "dependency_unavailable")
-	h.ratesServer = h.startRates()
+	h.ratesServer = h.startRates(t)
 	h.recovered(t)
 }
 

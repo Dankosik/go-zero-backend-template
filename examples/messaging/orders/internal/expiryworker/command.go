@@ -45,12 +45,13 @@ func runWith(
 	if err == nil {
 		err = checkWorkerAccess(startup)
 	}
+	startupErr := startup.Err()
 	cancel()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(startupErr, context.DeadlineExceeded) {
 			return context.DeadlineExceeded
 		}
 		return jobs.ErrAccess

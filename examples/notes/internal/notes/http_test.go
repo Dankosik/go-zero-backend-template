@@ -74,7 +74,11 @@ func TestReadHTTP(t *testing.T) {
 	assertProblem(t, postNote(t, s.get, `{"id":1}`), http.StatusForbidden, "forbidden")
 	assertProblem(t, postNote(t, s.display, `{"id":1}`), http.StatusForbidden, "forbidden")
 	assertProblem(t, postNote(t, s.rename, `{"id":1,"expected":1,"title":"Draft","op":"0c836250-c340-4b2a-9e48-ffde4cac1191"}`), http.StatusForbidden, "forbidden")
-	if s.Ready(t.Context()) || (*ServiceContext)(nil).Ready(t.Context()) {
+	var nilSvc *ServiceContext
+	assertProblem(t, postNote(t, nilSvc.get, `{"id":1}`), http.StatusForbidden, "forbidden")
+	assertProblem(t, postNote(t, nilSvc.display, `{"id":1}`), http.StatusForbidden, "forbidden")
+	assertProblem(t, postNote(t, nilSvc.rename, `{"id":1,"expected":1,"title":"Draft","op":"0c836250-c340-4b2a-9e48-ffde4cac1191"}`), http.StatusForbidden, "forbidden")
+	if s.Ready(t.Context()) || nilSvc.Ready(t.Context()) {
 		t.Fatal("ServiceContext with nil DB or nil receiver reported Ready")
 	}
 

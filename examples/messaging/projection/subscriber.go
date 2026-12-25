@@ -77,7 +77,7 @@ func shutdownRepairError(ctx context.Context, err error) bool {
 	if ctx.Err() == nil {
 		return false
 	}
-	if errors.Is(err, ctx.Err()) || errors.Is(err, inbox.ErrUncertain) || errors.Is(err, pgconn.ErrConnClosed) {
+	if errors.Is(err, ctx.Err()) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, inbox.ErrUncertain) || errors.Is(err, pgconn.ErrConnClosed) {
 		return true
 	}
 	pg, ok := errors.AsType[*pgconn.PgError](err)

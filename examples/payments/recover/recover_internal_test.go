@@ -44,9 +44,23 @@ func TestSameDecisionComparesAllFieldsAndVerificationMode(t *testing.T) {
 		RequireProviderCheck:  true,
 	}
 
-	recorded := expectedDecision(base)
-	if recorded.VerificationMode != VerificationProviderRetrieved {
-		t.Fatalf("expected VerificationProviderRetrieved, got %q", recorded.VerificationMode)
+	recorded := recordedDecision{
+		PaymentID:          "20000000-0000-7000-8000-0000000000bb",
+		Action:             ActionConfirmDeclined,
+		Actor:              "ops-pay",
+		Reason:             "confirmed decline",
+		DependentOutcome:   "released reservation",
+		EvidenceRef:        "inc-101",
+		RiskAcknowledged:   false,
+		PriorStatus:        string(statusNeedsReconciliation),
+		PriorJobState:      "cancelled",
+		PriorDispatchCount: 1,
+		PriorInquiryCount:  2,
+		PriorJobAttempt:    3,
+		ProviderName:       "simpay",
+		ProviderChargeID:   "chg_01",
+		DeclineCode:        "insufficient_funds",
+		VerificationMode:   VerificationProviderRetrieved,
 	}
 	if !sameDecision(recorded, base) {
 		t.Fatal("exact recorded decision failed to match")
@@ -84,6 +98,45 @@ func TestSameDecisionComparesAllFieldsAndVerificationMode(t *testing.T) {
 		})
 	}
 
+	assertedApproval := Approval{
+		ID:                    base.ID,
+		PaymentID:             base.PaymentID,
+		Action:                ActionConfirmSucceeded,
+		Actor:                 base.Actor,
+		Reason:                "operator confirmed settlement",
+		DependentOutcome:      "kept reservation",
+		EvidenceRef:           "inc-102",
+		RiskAcknowledged:      true,
+		ExpectedStatus:        string(statusNeedsReconciliation),
+		ExpectedDispatchCount: 1,
+		ExpectedJobState:      "cancelled",
+		ProviderName:          "simpay",
+		ProviderChargeID:      "chg_01",
+		RequireProviderCheck:  false,
+	}
+	assertedRecorded := recordedDecision{
+		PaymentID:          "20000000-0000-7000-8000-0000000000bb",
+		Action:             ActionConfirmSucceeded,
+		Actor:              "ops-pay",
+		Reason:             "operator confirmed settlement",
+		DependentOutcome:   "kept reservation",
+		EvidenceRef:        "inc-102",
+		RiskAcknowledged:   true,
+		PriorStatus:        string(statusNeedsReconciliation),
+		PriorJobState:      "cancelled",
+		PriorDispatchCount: 1,
+		ProviderName:       "simpay",
+		ProviderChargeID:   "chg_01",
+		VerificationMode:   VerificationOperatorAsserted,
+	}
+	if !sameDecision(assertedRecorded, assertedApproval) {
+		t.Fatal("sameDecision failed to match operator-asserted confirmation")
+	}
+	assertedRecorded.VerificationMode = VerificationProviderRetrieved
+	if sameDecision(assertedRecorded, assertedApproval) {
+		t.Fatal("sameDecision matched operator-asserted confirmation with provider-retrieved mode")
+	}
+
 	requeueApproval := Approval{
 		ID:                    base.ID,
 		PaymentID:             base.PaymentID,
@@ -95,9 +148,18 @@ func TestSameDecisionComparesAllFieldsAndVerificationMode(t *testing.T) {
 		ExpectedJobState:      "cancelled",
 		Budget:                1,
 	}
-	requeueRecorded := expectedDecision(requeueApproval)
-	if requeueRecorded.VerificationMode != VerificationNone {
-		t.Fatalf("requeue VerificationMode = %q, want %q", requeueRecorded.VerificationMode, VerificationNone)
+	requeueRecorded := recordedDecision{
+		PaymentID:          "20000000-0000-7000-8000-0000000000bb",
+		Action:             ActionRequeueInquiry,
+		Actor:              "ops-pay",
+		Reason:             "retry inquiry",
+		PriorStatus:        string(statusUncertain),
+		PriorJobState:      "cancelled",
+		PriorDispatchCount: 1,
+		VerificationMode:   VerificationNone,
+	}
+	if !sameDecision(requeueRecorded, requeueApproval) {
+		t.Fatal("sameDecision failed to match requeue decision")
 	}
 	requeueRecorded.VerificationMode = VerificationOperatorAsserted
 	if sameDecision(requeueRecorded, requeueApproval) {

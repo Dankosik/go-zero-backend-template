@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
@@ -186,5 +188,44 @@ func TestStartupChecksAndContextLifecycle(t *testing.T) {
 		if !errors.Is(err, jobs.ErrAccess) {
 			t.Fatalf("failed worker access = %v, want ErrAccess", err)
 		}
+	})
+
+	t.Run("preserves_startup_deadline_exceeded", func(t *testing.T) {
+		err := runWith(t.Context(),
+			func(context.Context) error { return context.DeadlineExceeded },
+			func(context.Context) error {
+				t.Error("CheckWorkerAccess ran after timeout")
+				return nil
+			},
+			func(context.Context) error {
+				t.Error("jobs.Run ran after timeout")
+				return nil
+			},
+		)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, jobs.ErrAccess) {
+			t.Fatalf("deadline startup = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("preserves_startup_deadline_on_query_canceled_57014", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			err := runWith(t.Context(),
+				func(sctx context.Context) error {
+					<-sctx.Done()
+					return &pgconn.PgError{Code: pgerrcode.QueryCanceled}
+				},
+				func(context.Context) error {
+					t.Error("CheckWorkerAccess ran after startup deadline")
+					return nil
+				},
+				func(context.Context) error {
+					t.Error("jobs.Run ran after startup deadline")
+					return nil
+				},
+			)
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, jobs.ErrAccess) {
+				t.Fatalf("startup deadline 57014 = %v, want context.DeadlineExceeded", err)
+			}
+		})
 	})
 }
