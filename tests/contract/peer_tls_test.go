@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 type countedRates struct {
@@ -79,14 +81,13 @@ func peerFiles(dir, role string) peer.TLS {
 
 func startProtectedRates(t *testing.T, addr, dir string) *process {
 	t.Helper()
-	p := newProcess(t, os.Args[0], "-test.run=^TestProtectedPeer$")
-	p.cmd.Env = append(os.Environ(), "TEST_RATES_ADDRESS="+addr, "TEST_RATES_DIR="+dir)
-	if err := p.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	p := startProcess(t, probe.ProcessConfig{
+		Env:       append(os.Environ(), "TEST_RATES_ADDRESS="+addr, "TEST_RATES_DIR="+dir),
+		WaitDelay: 5 * time.Second,
+	}, os.Args[0], "-test.run=^TestProtectedPeer$")
 	t.Cleanup(func() {
 		p.wait(t)
-		logs := p.logs.String()
+		logs := p.logs()
 		if strings.Contains(logs, addr) || strings.Contains(logs, dir) || strings.Contains(logs, marker) {
 			t.Error("RPC logs exposed listener, trust path or private input")
 		}
@@ -185,11 +186,19 @@ func TestProtectedPeer(t *testing.T) {
 	rates := new(countedRates)
 	ratesv1.RegisterRatesServiceServer(plain, rates)
 	healthpb.RegisterHealthServer(plain, health.NewServer())
-	go plain.Serve(listener)
-	t.Cleanup(plain.Stop)
+	plainDone := make(chan struct{})
+	go func() {
+		defer close(plainDone)
+		_ = plain.Serve(listener)
+	}()
+	stopPlain := sync.OnceFunc(func() {
+		plain.Stop()
+		<-plainDone
+	})
+	t.Cleanup(stopPlain)
 	awaitReady(t, c.ListenOn, 503)
 	requireUnavailable(t, conn)
-	plain.Stop()
+	stopPlain()
 	if rates.calls.Load() != 0 {
 		t.Fatal("client fell back to plaintext")
 	}
@@ -218,7 +227,7 @@ func TestProtectedPeer(t *testing.T) {
 	})
 	checkInsecureClients(t, addr, files)
 
-	pauseIdleClient(t, addr, files)
+	stopIdle := pauseIdleClient(t, addr, files)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	active, err := conn.NewStream(ctx, &grpc.StreamDesc{}, ratesv1.RatesService_GetRate_FullMethodName)
@@ -254,13 +263,14 @@ func TestProtectedPeer(t *testing.T) {
 	awaitReady(t, c.ListenOn, 503)
 	requireUnavailable(t, conn)
 	server.wait(t)
+	stopIdle()
 	awaitReady(t, c.ListenOn, 503)
 	requireUnavailable(t, conn)
 	startProtectedRates(t, addr, dir)
 	available(t)
 }
 
-func pauseIdleClient(t *testing.T, addr string, files peer.TLS) {
+func pauseIdleClient(t *testing.T, addr string, files peer.TLS) func() {
 	t.Helper()
 	var paused atomic.Bool
 	resume := make(chan struct{})
@@ -274,13 +284,19 @@ func pauseIdleClient(t *testing.T, addr string, files peer.TLS) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { close(resume); idle.Close() })
-	healthy, stop := context.WithTimeout(t.Context(), 3*time.Second)
-	defer stop()
+	stop := sync.OnceFunc(func() {
+		paused.Store(false)
+		close(resume)
+		_ = idle.Close()
+	})
+	t.Cleanup(stop)
+	healthy, cancelHealthy := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelHealthy()
 	if _, err := healthpb.NewHealthClient(idle).Check(healthy, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil {
 		t.Fatal(err)
 	}
 	paused.Store(true)
+	return stop
 }
 
 func testClientTLS(t *testing.T, files peer.TLS) *tls.Config {
@@ -301,13 +317,16 @@ func checkInsecureClients(t *testing.T, addr string, files peer.TLS) {
 	t.Helper()
 	legacy := testClientTLS(t, files)
 	legacy.MaxVersion = tls.VersionTLS12
-	for name, creds := range map[string]credentials.TransportCredentials{
-		"plaintext":     insecure.NewCredentials(),
-		"missingClient": credentials.NewTLS(&tls.Config{RootCAs: legacy.RootCAs, ServerName: "server.test"}),
-		"TLS12":         credentials.NewTLS(legacy),
+	for _, tc := range []struct {
+		name  string
+		creds credentials.TransportCredentials
+	}{
+		{"plaintext", insecure.NewCredentials()},
+		{"missingClient", credentials.NewTLS(&tls.Config{RootCAs: legacy.RootCAs, ServerName: "server.test"})},
+		{"TLS12", credentials.NewTLS(legacy)},
 	} {
-		t.Run(name, func(t *testing.T) {
-			ch, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(creds), grpc.WithNoProxy())
+		t.Run(tc.name, func(t *testing.T) {
+			ch, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(tc.creds), grpc.WithNoProxy())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -343,8 +362,15 @@ func TestRPCClientTrust(t *testing.T) {
 			})))
 			rates := new(countedRates)
 			ratesv1.RegisterRatesServiceServer(s, rates)
-			go s.Serve(l)
-			defer s.Stop()
+			serveDone := make(chan struct{})
+			go func() {
+				defer close(serveDone)
+				_ = s.Serve(l)
+			}()
+			defer func() {
+				s.Stop()
+				<-serveDone
+			}()
 			addr := l.Addr().String()
 			control, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(credentials.NewTLS(cfg)), grpc.WithNoProxy())
 			if err != nil {

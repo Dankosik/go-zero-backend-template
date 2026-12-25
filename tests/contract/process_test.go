@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -57,20 +58,21 @@ func address(t *testing.T) string {
 }
 
 type process struct {
-	cmd    *exec.Cmd
-	cancel context.CancelFunc
-	logs   bytes.Buffer
+	name     string
+	proc     *probe.Process
+	signaled bool
+	checked  sync.Once
 }
 
-func newProcess(t *testing.T, name string, args ...string) *process {
+func startProcess(t *testing.T, cfg probe.ProcessConfig, name string, args ...string) *process {
 	t.Helper()
-	ctx, cancel := context.WithCancel(t.Context())
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 5 * time.Second
-	p := &process{cmd: cmd, cancel: cancel}
-	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
-	return p
+	if cfg.WaitDelay == 0 {
+		cfg.WaitDelay = 5 * time.Second
+	}
+	return &process{
+		name: name,
+		proc: probe.StartProcess(t, cfg, name, args...),
+	}
 }
 
 func configYAML(profile, addr, peer string) []byte {
@@ -94,7 +96,8 @@ func checkStandaloneBind(t *testing.T, bin string) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "-f", file)
 	out, err := cmd.CombinedOutput()
-	if err == nil || ctx.Err() != nil || cmd.ProcessState.ExitCode() != 1 || !bytes.Contains(out, []byte("standalone listen_failed")) ||
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if ctx.Err() != nil || !ok || exitErr.ExitCode() != 1 || !bytes.Contains(out, []byte("standalone listen_failed")) ||
 		bytes.Contains(out, []byte(addr)) || bytes.Contains(out, []byte(marker)) {
 		t.Fatal("missing or unsafe standalone bind error")
 	}
@@ -110,7 +113,8 @@ func checkInvalidStartup(t *testing.T, bin string) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, bin, "-f", path)
 		out, err := cmd.CombinedOutput()
-		if err == nil || ctx.Err() != nil || cmd.ProcessState.ExitCode() != 1 || bytes.Contains(out, []byte(marker)) {
+		exitErr, ok := errors.AsType[*exec.ExitError](err)
+		if ctx.Err() != nil || !ok || exitErr.ExitCode() != 1 || bytes.Contains(out, []byte(marker)) {
 			t.Fatalf("configuration pipe did not fail safely before startup: %v", err)
 		}
 	})
@@ -125,7 +129,8 @@ func checkInvalidStartup(t *testing.T, bin string) {
 		cmd := exec.CommandContext(ctx, bin, "-f", path)
 		cmd.Env = []string{}
 		output, err := cmd.CombinedOutput()
-		if ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
+		exitErr, ok := errors.AsType[*exec.ExitError](err)
+		if ctx.Err() != nil || !ok || exitErr.ExitCode() != 1 {
 			t.Fatalf("want startup refusal with status 1, got %v (context: %v)", err, ctx.Err())
 		}
 		logs := string(output)
@@ -142,15 +147,14 @@ func start(t *testing.T, bin, addr, peer string) *process {
 	if err := os.WriteFile(path, configYAML("local", addr, peer), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p := newProcess(t, bin, "-f", path)
-	p.cmd.Dir = dir
-	p.cmd.Env = []string{}
-	if err := p.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	p := startProcess(t, probe.ProcessConfig{
+		Dir:       dir,
+		Env:       []string{},
+		WaitDelay: 5 * time.Second,
+	}, bin, "-f", path)
 	t.Cleanup(func() {
 		p.wait(t)
-		logs := p.logs.String()
+		logs := p.logs()
 		if strings.Contains(logs, marker) || strings.Contains(logs, "amount_cents") || strings.Contains(logs, "priority") {
 			t.Errorf("%s logged private request data", bin)
 		}
@@ -161,25 +165,39 @@ func start(t *testing.T, bin, addr, peer string) *process {
 	return p
 }
 
+func (p *process) logs() string {
+	return p.proc.Output()
+}
+
 func (p *process) signal(t *testing.T) {
 	t.Helper()
-	p.cancel()
+	p.signaled = true
+	if err := p.proc.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("signal %s: %v", p.name, err)
+	}
 }
 
 func (p *process) wait(t *testing.T) {
 	t.Helper()
-	if p.cmd.ProcessState != nil {
-		return
-	}
-	p.cancel()
-	if err := p.cmd.Wait(); err != nil && (!errors.Is(err, context.Canceled) || p.cmd.ProcessState == nil || !p.cmd.ProcessState.Success()) {
-		t.Errorf("%s failed to exit cleanly within 5s: %v", p.cmd.Path, err)
-	}
+	p.checked.Do(func() {
+		if p.signaled {
+			waitCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+			defer cancel()
+			if err := p.proc.WaitContext(waitCtx); err != nil {
+				_ = p.proc.Stop()
+				t.Errorf("%s failed to exit cleanly within 5s: %v", p.name, err)
+			}
+			return
+		}
+		if err := p.proc.Stop(); err != nil {
+			t.Errorf("%s failed to exit cleanly within 5s: %v", p.name, err)
+		}
+	})
 }
 
 func (p *process) span(t *testing.T, trace string) string {
 	t.Helper()
-	for line := range bytes.Lines(p.logs.Bytes()) {
+	for line := range bytes.Lines([]byte(p.logs())) {
 		var entry struct {
 			Trace string `json:"trace"`
 			Span  string `json:"span"`
@@ -188,7 +206,7 @@ func (p *process) span(t *testing.T, trace string) string {
 			return entry.Span
 		}
 	}
-	t.Fatalf("%s missing trace %s with span", p.cmd.Path, trace)
+	t.Fatalf("%s missing trace %s with span", p.name, trace)
 	return ""
 }
 

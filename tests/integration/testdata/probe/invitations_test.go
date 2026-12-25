@@ -3,6 +3,7 @@
 package probe_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -90,10 +91,7 @@ func (c *invitationsClient) send(ctx context.Context, path, key, body string) re
 	if body != "" {
 		method = http.MethodPost
 	}
-	base := c.base
-	if base == "" {
-		base = "https://127.0.0.1:8443"
-	}
+	base := cmp.Or(c.base, "https://127.0.0.1:8443")
 	req, err := http.NewRequestWithContext(ctx, method, base+path, strings.NewReader(body))
 	if err != nil {
 		return reply{err: err}
@@ -161,7 +159,7 @@ func invitationAdmin(t *testing.T) *pgx.Conn {
 		t.Fatalf("observer login failed: %s", sqlState(err))
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
 		defer cancel()
 		_ = db.Close(ctx)
 	})

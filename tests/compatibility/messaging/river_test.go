@@ -5,10 +5,12 @@ package messaging_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -39,7 +41,11 @@ func inspect(t *testing.T, c *pgtest.Cluster, owner string) *pgx.Conn {
 	t.Helper()
 	conn, err := pgx.Connect(t.Context(), c.AdminDSN(owner))
 	check(t, err)
-	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(cleanCtx)
+	})
 	return conn
 }
 
@@ -68,25 +74,63 @@ type reviewV2 review
 func (reviewV2) Kind() string          { return "fixture_draft_review_v2" }
 func (reviewV2) KindAliases() []string { return []string{"fixture_draft_review_v1"} }
 
-func elect(t *testing.T, db *pgx.Conn, pool *pgxpool.Pool, r *jobs.Registry) (string, func()) {
+type workerRun struct {
+	done chan struct{}
+	err  error
+	stop func()
+}
+
+func (w *workerRun) await(t *testing.T, db *pgx.Conn, sql string, args ...any) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	pending := errors.New("condition is still false")
+	_, err := backoff.Retry(ctx, func() (bool, error) {
+		select {
+		case <-w.done:
+			if w.err != nil {
+				return false, backoff.Permanent(fmt.Errorf("candidate worker exited early: %w", w.err))
+			}
+			return false, backoff.Permanent(errors.New("candidate worker exited early"))
+		default:
+		}
+		var ok bool
+		if err := db.QueryRow(ctx, sql, args...).Scan(&ok); err != nil {
+			return false, backoff.Permanent(err)
+		}
+		if !ok {
+			return false, pending
+		}
+		return true, nil
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("waiting for %s: %v", sql, err)
+	}
+}
+
+func elect(t *testing.T, db *pgx.Conn, pool *pgxpool.Pool, r *jobs.Registry) (string, *workerRun) {
 	t.Helper()
 	await(t, db, "SELECT NOT EXISTS(SELECT FROM app.river_leader)")
 	var startedAt time.Time
 	check(t, db.QueryRow(t.Context(), "SELECT clock_timestamp()").Scan(&startedAt))
 	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- jobs.Run(ctx, pool, r) }()
-	stop := sync.OnceFunc(func() {
+	w := &workerRun{done: make(chan struct{})}
+	go func() {
+		w.err = jobs.Run(ctx, pool, r)
+		close(w.done)
+	}()
+	w.stop = sync.OnceFunc(func() {
 		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("candidate worker stopped: %v", err)
+		<-w.done
+		if w.err != nil {
+			t.Errorf("candidate worker stopped: %v", w.err)
 		}
 	})
-	t.Cleanup(stop)
-	await(t, db, "SELECT EXISTS(SELECT FROM app.river_leader WHERE expires_at>now()) AND EXISTS(SELECT FROM app.river_queue WHERE updated_at>=$1)", startedAt)
+	t.Cleanup(w.stop)
+	w.await(t, db, "SELECT EXISTS(SELECT FROM app.river_leader WHERE expires_at>now()) AND EXISTS(SELECT FROM app.river_queue WHERE updated_at>=$1)", startedAt)
 	var id string
 	check(t, db.QueryRow(t.Context(), "SELECT leader_id FROM app.river_leader").Scan(&id))
-	return id, stop
+	return id, w
 }
 
 func TestRetainedRiverHistory(t *testing.T) {
@@ -132,7 +176,7 @@ func TestRetainedRiverHistory(t *testing.T) {
 
 			jobs.RegisterMaintenance[review](r)
 			var first string
-			var stop func()
+			var firstRun *workerRun
 			switch state {
 			case "pending", "completed", "cancelled", "discarded":
 				err := pgx.BeginFunc(ctx, app, func(tx pgx.Tx) error {
@@ -148,7 +192,7 @@ func TestRetainedRiverHistory(t *testing.T) {
 							return err
 						}
 					}
-					first, stop = elect(t, db, pool, r)
+					first, firstRun = elect(t, db, pool, r)
 					if _, err := repair.Lock(ctx, tx, id); !errors.Is(err, repair.ErrIneligible) {
 						t.Fatalf("publication repair accepted a retired local job: %v", err)
 					}
@@ -156,11 +200,11 @@ func TestRetainedRiverHistory(t *testing.T) {
 					return err
 				}))
 			default:
-				first, stop = elect(t, db, pool, r)
+				first, firstRun = elect(t, db, pool, r)
 			}
-			await(t, db, `SELECT count(*)=1 FROM app.river_job WHERE id=$1 AND state='available'
+			firstRun.await(t, db, `SELECT count(*)=1 FROM app.river_job WHERE id=$1 AND state='available'
 				AND attempt=$2 AND max_attempts>attempt AND finalized_at IS NULL`, id, attempt)
-			stop()
+			firstRun.stop()
 
 			next := jobs.NewRegistry()
 			jobs.Register(next, "reviews", 1, river.WorkFunc(func(_ context.Context, job *river.Job[reviewV2]) error {
@@ -169,14 +213,14 @@ func TestRetainedRiverHistory(t *testing.T) {
 				}
 				return nil
 			}))
-			second, stop := elect(t, db, pool, next)
+			second, secondRun := elect(t, db, pool, next)
 			if first == second {
 				t.Fatal("expected a replacement leader")
 			}
-			await(t, db, `SELECT count(*)=1 FROM app.river_job WHERE id=$1 AND state='completed'
+			secondRun.await(t, db, `SELECT count(*)=1 FROM app.river_job WHERE id=$1 AND state='completed'
 				AND attempt=$2 AND attempted_by[array_upper(attempted_by,1)]=$3
 				AND kind='fixture_draft_review_v1' AND args->>'event_id'=$4`, id, attempt+1, second, oldEvent)
-			stop()
+			secondRun.stop()
 		})
 	}
 }

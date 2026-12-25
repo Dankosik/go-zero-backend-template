@@ -103,12 +103,14 @@ func TestPublicationDecisions(t *testing.T) {
 					})
 				}
 			}
-			sql(t, admin, "REVOKE INSERT (binding) ON app.outbox_publication FROM "+tc.writer)
-			if record() == nil {
-				t.Fatal("publication without permission committed")
-			}
-			assertSQL(t, ctx, admin, "SELECT NOT EXISTS(TABLE app.accepted) AND NOT EXISTS(TABLE app.river_job) AND NOT EXISTS(TABLE app.outbox_publication)")
-			sql(t, admin, "GRANT INSERT (binding) ON app.outbox_publication TO "+tc.writer)
+			func() {
+				sql(t, admin, "REVOKE INSERT (binding) ON app.outbox_publication FROM "+tc.writer)
+				defer sqlCleanup(t, admin, "GRANT INSERT (binding) ON app.outbox_publication TO "+tc.writer)
+				if record() == nil {
+					t.Fatal("publication without permission committed")
+				}
+				assertSQL(t, ctx, admin, "SELECT NOT EXISTS(TABLE app.accepted) AND NOT EXISTS(TABLE app.river_job) AND NOT EXISTS(TABLE app.outbox_publication)")
+			}()
 			check(t, record())
 			check(t, record())
 			if tc.owner == "projection" {
@@ -118,11 +120,13 @@ func TestPublicationDecisions(t *testing.T) {
 				(SELECT count(*)=$1 FROM app.outbox_publication) AND
 				(SELECT count(*)=$1 FROM app.river_job WHERE queue='publish')`, len(routes))
 			verifyPublicationAuthorization(t, ctx, admin, pool, routes)
-			sql(t, admin, "REVOKE SELECT (binding) ON app.outbox_publication FROM "+tc.owner+"_worker")
-			if routes.CheckAccess(ctx, pool) == nil {
-				t.Fatal("missing authorization grant accepted")
-			}
-			sql(t, admin, "GRANT SELECT (binding) ON app.outbox_publication TO "+tc.owner+"_worker")
+			func() {
+				sql(t, admin, "REVOKE SELECT (binding) ON app.outbox_publication FROM "+tc.owner+"_worker")
+				defer sqlCleanup(t, admin, "GRANT SELECT (binding) ON app.outbox_publication TO "+tc.owner+"_worker")
+				if routes.CheckAccess(ctx, pool) == nil {
+					t.Fatal("missing authorization grant accepted")
+				}
+			}()
 			check(t, routes.CheckAccess(ctx, pool))
 
 			type published struct {
@@ -241,14 +245,16 @@ func TestReceiptReplay(t *testing.T) {
 	check(t, err)
 	t.Cleanup(peer.Close)
 	check(t, idempotency.CheckReplay(ctx, peer))
-	sql(t, observer, `REVOKE SELECT ON app.request_receipt FROM calc_app;
-		GRANT SELECT (tenant_id, principal_id, idempotency_key, comparison_version,
-			intent, response_version, http_status, response, accepted_at) ON app.request_receipt TO calc_app`)
-	check(t, peer.Ping(ctx))
-	if idempotency.CheckReplay(ctx, peer) == nil {
-		t.Fatal("replay admitted without access to the operation column")
-	}
-	sql(t, observer, "GRANT SELECT ON app.request_receipt TO calc_app")
+	func() {
+		sql(t, observer, `REVOKE SELECT ON app.request_receipt FROM calc_app;
+			GRANT SELECT (tenant_id, principal_id, idempotency_key, comparison_version,
+				intent, response_version, http_status, response, accepted_at) ON app.request_receipt TO calc_app`)
+		defer sqlCleanup(t, observer, "GRANT SELECT ON app.request_receipt TO calc_app")
+		check(t, peer.Ping(ctx))
+		if idempotency.CheckReplay(ctx, peer) == nil {
+			t.Fatal("replay admitted without access to the operation column")
+		}
+	}()
 	check(t, idempotency.CheckReplay(ctx, peer))
 
 	scope := idempotency.Scope{TenantID: uuid.New().String(), PrincipalID: uuid.New().String(), Operation: "reserve", Key: uuid.New().String()}
@@ -271,7 +277,12 @@ func TestReceiptReplay(t *testing.T) {
 	begin := func() pgx.Tx {
 		tx, err := writer.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		check(t, err)
-		t.Cleanup(func() { _ = postgres.Rollback(ctx, tx) })
+		committed := false
+		defer func() {
+			if !committed {
+				_ = postgres.Rollback(ctx, tx)
+			}
+		}()
 		_, inserted, err := idempotency.SaveTx(ctx, tx, scope, candidate)
 		check(t, err)
 		if !inserted {
@@ -279,11 +290,13 @@ func TestReceiptReplay(t *testing.T) {
 		}
 		_, err = tx.Exec(ctx, "INSERT INTO app.effects VALUES (1)")
 		check(t, err)
+		committed = true
 		return tx
 	}
 	check(t, postgres.Rollback(ctx, begin()))
 	assertSQL(t, ctx, observer, "SELECT NOT EXISTS(TABLE app.effects) AND NOT EXISTS(TABLE app.request_receipt)")
 	winner := begin()
+	defer func() { _ = postgres.Rollback(ctx, winner) }()
 	if _, err := idempotency.Lookup(ctx, peer, scope); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal("uncommitted receipt visible to another replica")
 	}
@@ -292,31 +305,37 @@ func TestReceiptReplay(t *testing.T) {
 		inserted bool
 		err      error
 	}
-	compete := func(ctx context.Context, quantity int) <-chan result {
+	competeCtx, cancelCompete := context.WithCancel(ctx)
+	var competeWG sync.WaitGroup
+	defer func() {
+		cancelCompete()
+		competeWG.Wait()
+	}()
+	compete := func(runCtx context.Context, quantity int) <-chan result {
 		done := make(chan result, 1)
-		go func() {
-			tx, err := peer.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		competeWG.Go(func() {
+			tx, err := peer.BeginTx(runCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 			if err != nil {
 				done <- result{err: err}
 				return
 			}
-			defer func() { _ = postgres.Rollback(ctx, tx) }()
+			defer func() { _ = postgres.Rollback(runCtx, tx) }()
 			attempt := candidate
 			if quantity == 2 {
 				attempt.Intent = jsontext.Value(`{"quantity":2}`)
 			}
 			attempt.Response = jsontext.Value(`"other"`)
-			saved, inserted, err := idempotency.SaveTx(ctx, tx, scope, attempt)
+			saved, inserted, err := idempotency.SaveTx(runCtx, tx, scope, attempt)
 			if err == nil && !inserted {
 				saved, err = saved.Match(match(quantity))
 			}
 			done <- result{saved, inserted, err}
-		}()
+		})
 		return done
 	}
-	wait, cancel := context.WithCancel(ctx)
+	wait, cancel := context.WithCancel(competeCtx)
 	defer cancel()
-	equal, changed, canceled := compete(ctx, 1), compete(ctx, 2), compete(wait, 1)
+	equal, changed, canceled := compete(competeCtx, 1), compete(competeCtx, 2), compete(wait, 1)
 	pgtest.AwaitSQL(t, observer, 10*time.Second, 10*time.Millisecond,
 		`SELECT count(*)=3 FROM pg_locks WHERE NOT granted AND locktype='transactionid'`)
 	cancel()
@@ -324,8 +343,15 @@ func TestReceiptReplay(t *testing.T) {
 		t.Fatalf("canceled waiter got %+v", got)
 	}
 	gate.Hold()
+	commitCtx, cancelCommit := context.WithCancel(ctx)
 	commit := make(chan error, 1)
-	go func() { commit <- postgres.Commit(ctx, winner) }()
+	var commitWG sync.WaitGroup
+	commitWG.Go(func() { commit <- postgres.Commit(commitCtx, winner) })
+	defer func() {
+		cancelCommit()
+		gate.Drop()
+		commitWG.Wait()
+	}()
 	gate.Wait(t)
 	const once = `SELECT (SELECT count(*)=1 AND sum(quantity)=1 FROM app.effects)
 		AND (SELECT count(*)=1 FROM app.request_receipt)`
@@ -334,6 +360,7 @@ func TestReceiptReplay(t *testing.T) {
 	if err := <-commit; !errors.Is(err, postgres.ErrCommitUnknown) {
 		t.Fatalf("lost COMMIT reply got %v", err)
 	}
+	commitWG.Wait()
 	accepted := func(got idempotency.Receipt) bool {
 		return got.HTTPStatus == 201 && got.ResponseVersion == 3 && string(got.Response) == `"accepted"`
 	}
@@ -378,7 +405,11 @@ func TestReceiptReplay(t *testing.T) {
 			cfg.DefaultQueryExecMode = tc.mode
 			conn, err := pgx.ConnectConfig(subCtx, cfg)
 			check(t, err)
-			defer conn.Close(subCtx)
+			defer func() {
+				cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(subCtx), 5*time.Second)
+				defer cleanCancel()
+				_ = conn.Close(cleanCtx)
+			}()
 
 			modeScope := idempotency.Scope{TenantID: uuid.New().String(), PrincipalID: uuid.New().String(), Operation: "reserve", Key: uuid.New().String()}
 			want := idempotency.Receipt{

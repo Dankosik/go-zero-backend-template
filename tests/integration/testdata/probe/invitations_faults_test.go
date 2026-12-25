@@ -49,6 +49,7 @@ func TestInvitationsSaturation(t *testing.T) {
 	c.ready(t)
 	observer, blocker := invitationAdmin(t), invitationAdmin(t)
 	execSQL(t, blocker, "BEGIN; LOCK TABLE app.invitations IN SHARE MODE")
+	defer execCleanupSQL(t, blocker, "ROLLBACK")
 	var count int
 	if err := observer.QueryRow(t.Context(), "SELECT count(*) FROM app.invitations").Scan(&count); err != nil {
 		t.Fatal("cannot read original invitation count")
@@ -117,6 +118,7 @@ func TestInvitationsTerm(t *testing.T) {
 	pid := appPID(t)
 	observer, blocker := invitationAdmin(t), invitationAdmin(t)
 	execSQL(t, blocker, "BEGIN; LOCK TABLE app.invitations IN SHARE MODE")
+	defer execCleanupSQL(t, blocker, "ROLLBACK")
 	first, late := uuid.New().String(), uuid.New().String()
 	done := c.submit(t, t.Context(), first)
 	held(t, observer, "invitations_app", 1)
@@ -125,11 +127,11 @@ func TestInvitationsTerm(t *testing.T) {
 	if syscall.Kill(pid, syscall.SIGTERM) != nil {
 		t.Fatal("could not signal Invitations")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+	drainCtx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
 	defer cancel()
 	pending := errors.New("drain not yet active")
-	drained, err := backoff.Retry(ctx, func() (reply, error) {
-		r := anonymous.request(ctx, invitationsPath, late, "invalid")
+	drained, err := backoff.Retry(drainCtx, func() (reply, error) {
+		r := anonymous.request(drainCtx, invitationsPath, late, "invalid")
 		if r.err != nil {
 			return reply{}, backoff.Permanent(fmt.Errorf("expected HTTP 503 or 401 while draining, got %d (%T)", r.status, r.err))
 		}
@@ -146,9 +148,9 @@ func TestInvitationsTerm(t *testing.T) {
 		t.Fatal(err)
 	}
 	drained.expect(t, http.StatusServiceUnavailable, "unavailable")
-	c.request(ctx, "/readyz", "", "").expect(t, 503, "unavailable")
-	c.request(ctx, "/livez", "", "").expect(t, 200, "")
-	c.request(ctx, invitationsPath, late, invitationEmail).expect(t, 503, "unavailable")
+	c.request(t.Context(), "/readyz", "", "").expect(t, 503, "unavailable")
+	c.request(t.Context(), "/livez", "", "").expect(t, 200, "")
+	c.request(t.Context(), invitationsPath, late, invitationEmail).expect(t, 503, "unavailable")
 	assertSQL(t, observer, blockedInsert, blocker.PgConn().PID())
 	execSQL(t, blocker, "ROLLBACK")
 	if r := <-done; r.status != 201 || r.err != nil {
@@ -173,11 +175,15 @@ func TestInvitationsDelayedRead(t *testing.T) {
 	c.ready(t)
 	observer, blocker := invitationAdmin(t), invitationAdmin(t)
 	execSQL(t, blocker, "BEGIN; LOCK TABLE app.invitations IN ACCESS EXCLUSIVE MODE")
-	ctx := t.Context()
+	reqCtx, cancelReq := context.WithCancel(t.Context())
 	done := make(chan reply, 1)
 	var workers sync.WaitGroup
-	workers.Go(func() { done <- c.request(ctx, invitationsPath+"/"+uuid.New().String(), "", "") })
-	defer workers.Wait()
+	workers.Go(func() { done <- c.request(reqCtx, invitationsPath+"/"+uuid.New().String(), "", "") })
+	defer func() {
+		cancelReq()
+		execCleanupSQL(t, blocker, "ROLLBACK")
+		workers.Wait()
+	}()
 	held(t, observer, "invitations_app", 1)
 	f.hold.Store(true)
 	execSQL(t, blocker, "ROLLBACK")
@@ -252,12 +258,17 @@ func TestInvitationsMarkers(t *testing.T) {
 			RAISE EXCEPTION 'discarded invitation fixture' USING DETAIL=NEW.email;
 		END; $$;
 		CREATE TRIGGER mark BEFORE INSERT ON app.invitations FOR EACH ROW EXECUTE FUNCTION app.raise_signal()`)
+	defer execCleanupSQL(t, admin, "DROP TRIGGER IF EXISTS mark ON app.invitations; DROP FUNCTION IF EXISTS app.raise_signal(); DROP SEQUENCE IF EXISTS app.signal_count")
 	ctx := t.Context()
 	app, err := login(ctx, "invitations", "invitations_app")
 	if err != nil {
 		t.Fatal("application control login failed")
 	}
-	defer app.Close(ctx)
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = app.Close(cleanCtx)
+	}()
 	const email = probe.Marker + "@example.test"
 	key := uuid.New().String()
 	_, err = app.Exec(ctx, `INSERT INTO app.invitations(id,team_id,created_by,email)
@@ -286,6 +297,7 @@ func TestInvitationsCollectorOutage(t *testing.T) {
 	release := make(chan struct{})
 	var blockedCount atomic.Int64
 	var mu sync.Mutex
+	var closed bool
 	var conns []net.Conn
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -295,6 +307,11 @@ func TestInvitationsCollectorOutage(t *testing.T) {
 				return
 			}
 			mu.Lock()
+			if closed {
+				mu.Unlock()
+				_ = conn.Close()
+				return
+			}
 			conns = append(conns, conn)
 			mu.Unlock()
 			wg.Go(func() {
@@ -314,6 +331,7 @@ func TestInvitationsCollectorOutage(t *testing.T) {
 		_ = ln.Close()
 		close(release)
 		mu.Lock()
+		closed = true
 		for _, conn := range conns {
 			_ = conn.Close()
 		}
