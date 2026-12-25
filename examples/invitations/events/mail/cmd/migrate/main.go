@@ -8,10 +8,9 @@ import (
 
 func main() {
 	migrate.Options{
-		Owner:      "mail",
-		Roles:      []string{"worker"},
-		Migrations: mail.MigrationsFS,
-		VerifySQL:  mail.VerifySQL,
-		River:      jobsmigrate.Apply,
+		Owner: "mail",
+		Roles: []string{"worker"},
+		Base:  migrate.Input{FS: mail.MigrationsFS, VerifySQL: mail.VerifySQL},
+		River: jobsmigrate.Apply,
 	}.Main()
 }

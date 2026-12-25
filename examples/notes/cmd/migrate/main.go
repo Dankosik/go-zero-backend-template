@@ -7,9 +7,8 @@ import (
 
 func main() {
 	migrate.Options{
-		Owner:      "notes",
-		Roles:      []string{"app"},
-		Migrations: notes.MigrationsFS,
-		VerifySQL:  notes.VerifySQL,
+		Owner: "notes",
+		Roles: []string{"app"},
+		Base:  migrate.Input{FS: notes.MigrationsFS, VerifySQL: notes.VerifySQL},
 	}.Main()
 }

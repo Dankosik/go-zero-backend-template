@@ -78,12 +78,11 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	cluster.Prepare(t, "payments", "app,worker")
 
 	_, err := migrate.Run(ctx, migrate.Options{
-		Owner:      "payments",
-		Roles:      []string{"app", "worker"},
-		River:      jobsmigrate.Apply,
-		Migrations: payments.MigrationsFS,
-		VerifySQL:  payments.VerifySQL,
-		Config:     cluster.Config("payments_migrator"),
+		Owner:  "payments",
+		Roles:  []string{"app", "worker"},
+		River:  jobsmigrate.Apply,
+		Base:   migrate.Input{FS: payments.MigrationsFS, VerifySQL: payments.VerifySQL},
+		Config: cluster.Config("payments_migrator"),
 	})
 	check(t, err)
 

@@ -7,9 +7,8 @@ import (
 
 func main() {
 	migrate.Options{
-		Owner:      "booking",
-		Roles:      []string{"app"},
-		Migrations: schema.MigrationsFS,
-		VerifySQL:  schema.VerifySQL,
+		Owner: "booking",
+		Roles: []string{"app"},
+		Base:  migrate.Input{FS: schema.MigrationsFS, VerifySQL: schema.VerifySQL},
 	}.Main()
 }

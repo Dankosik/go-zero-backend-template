@@ -3,7 +3,6 @@ package migrate_test
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"slices"
 	"testing"
 	"testing/fstest"
@@ -45,10 +44,10 @@ func TestMigrationRoles(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plan, err := (migrate.Options{
-				Owner:      "orders",
-				Roles:      tc.roles,
-				Migrations: tc.fs,
-				River:      tc.river,
+				Owner: "orders",
+				Roles: tc.roles,
+				Base:  migrate.Input{FS: tc.fs},
+				River: tc.river,
 			}).Plan()
 			if tc.wantErr {
 				if !errors.Is(err, migrate.ErrSources) {
@@ -68,16 +67,16 @@ func TestMigrationRoles(t *testing.T) {
 
 func TestMigrationSourceValidationAndMerging(t *testing.T) {
 	base := fstest.MapFS{
-		"migrations/00001_first.sql": &fstest.MapFile{Data: []byte("-- +goose Up\nSELECT 1;\n")},
-	}
-	extra := fstest.MapFS{
 		"migrations/00002_second.sql": &fstest.MapFile{Data: []byte("-- +goose Up\nSELECT 2;\n")},
 	}
+	extra := fstest.MapFS{
+		"migrations/00001_first.sql": &fstest.MapFile{Data: []byte("-- +goose Up\nSELECT 1;\n")},
+	}
 	plan, err := (migrate.Options{
-		Owner:           "orders",
-		Roles:           []string{"app", "worker"},
-		Migrations:      base,
-		ExtraMigrations: []fs.FS{extra},
+		Owner: "orders",
+		Roles: []string{"app", "worker"},
+		Base:  migrate.Input{FS: base},
+		Extra: []migrate.Input{{FS: extra}},
 	}).Plan()
 	if err != nil {
 		t.Fatalf("merged Plan() failed: %v", err)
@@ -90,22 +89,22 @@ func TestMigrationSourceValidationAndMerging(t *testing.T) {
 		"00001_direct.sql": &fstest.MapFile{Data: []byte("-- +goose Up\nSELECT 1;\n")},
 	}
 	directPlan, err := (migrate.Options{
-		Owner:      "orders",
-		Roles:      []string{"app"},
-		Migrations: direct,
+		Owner: "orders",
+		Roles: []string{"app"},
+		Base:  migrate.Input{FS: direct},
 	}).Plan()
 	if err != nil || !slices.Equal(directPlan.Files, []string{"00001_direct.sql"}) {
 		t.Fatalf("direct FS Plan() = (%+v, %v)", directPlan, err)
 	}
 
 	dup := fstest.MapFS{
-		"migrations/00001_collision.sql": &fstest.MapFile{Data: []byte("-- +goose Up\nSELECT 2;\n")},
+		"migrations/00002_collision.sql": &fstest.MapFile{Data: []byte("-- +goose Up\nSELECT 2;\n")},
 	}
 	if _, err := (migrate.Options{
-		Owner:           "orders",
-		Roles:           []string{"app"},
-		Migrations:      base,
-		ExtraMigrations: []fs.FS{dup},
+		Owner: "orders",
+		Roles: []string{"app"},
+		Base:  migrate.Input{FS: base},
+		Extra: []migrate.Input{{FS: dup}},
 	}).Plan(); !errors.Is(err, migrate.ErrSources) {
 		t.Fatalf("duplicate version err = %v, want ErrSources", err)
 	}
@@ -122,9 +121,9 @@ func TestMigrationSourceValidationAndMerging(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := (migrate.Options{
-				Owner:      "orders",
-				Roles:      []string{"app"},
-				Migrations: tc.fs,
+				Owner: "orders",
+				Roles: []string{"app"},
+				Base:  migrate.Input{FS: tc.fs},
 			}).Plan(); !errors.Is(err, migrate.ErrSources) {
 				t.Fatalf("Plan(%s) err = %v, want ErrSources", tc.name, err)
 			}
@@ -133,5 +132,13 @@ func TestMigrationSourceValidationAndMerging(t *testing.T) {
 
 	if _, err := (migrate.Options{Owner: "orders", Roles: []string{"app"}}).Plan(); !errors.Is(err, migrate.ErrSources) {
 		t.Fatalf("Plan(nil FS) err = %v, want ErrSources", err)
+	}
+	if _, err := (migrate.Options{
+		Owner: "orders",
+		Roles: []string{"app"},
+		Base:  migrate.Input{FS: base},
+		Extra: []migrate.Input{{VerifySQL: "SELECT true"}},
+	}).Plan(); !errors.Is(err, migrate.ErrSources) {
+		t.Fatalf("Plan(extra with nil FS) err = %v, want ErrSources", err)
 	}
 }

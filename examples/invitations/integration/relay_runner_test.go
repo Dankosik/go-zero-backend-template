@@ -57,8 +57,10 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 	check(t, err)
 	cluster.Prepare(t, "audit", "worker")
 	_, err = migrate.Run(ctx, migrate.Options{
-		Owner: "audit", Roles: []string{"worker"}, Migrations: os.DirFS(auditMigDir),
-		VerifySQL: string(auditVerifySQL), Config: cluster.Config("audit_migrator"),
+		Owner:  "audit",
+		Roles:  []string{"worker"},
+		Base:   migrate.Input{FS: os.DirFS(auditMigDir), VerifySQL: string(auditVerifySQL)},
+		Config: cluster.Config("audit_migrator"),
 	})
 	check(t, err)
 

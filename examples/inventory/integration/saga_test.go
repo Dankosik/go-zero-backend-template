@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
-	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -176,23 +175,20 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 	cluster.Prepare(t, "payments", "app,worker")
 
 	if _, err := migrate.Run(ctx, migrate.Options{
-		Owner:           "inventory",
-		Roles:           []string{"app", "worker"},
-		Migrations:      inventory.MigrationsFS,
-		VerifySQL:       inventory.VerifySQL,
-		ExtraMigrations: []fs.FS{inventoryevents.MigrationsFS},
-		ExtraVerifySQL:  []string{inventoryevents.VerifySQL},
-		Config:          cluster.Config("inventory_migrator"),
+		Owner:  "inventory",
+		Roles:  []string{"app", "worker"},
+		Base:   migrate.Input{FS: inventory.MigrationsFS, VerifySQL: inventory.VerifySQL},
+		Extra:  []migrate.Input{{FS: inventoryevents.MigrationsFS, VerifySQL: inventoryevents.VerifySQL}},
+		Config: cluster.Config("inventory_migrator"),
 	}); err != nil {
 		t.Fatalf("migrate inventory events: %v", err)
 	}
 	if _, err := migrate.Run(ctx, migrate.Options{
-		Owner:      "payments",
-		Roles:      []string{"app", "worker"},
-		River:      jobsmigrate.Apply,
-		Migrations: payments.MigrationsFS,
-		VerifySQL:  payments.VerifySQL,
-		Config:     cluster.Config("payments_migrator"),
+		Owner:  "payments",
+		Roles:  []string{"app", "worker"},
+		River:  jobsmigrate.Apply,
+		Base:   migrate.Input{FS: payments.MigrationsFS, VerifySQL: payments.VerifySQL},
+		Config: cluster.Config("payments_migrator"),
 	}); err != nil {
 		t.Fatalf("migrate payments events: %v", err)
 	}

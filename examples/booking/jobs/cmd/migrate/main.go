@@ -1,8 +1,6 @@
 package main
 
 import (
-	"io/fs"
-
 	"example.com/backend/examples/booking/jobs"
 	"example.com/backend/examples/booking/schema"
 	"example.com/backend/internal/platform/jobs/migrate"
@@ -11,12 +9,10 @@ import (
 
 func main() {
 	migrate.Options{
-		Owner:           "booking",
-		Roles:           []string{"app", "worker"},
-		Migrations:      schema.MigrationsFS,
-		ExtraMigrations: []fs.FS{jobs.MigrationsFS},
-		VerifySQL:       schema.VerifySQL,
-		ExtraVerifySQL:  []string{jobs.VerifySQL},
-		River:           jobsmigrate.Apply,
+		Owner: "booking",
+		Roles: []string{"app", "worker"},
+		Base:  migrate.Input{FS: schema.MigrationsFS, VerifySQL: schema.VerifySQL},
+		Extra: []migrate.Input{{FS: jobs.MigrationsFS, VerifySQL: jobs.VerifySQL}},
+		River: jobsmigrate.Apply,
 	}.Main()
 }

@@ -8,7 +8,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -184,9 +183,11 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "booking", "app,worker")
 	applied, err := migrate.Run(t.Context(), migrate.Options{
-		Owner: "booking", Roles: []string{"app", "worker"}, River: jobsmigrate.Apply,
-		Migrations: bookingschema.MigrationsFS, ExtraMigrations: []fs.FS{bookingjobs.MigrationsFS},
-		VerifySQL: bookingschema.VerifySQL, ExtraVerifySQL: []string{bookingjobs.VerifySQL},
+		Owner:  "booking",
+		Roles:  []string{"app", "worker"},
+		River:  jobsmigrate.Apply,
+		Base:   migrate.Input{FS: bookingschema.MigrationsFS, VerifySQL: bookingschema.VerifySQL},
+		Extra:  []migrate.Input{{FS: bookingjobs.MigrationsFS, VerifySQL: bookingjobs.VerifySQL}},
 		Config: cluster.Config("booking_migrator"),
 	})
 	check(t, err)

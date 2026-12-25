@@ -1,20 +1,13 @@
 package migrate
 
 import (
-	"bytes"
-	"cmp"
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"path"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -31,22 +24,23 @@ var (
 	ErrHistory        = errors.New("migration_history")
 	ErrPostconditions = errors.New("migration_postconditions")
 	errSession        = errors.New("migration_session")
-	fileName          = regexp.MustCompile(`^([0-9]{5})_[a-z][a-z0-9_]*\.sql$`)
 )
 
 // Options configures a PostgreSQL schema migration run or CLI entrypoint.
 //
+// Base and every entry in Extra require a migration filesystem. After migration,
+// verification queries run in Base, Extra, then SchemaVerifySQL order.
+// Each non-empty check must be a single query returning exactly one row with boolean true.
+//
 // Roles must be one of the exact ordered slices ["app"], ["worker"], or ["app", "worker"].
 // When River is non-nil, Roles must include "worker" and the merged migration sources must
-// contain a *_river.sql file. VerifySQL and ExtraVerifySQL must each be a single SQL query
-// returning exactly one row with boolean true.
+// contain a *_river.sql file.
 type Options struct {
 	Owner           string
 	Roles           []string
-	Migrations      fs.FS
-	ExtraMigrations []fs.FS
-	VerifySQL       string
-	ExtraVerifySQL  []string
+	Base            Input
+	Extra           []Input
+	SchemaVerifySQL []string
 	Config          postgres.Config
 	River           func(context.Context, *pgxpool.Pool) error
 }
@@ -152,6 +146,9 @@ func Run(ctx context.Context, o Options) (applied int, err error) {
 		return 0, err
 	}
 	defer pool.Close()
+	// OpenDBFromPool keeps zero idle connections in database/sql, so closing the
+	// sql.Conn after locking returns the sole physical session to pgxpool for River
+	// and Goose. The session keeps its lock, and NewMigrationPool forbids replacement.
 	db := stdlib.OpenDBFromPool(pool)
 	defer func() { err = errors.Join(err, db.Close()) }()
 
@@ -175,7 +172,18 @@ func Run(ctx context.Context, o Options) (applied int, err error) {
 			return 0, err
 		}
 	}
-	provider, err := goose.NewProvider(goose.DialectPostgres, db, newSourceFS(sources),
+	applied, err = applyGoose(ctx, db, sources)
+	if err != nil {
+		return applied, err
+	}
+	if err := verifyPostconditions(ctx, db, verifyQueries); err != nil {
+		return applied, err
+	}
+	return applied, nil
+}
+
+func applyGoose(ctx context.Context, db *sql.DB, sources []source) (int, error) {
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, sourceFS(sources),
 		goose.WithDisableGlobalRegistry(true),
 		goose.WithTableName(journalTable))
 	if err != nil {
@@ -185,6 +193,7 @@ func Run(ctx context.Context, o Options) (applied int, err error) {
 	for _, s := range sources {
 		byVersion[s.Version] = s
 	}
+	applied := 0
 	for {
 		result, err := provider.UpByOne(ctx)
 		if errors.Is(err, goose.ErrNoNextVersion) {
@@ -205,9 +214,6 @@ func Run(ctx context.Context, o Options) (applied int, err error) {
 		}
 		applied++
 	}
-	if err := verifyPostconditions(ctx, db, verifyQueries); err != nil {
-		return applied, err
-	}
 	return applied, nil
 }
 
@@ -223,98 +229,19 @@ func validRoles(roles []string, hasRiver bool) error {
 
 func (o Options) verifyQueries() []string {
 	var queries []string
-	if q := strings.TrimSpace(o.VerifySQL); q != "" {
-		queries = append(queries, q)
-	}
-	for _, extra := range o.ExtraVerifySQL {
-		if q := strings.TrimSpace(extra); q != "" {
+	appendQuery := func(query string) {
+		if q := strings.TrimSpace(query); q != "" {
 			queries = append(queries, q)
 		}
 	}
+	appendQuery(o.Base.VerifySQL)
+	for _, input := range o.Extra {
+		appendQuery(input.VerifySQL)
+	}
+	for _, query := range o.SchemaVerifySQL {
+		appendQuery(query)
+	}
 	return queries
-}
-
-func (o Options) collectSources() ([]source, error) {
-	all, err := readSourcesFS(o.Migrations)
-	if err != nil {
-		return nil, err
-	}
-	for _, extra := range o.ExtraMigrations {
-		more, err := readSourcesFS(extra)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, more...)
-	}
-	slices.SortFunc(all, func(a, b source) int { return cmp.Compare(a.Version, b.Version) })
-	for i := 1; i < len(all); i++ {
-		if all[i-1].Version == all[i].Version {
-			return nil, ErrSources
-		}
-	}
-	if o.River != nil && !slices.ContainsFunc(all, func(s source) bool {
-		return strings.HasSuffix(s.Name, "_river.sql")
-	}) {
-		return nil, ErrSources
-	}
-	return all, nil
-}
-
-func readSourcesFS(fsys fs.FS) ([]source, error) {
-	if fsys == nil {
-		return nil, ErrSources
-	}
-	dirFS, err := unwrapMigrationsDir(fsys)
-	if err != nil {
-		return nil, ErrSources
-	}
-	entries, err := fs.ReadDir(dirFS, ".")
-	if err != nil || len(entries) == 0 {
-		return nil, ErrSources
-	}
-	sources := make([]source, 0, len(entries))
-	var previous int64
-	for _, entry := range entries {
-		name := entry.Name()
-		match := fileName.FindStringSubmatch(name)
-		if entry.IsDir() || match == nil {
-			return nil, ErrSources
-		}
-		version, err := strconv.ParseInt(match[1], 10, 64)
-		if err != nil || version <= previous {
-			return nil, ErrSources
-		}
-		data, err := fs.ReadFile(dirFS, name)
-		if err != nil || len(data) == 0 {
-			return nil, ErrSources
-		}
-		sources = append(sources, source{
-			Version: version,
-			Name:    name,
-			SHA256:  fmt.Sprintf("sha256:%x", sha256.Sum256(data)),
-			Data:    data,
-		})
-		previous = version
-	}
-	return sources, nil
-}
-
-func unwrapMigrationsDir(fsys fs.FS) (fs.FS, error) {
-	entries, err := fs.ReadDir(fsys, ".")
-	if err != nil {
-		return nil, err
-	}
-	if len(entries) == 1 && entries[0].IsDir() && entries[0].Name() == "migrations" {
-		return fs.Sub(fsys, "migrations")
-	}
-	return fsys, nil
-}
-
-type source struct {
-	Version int64
-	Name    string
-	SHA256  string
-	Data    []byte
 }
 
 func failure(ctx context.Context, kind error) error {
@@ -354,46 +281,3 @@ func unlockSession(ctx context.Context, db *sql.DB, locker lock.SessionLocker) e
 	}
 	return nil
 }
-
-type sourceFS []source
-
-func newSourceFS(sources []source) sourceFS { return sourceFS(sources) }
-
-func (f sourceFS) Glob(pattern string) ([]string, error) {
-	var matches []string
-	for _, s := range f {
-		ok, err := path.Match(pattern, s.Name)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			matches = append(matches, s.Name)
-		}
-	}
-	return matches, nil
-}
-
-func (f sourceFS) Open(name string) (fs.File, error) {
-	if !fs.ValidPath(name) {
-		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
-	}
-	for _, s := range f {
-		if s.Name == name {
-			return &sourceFile{Reader: bytes.NewReader(s.Data), name: s.Name}, nil
-		}
-	}
-	return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
-}
-
-type sourceFile struct {
-	*bytes.Reader
-	name string
-}
-
-func (f *sourceFile) Stat() (fs.FileInfo, error) { return f, nil }
-func (*sourceFile) Close() error                 { return nil }
-func (f *sourceFile) Name() string               { return f.name }
-func (*sourceFile) Mode() fs.FileMode            { return 0o444 }
-func (*sourceFile) ModTime() time.Time           { return time.Time{} }
-func (*sourceFile) IsDir() bool                  { return false }
-func (*sourceFile) Sys() any                     { return nil }

@@ -169,11 +169,10 @@ func TestMigrationChecksumsAndPostconditions(t *testing.T) {
 	}
 	opts := func(fsys fstest.MapFS) migrate.Options {
 		return migrate.Options{
-			Owner:      "orders",
-			Roles:      []string{"app"},
-			Migrations: fsys,
-			VerifySQL:  verify,
-			Config:     c.Config("orders_migrator"),
+			Owner:  "orders",
+			Roles:  []string{"app"},
+			Base:   migrate.Input{FS: fsys, VerifySQL: verify},
+			Config: c.Config("orders_migrator"),
 		}
 	}
 
@@ -274,10 +273,10 @@ func populated(t *testing.T) {
 
 	mig1 := []byte("-- +goose Up\nCREATE TABLE app.saved(id bigint PRIMARY KEY);\nINSERT INTO app.saved VALUES(42);\n")
 	stage1 := migrate.Options{
-		Owner:      "orders",
-		Roles:      []string{"app"},
-		Migrations: fstest.MapFS{"00001_initial.sql": &fstest.MapFile{Data: mig1}},
-		Config:     c.Config("orders_migrator"),
+		Owner:  "orders",
+		Roles:  []string{"app"},
+		Base:   migrate.Input{FS: fstest.MapFS{"00001_initial.sql": &fstest.MapFile{Data: mig1}}},
+		Config: c.Config("orders_migrator"),
 	}
 	if n, err := migrate.Run(t.Context(), stage1); n != 1 || err != nil {
 		t.Fatalf("seed populated database: applied=%d, %v", n, err)
@@ -291,12 +290,14 @@ func populated(t *testing.T) {
 		Owner: "orders",
 		Roles: []string{"app", "worker"},
 		River: jobsmigrate.Apply,
-		Migrations: fstest.MapFS{
-			"00001_initial.sql": &fstest.MapFile{Data: mig1},
-			"00002_river.sql":   &fstest.MapFile{Data: riverSQL},
+		Base: migrate.Input{
+			FS: fstest.MapFS{
+				"00001_initial.sql": &fstest.MapFile{Data: mig1},
+				"00002_river.sql":   &fstest.MapFile{Data: riverSQL},
+			},
+			VerifySQL: "SELECT id=42 FROM app.saved;",
 		},
-		VerifySQL: "SELECT id=42 FROM app.saved;",
-		Config:    c.Config("orders_migrator"),
+		Config: c.Config("orders_migrator"),
 	}
 	if n, err := migrate.Run(t.Context(), stage2); n != 1 || err != nil {
 		t.Fatalf("stage2 migrate: applied=%d err=%v, want applied=1 err=nil", n, err)
@@ -305,7 +306,7 @@ func populated(t *testing.T) {
 		t.Fatalf("stage2 noop migrate: applied=%d err=%v, want applied=0 err=nil", n, err)
 	}
 	stage2BadVerify := stage2
-	stage2BadVerify.VerifySQL = "SELECT id=0 FROM app.saved;"
+	stage2BadVerify.Base.VerifySQL = "SELECT id=0 FROM app.saved;"
 	if _, err := migrate.Run(t.Context(), stage2BadVerify); !errors.Is(err, migrate.ErrPostconditions) {
 		t.Fatalf("stage2 bad verify got %v, want ErrPostconditions", err)
 	}

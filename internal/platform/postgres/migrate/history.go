@@ -55,15 +55,13 @@ func reconcileChecksums(ctx context.Context, db *sql.DB, sources []source, hasRi
 			return failure(ctx, ErrHistory)
 		}
 	}
-	toInsert, err := planChecksumBackfill(sources, recorded, applied, hasGoose)
+	toInsert, err := planChecksumBackfill(sources, recorded, applied)
 	if err != nil {
 		return failure(ctx, err)
 	}
 	for _, src := range toInsert {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO migrations.applied_checksums (version, filename, sha256) VALUES ($1, $2, $3)`,
-			src.Version, src.Name, src.SHA256); err != nil {
-			return failure(ctx, ErrHistory)
+		if err := recordChecksum(ctx, tx, src); err != nil {
+			return err
 		}
 	}
 	if tx.Commit() != nil {
@@ -72,7 +70,7 @@ func reconcileChecksums(ctx context.Context, db *sql.DB, sources []source, hasRi
 	return nil
 }
 
-func planChecksumBackfill(sources []source, recorded map[int64]checksumRow, applied map[int64]bool, hasGoose bool) ([]source, error) {
+func planChecksumBackfill(sources []source, recorded map[int64]checksumRow, applied map[int64]bool) ([]source, error) {
 	byVersion := make(map[int64]source, len(sources))
 	for _, s := range sources {
 		byVersion[s.Version] = s
@@ -82,12 +80,6 @@ func planChecksumBackfill(sources []source, recorded map[int64]checksumRow, appl
 		if !ok || src.Name != row.filename || src.SHA256 != row.sha256 {
 			return nil, ErrHistory
 		}
-	}
-	if !hasGoose {
-		if len(recorded) > 0 {
-			return nil, ErrHistory
-		}
-		return nil, nil
 	}
 	var maxApplied int64
 	for version := range applied {
@@ -170,8 +162,12 @@ func readGooseVersions(ctx context.Context, tx *sql.Tx) (map[int64]bool, error) 
 	return applied, nil
 }
 
-func recordChecksum(ctx context.Context, db *sql.DB, src source) error {
-	if _, err := db.ExecContext(ctx,
+type checksumExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func recordChecksum(ctx context.Context, executor checksumExecutor, src source) error {
+	if _, err := executor.ExecContext(ctx,
 		`INSERT INTO migrations.applied_checksums (version, filename, sha256) VALUES ($1, $2, $3)`,
 		src.Version, src.Name, src.SHA256); err != nil {
 		return failure(ctx, ErrHistory)

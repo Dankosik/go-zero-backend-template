@@ -218,8 +218,10 @@ type testDB struct {
 func migrateInvitations(t *testing.T, cluster *pgtest.Cluster, fsys fs.FS, verify string, want int) {
 	t.Helper()
 	applied, err := migrate.Run(t.Context(), migrate.Options{
-		Owner: "invitations", Roles: []string{"app"}, Migrations: fsys,
-		VerifySQL: verify, Config: cluster.Config("invitations_migrator"),
+		Owner:  "invitations",
+		Roles:  []string{"app"},
+		Base:   migrate.Input{FS: fsys, VerifySQL: verify},
+		Config: cluster.Config("invitations_migrator"),
 	})
 	check(t, err)
 	if applied != want {
@@ -255,9 +257,11 @@ func provisionDelivery(t *testing.T, cluster *pgtest.Cluster, variant string) {
 		t.Fatalf("unknown invitations delivery variant %q", variant)
 	}
 	_, err := migrate.Run(t.Context(), migrate.Options{
-		Owner: "invitations", Roles: []string{"app", "worker"}, River: jobsmigrate.Apply,
-		Migrations: invitations.MigrationsFS, ExtraMigrations: []fs.FS{extraFS},
-		VerifySQL: invitations.VerifySQL, ExtraVerifySQL: []string{extraVerify},
+		Owner:  "invitations",
+		Roles:  []string{"app", "worker"},
+		River:  jobsmigrate.Apply,
+		Base:   migrate.Input{FS: invitations.MigrationsFS, VerifySQL: invitations.VerifySQL},
+		Extra:  []migrate.Input{{FS: extraFS, VerifySQL: extraVerify}},
 		Config: cluster.Config("invitations_migrator"),
 	})
 	check(t, err)
@@ -267,8 +271,10 @@ func provisionMailDB(t *testing.T, cluster *pgtest.Cluster) {
 	t.Helper()
 	cluster.Prepare(t, "mail", "worker")
 	_, err := migrate.Run(t.Context(), migrate.Options{
-		Owner: "mail", Roles: []string{"worker"}, River: jobsmigrate.Apply,
-		Migrations: invmail.MigrationsFS, VerifySQL: invmail.VerifySQL,
+		Owner:  "mail",
+		Roles:  []string{"worker"},
+		River:  jobsmigrate.Apply,
+		Base:   migrate.Input{FS: invmail.MigrationsFS, VerifySQL: invmail.VerifySQL},
 		Config: cluster.Config("mail_migrator"),
 	})
 	check(t, err)

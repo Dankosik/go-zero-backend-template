@@ -8,7 +8,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,22 +49,19 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	cluster.Prepare(t, "inventory", "app,worker")
 
 	_, err := migrate.Run(ctx, migrate.Options{
-		Owner:      "payments",
-		Roles:      []string{"app", "worker"},
-		River:      jobsmigrate.Apply,
-		Migrations: payments.MigrationsFS,
-		VerifySQL:  payments.VerifySQL,
-		Config:     cluster.Config("payments_migrator"),
+		Owner:  "payments",
+		Roles:  []string{"app", "worker"},
+		River:  jobsmigrate.Apply,
+		Base:   migrate.Input{FS: payments.MigrationsFS, VerifySQL: payments.VerifySQL},
+		Config: cluster.Config("payments_migrator"),
 	})
 	check(t, err)
 	_, err = migrate.Run(ctx, migrate.Options{
-		Owner:           "inventory",
-		Roles:           []string{"app", "worker"},
-		Migrations:      inventory.MigrationsFS,
-		VerifySQL:       inventory.VerifySQL,
-		ExtraMigrations: []fs.FS{inventoryevents.MigrationsFS},
-		ExtraVerifySQL:  []string{inventoryevents.VerifySQL},
-		Config:          cluster.Config("inventory_migrator"),
+		Owner:  "inventory",
+		Roles:  []string{"app", "worker"},
+		Base:   migrate.Input{FS: inventory.MigrationsFS, VerifySQL: inventory.VerifySQL},
+		Extra:  []migrate.Input{{FS: inventoryevents.MigrationsFS, VerifySQL: inventoryevents.VerifySQL}},
+		Config: cluster.Config("inventory_migrator"),
 	})
 	check(t, err)
 

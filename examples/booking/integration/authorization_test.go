@@ -526,8 +526,9 @@ func TestBookingProtectedBoundary(t *testing.T) {
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "booking", "app")
 	applied, err := migrate.Run(t.Context(), migrate.Options{
-		Owner: "booking", Roles: []string{"app"},
-		Migrations: bookingschema.MigrationsFS, VerifySQL: bookingschema.VerifySQL,
+		Owner:  "booking",
+		Roles:  []string{"app"},
+		Base:   migrate.Input{FS: bookingschema.MigrationsFS, VerifySQL: bookingschema.VerifySQL},
 		Config: cluster.Config("booking_migrator"),
 	})
 	check(t, err)

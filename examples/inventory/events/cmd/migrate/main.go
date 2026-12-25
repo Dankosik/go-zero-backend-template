@@ -1,8 +1,6 @@
 package main
 
 import (
-	"io/fs"
-
 	"example.com/backend/examples/inventory"
 	"example.com/backend/examples/inventory/events"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -10,11 +8,9 @@ import (
 
 func main() {
 	migrate.Options{
-		Owner:           "inventory",
-		Roles:           []string{"app", "worker"},
-		Migrations:      inventory.MigrationsFS,
-		ExtraMigrations: []fs.FS{events.MigrationsFS},
-		VerifySQL:       inventory.VerifySQL,
-		ExtraVerifySQL:  []string{events.VerifySQL},
+		Owner: "inventory",
+		Roles: []string{"app", "worker"},
+		Base:  migrate.Input{FS: inventory.MigrationsFS, VerifySQL: inventory.VerifySQL},
+		Extra: []migrate.Input{{FS: events.MigrationsFS, VerifySQL: events.VerifySQL}},
 	}.Main()
 }
