@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -173,4 +174,38 @@ func TestMigrationVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	reject("linked SQL")
+}
+
+func TestCheckInputs(t *testing.T) {
+	t.Parallel()
+	const valid = "-- +goose Up\nSELECT 1;\n"
+	const invalid = "-- +goose Up\nCOMMIT;\n"
+
+	if err := checkInputs(strings.NewReader(valid), nil); err != nil {
+		t.Fatalf("stdin valid: %v", err)
+	}
+	if err := checkInputs(strings.NewReader(invalid), nil); !errors.Is(err, errSources) {
+		t.Fatalf("stdin invalid: got %v, want %v", err, errSources)
+	}
+
+	dir := t.TempDir()
+	first := filepath.Join(dir, "00001_first.sql")
+	second := filepath.Join(dir, "00002_second.sql")
+	bad := filepath.Join(dir, "00003_bad.sql")
+	for name, body := range map[string]string{first: valid, second: valid, bad: invalid} {
+		if err := os.WriteFile(name, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := checkInputs(strings.NewReader(""), []string{first, second}); err != nil {
+		t.Fatalf("batch valid: %v", err)
+	}
+	if err := checkInputs(strings.NewReader(""), []string{first, bad}); !errors.Is(err, errSources) || !strings.Contains(err.Error(), bad) {
+		t.Fatalf("batch invalid: got %v, want %v mentioning %s", err, errSources, bad)
+	}
+	missing := filepath.Join(dir, "missing.sql")
+	if err := checkInputs(strings.NewReader(""), []string{missing}); !errors.Is(err, errSources) {
+		t.Fatalf("batch missing: got %v, want %v", err, errSources)
+	}
 }
