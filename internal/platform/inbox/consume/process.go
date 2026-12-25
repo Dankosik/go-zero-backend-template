@@ -3,10 +3,10 @@ package inbox
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/postgres"
 )
@@ -44,7 +44,7 @@ func Process(ctx context.Context, pool *pgxpool.Pool, d Delivery, apply func(con
 	if err := Transact(ctx, pool, func(tx pgx.Tx) error { return CaptureTx(ctx, tx, d, reason) }); err != nil {
 		return err
 	}
-	logx.WithContext(ctx).Infow("inbox_quarantined", logx.Field("reason", string(reason)))
+	slog.InfoContext(ctx, "inbox_quarantined", slog.String("reason", string(reason)))
 	return ErrQuarantined
 }
 

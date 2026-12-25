@@ -5,13 +5,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"time"
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -245,12 +245,18 @@ func Observe(ctx context.Context, pool *pgxpool.Pool, obs Observation) {
 	if obs.Phase == "commit" {
 		m.commitOutcome.Add(ctx, 1, metric.WithAttributes(attribute.String("db.outcome", obs.Outcome)))
 	}
-	logx.WithContext(ctx).WithDuration(obs.Elapsed).Infow(obs.Message,
-		logx.Field("phase", obs.Phase), logx.Field("outcome", obs.Outcome), logx.Field("cause", obs.Cause),
-		logx.Field("acquired", stat.AcquiredConns()), logx.Field("idle", stat.IdleConns()),
-		logx.Field("constructing", stat.ConstructingConns()), logx.Field("max", stat.MaxConns()),
-		logx.Field("canceled_acquires", stat.CanceledAcquireCount()),
-		logx.Field("empty_wait_ms", stat.EmptyAcquireWaitTime().Milliseconds()))
+	slog.InfoContext(ctx, obs.Message,
+		slog.String("phase", obs.Phase),
+		slog.String("outcome", obs.Outcome),
+		slog.String("cause", obs.Cause),
+		slog.Duration("duration", obs.Elapsed),
+		slog.Int("acquired", int(stat.AcquiredConns())),
+		slog.Int("idle", int(stat.IdleConns())),
+		slog.Int("constructing", int(stat.ConstructingConns())),
+		slog.Int("max", int(stat.MaxConns())),
+		slog.Int64("canceled_acquires", stat.CanceledAcquireCount()),
+		slog.Int64("empty_wait_ms", stat.EmptyAcquireWaitTime().Milliseconds()),
+	)
 }
 
 func ObservePool(pool *pgxpool.Pool, role string) func() {

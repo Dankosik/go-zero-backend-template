@@ -22,7 +22,6 @@ import (
 
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog"
 	"example.com/backend/internal/platform/tlsroots"
 )
 
@@ -83,7 +82,6 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 	}
 	if !cfg.Enabled {
 		tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample()))
-		safelog.Install()
 		otel.SetTracerProvider(tp)
 		local.ConfigureTrace()
 		return &Runtime{tracerProvider: tp}, nil
@@ -156,7 +154,6 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 			sdktrace.WithExportTimeout(exportTimeout),
 		),
 	)
-	safelog.Install()
 	otel.SetTracerProvider(tp)
 	local.ConfigureTrace()
 	mp := sdkmetric.NewMeterProvider(

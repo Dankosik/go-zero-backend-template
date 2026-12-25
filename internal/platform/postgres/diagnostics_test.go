@@ -7,20 +7,55 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/oteltest"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(correlation.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+func discardLogs(t testing.TB) {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(correlation.NewLogger(io.Discard))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+}
 
 func TestClassify(t *testing.T) {
 	cfg, err := pgconn.ParseConfig("postgres://127.0.0.1/db?sslmode=disable")
@@ -76,7 +111,7 @@ func TestObservePool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	logs := logtest.NewCollector(t)
+	logs := captureLogs(t)
 	_, cause := postgres.Classify(ctx, &pgconn.PgError{
 		Code: "42501", Message: "secret@example.test", Detail: "SELECT secret",
 	})
@@ -133,7 +168,7 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 	}
 	defer pool.Close()
 
-	logs := logtest.NewCollector(t)
+	logs := captureLogs(t)
 
 	sentinel := errors.New("mapped_unavailable")
 	obs := postgres.Observer{
@@ -186,7 +221,7 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 }
 
 func TestObservePoolAndOperationMetrics(t *testing.T) {
-	logtest.Discard(t)
+	discardLogs(t)
 	reader := oteltest.RecordMetrics(t)
 
 	ctx, cfg, _ := testConfig(t)

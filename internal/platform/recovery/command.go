@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -17,7 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime/safelog"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const defaultCommandTimeout = 15 * time.Second
@@ -117,7 +118,7 @@ func Execute[R any](ctx context.Context, args []string, stdout, stderr io.Writer
 }
 
 func Main[R any](cmd Command[R]) {
-	safelog.InstallStderr()
+	slog.SetDefault(correlation.NewLogger(os.Stderr))
 	parent, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := Execute(parent, os.Args[1:], os.Stdout, os.Stderr, cmd)
 	stop()

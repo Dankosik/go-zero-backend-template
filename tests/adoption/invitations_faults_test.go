@@ -16,7 +16,7 @@ import (
 )
 
 type httpLogEvent struct {
-	Content      string `json:"content"`
+	Msg          string `json:"msg"`
 	Status       int    `json:"status"`
 	Code         string `json:"code"`
 	CallerKind   string `json:"caller_kind"`
@@ -29,7 +29,7 @@ func requireHTTPEvent(t *testing.T, logs string, want httpLogEvent) {
 	t.Helper()
 	for line := range strings.Lines(logs) {
 		var got httpLogEvent
-		if json.Unmarshal([]byte(line), &got) != nil || got.Content != "http request" {
+		if json.Unmarshal([]byte(line), &got) != nil || got.Msg != "http request" {
 			continue
 		}
 		if want.Status != 0 && got.Status != want.Status {
@@ -59,12 +59,12 @@ func requirePostgresOpEvent(t *testing.T, logs, opRef, phase, outcome string) {
 	t.Helper()
 	for line := range strings.Lines(logs) {
 		var got struct {
-			Content string `json:"content"`
+			Msg     string `json:"msg"`
 			Phase   string `json:"phase"`
 			Outcome string `json:"outcome"`
 			OpRef   string `json:"op_ref"`
 		}
-		if json.Unmarshal([]byte(line), &got) == nil && got.Content == "invitations postgres" &&
+		if json.Unmarshal([]byte(line), &got) == nil && got.Msg == "invitations postgres" &&
 			got.OpRef == opRef && got.Phase == phase && got.Outcome == outcome {
 			return
 		}
@@ -73,7 +73,7 @@ func requirePostgresOpEvent(t *testing.T, logs, opRef, phase, outcome string) {
 }
 
 type invitationEvent struct {
-	Content      string `json:"content"`
+	Msg          string `json:"msg"`
 	Phase        string `json:"phase"`
 	Outcome      string `json:"outcome"`
 	Cause        string `json:"cause"`
@@ -88,7 +88,7 @@ func invitationDiagnostic(t *testing.T, logs, phase, outcome, cause string) invi
 	t.Helper()
 	for line := range strings.Lines(logs) {
 		var event invitationEvent
-		if json.Unmarshal([]byte(line), &event) == nil && event.Content == "invitations postgres" &&
+		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "invitations postgres" &&
 			event.Phase == phase && event.Outcome == outcome && event.Cause == cause && event.Max == 1 {
 			return event
 		}

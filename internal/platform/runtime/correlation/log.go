@@ -1,0 +1,155 @@
+package correlation
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"slices"
+	"strings"
+
+	"go.opentelemetry.io/otel/trace"
+)
+
+const redactedValue = "[redacted]"
+
+var sensitiveKeyTokens = [...]string{
+	"authorization",
+	"cookie",
+	"token",
+	"secret",
+	"password",
+	"passwd",
+	"apikey",
+	"privatekey",
+	"session",
+	"csrf",
+	"signature",
+}
+
+type handlerOp struct {
+	group string
+	attrs []slog.Attr
+}
+
+type contextHandler struct {
+	base slog.Handler
+	fast slog.Handler
+	ops  []handlerOp
+}
+
+func NewHandler(w io.Writer) slog.Handler {
+	if w == nil {
+		w = io.Discard
+	}
+	base := slog.NewJSONHandler(w, &slog.HandlerOptions{
+		Level:       slog.LevelInfo,
+		ReplaceAttr: redactAttr,
+	})
+	return &contextHandler{base: base, fast: base}
+}
+
+func NewLogger(w io.Writer) *slog.Logger {
+	return slog.New(NewHandler(w))
+}
+
+func (h *contextHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.fast.Enabled(ctx, level)
+}
+
+func (h *contextHandler) Handle(ctx context.Context, r slog.Record) error {
+	extra := contextAttrs(ctx)
+	if len(extra) == 0 {
+		return h.fast.Handle(ctx, r)
+	}
+	if len(h.ops) == 0 {
+		cloned := r.Clone()
+		cloned.AddAttrs(extra...)
+		return h.base.Handle(ctx, cloned)
+	}
+	target := h.base.WithAttrs(extra)
+	for _, op := range h.ops {
+		if op.group != "" {
+			target = target.WithGroup(op.group)
+		} else {
+			target = target.WithAttrs(op.attrs)
+		}
+	}
+	return target.Handle(ctx, r)
+}
+
+func (h *contextHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if len(attrs) == 0 {
+		return h
+	}
+	if len(h.ops) == 0 {
+		next := h.base.WithAttrs(attrs)
+		return &contextHandler{base: next, fast: next}
+	}
+	ops := append(slices.Clip(h.ops), handlerOp{attrs: slices.Clone(attrs)})
+	return &contextHandler{
+		base: h.base,
+		fast: h.fast.WithAttrs(attrs),
+		ops:  ops,
+	}
+}
+
+func (h *contextHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	ops := append(slices.Clip(h.ops), handlerOp{group: name})
+	return &contextHandler{
+		base: h.base,
+		fast: h.fast.WithGroup(name),
+		ops:  ops,
+	}
+}
+
+func contextAttrs(ctx context.Context) []slog.Attr {
+	if ctx == nil {
+		return nil
+	}
+	var attrs []slog.Attr
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		attrs = append(attrs,
+			slog.String("trace_id", sc.TraceID().String()),
+			slog.String("span_id", sc.SpanID().String()),
+		)
+	}
+	if ref := OperationRef(ctx); ref != "" {
+		attrs = append(attrs, slog.String("op_ref", ref))
+	}
+	return attrs
+}
+
+func redactAttr(groups []string, a slog.Attr) slog.Attr {
+	if isSensitiveKey(a.Key) || slices.ContainsFunc(groups, isSensitiveKey) {
+		return slog.String(a.Key, redactedValue)
+	}
+	return a
+}
+
+func isSensitiveKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	var b strings.Builder
+	b.Grow(len(key))
+	for i := range len(key) {
+		c := key[i]
+		if c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	norm := b.String()
+	for _, token := range sensitiveKeyTokens {
+		if strings.Contains(norm, token) {
+			return true
+		}
+	}
+	return false
+}

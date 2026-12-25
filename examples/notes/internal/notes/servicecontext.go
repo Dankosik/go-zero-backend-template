@@ -3,10 +3,10 @@ package notes
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/redis"
@@ -92,14 +92,14 @@ func (s *ServiceContext) Close() error {
 	var err error
 	if s.cache != nil {
 		if err = s.cache.Close(); err != nil {
-			logx.Errorw("notes shutdown", logx.Field("phase", "cache_close_failed"))
+			slog.Error("notes shutdown", slog.String("phase", "cache_close_failed"))
 		} else {
-			logx.Infow("notes shutdown", logx.Field("phase", "cache_closed"))
+			slog.Info("notes shutdown", slog.String("phase", "cache_closed"))
 		}
 	}
 	if s.Notes.DB != nil {
 		s.Notes.DB.Close()
-		logx.Infow("notes shutdown", logx.Field("phase", "postgres_closed"))
+		slog.Info("notes shutdown", slog.String("phase", "postgres_closed"))
 	}
 	return err
 }

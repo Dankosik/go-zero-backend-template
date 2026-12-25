@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 
 	"example.com/backend/examples/standalone/internal/config"
@@ -16,6 +17,7 @@ import (
 )
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	flags := flag.NewFlagSet("standalone", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "examples/standalone/etc/standalone.yaml", "service configuration")

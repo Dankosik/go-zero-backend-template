@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 )
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	if err := start(); err != nil {
 		phase, cause := app.Failure(err)
 		fmt.Fprintf(os.Stderr, "invitations phase=%s outcome=failed cause=%s\n", phase, cause)

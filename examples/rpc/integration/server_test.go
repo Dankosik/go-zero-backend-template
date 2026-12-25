@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"path/filepath"
 	"slices"
@@ -32,7 +33,6 @@ import (
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	local "example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog"
 	"example.com/backend/tests/fixtures/mtls"
 	identitytest "example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/probe"
@@ -116,7 +116,9 @@ func startRates(t *testing.T, dir string, profile rpc.Profile, logs io.Writer) (
 		t.Fatal(err)
 	}
 	if logs != nil {
-		t.Cleanup(safelog.InstallWriter(logs))
+		prev := slog.Default()
+		slog.SetDefault(local.NewLogger(logs))
+		t.Cleanup(func() { slog.SetDefault(prev) })
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(t.Context()) }()
@@ -138,15 +140,15 @@ func checkLogs(t *testing.T, tc scenario, logs []byte) {
 	var got []string
 	for line := range bytes.Lines(logs) {
 		var event struct {
-			Content string `json:"content"`
-			Method  string `json:"method"`
-			Code    string `json:"code"`
-			Trace   string `json:"trace"`
-			Span    string `json:"span"`
-			Kind    string `json:"caller_kind"`
-			Reason  string `json:"access_reason"`
+			Msg    string `json:"msg"`
+			Method string `json:"method"`
+			Code   string `json:"code"`
+			Trace  string `json:"trace_id"`
+			Span   string `json:"span_id"`
+			Kind   string `json:"caller_kind"`
+			Reason string `json:"access_reason"`
 		}
-		if json.Unmarshal(line, &event) == nil && event.Content == "rpc" {
+		if json.Unmarshal(line, &event) == nil && event.Msg == "rpc" {
 			if (event.Kind != "service" && event.Kind != "delegated") || len(event.Trace) != 32 || len(event.Span) != 16 {
 				t.Fatal("missing verified caller kind or RPC correlation")
 			}

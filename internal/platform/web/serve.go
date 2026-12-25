@@ -5,11 +5,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 
@@ -45,7 +45,7 @@ func ValidateHTTPS(c local.Server) error {
 type redactedTransportLog struct{}
 
 func (redactedTransportLog) Write(p []byte) (int, error) {
-	logx.Error("http_transport_error")
+	slog.Error("http_transport_error")
 	return len(p), nil
 }
 

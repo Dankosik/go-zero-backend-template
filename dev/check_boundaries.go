@@ -153,7 +153,7 @@ func isForbiddenServingDep(dep string) bool {
 }
 
 func checkRuntimeDeps(name, from string, deps []string) error {
-	hasRecovery := name == module+"internal/platform/recovery" || name == module+"internal/platform/runtime/safelog"
+	hasRecovery := name == module+"internal/platform/recovery"
 	hasProc := false
 	testSupport := isTestSupport(from)
 	for _, dep := range deps {

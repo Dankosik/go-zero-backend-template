@@ -2,11 +2,13 @@ package identity_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -23,9 +25,40 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 type bearerIssuer struct {
 	*keySource
@@ -365,9 +398,22 @@ func TestBearerReadinessDuringSlowRefresh(t *testing.T) {
 
 func TestBearerTelemetry(t *testing.T) {
 	issuer := newBearerIssuer(t)
-	api := mountBearer(t, issuer.trust(t), "a")
+	trust := issuer.trust(t)
+	api := mountBearer(t, trust, "a")
 	recorder := oteltest.RecordSpans(t)
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
+	var nilTrust *identity.Trust
+	slog.Info("trust_check",
+		slog.Any("trust", trust),
+		slog.Any("nil_trust", nilTrust),
+		slog.Any("source", identity.TrustSource{Issuer: issuer.cfg.Issuer, CAFile: "/private/ca.pem"}),
+	)
+	if !strings.Contains(logs.String(), `"trust":"[redacted]"`) ||
+		!strings.Contains(logs.String(), `"nil_trust":"[redacted]"`) ||
+		!strings.Contains(logs.String(), `"source":"[redacted]"`) ||
+		strings.Contains(logs.String(), "/private/ca.pem") {
+		t.Fatalf("unexpected Trust/TrustSource slog redaction: %s", logs.String())
+	}
 	valid := issuer.sign(t, issuer.token("a"))
 	expired, denied := issuer.token("a"), issuer.token("a")
 	mapClaims(t, expired)["exp"] = issuer.clock.Load() - 1

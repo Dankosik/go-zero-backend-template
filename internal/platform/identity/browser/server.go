@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -13,7 +14,6 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
@@ -48,6 +48,8 @@ type Config struct {
 	RefreshTimeout time.Duration
 }
 
+func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
 type Server struct {
 	cfg      Config
 	trust    *identity.Trust
@@ -58,8 +60,9 @@ type Server struct {
 	client   *http.Client
 }
 
-func (Server) String() string   { return "[redacted]" }
-func (Server) GoString() string { return "browser.Server{[redacted]}" }
+func (Server) String() string        { return "[redacted]" }
+func (Server) GoString() string      { return "browser.Server{[redacted]}" }
+func (*Server) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Accounts) (*Server, error) {
 	if trust == nil || trust.Issuer() == "" {
@@ -159,7 +162,7 @@ func (s *Server) oauthContext(ctx context.Context) context.Context {
 }
 
 func record(ctx context.Context, action, outcome string) {
-	logx.WithContext(ctx).Infow("browser authentication", logx.Field("action", action), logx.Field("outcome", outcome))
+	slog.InfoContext(ctx, "browser authentication", slog.String("action", action), slog.String("outcome", outcome))
 	trace.SpanFromContext(ctx).AddEvent("browser authentication", trace.WithAttributes(
 		attribute.String("action", action), attribute.String("outcome", outcome)))
 }

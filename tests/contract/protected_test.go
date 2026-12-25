@@ -1,6 +1,7 @@
 package contract_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -8,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -29,12 +32,50 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/probe"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+func discardLogs(t testing.TB) {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(io.Discard))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+}
 
 func testAuth(ready func(context.Context) bool, authenticate func(*http.Request) (*http.Request, error)) web.Auth {
 	var mw rest.Middleware
@@ -147,7 +188,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 	recorder := oteltest.RecordSpans(t)
 
 	var routes *rest.Serverless
@@ -220,7 +261,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 		var event struct {
 			Status int    `json:"status"`
 			Code   string `json:"code"`
-			Span   string `json:"span"`
+			Span   string `json:"span_id"`
 			Panic  bool   `json:"panic"`
 		}
 		spans := recorder.Ended()[spanStart:]
@@ -283,6 +324,7 @@ func runProtectedDrainChild(t *testing.T) {
 	dir := os.Getenv("TEST_PROTECTED_DIR")
 	listenOn := os.Getenv("TEST_PROTECTED_LISTEN")
 	issuerURL := os.Getenv("TEST_PROTECTED_ISSUER")
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	caPEM, err := os.ReadFile(filepath.Join(dir, "oidc-ca.pem"))
 	if err != nil {
 		t.Fatal(err)

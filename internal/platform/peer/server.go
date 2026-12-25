@@ -3,6 +3,7 @@ package peer
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"regexp"
 	"slices"
@@ -11,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/service"
 	"github.com/zeromicro/go-zero/core/syncx"
@@ -35,7 +35,6 @@ import (
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
-	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 const (
@@ -138,7 +137,6 @@ func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, 
 		return nil, err
 	}
 	local.ConfigureTrace()
-	safelog.Install()
 
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	draining := make(chan struct{})
@@ -654,10 +652,18 @@ func unaryServer(limit int, timeout time.Duration, draining, procDone <-chan str
 }
 
 func finishUnary(ctx context.Context, span trace.Span, obs serverObservation) {
-	logger := logx.WithContext(ctx).WithDuration(obs.elapsed)
+	attrs := make([]slog.Attr, 0, 8)
+	attrs = append(attrs,
+		slog.String("method", obs.method.Full),
+		slog.String("code", obs.code.String()),
+		slog.Duration("duration", obs.elapsed),
+	)
 	var extra []attribute.KeyValue
 	if obs.accessReason != "" {
-		logger = logger.WithFields(logx.Field("caller_kind", obs.callerKind), logx.Field("access_reason", obs.accessReason))
+		attrs = append(attrs,
+			slog.String("caller_kind", obs.callerKind),
+			slog.String("access_reason", obs.accessReason),
+		)
 		extra = append(extra,
 			attribute.String("access.caller_kind", obs.callerKind),
 			attribute.String("access.reason", obs.accessReason),
@@ -665,17 +671,17 @@ func finishUnary(ctx context.Context, span trace.Span, obs serverObservation) {
 	}
 	if obs.opRef != "" {
 		if correlation.OperationRef(ctx) == "" {
-			logger = logger.WithFields(logx.Field("op_ref", obs.opRef))
+			attrs = append(attrs, slog.String("op_ref", obs.opRef))
 		}
 		extra = append(extra, attribute.String("operation.ref", obs.opRef))
 	}
 	if obs.opOutcome != "" {
-		logger = logger.WithFields(logx.Field("op_outcome", obs.opOutcome))
+		attrs = append(attrs, slog.String("op_outcome", obs.opOutcome))
 		extra = append(extra, attribute.String("operation.outcome", obs.opOutcome))
 	}
 	span.SetAttributes(append(extra, attribute.Int("rpc.grpc.status_code", int(obs.code)))...)
 	recordServerMetrics(ctx, obs)
-	logger.Infow("rpc", logx.Field("method", obs.method.Full), logx.Field("code", obs.code.String()))
+	slog.LogAttrs(ctx, slog.LevelInfo, "rpc", attrs...)
 }
 
 func authenticatePeer(ctx context.Context, allowedPeers []string) (context.Context, error) {

@@ -2,6 +2,7 @@ package web
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -9,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -21,8 +23,24 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
+
+type syncServeLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncServeLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncServeLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func writeTestCertPair(t *testing.T, dir, name string, notBefore, notAfter time.Time, eku []x509.ExtKeyUsage) (TLS, *x509.CertPool) {
 	t.Helper()
@@ -151,7 +169,10 @@ func TestShutdownServerBoundsStuckHandler(t *testing.T) {
 func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 	now := time.Now()
 	files, roots := writeTestCertPair(t, t.TempDir(), "server", now.Add(-time.Hour), now.Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
-	logs := safelogtest.Capture(t)
+	logs := &syncServeLogBuffer{}
+	prevLogger := slog.Default()
+	slog.SetDefault(local.NewLogger(logs))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
 	srv, err := NewProtected(t.Context(), "protected", local.Server{
 		ListenOn:           "127.0.0.1:8443",
@@ -257,7 +278,7 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		out := logs.String()
-		if !strings.Contains(out, `"content":"http_transport_error"`) {
+		if !strings.Contains(out, `"msg":"http_transport_error"`) {
 			t.Fatalf("missing redacted http_transport_error log: %s", out)
 		}
 		for _, forbidden := range []string{secretCanary, "TLS handshake error", "protocol version", "127.0.0.1"} {

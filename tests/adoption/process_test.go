@@ -91,18 +91,18 @@ func verifyOrder(t *testing.T, logs string, forced bool) {
 	var set, del bool
 	for line := range strings.Lines(logs) {
 		var event struct {
-			Content string `json:"content"`
+			Msg     string `json:"msg"`
 			Phase   string `json:"phase"`
 			Outcome string `json:"outcome"`
 		}
 		if json.Unmarshal([]byte(line), &event) != nil {
 			continue
 		}
-		if event.Content == "notes shutdown" {
+		if event.Msg == "notes shutdown" {
 			phases = append(phases, event.Phase)
 			continue
 		}
-		if len(phases) > 0 && (event.Content == "http request" || event.Content == "notes display" || event.Content == "notes postgres") {
+		if len(phases) > 0 && (event.Msg == "http request" || event.Msg == "notes display" || event.Msg == "notes postgres") {
 			t.Fatal("a client was still in use during shutdown")
 		}
 		if event.Outcome == "cache_set_skipped" {

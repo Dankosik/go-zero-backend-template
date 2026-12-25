@@ -6,11 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
-
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/rpc/mailserver"
@@ -47,6 +46,7 @@ func parseConfigFlag(args []string) (string, error) {
 }
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	file, err := parseConfigFlag(os.Args[1:])
 	if err == nil {
 		err = run(file)
@@ -84,12 +84,11 @@ func run(file string) error {
 	return runWithContext(ctx, file)
 }
 
-func runWithContext(ctx context.Context, file string) (err error) {
+func runWithContext(ctx context.Context, file string) error {
 	var c mailserver.Config
 	if err := local.Load(file, &c); err != nil {
 		return errConfig
 	}
-	defer func() { err = errors.Join(err, logx.Close()) }()
 	pool, err := postgres.NewPool(ctx, "invitations", c.Postgres)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -38,10 +39,19 @@ import (
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
+
+func captureLogs(t testing.TB) *probe.SyncBuffer {
+	t.Helper()
+	buf := &probe.SyncBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 func cancelDraft(ctx context.Context, serve http.HandlerFunc, draftID string, expectedRevision int64, idemKey string) *httptest.ResponseRecorder {
 	payload := fmt.Sprintf(`{"expectedRevision":%d}`, expectedRevision)
@@ -796,7 +806,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		_, err := observer.Exec(t.Context(), `UPDATE app.order_draft SET expires_at=now()-interval '1 minute' WHERE draft_id=$1`, draftExpired.DraftID)
 		check(t, err)
 
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 		recorder.Reset()
 
 		type expectation struct {
@@ -904,12 +914,12 @@ func TestDraftCancelTransition(t *testing.T) {
 		var gotLogs []expectation
 		for line := range strings.Lines(rawLog) {
 			var event struct {
-				Content   string `json:"content"`
+				Msg       string `json:"msg"`
 				Route     string `json:"route"`
 				OpRef     string `json:"op_ref"`
 				OpOutcome string `json:"op_outcome"`
 			}
-			if json.Unmarshal([]byte(line), &event) == nil && event.Content == "http request" && event.Route == "/v1/drafts/:draftId/cancel" {
+			if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "http request" && event.Route == "/v1/drafts/:draftId/cancel" {
 				gotLogs = append(gotLogs, expectation{ref: event.OpRef, outcome: event.OpOutcome})
 			}
 		}

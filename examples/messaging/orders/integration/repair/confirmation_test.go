@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,9 +23,10 @@ import (
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 func TestLostPublishConfirmation(t *testing.T) {
@@ -63,7 +66,10 @@ func TestLostPublishConfirmation(t *testing.T) {
 	check(t, db.QueryRow(ctx, "SELECT args FROM app.river_job WHERE kind=$1", outbox.Kind).Scan(&original))
 	want, err := original.Message()
 	check(t, err)
-	log := safelogtest.Capture(t)
+	log := &probe.SyncBuffer{}
+	prevLog := slog.Default()
+	slog.SetDefault(local.NewLogger(log))
+	t.Cleanup(func() { slog.SetDefault(prevLog) })
 	first := jobs.NewRegistry()
 	rehearsal.RegisterExpiry(first, worker)
 	entered := make(chan struct{})
@@ -93,10 +99,11 @@ func TestLostPublishConfirmation(t *testing.T) {
 	check(t, <-stopped)
 	waitFor(t, db, `SELECT state='available' AND attempt=0 AND coalesce(cardinality(errors),0)=0
 		FROM app.river_job WHERE kind=$1`, outbox.Kind)
-	if !bytes.Contains(log.Bytes(), []byte(`"outcome":"interrupted"`)) || bytes.Contains(log.Bytes(), []byte("private-marker")) {
+	firstLog := log.String()
+	if !strings.Contains(firstLog, `"outcome":"interrupted"`) || strings.Contains(firstLog, "private-marker") {
 		t.Fatal("interrupted authorization missing or exposed private data")
 	}
-	log.Reset()
+	beforeRetry := firstLog
 	var sends atomic.Int32
 	r := jobs.NewRegistry()
 	rehearsal.RegisterExpiry(r, worker)
@@ -130,7 +137,8 @@ func TestLostPublishConfirmation(t *testing.T) {
 	defer func() {
 		stop()
 		check(t, <-done)
-		if !bytes.Contains(log.Bytes(), []byte(`"reason":"publication_unconfirmed"`)) || bytes.Contains(log.Bytes(), []byte("private-marker")) {
+		retryLog := strings.TrimPrefix(log.String(), beforeRetry)
+		if !strings.Contains(retryLog, `"reason":"publication_unconfirmed"`) || strings.Contains(retryLog, "private-marker") {
 			t.Fatal("lost confirmation missing or disclosed the raw error in the log")
 		}
 	}()

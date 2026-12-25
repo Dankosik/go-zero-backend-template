@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 
 	"example.com/backend/internal/platform/inbox/consume"
@@ -60,6 +60,7 @@ type Subscriber struct {
 }
 
 func (s Subscriber) Main(defaultConfig string) {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	var args []string
 	if len(os.Args) > 1 {
 		args = os.Args[1:]
@@ -150,7 +151,7 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	logx.Info(s.readyEvent())
+	slog.InfoContext(ctx, s.readyEvent())
 	return subRunner.Run(ctx, consumer, cfg.LogicalConsumer, cfg.Generation, apply)
 }
 
@@ -207,7 +208,7 @@ func (s Subscriber) runMain(defaultConfig string, args []string, stderr io.Write
 	ctx, stop := local.WorkerContext(shutdownWait)
 	defer stop()
 	wrapped := proc.AddWrapUpListener(func() {
-		logx.Info(s.stoppingEvent())
+		slog.Info(s.stoppingEvent())
 	})
 	return s.execute(ctx, execEnv{
 		done:          proc.Done(),
@@ -252,7 +253,7 @@ func (s Subscriber) execute(ctx context.Context, env execEnv) int {
 	if err != nil {
 		return s.fail(stderr, err)
 	}
-	logx.Info(s.drainedEvent())
+	slog.InfoContext(ctx, s.drainedEvent())
 	return 0
 }
 

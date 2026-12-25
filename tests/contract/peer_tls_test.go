@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -99,6 +100,7 @@ func startProtectedRates(t *testing.T, addr, dir string) *process {
 
 func serveProtectedRates(t *testing.T, c local.Config, dir string) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}

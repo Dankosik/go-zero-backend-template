@@ -1,25 +1,24 @@
 package local_test
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
-	"github.com/zeromicro/go-zero/core/logx"
-
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 func TestOperationRefAndFields(t *testing.T) {
 	const valid = "0123456789abcdef"
 	const marker = "private-marker-1"
-	logs := safelogtest.CaptureRaw(t)
+	var logs bytes.Buffer
+	logger := local.NewLogger(&logs)
 	ctx := local.WithOperationRef(t.Context(), valid)
 	if got := correlation.OperationRef(ctx); got != valid {
 		t.Fatalf("OperationRef = %q, want %q", got, valid)
 	}
-	logx.WithContext(ctx).Info("operation step")
+	logger.InfoContext(ctx, "operation step")
 	if !strings.Contains(logs.String(), `"op_ref":"`+valid+`"`) {
 		t.Fatalf("missing op_ref in log: %s", logs.String())
 	}
@@ -29,7 +28,7 @@ func TestOperationRefAndFields(t *testing.T) {
 		if got := correlation.OperationRef(ctx); got != "" {
 			t.Fatalf("accepted invalid ref %q -> %q", invalid, got)
 		}
-		logx.WithContext(ctx).Info("ignored step")
+		logger.InfoContext(ctx, "ignored step")
 	}
 	if strings.Contains(logs.String(), "op_ref") || strings.Contains(logs.String(), marker) {
 		t.Fatalf("invalid op_ref leaked into logs: %s", logs.String())

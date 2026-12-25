@@ -1,10 +1,12 @@
 package browser_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -118,6 +120,20 @@ func TestClosedByDefault(t *testing.T) {
 	wantFormatted := "[redacted] [redacted] browser.Server{[redacted]} [redacted] [redacted] browser.Server{[redacted]}"
 	if formatted != wantFormatted {
 		t.Fatalf("Server formatting = %q, want %q", formatted, wantFormatted)
+	}
+	var logBuf bytes.Buffer
+	var nilServer *browser.Server
+	local.NewLogger(&logBuf).Info("browser_redaction",
+		slog.Any("server", auth),
+		slog.Any("nil_server", nilServer),
+		slog.Any("config", cfg),
+	)
+	if !strings.Contains(logBuf.String(), `"server":"[redacted]"`) ||
+		!strings.Contains(logBuf.String(), `"nil_server":"[redacted]"`) ||
+		!strings.Contains(logBuf.String(), `"config":"[redacted]"`) ||
+		strings.Contains(logBuf.String(), cfg.ClientSecret) ||
+		strings.Contains(logBuf.String(), wantBasic) {
+		t.Fatalf("browser slog redaction failed: %s", logBuf.String())
 	}
 	server, err := web.New("account", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
 	if err != nil {

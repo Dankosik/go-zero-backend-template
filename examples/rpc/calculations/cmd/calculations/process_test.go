@@ -540,7 +540,7 @@ func (h *calcHarness) testDrain(t *testing.T) {
 	}
 	output := h.procLogs.String()
 	for _, want := range []string{
-		`"content":"rpc client"`,
+		`"msg":"rpc client"`,
 		`"peer":"rates"`,
 		`"peer":"catalog"`,
 		`"rpc_method":"/rates.v1.RatesService/GetRate"`,

@@ -3,11 +3,11 @@ package rpcclient
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"net/netip"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
@@ -266,11 +266,12 @@ func observeClientCall(ctx context.Context, obs clientObservation) {
 	if obs.code == codes.OK && obs.method.Full == health.Health_Check_FullMethodName {
 		return
 	}
-	logx.WithContext(ctx).WithDuration(obs.elapsed).Infow("rpc client",
-		logx.Field("peer", obs.peer),
-		logx.Field("rpc_method", obs.method.Full),
-		logx.Field("grpc_code", obs.code.String()),
-		logx.Field("outcome", obs.outcome),
+	slog.InfoContext(ctx, "rpc client",
+		slog.String("peer", obs.peer),
+		slog.String("rpc_method", obs.method.Full),
+		slog.String("grpc_code", obs.code.String()),
+		slog.String("outcome", obs.outcome),
+		slog.Duration("duration", obs.elapsed),
 	)
 }
 

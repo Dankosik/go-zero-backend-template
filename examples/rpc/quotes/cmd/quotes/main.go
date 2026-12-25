@@ -6,9 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
-
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/examples/rpc/quotes/internal/config"
 	"example.com/backend/examples/rpc/quotes/internal/handler"
@@ -18,6 +17,7 @@ import (
 )
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	flags := flag.NewFlagSet("quotes", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "examples/rpc/quotes/etc/quotes.yaml", "service configuration")
@@ -52,13 +52,13 @@ func run(file string) (err error) {
 	defer s.Routes.Stop()
 	defer func() {
 		err = errors.Join(err, ctx.Close())
-		logx.Infow("quotes shutdown", logx.Field("phase", "logger_closing"))
+		slog.Info("quotes shutdown", slog.String("phase", "logger_closing"))
 	}()
 	handler.RegisterHandlers(s.Routes, ctx)
 	if err := s.Serve(context.Background()); err != nil {
 		return err
 	}
-	logx.Infow("quotes shutdown", logx.Field("phase", "users_done"))
+	slog.Info("quotes shutdown", slog.String("phase", "users_done"))
 
 	return nil
 }

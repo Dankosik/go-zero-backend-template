@@ -19,7 +19,6 @@ import (
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
@@ -136,7 +135,7 @@ func (nonComparableWrapError) Error() string   { return "non-comparable private"
 func (e nonComparableWrapError) Unwrap() error { return e.err }
 
 func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
-	log := safelogtest.Capture(t)
+	log := captureLogs(t)
 	cause := errors.New("stop")
 	private := errors.New("private")
 	customReason := testReasonError("payment_unconfirmed")
@@ -226,7 +225,7 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 
 func TestAdmissionCorrelatesTraceAndOpRef(t *testing.T) {
 	recorder := oteltest.RecordSpans(t)
-	log := safelogtest.Capture(t)
+	log := captureLogs(t)
 	const parentTrace = "0123456789abcdef0123456789abcdef"
 	const parentSpan = "0123456789abcdef"
 	const opRef = "fedcba9876543210"
@@ -250,8 +249,8 @@ func TestAdmissionCorrelatesTraceAndOpRef(t *testing.T) {
 		MaxAttempts int    `json:"max_attempts"`
 		Exhausted   bool   `json:"exhausted"`
 		OpRef       string `json:"op_ref"`
-		Trace       string `json:"trace"`
-		Span        string `json:"span"`
+		Trace       string `json:"trace_id"`
+		Span        string `json:"span_id"`
 	}
 	if err := json.Unmarshal(log.Bytes(), &entry1); err != nil {
 		t.Fatal(err)
@@ -267,7 +266,7 @@ func TestAdmissionCorrelatesTraceAndOpRef(t *testing.T) {
 	var entry2 struct {
 		Exhausted bool   `json:"exhausted"`
 		OpRef     string `json:"op_ref"`
-		Trace     string `json:"trace"`
+		Trace     string `json:"trace_id"`
 	}
 	if err := json.Unmarshal(log.Bytes(), &entry2); err != nil {
 		t.Fatal(err)
@@ -339,9 +338,9 @@ func (w *testBoundedWorker) Work(ctx context.Context, job *river.Job[testBounded
 
 const privateUnitMarker = "PRIVATE_UNIT_MARKER_9173"
 
-func runBoundedWorker(t *testing.T, ctx context.Context, worker *testBoundedWorker) (*safelogtest.Buffer, error) {
+func runBoundedWorker(t *testing.T, ctx context.Context, worker *testBoundedWorker) (*syncLogBuffer, error) {
 	t.Helper()
-	log := safelogtest.Capture(t)
+	log := captureLogs(t)
 	bw := boundedWorker[testBoundedArgs]{
 		Worker:    worker,
 		admission: &admission{done: t.Context().Done()},
@@ -357,7 +356,7 @@ func runBoundedAttemptCtx(
 	ctx context.Context,
 	work func(context.Context, *river.Job[testBoundedArgs]) error,
 	mws ...rivertype.WorkerMiddleware,
-) (*safelogtest.Buffer, error) {
+) (*syncLogBuffer, error) {
 	t.Helper()
 	var mwFn func(*rivertype.JobRow) []rivertype.WorkerMiddleware
 	if len(mws) > 0 {
@@ -366,7 +365,7 @@ func runBoundedAttemptCtx(
 	return runBoundedWorker(t, ctx, &testBoundedWorker{mw: mwFn, work: work})
 }
 
-func assertAttemptLog(t *testing.T, log *safelogtest.Buffer, wantOutcome, wantReason, forbidden string) {
+func assertAttemptLog(t *testing.T, log *syncLogBuffer, wantOutcome, wantReason, forbidden string) {
 	t.Helper()
 	var entry struct {
 		Outcome string `json:"outcome"`
@@ -431,7 +430,7 @@ func TestAdmissionRemoteCancelReportsCancelled(t *testing.T) {
 		{"wrapped_safe_reason", rivertype.ErrJobCancelledRemotely, fmt.Errorf("private: %w", testReasonError("publication_unconfirmed")), "publication_unconfirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			log := safelogtest.Capture(t)
+			log := captureLogs(t)
 			ctx, cancel := context.WithCancelCause(t.Context())
 			a := admission{done: t.Context().Done()}
 			err := a.work(ctx, &rivertype.JobRow{Attempt: 3, MaxAttempts: 3}, nil, func(context.Context) error {
@@ -493,7 +492,7 @@ func TestBoundedWorkerMiddlewareCannotDowngradeWorkCancel(t *testing.T) {
 }
 
 func TestAdmissionLiveContextCanceledConsumesAttempt(t *testing.T) {
-	log := safelogtest.Capture(t)
+	log := captureLogs(t)
 	a := admission{done: t.Context().Done()}
 	err := a.work(t.Context(), &rivertype.JobRow{}, nil, func(context.Context) error {
 		return fmt.Errorf("private: %w", context.Canceled)
@@ -505,7 +504,7 @@ func TestAdmissionLiveContextCanceledConsumesAttempt(t *testing.T) {
 }
 
 func TestAdmissionNonComparableContextCausePreservesReason(t *testing.T) {
-	log := safelogtest.Capture(t)
+	log := captureLogs(t)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	nonComparableCause := nonComparableWrapError{err: errors.New("stop"), tags: []string{"private"}}
 	a := admission{done: t.Context().Done()}

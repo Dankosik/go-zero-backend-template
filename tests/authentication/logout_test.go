@@ -26,7 +26,6 @@ import (
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -438,19 +437,19 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 			case <-release:
 			}
 		})
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 		defer cancel()
 		expect(t, f.api, post(logout, c, "", "").WithContext(ctx), 204)
 		var sawUnavailable bool
 		for line := range strings.Lines(logs.String()) {
 			var entry struct {
-				Content string `json:"content"`
+				Msg     string `json:"msg"`
 				Action  string `json:"action"`
 				Outcome string `json:"outcome"`
 			}
 			if json.Unmarshal([]byte(line), &entry) == nil &&
-				entry.Content == "browser authentication" &&
+				entry.Msg == "browser authentication" &&
 				entry.Action == "revocation" && entry.Outcome == "unavailable" {
 				sawUnavailable = true
 			}
@@ -472,7 +471,7 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 			case <-release:
 			}
 		})
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan *httptest.ResponseRecorder, 1)
 		go func() {
@@ -487,12 +486,12 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 		<-done
 		for line := range strings.Lines(logs.String()) {
 			var entry struct {
-				Content string `json:"content"`
+				Msg     string `json:"msg"`
 				Action  string `json:"action"`
 				Outcome string `json:"outcome"`
 			}
 			if json.Unmarshal([]byte(line), &entry) == nil &&
-				entry.Content == "browser authentication" && entry.Action == "revocation" {
+				entry.Msg == "browser authentication" && entry.Action == "revocation" {
 				t.Fatalf("canceled revocation unexpectedly recorded outcome %q: %s", entry.Outcome, logs.String())
 			}
 		}
@@ -501,7 +500,7 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 
 func testBackchannelBodyTimeoutReturns408(t *testing.T) {
 	f := setup(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	c := local.Config{
 		Profile: "local", ListenOn: "127.0.0.1:8080",
 		TimeoutMillis: 150, MaxBytes: 65536, MaxConcurrent: 8,
@@ -581,7 +580,7 @@ func testRevokeAuthEscapesSpecialClientSecret(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	expect(t, replica, post(logout, c, "", ""), http.StatusNoContent)
 	if !sawRevoke {
 		t.Fatal("logout did not call provider revocation endpoint")

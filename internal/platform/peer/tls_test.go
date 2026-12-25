@@ -19,7 +19,6 @@ import (
 	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 func TestNewTLSServerValidatesConfigAndTLS(t *testing.T) {
@@ -44,7 +43,7 @@ func TestNewTLSServerValidatesConfigAndTLS(t *testing.T) {
 }
 
 func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 	if id, ok := Identity(t.Context()); ok || id != "" {
 		t.Fatalf("empty context returned identity %q, %t", id, ok)
 	}

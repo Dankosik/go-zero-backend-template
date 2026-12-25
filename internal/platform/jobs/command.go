@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"time"
 
@@ -47,6 +48,7 @@ func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) err
 }
 
 func (c Command[C]) Main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	shutdownWait := c.ShutdownWait
 	if shutdownWait <= 0 {
 		shutdownWait = 4 * time.Second

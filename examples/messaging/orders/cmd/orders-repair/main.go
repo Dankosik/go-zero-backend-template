@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -13,7 +14,7 @@ import (
 	"time"
 
 	"example.com/backend/examples/messaging/orders/internal/repaircmd"
-	"example.com/backend/internal/platform/runtime/safelog"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 var errInvalidConfigFlag = errors.New("invalid configuration flag")
@@ -36,7 +37,7 @@ func parseConfigFlag(args []string) (string, error) {
 }
 
 func main() {
-	safelog.InstallStderr()
+	slog.SetDefault(correlation.NewLogger(os.Stderr))
 	file, err := parseConfigFlag(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "publication repair unconfirmed, check authorization and decision history")

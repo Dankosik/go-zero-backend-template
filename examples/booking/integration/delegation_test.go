@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -114,6 +115,7 @@ func waitBookingReady(t *testing.T, client *http.Client, addr string) {
 
 func serveBookingRPCChild(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_BKG_DIR")
 	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_BKG_DSN"))
 	check(t, err)
@@ -164,6 +166,7 @@ func serveBookingRPCChild(t *testing.T) {
 
 func serveBookingPortalChild(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_BKG_DIR")
 	trust := loadBookingTrust(t, os.Getenv("TEST_BKG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
 	defer trust.Close()

@@ -3,9 +3,9 @@ package inbox
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/event"
 )
@@ -62,7 +62,7 @@ func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effe
 	if !found {
 		return pgx.ErrNoRows
 	}
-	logx.WithContext(ctx).Info("inbox_duplicate")
+	slog.InfoContext(ctx, "inbox_duplicate")
 	return nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -15,7 +16,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/baggage"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -34,9 +34,52 @@ import (
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+func discardLogs(t testing.TB) {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(io.Discard))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+}
 
 type captureStream struct {
 	trailer metadata.MD
@@ -74,7 +117,7 @@ func TestRuntimeRejectsInvalidSettingsBeforeStartup(t *testing.T) {
 
 func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 	const private = "private-request"
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 	serve := unaryServer(1, time.Second, nil, nil, nil)
 	info := &grpc.UnaryServerInfo{FullMethod: "/example.Service/Read"}
 	for _, tc := range []struct {
@@ -115,7 +158,7 @@ func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 }
 
 func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 	synctest.Test(t, func(t *testing.T) {
 		draining := make(chan struct{})
 		serve := unaryServer(1, time.Second, draining, nil, nil)
@@ -174,7 +217,7 @@ func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
 func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 	const private = "private-baggage-marker"
 	recorder := oteltest.RecordSpans(t)
-	safelogtest.Discard(t)
+	discardLogs(t)
 
 	const parentTrace = "0123456789abcdef0123456789abcdef"
 	incoming := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
@@ -242,7 +285,7 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 	recorder := oteltest.RecordSpans(t)
 	reader := oteltest.RecordMetrics(t)
 
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 	serve := unaryServer(1, time.Second, nil, nil, nil)
 	info := &grpc.UnaryServerInfo{FullMethod: "/invitations.v1.InvitationsService/CreateInvitation"}
 	const opRef = "0123456789abcdef"
@@ -256,7 +299,7 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 		t.Fatal(err)
 	}
 	var event struct {
-		Content      string `json:"content"`
+		Msg          string `json:"msg"`
 		Method       string `json:"method"`
 		Code         string `json:"code"`
 		CallerKind   string `json:"caller_kind"`
@@ -267,7 +310,7 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 	if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
 		t.Fatalf("parse rpc log: %v (%s)", err, logs.String())
 	}
-	if event.Content != "rpc" || event.Method != info.FullMethod || event.Code != codes.OK.String() ||
+	if event.Msg != "rpc" || event.Method != info.FullMethod || event.Code != codes.OK.String() ||
 		event.CallerKind != "delegated" || event.AccessReason != "allowed" ||
 		event.OpRef != opRef || event.OpOutcome != "replayed" {
 		t.Fatalf("unexpected rpc operation event: %+v", event)
@@ -550,7 +593,7 @@ func TestValidFullMethod(t *testing.T) {
 }
 
 func TestServerLifecycleAndErrors(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 
 	var nilServer *Server
 	nilServer.Stop()
@@ -760,7 +803,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 }
 
 func TestServerDrainPreservesInFlightAndRefusesNew(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
 	entered := make(chan struct{})
@@ -861,7 +904,7 @@ func TestServerDrainPreservesInFlightAndRefusesNew(t *testing.T) {
 }
 
 func TestServerBoundsIncompleteRequestRead(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
 	srv, err := NewServer("slowread", local.Config{
@@ -968,7 +1011,7 @@ func TestServerBoundsIncompleteRequestRead(t *testing.T) {
 }
 
 func TestServerReadinessAndMethodContracts(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 	dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
@@ -1163,7 +1206,7 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 }
 
 func TestServerMaxConcurrentStreamsAndOverload(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	var calls atomic.Int32
@@ -1202,7 +1245,7 @@ func TestServerMaxConcurrentStreamsAndOverload(t *testing.T) {
 }
 
 func TestServerEnforcesMaxConcurrentStreamsAndHeaderLimit(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 	var calls atomic.Int32
 	conn, addr := startLocalWorkServer(t, "limits", 3, func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
 		calls.Add(1)
@@ -1252,7 +1295,7 @@ func TestServerEnforcesMaxConcurrentStreamsAndHeaderLimit(t *testing.T) {
 }
 
 func TestServerEnforcesMaxRecvAndSendMsgSizeWithBareClient(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 	const maxBytes = 512
 	exactPayload := strings.Repeat("a", maxBytes-3)
 	overPayload := strings.Repeat("b", maxBytes-2)
@@ -1331,26 +1374,5 @@ func TestServerEnforcesMaxRecvAndSendMsgSizeWithBareClient(t *testing.T) {
 
 	if err := bareConn.Invoke(t.Context(), echoFullMethod, &healthpb.HealthCheckRequest{Service: "send-over"}, new(healthpb.HealthCheckRequest)); status.Code(err) != codes.ResourceExhausted {
 		t.Fatalf("MaxBytes+1 send = %v, want ResourceExhausted", err)
-	}
-}
-
-func TestNewServerInstallsSafeLogger(t *testing.T) {
-	const canary = "raw-peer-secret-canary"
-	var safe safelogtest.Buffer
-	t.Cleanup(safelog.InstallWriter(&safe))
-	var raw safelogtest.Buffer
-	logx.SetWriter(logx.NewWriter(&raw))
-	srv, err := NewServer("safe-peer", local.Config{
-		Profile: "local", ListenOn: "127.0.0.1:18080", TimeoutMillis: 1000, MaxBytes: 1024, MaxConcurrent: 2,
-	}, func(*grpc.Server) {})
-	if err != nil || srv == nil {
-		t.Fatalf("NewServer = (%v, %v)", srv, err)
-	}
-	logx.Error(canary)
-	if raw.String() != "" {
-		t.Fatalf("NewServer did not replace raw writer: %q", raw.String())
-	}
-	if !strings.Contains(safe.String(), "redacted_log_message") || strings.Contains(safe.String(), canary) {
-		t.Fatalf("safe writer output = %q", safe.String())
 	}
 }

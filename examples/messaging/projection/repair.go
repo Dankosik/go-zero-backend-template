@@ -3,9 +3,9 @@ package projection
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/core/logx"
 
 	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
 	"example.com/backend/internal/platform/event"
@@ -41,7 +41,7 @@ func (s *Store) Repair(ctx context.Context, logical string) (bool, error) {
 		return err
 	})
 	if err == nil && blocked != "" {
-		logx.WithContext(ctx).Errorw("projection_repair_blocked", logx.Field("reason", string(blocked)))
+		slog.ErrorContext(ctx, "projection_repair_blocked", slog.String("reason", string(blocked)))
 	}
 	return found && err == nil, err
 }

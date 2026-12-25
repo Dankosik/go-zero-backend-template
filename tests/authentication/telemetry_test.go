@@ -18,7 +18,6 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
@@ -46,7 +45,7 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	defer otel.SetMeterProvider(prevMP)
 	otel.SetMeterProvider(meterProvider)
 
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 
 	var observed strings.Builder
 	checkError := func(r *http.Request, status int) {
@@ -79,14 +78,14 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	var logged, traced []string
 	for line := range strings.Lines(logs.String()) {
 		var entry struct {
-			Content string `json:"content"`
+			Msg     string `json:"msg"`
 			Action  string `json:"action"`
 			Outcome string `json:"outcome"`
 		}
 		if json.Unmarshal([]byte(line), &entry) != nil {
 			t.Fatal("invalid structured log entry")
 		}
-		if entry.Content == "browser authentication" {
+		if entry.Msg == "browser authentication" {
 			logged = append(logged, entry.Action+" "+entry.Outcome)
 		}
 	}

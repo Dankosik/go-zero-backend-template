@@ -14,7 +14,6 @@ import (
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
@@ -152,7 +151,7 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 			return origAuthz(ctx, action)
 		}
 		var reads atomic.Int32
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 		unprotected := mountInvitations(t, unwrapped, nil, &reads)
 		defer unprotected.Close()
 

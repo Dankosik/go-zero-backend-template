@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
@@ -40,6 +41,8 @@ type TrustSource struct {
 	Issuer string `json:"Issuer" yaml:"Issuer"`
 	CAFile string `json:"CAFile" yaml:"CAFile"`
 }
+
+func (TrustSource) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 func (s TrustSource) Validate() error {
 	if !validIssuer(s.Issuer) {
@@ -95,6 +98,8 @@ type Trust struct {
 	nextAttempt time.Time
 	failed      bool
 }
+
+func (*Trust) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 type keySnapshot struct {
 	keys       map[string]*rsa.PublicKey

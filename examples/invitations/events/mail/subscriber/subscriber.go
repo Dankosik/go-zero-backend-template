@@ -3,12 +3,12 @@ package subscriber
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/examples/invitations/events/contract"
 	"example.com/backend/internal/platform/event"
@@ -137,6 +137,6 @@ func recordMail(ctx context.Context, tx pgx.Tx, inserter *river.Client[pgx.Tx], 
 		gotTemplate != spec.TemplateName || gotVersion != spec.TemplateVersion {
 		return inbox.ErrConflict
 	}
-	logx.WithContext(ctx).Info("mail_delivery_duplicate")
+	slog.InfoContext(ctx, "mail_delivery_duplicate")
 	return nil
 }

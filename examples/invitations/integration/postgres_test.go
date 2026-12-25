@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -17,7 +18,6 @@ import (
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -26,7 +26,7 @@ import (
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
+	"example.com/backend/internal/platform/runtime"
 )
 
 type invitationTrace struct {
@@ -65,7 +65,7 @@ func (tr *invitationTrace) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, q pgx
 
 func TestInvitationsDatabase(t *testing.T) {
 	site := newSite(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	base := site.App
@@ -169,19 +169,19 @@ func TestInvitationsDatabase(t *testing.T) {
 	})
 	t.Run("phaseDurations", func(t *testing.T) {
 		type pgEvent struct {
-			Content     string `json:"content"`
+			Msg         string `json:"msg"`
 			Phase       string `json:"phase"`
 			Outcome     string `json:"outcome"`
 			Cause       string `json:"cause"`
 			OpRef       string `json:"op_ref"`
-			Duration    string `json:"duration"`
+			Duration    int64  `json:"duration"`
 			EmptyWaitMs int64  `json:"empty_wait_ms"`
 		}
 		parseEvents := func(raw, opRef string) []pgEvent {
 			var out []pgEvent
 			for line := range strings.Lines(raw) {
 				var ev pgEvent
-				if json.Unmarshal([]byte(line), &ev) == nil && ev.Content == "invitations postgres" && ev.OpRef == opRef {
+				if json.Unmarshal([]byte(line), &ev) == nil && ev.Msg == "invitations postgres" && ev.OpRef == opRef {
 					out = append(out, ev)
 				}
 			}
@@ -191,11 +191,7 @@ func TestInvitationsDatabase(t *testing.T) {
 			t.Helper()
 			for _, ev := range events {
 				if ev.Phase == phase && ev.Outcome == wantOutcome {
-					d, err := time.ParseDuration(ev.Duration)
-					if err != nil {
-						t.Fatalf("invalid duration %q for %+v: %v", ev.Duration, ev, err)
-					}
-					return ev, d
+					return ev, time.Duration(ev.Duration)
 				}
 			}
 			t.Fatalf("missing phase=%s outcome=%s in events %+v", phase, wantOutcome, events)
@@ -274,7 +270,7 @@ func TestInvitationsDatabase(t *testing.T) {
 			}
 			for _, ev := range events {
 				if ev.Phase == "acquire" {
-					if d, err := time.ParseDuration(ev.Duration); err != nil || d >= 50*time.Millisecond {
+					if time.Duration(ev.Duration) >= 50*time.Millisecond {
 						t.Fatalf("unexpected slow acquire during slow write: %+v", ev)
 					}
 				}
@@ -454,14 +450,14 @@ func TestInvitationsDatabase(t *testing.T) {
 		found := false
 		for line := range strings.Lines(logs.String()) {
 			var event struct {
-				Content  string `json:"content"`
+				Msg      string `json:"msg"`
 				Phase    string `json:"phase"`
 				Outcome  string `json:"outcome"`
 				Cause    string `json:"cause"`
 				Max      int    `json:"max"`
 				Acquired int    `json:"acquired"`
 			}
-			if json.Unmarshal([]byte(line), &event) == nil && event.Content == "invitations postgres" &&
+			if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "invitations postgres" &&
 				event.Phase == want.phase && event.Outcome == want.outcome && event.Cause == want.cause &&
 				event.Max == 1 && event.Acquired == want.acquired {
 				found = true
@@ -606,13 +602,13 @@ func TestInvitationsDatabase(t *testing.T) {
 			var busyFound bool
 			for line := range strings.Lines(strings.TrimPrefix(logs.String(), beforeBusy)) {
 				var ev struct {
-					Content string `json:"content"`
+					Msg     string `json:"msg"`
 					Phase   string `json:"phase"`
 					Outcome string `json:"outcome"`
 					Cause   string `json:"cause"`
 					OpRef   string `json:"op_ref"`
 				}
-				if json.Unmarshal([]byte(line), &ev) == nil && ev.Content == "invitations postgres" && ev.OpRef == busyRef &&
+				if json.Unmarshal([]byte(line), &ev) == nil && ev.Msg == "invitations postgres" && ev.OpRef == busyRef &&
 					ev.Phase == "acquire" && ev.Outcome == "unavailable" && ev.Cause == "deadline" {
 					busyFound = true
 					break
@@ -759,8 +755,9 @@ func TestInvitationsDatabase(t *testing.T) {
 			observer := postgres.Observer{Pool: pool, Message: "invitations postgres"}
 			var caught any
 			func() {
-				defer logx.SetWriter(logx.Reset())
-				logx.SetWriter(logx.NewWriter(panickingLogWriter{}))
+				prev := slog.Default()
+				defer slog.SetDefault(prev)
+				slog.SetDefault(local.NewLogger(panickingLogWriter{}))
 				defer func() { caught = recover() }()
 				conn, err := observer.Acquire(ctx, time.Second, 0)
 				check(t, err)

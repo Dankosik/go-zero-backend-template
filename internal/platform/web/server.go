@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"os"
@@ -13,7 +14,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/syncx"
 	"github.com/zeromicro/go-zero/rest"
@@ -28,7 +28,6 @@ import (
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
-	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 type sanitizedTraceRouter struct {
@@ -64,7 +63,6 @@ func (rt sanitizedTraceRouter) Handle(method, route string, next http.Handler) e
 
 func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) http.Handler {
 	info := routeInfo{method: method, route: route}
-	routeFields := []logx.LogField{logx.Field("method", method), logx.Field("route", route)}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if rw, ok := w.(*routeWriter); ok {
 			w = rw.ResponseWriter
@@ -88,7 +86,6 @@ func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) ht
 			w.Header().Set("Traceparent", value)
 		}
 		ctx := context.WithValue(spanCtx, routeInfoKey{}, info)
-		ctx = logx.ContextWithFields(ctx, routeFields...)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -214,7 +211,6 @@ func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, noSt
 		return nil, err
 	}
 	local.ConfigureTrace()
-	safelog.Install()
 	server.Use(admission)
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
@@ -479,7 +475,8 @@ func finishObservation(ctx context.Context, w http.ResponseWriter, rw *response,
 		}
 	}
 	elapsed := time.Since(start)
-	logger, spanAttrs := buildObservationFields(ctx, rw, interrupted, elapsed)
+	info, _ := ctx.Value(routeInfoKey{}).(routeInfo)
+	attrs, spanAttrs := buildObservationFields(ctx, info, rw, interrupted, elapsed, panicked)
 	span := trace.SpanFromContext(ctx)
 	span.SetAttributes(spanAttrs...)
 	if rw.status >= http.StatusInternalServerError {
@@ -489,26 +486,36 @@ func finishObservation(ctx context.Context, w http.ResponseWriter, rw *response,
 		}
 		span.SetStatus(otelcodes.Error, desc)
 	}
-	info, _ := ctx.Value(routeInfoKey{}).(routeInfo)
 	recordHTTPMetrics(ctx, info, rw, elapsed)
-	logger.Infow("http request", logx.Field("status", rw.status), logx.Field("panic", panicked), logx.Field("write_failed", rw.writeFailed))
+	slog.LogAttrs(ctx, slog.LevelInfo, "http request", attrs...)
 	return abort
 }
 
-func buildObservationFields(ctx context.Context, rw *response, interrupted error, elapsed time.Duration) (logx.Logger, []attribute.KeyValue) {
-	logger := logx.WithContext(ctx).WithDuration(elapsed)
+func buildObservationFields(ctx context.Context, info routeInfo, rw *response, interrupted error, elapsed time.Duration, panicked bool) ([]slog.Attr, []attribute.KeyValue) {
+	attrs := make([]slog.Attr, 0, 12)
+	attrs = append(attrs,
+		slog.String("method", info.method),
+		slog.String("route", info.route),
+		slog.Int("status", rw.status),
+		slog.Duration("duration", elapsed),
+		slog.Bool("panic", panicked),
+		slog.Bool("write_failed", rw.writeFailed),
+	)
 	if interrupted != nil && rw.status != http.StatusRequestTimeout {
-		logger = logger.WithFields(logx.Field("context", interrupted.Error()))
+		attrs = append(attrs, slog.String("context", interrupted.Error()))
 	}
 	spanAttrs := []attribute.KeyValue{
 		semconv.HTTPResponseStatusCode(rw.status),
 	}
 	if rw.code != "" {
-		logger = logger.WithFields(logx.Field("code", rw.code))
+		attrs = append(attrs, slog.String("code", rw.code))
 		spanAttrs = append(spanAttrs, semconv.ErrorTypeKey.String(rw.code))
 	}
 	if rw.accessReason != "" {
-		logger = logger.WithFields(logx.Field("caller_kind", rw.accessKind), logx.Field("access_reason", rw.accessReason))
+		attrs = append(attrs,
+			slog.String("caller_kind", rw.accessKind),
+			slog.String("access_reason", rw.accessReason),
+		)
 		spanAttrs = append(spanAttrs,
 			attribute.String("access.caller_kind", rw.accessKind),
 			attribute.String("access.reason", rw.accessReason),
@@ -516,17 +523,17 @@ func buildObservationFields(ctx context.Context, rw *response, interrupted error
 	}
 	if rw.opRef != "" {
 		if correlation.OperationRef(ctx) == "" {
-			logger = logger.WithFields(logx.Field("op_ref", rw.opRef))
+			attrs = append(attrs, slog.String("op_ref", rw.opRef))
 		}
 		spanAttrs = append(spanAttrs, attribute.String("operation.ref", rw.opRef))
 	}
 	if rw.opOutcome != "" {
-		logger = logger.WithFields(logx.Field("op_outcome", rw.opOutcome))
+		attrs = append(attrs, slog.String("op_outcome", rw.opOutcome))
 		spanAttrs = append(spanAttrs, attribute.String("operation.outcome", rw.opOutcome))
 	}
 	if rw.degraded != "" {
-		logger = logger.WithFields(logx.Field("degraded", rw.degraded))
+		attrs = append(attrs, slog.String("degraded", rw.degraded))
 		spanAttrs = append(spanAttrs, attribute.String("http.response.degraded", rw.degraded))
 	}
-	return logger, spanAttrs
+	return attrs, spanAttrs
 }

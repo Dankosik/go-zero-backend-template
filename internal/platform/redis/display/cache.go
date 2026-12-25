@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -13,7 +14,6 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/syncx"
 	"golang.org/x/time/rate"
@@ -377,7 +377,10 @@ func (c *Cache[T]) cacheAllowed(ctx context.Context, cost time.Duration) bool {
 }
 
 func (c *Cache[T]) event(ctx context.Context, start time.Time, outcome string) {
-	logx.WithContext(ctx).WithDuration(time.Since(start)).Infow(c.operation, logx.Field("outcome", outcome))
+	slog.InfoContext(ctx, c.operation,
+		slog.String("outcome", outcome),
+		slog.Duration("duration", time.Since(start)),
+	)
 }
 
 func fresh(sampleMS, nowMS, limitMS int64) bool {

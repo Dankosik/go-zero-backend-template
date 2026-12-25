@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
@@ -51,7 +51,7 @@ func Bearer(trust *Trust, profile Profile, scope string) (web.Auth, error) {
 					return
 				}
 				ctx := r.Context()
-				logx.WithContext(ctx).Infow("bearer authentication", logx.Field("outcome", auth.outcome))
+				slog.InfoContext(ctx, "bearer authentication", slog.String("outcome", auth.outcome))
 				trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", auth.outcome)))
 				w.Header().Set("Cache-Control", "no-store")
 				switch auth.status {

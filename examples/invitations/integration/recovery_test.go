@@ -33,7 +33,6 @@ import (
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -255,7 +254,7 @@ func TestInvitationDispatch(t *testing.T) {
 		return d
 	}
 	const opRef = "0123456789abcdef"
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	createInvitationAt := func(tb *testing.T, enqueueCtx context.Context, invID, email string) string {
 		tb.Helper()
 		check(tb, pgx.BeginFunc(ctx, app, func(tx pgx.Tx) error {

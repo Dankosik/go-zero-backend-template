@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"strings"
@@ -60,6 +61,7 @@ func SingleQueue(maxWorkers int) func(*Worker) *jobs.Registry {
 }
 
 func (r Runner) Main(defaultConfig string) {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	ctx, stop := local.WorkerContext(shutdownWait)
 	var args []string
 	if len(os.Args) > 1 {

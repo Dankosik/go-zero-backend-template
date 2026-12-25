@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strconv"
@@ -34,8 +35,8 @@ import (
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 const (
@@ -110,7 +111,7 @@ func (w *testMiddlewareWorker) Work(ctx context.Context, job *river.Job[mwArgs])
 }
 
 type attemptRecord struct {
-	Content string `json:"content"`
+	Msg     string `json:"msg"`
 	JobID   int64  `json:"job_id"`
 	Attempt int    `json:"attempt"`
 	Level   string `json:"level"`
@@ -120,14 +121,16 @@ type attemptRecord struct {
 }
 
 type attemptTelemetry struct {
-	log          *safelogtest.Buffer
+	log          *probe.SyncBuffer
 	spanRecorder *tracetest.SpanRecorder
 	metricReader *sdkmetric.ManualReader
 }
 
 func captureAttemptTelemetry(t *testing.T) *attemptTelemetry {
 	t.Helper()
-	log := safelogtest.Capture(t)
+	log := &probe.SyncBuffer{}
+	prevLog := slog.Default()
+	slog.SetDefault(correlation.NewLogger(log))
 
 	spanRecorder := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spanRecorder))
@@ -140,6 +143,7 @@ func captureAttemptTelemetry(t *testing.T) *attemptTelemetry {
 	otel.SetMeterProvider(mp)
 
 	t.Cleanup(func() {
+		slog.SetDefault(prevLog)
 		otel.SetTracerProvider(prevTP)
 		otel.SetMeterProvider(prevMP)
 		if err := tp.Shutdown(context.Background()); err != nil {
@@ -172,7 +176,7 @@ func loggedAttempts(t *testing.T, raw string) []attemptRecord {
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			continue
 		}
-		if entry.Level == "stat" || entry.Content != "river attempt" {
+		if entry.Msg != "river attempt" {
 			continue
 		}
 		out = append(out, entry)

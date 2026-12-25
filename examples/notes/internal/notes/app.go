@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/internal/platform/runtime"
@@ -15,6 +15,7 @@ import (
 )
 
 func Main(file string, spaceID, actor int64, allowed func() bool) {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	if err := run(file, spaceID, actor, allowed); err != nil {
 		if errors.Is(err, web.ErrListen) {
 			fmt.Fprintln(os.Stderr, "notes listen_failed")
@@ -42,7 +43,7 @@ func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
 	defer server.Routes.Stop()
 	defer func() {
 		err = errors.Join(err, ctx.Close())
-		logx.Infow("notes shutdown", logx.Field("phase", "logger_closing"))
+		slog.Info("notes shutdown", slog.String("phase", "logger_closing"))
 	}()
 	routes := []rest.Route{{Method: http.MethodPost, Path: "/v1/notes/get", Handler: ctx.get}}
 	if ctx.Preview != nil {
@@ -55,6 +56,6 @@ func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
 	if err := server.Serve(context.Background()); err != nil {
 		return err
 	}
-	logx.Infow("notes shutdown", logx.Field("phase", "users_done"))
+	slog.Info("notes shutdown", slog.String("phase", "users_done"))
 	return nil
 }

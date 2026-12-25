@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 
@@ -20,6 +21,7 @@ import (
 var degradedCatalogMissing = web.MustDegradedReason("catalog_missing")
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	flags := flag.NewFlagSet("calculations", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "examples/rpc/calculations/etc/calculations.yaml", "service configuration")

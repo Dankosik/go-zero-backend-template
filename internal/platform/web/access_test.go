@@ -11,14 +11,12 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -28,8 +26,7 @@ func TestAccessInHTTPCompletion(t *testing.T) {
 	wrap := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
-			ctx := logx.ContextWithFields(r.Context(), logx.Field("account", marker))
-			next(transparentWriter{w}, r.WithContext(ctx))
+			next(transparentWriter{w}, r)
 			web.ObserveAccess(w, local.CallerService, local.AccessPeerDenied)
 		}
 	}
@@ -59,7 +56,7 @@ func TestAccessInHTTPCompletion(t *testing.T) {
 				}
 			}})
 			serve := mounted(t, nil, routes...)
-			logs := safelogtest.CaptureRaw(t)
+			logs := captureLogs(t)
 			recorder.Reset()
 			r := httptest.NewRequest(http.MethodPost, "/items/"+marker, strings.NewReader(marker+"@example.test"))
 			r.Header.Set("Authorization", "Bearer "+marker)
@@ -97,7 +94,7 @@ func TestAccessDropsUnrecognizedValues(t *testing.T) {
 			web.ObserveAccess(w, tc.kind, tc.reason)
 			web.Problem(w, 403)
 		}})
-		logs := safelogtest.CaptureRaw(t)
+		logs := captureLogs(t)
 		checkProblem(t, get(serve, "/"), 403, "forbidden")
 		checkAccessFields(t, logs.Bytes(), tc.wantKind, tc.wantReason)
 		if strings.Contains(logs.String(), marker) {
@@ -156,7 +153,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 		web.ObserveOperation(w, "fedcba9876543210", local.OutcomeCreated)
 		web.ObserveDegraded(w, staleRead)
 	}})
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 	w := httptest.NewRecorder()
 	serve(w, httptest.NewRequest(http.MethodPost, "/items", http.NoBody))
 	if w.Code != http.StatusCreated {
@@ -215,7 +212,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 
 func TestHTTPMetricsClassification(t *testing.T) {
 	reader := oteltest.RecordMetrics(t)
-	safelogtest.Discard(t)
+	discardLogs(t)
 
 	var isReady atomic.Bool
 	isReady.Store(true)

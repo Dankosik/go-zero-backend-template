@@ -1,9 +1,12 @@
 package rpcclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -12,6 +15,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -33,13 +37,58 @@ import (
 
 	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpctls"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(correlation.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+func discardLogs(t testing.TB) {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(correlation.NewLogger(io.Discard))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+}
 
 func TestClientReservesTimeForCaller(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		logs := safelogtest.CaptureRaw(t)
+		logs := captureLogs(t)
 		call := callBudget("rates", 400*time.Millisecond, true)
 		for _, tc := range []struct{ parent, want time.Duration }{
 			{time.Second, 400 * time.Millisecond},
@@ -67,7 +116,7 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 				t.Errorf("parent %s: budget %s, error %v, parent error %v", tc.parent, budget, err, parent.Err())
 			}
 			var event struct {
-				Content   string `json:"content"`
+				Msg       string `json:"msg"`
 				Peer      string `json:"peer"`
 				Outcome   string `json:"outcome"`
 				RPCMethod string `json:"rpc_method"`
@@ -80,7 +129,7 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 			if tc.want == 0 {
 				wantOutcome = "budget_exhausted"
 			}
-			if event.Content != "rpc client" || event.Peer != "rates" || event.RPCMethod != "/rates.v1.RatesService/GetRate" || event.Outcome != wantOutcome || event.Code != codes.DeadlineExceeded.String() {
+			if event.Msg != "rpc client" || event.Peer != "rates" || event.RPCMethod != "/rates.v1.RatesService/GetRate" || event.Outcome != wantOutcome || event.Code != codes.DeadlineExceeded.String() {
 				t.Errorf("parent %s: got log %+v, want outcome %s", tc.parent, event, wantOutcome)
 			}
 			cancel()
@@ -100,7 +149,7 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 
 func TestClientReservedStage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		safelogtest.Discard(t)
+		discardLogs(t)
 		call := callBudget("catalog", time.Second, true)
 		check := func(ctx context.Context, want time.Duration) {
 			t.Helper()
@@ -137,7 +186,7 @@ func TestClientReservedStage(t *testing.T) {
 
 func TestClientExpiredStageBeforeDispatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		logs := safelogtest.CaptureRaw(t)
+		logs := captureLogs(t)
 		call := callBudget("invitations", time.Second, true)
 		check := func(ctx context.Context, want codes.Code, outcome string) {
 			t.Helper()
@@ -649,7 +698,7 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 	t.Run("singleSpanEndOnSuccessErrorAndPanic", func(t *testing.T) {
 		recorder := oteltest.RecordSpans(t)
 		reader := oteltest.RecordMetrics(t)
-		safelogtest.Discard(t)
+		discardLogs(t)
 
 		call := callBudget("catalog", 500*time.Millisecond, true)
 		method := "/catalog.v1.CatalogService/GetOffer"
@@ -716,7 +765,7 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 
 func TestClientSuppressesHealthyCheckLogsAndSetsTLSAuthority(t *testing.T) {
 	t.Run("health_check_log_suppression", func(t *testing.T) {
-		logs := safelogtest.CaptureRaw(t)
+		logs := captureLogs(t)
 		call := callBudget("catalog", 500*time.Millisecond, true)
 
 		if err := call(t.Context(), healthpb.Health_Check_FullMethodName, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
@@ -734,7 +783,7 @@ func TestClientSuppressesHealthyCheckLogsAndSetsTLSAuthority(t *testing.T) {
 			t.Fatalf("failed health check = %v, want Unavailable", err)
 		}
 		failedLog := logs.String()
-		if !strings.Contains(failedLog, `"content":"rpc client"`) ||
+		if !strings.Contains(failedLog, `"msg":"rpc client"`) ||
 			!strings.Contains(failedLog, `"rpc_method":"/grpc.health.v1.Health/Check"`) ||
 			!strings.Contains(failedLog, `"grpc_code":"Unavailable"`) {
 			t.Fatalf("failed Health/Check missing expected log: %s", failedLog)
@@ -747,7 +796,7 @@ func TestClientSuppressesHealthyCheckLogsAndSetsTLSAuthority(t *testing.T) {
 			t.Fatalf("normal RPC = %v", err)
 		}
 		normalLog := logs.String()
-		if !strings.Contains(normalLog, `"content":"rpc client"`) ||
+		if !strings.Contains(normalLog, `"msg":"rpc client"`) ||
 			!strings.Contains(normalLog, `"rpc_method":"/catalog.v1.CatalogService/GetOffer"`) ||
 			!strings.Contains(normalLog, `"grpc_code":"OK"`) {
 			t.Fatalf("healthy non-health RPC missing expected log: %s", normalLog)
@@ -755,7 +804,7 @@ func TestClientSuppressesHealthyCheckLogsAndSetsTLSAuthority(t *testing.T) {
 	})
 
 	t.Run("tls_authority_matches_server_name", func(t *testing.T) {
-		safelogtest.Discard(t)
+		discardLogs(t)
 		dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
 		serverFiles := peertest.TLSFiles(dir, "server")
 		clientFiles := peertest.TLSFiles(dir, "quotes.test")

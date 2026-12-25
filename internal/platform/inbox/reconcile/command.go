@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -19,7 +20,7 @@ import (
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/recovery"
-	"example.com/backend/internal/platform/runtime/safelog"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const reconcileAccessSQL = `SELECT NOT pg_is_in_recovery()
@@ -188,7 +189,7 @@ func Execute(ctx context.Context, args []string, stdout, stderr io.Writer, cmd C
 }
 
 func Main(cmd Command) {
-	safelog.InstallStderr()
+	slog.SetDefault(correlation.NewLogger(os.Stderr))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := Execute(ctx, os.Args[1:], os.Stdout, os.Stderr, cmd)
 	stop()

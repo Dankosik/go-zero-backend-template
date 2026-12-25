@@ -1,14 +1,17 @@
 package delegation_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,8 +30,39 @@ import (
 	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 func TestNewServerAndExchangerValidation(t *testing.T) {
 	trust := bearertest.NewTrustServer(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -126,6 +160,22 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 	if strings.Contains(fmt.Sprintf("%v %+v %#v", ex, ex, ex), exchangerSecret) {
 		t.Fatal("Exchanger leaked secret in formatting")
 	}
+	var logBuf bytes.Buffer
+	var nilEx *delegation.Exchanger
+	local.NewLogger(&logBuf).Info("delegation_redaction",
+		slog.Any("ex", ex),
+		slog.Any("nil_ex", nilEx),
+		slog.Any("cfg", delegation.ExchangerConfig{
+			ClientID: "portal-api", ClientSecret: exchangerSecret, Timeout: time.Second, MaxBytes: 4096,
+			Targets: map[string]delegation.Target{"inv": {Audience: "invitations-rpc"}},
+		}),
+	)
+	if !strings.Contains(logBuf.String(), `"ex":"[redacted]"`) ||
+		!strings.Contains(logBuf.String(), `"nil_ex":"[redacted]"`) ||
+		!strings.Contains(logBuf.String(), `"cfg":"[redacted]"`) ||
+		strings.Contains(logBuf.String(), exchangerSecret) {
+		t.Fatalf("delegation slog redaction failed: %s", logBuf.String())
+	}
 	if !ex.HasTarget("inv") || ex.HasTarget("missing") {
 		t.Fatal("HasTarget did not match configured targets")
 	}
@@ -222,7 +272,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- srv.Serve(t.Context()) }()
 	t.Cleanup(func() {

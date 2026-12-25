@@ -37,7 +37,6 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -299,7 +298,7 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 
 func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 	t.Helper()
-	safelogtest.Discard(t)
+	discardLogs(t)
 	reader := oteltest.RecordMetrics(t)
 
 	emitWebMetrics(t)

@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -47,11 +48,19 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/paymenttest"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
 )
+
+func captureLogs(t testing.TB) *probe.SyncBuffer {
+	t.Helper()
+	buf := &probe.SyncBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 type commitTracer struct {
 	onCommit func()
@@ -1219,7 +1228,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 	})
 
 	t.Run("guardsForScopeDriftExpiredWindowZeroCapabilityKeyRotationAndLostTx0Commit", func(t *testing.T) {
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 
 		resScope := uuid.New().String()
 		accScope, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
@@ -2736,7 +2745,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 				keyCanary   = "test-otel-marker"
 				bodyCanary  = "raw-body-otel-marker"
 			)
-			logs := safelogtest.Capture(t)
+			logs := captureLogs(t)
 			rec := tracetest.NewSpanRecorder()
 			tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
 			prevTP := otel.GetTracerProvider()
@@ -3573,7 +3582,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		check(t, err)
 		t.Cleanup(liveClient.CloseIdleConnections)
 
-		raceLogs := safelogtest.Capture(t)
+		raceLogs := captureLogs(t)
 		raceCfg := cluster.Config("payments_app")
 		raceCfg.MaxConns = 4
 		baseRacePool, err := postgres.NewPool(ctx, "payments", raceCfg)

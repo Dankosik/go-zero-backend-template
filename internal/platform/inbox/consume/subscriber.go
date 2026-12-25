@@ -3,12 +3,12 @@ package inbox
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math/rand/v2"
 	"strings"
 	"time"
 
 	js "github.com/nats-io/nats.go/jetstream"
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/event"
@@ -110,10 +110,9 @@ func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg
 			failure = errors.New("inbox delivery interrupted")
 		}
 	}()
-	logger := logx.WithContext(ctx)
-	logger.Info("inbox_received")
+	slog.InfoContext(ctx, "inbox_received")
 	if retry {
-		logger.Info("inbox_redelivery")
+		slog.InfoContext(ctx, "inbox_redelivery")
 	}
 	work, stop := context.WithTimeout(ctx, HandlerBudget-ackReserve)
 	defer stop()
@@ -121,24 +120,24 @@ func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg
 	switch {
 	case err == nil:
 		if msg.DoubleAck(ctx) != nil {
-			logger.Error("inbox_ack_uncertain")
+			slog.ErrorContext(ctx, "inbox_ack_uncertain")
 			return nil
 		}
-		logger.Info("inbox_acknowledged")
+		slog.InfoContext(ctx, "inbox_acknowledged")
 	case errors.Is(err, ErrUncertain):
-		logger.Error("inbox_uncertain")
+		slog.ErrorContext(ctx, "inbox_uncertain")
 	case errors.Is(err, ErrQuarantined):
 		if msg.Term() != nil {
-			logger.Error("inbox_term_uncertain")
+			slog.ErrorContext(ctx, "inbox_term_uncertain")
 			return nil
 		}
-		logger.Info("inbox_terminated")
+		slog.InfoContext(ctx, "inbox_terminated")
 	default:
 		if msg.NakWithDelay(retryDelay(cfg, attempt)) != nil {
-			logger.Error("inbox_retry_uncertain")
+			slog.ErrorContext(ctx, "inbox_retry_uncertain")
 			return nil
 		}
-		logger.Info("inbox_retry")
+		slog.InfoContext(ctx, "inbox_retry")
 	}
 	return nil
 }

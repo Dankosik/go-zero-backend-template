@@ -3,6 +3,8 @@ package invitationsrpc
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"testing"
@@ -23,7 +25,6 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 type commitStream struct {
@@ -110,7 +111,9 @@ func TestRPCErrorSourceAccessObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	recorder := oteltest.RecordSpans(t)
-	safelogtest.Discard(t)
+	prevLog := slog.Default()
+	slog.SetDefault(local.NewLogger(io.Discard))
+	t.Cleanup(func() { slog.SetDefault(prevLog) })
 
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- srv.Serve(t.Context()) }()

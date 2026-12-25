@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -94,6 +95,7 @@ func loadKCTrust(t *testing.T, issuerURL, caFile string) *identity.Trust {
 
 func serveKCBookingRPC(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_KC_DIR")
 	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_KC_DSN"))
 	check(t, err)
@@ -145,6 +147,7 @@ func serveKCBookingRPC(t *testing.T) {
 
 func serveKCPortal(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_KC_DIR")
 	trust := loadKCTrust(t, os.Getenv("TEST_KC_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
 	defer trust.Close()

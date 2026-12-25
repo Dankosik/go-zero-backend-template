@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -126,6 +127,7 @@ func loadTrustFromFile(t *testing.T, issuerURL, caFile string) *identity.Trust {
 
 func serveInvitationsRPCChild(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_DELEG_DIR")
 	dbJSON, err := os.ReadFile(os.Getenv("TEST_DELEG_DB"))
 	check(t, err)
@@ -205,6 +207,7 @@ func serveInvitationsRPCChild(t *testing.T) {
 
 func servePortalChild(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_DELEG_DIR")
 	trust := loadTrustFromFile(t, os.Getenv("TEST_DELEG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
 	defer trust.Close()
@@ -771,11 +774,11 @@ func requireRPCOutcome(t *testing.T, logs, ref, outcome string) {
 	t.Helper()
 	for line := range strings.Lines(logs) {
 		var event struct {
-			Content string `json:"content"`
+			Msg     string `json:"msg"`
 			Ref     string `json:"op_ref"`
 			Outcome string `json:"op_outcome"`
 		}
-		if json.Unmarshal([]byte(line), &event) == nil && event.Content == "rpc" && ref != "" && event.Ref == ref && event.Outcome == outcome {
+		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "rpc" && ref != "" && event.Ref == ref && event.Outcome == outcome {
 			return
 		}
 	}

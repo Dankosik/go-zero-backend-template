@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
@@ -24,10 +25,19 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/probe"
 )
+
+func captureLogs(t testing.TB) *probe.SyncBuffer {
+	t.Helper()
+	buf := &probe.SyncBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 type sessionTest struct {
 	provider *identitytest.Provider
@@ -146,7 +156,7 @@ func (f sessionTest) revoke(t *testing.T, s *sessionReplica, c *http.Cookie, wan
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	expect(t, s, post(logout, c, "", ""), 204)
 	outcome := "unavailable"
 	if want != "" {

@@ -18,7 +18,6 @@ import (
 
 	"example.com/backend/examples/messaging/orders/integration/buyer"
 	"example.com/backend/examples/messaging/orders/internal/repository"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -117,7 +116,7 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 			t.Fatalf("busy pool Create leaked %d connections", got)
 		}
 
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 		before := logs.String()
 		heldSlow, err := service.Drafts.Store.Pool.Acquire(ctx)
 		check(t, err)
@@ -135,11 +134,11 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 		sawSlowAcquire := false
 		for line := range strings.Lines(delta) {
 			var ev struct {
-				Content string `json:"content"`
+				Msg     string `json:"msg"`
 				Phase   string `json:"phase"`
 				Outcome string `json:"outcome"`
 			}
-			if json.Unmarshal([]byte(line), &ev) == nil && ev.Content == "orders cancel postgres" && ev.Phase == "acquire" && ev.Outcome == "ok" {
+			if json.Unmarshal([]byte(line), &ev) == nil && ev.Msg == "orders cancel postgres" && ev.Phase == "acquire" && ev.Outcome == "ok" {
 				sawSlowAcquire = true
 				break
 			}

@@ -3,8 +3,6 @@ package local
 import (
 	"context"
 
-	"github.com/zeromicro/go-zero/core/logx"
-
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
@@ -60,9 +58,5 @@ func ValidDegradedReason(reason string) bool {
 }
 
 func WithOperationRef(ctx context.Context, ref string) context.Context {
-	if !correlation.ValidOperationRef(ref) {
-		return ctx
-	}
-	ctx = correlation.WithOperationRef(ctx, ref)
-	return logx.ContextWithFields(ctx, logx.Field("op_ref", ref))
+	return correlation.WithOperationRef(ctx, ref)
 }

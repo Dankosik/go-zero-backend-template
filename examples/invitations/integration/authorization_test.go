@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -24,9 +25,19 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/probe"
 )
+
+func captureLogs(t testing.TB) *probe.SyncBuffer {
+	t.Helper()
+	buf := &probe.SyncBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 const changed = `{"email":"second@example.test"}`
 
@@ -134,7 +145,7 @@ func (site *invitationSite) count(t *testing.T, n int) {
 func TestProtectedInvitation(t *testing.T) {
 	site := newSite(t)
 	api := site.mount(t, site.App, site.team)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	defer api.Close()
 	bad := site.post(t, api, "{")
 	bad.Header.Del("Idempotency-Key")
@@ -258,13 +269,13 @@ func checkAccessLog(t *testing.T, signals string, want []accessOutcome) {
 	var got []accessOutcome
 	for line := range strings.Lines(signals) {
 		var event struct {
-			Content string `json:"content"`
+			Msg string `json:"msg"`
 			accessOutcome
 		}
 		if json.Unmarshal([]byte(line), &event) != nil {
 			t.Fatal("invalid log record")
 		}
-		if event.Content == "http request" {
+		if event.Msg == "http request" {
 			got = append(got, event.accessOutcome)
 		}
 	}
@@ -329,7 +340,7 @@ func TestLostInvitationReply(t *testing.T) {
 			first := site.mount(t, writer, site.team)
 			second := site.mount(t, site.App, site.team)
 			second.beforeCommit = func() error { return svc.ErrDependencyUnavailable }
-			logs := safelogtest.Capture(t)
+			logs := captureLogs(t)
 			defer gate.Drop()
 			r := site.post(t, first, payload)
 			if phase == "Commit" {
@@ -514,7 +525,7 @@ func TestInvitationWinner(t *testing.T) {
 			check(t, err)
 			t.Cleanup(pool.Close)
 			other := site.mount(t, pool, site.team)
-			logs := safelogtest.Capture(t)
+			logs := captureLogs(t)
 			k := `"` + uuid.New().String() + `"`
 			attempt := func(api *replica, body string) *http.Request {
 				r := site.post(t, api, body)

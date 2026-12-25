@@ -5,12 +5,12 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"log/slog"
 	"math"
 	"net/netip"
 	"strings"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/service"
 	"github.com/zeromicro/go-zero/core/trace"
@@ -90,7 +90,7 @@ func ConfigureTrace() {
 
 func redactTraceErrors() {
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {
-		logx.Error("telemetry delivery failed")
+		slog.Error("telemetry delivery failed")
 	}))
 }
 
@@ -205,7 +205,6 @@ func (c Server) Service(name string) service.ServiceConf {
 	return service.ServiceConf{
 		Name:      name,
 		Mode:      service.ProMode,
-		Log:       logx.LogConf{Mode: "console", Encoding: "json", Level: "info"},
 		Shutdown:  proc.ShutdownConf{WaitTime: time.Duration(c.ShutdownWaitMillis) * time.Millisecond},
 		Telemetry: trace.Config{Disabled: true},
 	}

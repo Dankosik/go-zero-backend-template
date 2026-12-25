@@ -2,10 +2,10 @@ package telemetry
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/riverqueue/river/rivertype"
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
@@ -42,11 +42,16 @@ func RecordAttempt(ctx context.Context, job *rivertype.JobRow, start time.Time, 
 		attribute.String("job.kind", job.Kind),
 		attribute.String("job.outcome", outcome),
 	))
-	logx.WithContext(ctx).WithDuration(elapsed).Infow("river attempt",
-		logx.Field("job_id", job.ID),
-		logx.Field("queue", job.Queue), logx.Field("kind", job.Kind),
-		logx.Field("attempt", job.Attempt), logx.Field("max_attempts", job.MaxAttempts),
-		logx.Field("exhausted", exhausted),
-		logx.Field("outcome", outcome), logx.Field("reason", reason),
-		logx.Field("overdue_ms", max(0, start.Sub(job.ScheduledAt).Milliseconds())))
+	slog.InfoContext(ctx, "river attempt",
+		slog.Int64("job_id", job.ID),
+		slog.String("queue", job.Queue),
+		slog.String("kind", job.Kind),
+		slog.Int("attempt", job.Attempt),
+		slog.Int("max_attempts", job.MaxAttempts),
+		slog.Bool("exhausted", exhausted),
+		slog.String("outcome", outcome),
+		slog.String("reason", reason),
+		slog.Int64("overdue_ms", max(0, start.Sub(job.ScheduledAt).Milliseconds())),
+		slog.Duration("duration", elapsed),
+	)
 }

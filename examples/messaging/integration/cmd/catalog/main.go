@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -59,6 +59,7 @@ func (c counted) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) (
 }
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	flags := flag.NewFlagSet("catalog", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "", "service configuration")
@@ -72,7 +73,7 @@ func main() {
 	}
 }
 
-func run(file string) (err error) {
+func run(file string) error {
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8090", TimeoutMillis: 500, MaxConcurrent: 32, MaxBytes: 4096}
 	if file != "" {
 		if err := local.Load(file, &c); err != nil {
@@ -97,7 +98,6 @@ func run(file string) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, logx.Close()) }()
 	defer s.Stop()
 	return s.Serve(context.Background())
 }

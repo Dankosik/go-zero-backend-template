@@ -3,12 +3,12 @@ package projection
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	js "github.com/nats-io/nats.go/jetstream"
-	"github.com/zeromicro/go-zero/core/logx"
 	"golang.org/x/sync/errgroup"
 
 	"example.com/backend/internal/platform/inbox/consume"
@@ -60,7 +60,7 @@ func repairLoopWith(ctx context.Context, repair func(context.Context) (bool, err
 			if !retryRepair(err) {
 				return err
 			}
-			logx.WithContext(ctx).Error("projection_repair_retry")
+			slog.ErrorContext(ctx, "projection_repair_retry")
 		}
 		if !progress {
 			select {

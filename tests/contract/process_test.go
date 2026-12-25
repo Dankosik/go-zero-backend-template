@@ -181,8 +181,8 @@ func (p *process) span(t *testing.T, trace string) string {
 	t.Helper()
 	for line := range bytes.Lines(p.logs.Bytes()) {
 		var entry struct {
-			Trace string `json:"trace"`
-			Span  string `json:"span"`
+			Trace string `json:"trace_id"`
+			Span  string `json:"span_id"`
 		}
 		if json.Unmarshal(line, &entry) == nil && entry.Trace == trace && len(entry.Span) == 16 {
 			return entry.Span

@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"strings"
@@ -18,7 +19,6 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/bearer/bearertest"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 type exchangeProvider struct {
@@ -114,7 +114,7 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 	}
 
 	recorder := oteltest.RecordSpans(t)
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 
 	subjectRaw := p.signSubject(t, "openid invitations.get invitations.create", 120)
 	ctx := p.authenticatedContext(t, trust, subjectRaw)
@@ -175,6 +175,19 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 	}
 	if _, err := json.Marshal(tok); err == nil {
 		t.Fatal("DelegatedToken unexpectedly marshaled to JSON")
+	}
+	var nilEx *identity.Exchanger
+	slog.Info("exchanger_check",
+		slog.Any("ex", ex),
+		slog.Any("nil_ex", nilEx),
+		slog.Any("cfg", identity.ExchangeConfig{ClientID: "portal-api", ClientSecret: secret, Timeout: time.Second, MaxBytes: 8192}),
+		slog.Any("delegated", tok),
+	)
+	if !strings.Contains(logs.String(), `"ex":"[redacted]"`) ||
+		!strings.Contains(logs.String(), `"nil_ex":"[redacted]"`) ||
+		!strings.Contains(logs.String(), `"cfg":"[redacted]"`) ||
+		!strings.Contains(logs.String(), `"delegated":"[redacted]"`) {
+		t.Fatalf("missing slog redaction on exchange types: %s", logs.String())
 	}
 	if !strings.Contains(logs.String(), `"outcome":"accepted"`) {
 		t.Fatalf("missing accepted exchange log: %s", logs.String())
@@ -343,7 +356,7 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	})
 
 	t.Run("canceled", func(t *testing.T) {
-		logs := safelogtest.CaptureRaw(t)
+		logs := captureLogs(t)
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
 		if _, err := ex.Exchange(canceled, req); !errors.Is(err, context.Canceled) {
@@ -373,7 +386,7 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	})
 
 	t.Run("non_200_body_canceled", func(t *testing.T) {
-		logs := safelogtest.CaptureRaw(t)
+		logs := captureLogs(t)
 		var wg sync.WaitGroup
 		defer wg.Wait()
 		headersSent := make(chan struct{})
@@ -408,7 +421,7 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	})
 
 	t.Run("jwks_outage_during_exchange_returns_unavailable", func(t *testing.T) {
-		logs := safelogtest.CaptureRaw(t)
+		logs := captureLogs(t)
 		rotatedKey := newSigningKey(t, "k2-rotated")
 		subjectLong := p.signSubject(t, "openid invitations.get", 300)
 		longCtx := p.authenticatedContext(t, trust, subjectLong)

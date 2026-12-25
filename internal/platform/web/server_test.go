@@ -2,12 +2,14 @@ package web_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/pathvar"
 	"go.opentelemetry.io/otel"
@@ -31,10 +32,53 @@ import (
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+func discardLogs(t testing.TB) {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(io.Discard))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+}
 
 func config() local.Config {
 	return local.Config{
@@ -171,7 +215,7 @@ func TestCallerCancellationReachesHandler(t *testing.T) {
 			t.Fatal("request lost its caller context")
 		}
 	}})
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 	w := httptest.NewRecorder()
 	serve(w, request("{}").WithContext(ctx))
 	checkProblem(t, w, 500, "internal")
@@ -302,7 +346,7 @@ func TestImplicitOKAfterEarlyHints(t *testing.T) {
 		t.Fatalf("ordinary implicit response lost content type: %q", got)
 	}
 	recorder.Reset()
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 	server := httptest.NewTestServer(t, serve)
 	server.Start()
 	checkResponses(t, server, "GET /?hints HTTP/1.1\r\nHost: local\r\n\r\n", wantReply{103, ""}, wantReply{200, ""})
@@ -350,14 +394,14 @@ func (brokenReply) MarshalJSON() ([]byte, error) { return nil, errors.New("secre
 func checkCompletion(t *testing.T, logs []byte, method, route string, status int, code string, failed bool) {
 	t.Helper()
 	var event struct {
-		Content     string `json:"content"`
+		Msg         string `json:"msg"`
 		Method      string `json:"method"`
 		Route       string `json:"route"`
 		Code        string `json:"code"`
 		Status      int    `json:"status"`
 		WriteFailed bool   `json:"write_failed"`
 	}
-	if json.Unmarshal(logs, &event) != nil || event.Content != "http request" || event.Method != method || event.Route != route ||
+	if json.Unmarshal(logs, &event) != nil || event.Msg != "http request" || event.Method != method || event.Route != route ||
 		event.Status != status || event.Code != code || event.WriteFailed != failed {
 		t.Fatalf("unexpected completion for %s %s: %s", method, route, logs)
 	}
@@ -379,7 +423,7 @@ func TestTransparentWritersPreserveUploadAndProblemCode(t *testing.T) {
 		}
 	}})
 	serve := mounted(t, nil, routes...)
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 	w := httptest.NewRecorder()
 	serve(w, request("{}"))
 	checkProblem(t, w, 500, "outcome_unknown")
@@ -406,7 +450,7 @@ func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
 			panic("secret")
 		}
 	}})
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 	for _, tc := range []struct {
 		method, target, registered, route string
@@ -464,7 +508,7 @@ func recordSpans(t *testing.T, options ...sdktrace.TracerProviderOption) *tracet
 func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 	recorder := recordSpans(t, sdktrace.WithSyncer(unavailableExporter{}))
 	const marker = "private-marker"
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	var server http.Server
 	serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("q") != marker || r.Header.Get("Authorization") != marker || r.Host != marker {
@@ -538,7 +582,7 @@ func (w *writeProbe) Write(body []byte) (int, error) {
 
 func TestResetDuringJSONResponse(t *testing.T) {
 	recorder := recordSpans(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	entered := make(chan struct{})
 	c := config()
 	c.TimeoutMillis = 2000
@@ -947,7 +991,7 @@ func checkReply(t *testing.T, reader *bufio.Reader, status int, code string) htt
 
 func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
 	recorder := recordSpans(t)
-	safelogtest.Discard(t)
+	discardLogs(t)
 
 	var (
 		gotSC      trace.SpanContext
@@ -1000,7 +1044,7 @@ func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
 
 func TestErrorHeaderBoundaries(t *testing.T) {
 	recorder := recordSpans(t)
-	safelogtest.Discard(t)
+	discardLogs(t)
 	c := config()
 	c.TimeoutMillis = 200
 	serve := mountConfig(t, c, nil,
@@ -1075,7 +1119,7 @@ func writeProtectedCertPair(t *testing.T, dir, name string, notBefore, notAfter 
 }
 
 func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 	dir := t.TempDir()
 	now := time.Now()
 	validFiles := writeProtectedCertPair(t, dir, "valid", now.Add(-time.Hour), now.Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
@@ -1178,7 +1222,7 @@ func (w *flushErrWriter) FlushError() error { return w.err }
 
 func TestResponseControllerFlush(t *testing.T) {
 	_ = recordSpans(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 
 	api, err := web.NewNoStore("flush-test", config(), nil)
 	if err != nil {
@@ -1359,35 +1403,6 @@ func TestCloseUnread(t *testing.T) {
 			}
 			if !tc.wantClose && got != "" {
 				t.Fatalf("Connection = %q, want empty", got)
-			}
-		})
-	}
-}
-
-func TestConstructorsInstallSafeLogger(t *testing.T) {
-	const canary = "raw-web-secret-canary"
-	for _, tc := range []struct {
-		name string
-		make func() (*web.Server, error)
-	}{
-		{"new", func() (*web.Server, error) { return web.New("safe-new", config(), nil) }},
-		{"new_no_store", func() (*web.Server, error) { return web.NewNoStore("safe-nostore", config(), nil) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var safe safelogtest.Buffer
-			t.Cleanup(safelog.InstallWriter(&safe))
-			var raw safelogtest.Buffer
-			logx.SetWriter(logx.NewWriter(&raw))
-			srv, err := tc.make()
-			if err != nil || srv == nil {
-				t.Fatalf("constructor = (%v, %v)", srv, err)
-			}
-			logx.Error(canary)
-			if raw.String() != "" {
-				t.Fatalf("constructor did not replace raw writer: %q", raw.String())
-			}
-			if !strings.Contains(safe.String(), "redacted_log_message") || strings.Contains(safe.String(), canary) {
-				t.Fatalf("safe writer output = %q", safe.String())
 			}
 		})
 	}

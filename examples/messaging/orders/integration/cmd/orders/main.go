@@ -8,9 +8,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
-
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/examples/messaging/orders/integration/buyer"
 	"example.com/backend/examples/messaging/orders/internal/handler"
@@ -33,6 +32,7 @@ func (c config) Validate() error {
 }
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	flags := flag.NewFlagSet("orders", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "examples/messaging/orders/etc/orders.yaml", "service configuration")
@@ -66,12 +66,12 @@ func run(file string) (err error) {
 	defer s.Routes.Stop()
 	defer func() {
 		err = errors.Join(err, service.Close())
-		logx.Infow("orders shutdown", logx.Field("phase", "logger_closing"))
+		slog.Info("orders shutdown", slog.String("phase", "logger_closing"))
 	}()
 	handler.Register(s.Routes, service.Drafts, c.MaxBytes, buyer.Access(os.Getenv("ORDERS_ACCESS_FILE")))
 	if err := s.Serve(context.Background()); err != nil {
 		return err
 	}
-	logx.Infow("orders shutdown", logx.Field("phase", "users_done"))
+	slog.Info("orders shutdown", slog.String("phase", "users_done"))
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -16,7 +17,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/postgres"
 )
@@ -156,8 +156,9 @@ func TestRollback(t *testing.T) {
 		call, stop := context.WithCancel(ctx)
 		defer stop()
 		logs := phaseLog{cancelAfter: "acquire", cancel: stop}
-		defer logx.SetWriter(logx.Reset())
-		logx.SetWriter(logx.NewWriter(&logs))
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		defer slog.SetDefault(prev)
 		note, err := notes.Get(call, 1)
 		if !errors.Is(err, context.Canceled) || note != (Note{}) || pool.Stat().AcquiredConns() != 0 ||
 			!slices.Contains(logs.events, "before_get=canceled") {
@@ -179,8 +180,9 @@ func TestRollback(t *testing.T) {
 		call, stop := context.WithCancel(ctx)
 		defer stop()
 		logs := phaseLog{cancelAfter: "write", cancel: stop}
-		defer logx.SetWriter(logx.Reset())
-		logx.SetWriter(logx.NewWriter(&logs))
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		defer slog.SetDefault(prev)
 		got, err := notes.Rename(call, Edit{ID: 60, Actor: 7, Expected: 1, Op: [16]byte{62}, Title: "pending"})
 		if !errors.Is(err, context.Canceled) || got != (EditResult{}) || !trace.rolledBack ||
 			!slices.Contains(logs.events, "before_commit=canceled") {

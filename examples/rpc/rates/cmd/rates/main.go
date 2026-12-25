@@ -6,9 +6,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/grpc"
 
 	"example.com/backend/examples/rpc/gen/ratesv1"
@@ -20,6 +20,7 @@ import (
 )
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	flags := flag.NewFlagSet("rates", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "examples/rpc/rates/etc/rates.yaml", "service configuration")
@@ -37,7 +38,7 @@ func main() {
 	}
 }
 
-func run(file string) (err error) {
+func run(file string) error {
 	var c config.Config
 	if err := local.Load(file, &c); err != nil {
 		return err
@@ -51,7 +52,6 @@ func run(file string) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, logx.Close()) }()
 	defer s.Stop()
 	return s.Serve(context.Background())
 }
