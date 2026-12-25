@@ -38,6 +38,7 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		"runtime/correlation",
 		"runtime/strict",
 		"secretfile",
+		"strictyaml",
 		"tlsroots",
 	}
 	for _, rel := range platformNoTests {

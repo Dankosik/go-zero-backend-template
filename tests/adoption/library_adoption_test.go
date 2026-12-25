@@ -68,7 +68,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 	if wholeLibrary {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform"), os.DirFS(filepath.Join(root, "internal", "platform"))))
 	} else {
-		for _, pkg := range []string{"endpoint", "runtime", "web"} {
+		for _, pkg := range []string{"endpoint", "runtime", "strictyaml", "web"} {
 			check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 		}
 	}
@@ -105,6 +105,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 		{Package: module + "/internal/platform/runtime", Test: "TestServerConfig"},
 		{Package: module + "/internal/platform/runtime", Test: "TestLoggerRedactsSecretsAndCorrelatesContext"},
 		{Package: module + "/internal/platform/runtime/correlation", Test: "TestParseTraceparentMatchesOTelExtractor"},
+		{Package: module + "/internal/platform/strictyaml", Test: "TestDecodeAcceptsStrictMappingAndRejectsInvalidInputs"},
 		{Package: module + "/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
 		{Package: module + "/internal/platform/web", Test: "TestLocalServer"},
 		{Package: module + "/" + standaloneProductApp + "/internal/handler", Test: "TestHTTPOperation"},
@@ -189,6 +190,7 @@ func assertStandaloneExecutedTests(t *testing.T, full, selected *adoptedStandalo
 		return rel == "internal/platform/endpoint" ||
 			rel == "internal/platform/runtime" ||
 			strings.HasPrefix(rel, "internal/platform/runtime/") ||
+			rel == "internal/platform/strictyaml" ||
 			rel == "internal/platform/web" ||
 			strings.HasPrefix(rel, standaloneProductApp+"/")
 	}
