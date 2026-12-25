@@ -215,6 +215,8 @@ jobs:
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...
           go build -o /dev/null ./dev/check_boundaries.go
           go build -o /dev/null ./dev/checkconfigs
+          go build -o /dev/null ./dev/checknoskip
+          go build -o /dev/null ./dev/generate
       - name: Save static Go build cache
         if: steps.static-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

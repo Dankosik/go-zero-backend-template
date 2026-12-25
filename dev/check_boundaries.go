@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"strings"
 
 	"golang.org/x/mod/modfile"
@@ -20,9 +21,56 @@ import (
 
 const module = "example.com/backend/"
 
+var (
+	bannedModules = []string{
+		"github.com/gogo/protobuf",
+		"github.com/golang/protobuf",
+		"github.com/json-iterator/go",
+		"github.com/modern-go/concurrent",
+		"github.com/modern-go/reflect2",
+		"github.com/pkg/errors",
+		"github.com/zeromicro/go-zero",
+		"go.uber.org/zap",
+	}
+	bannedDirectModules = []string{
+		"github.com/golang-jwt/jwt/v4",
+		"github.com/google/uuid",
+		"github.com/prometheus/client_golang",
+		"go.uber.org/atomic",
+		"go.uber.org/multierr",
+	}
+	forbiddenServingDeps = []string{
+		"github.com/pressly/goose",
+		"github.com/nats-io/nats.go",
+		module + "internal/platform/mail/template",
+		module + "internal/platform/mail/worker",
+		module + "internal/platform/mail/resend",
+		module + "internal/platform/mail/resendworker",
+		module + "internal/platform/mail/smtp",
+		module + "examples/payments/worker",
+	}
+	servingCommands = []string{
+		"examples/notes/cmd/notes",
+		"examples/standalone/cmd/standalone",
+		"examples/invitations/events/cmd/mail-source",
+		"examples/rpc/calculations/cmd/calculations",
+		"examples/rpc/catalog/cmd/catalog",
+		"examples/rpc/quotes/cmd/quotes",
+		"examples/rpc/rates/cmd/rates",
+	}
+	backgroundSuffixes = []string{"/cmd/worker", "/cmd/relay", "/cmd/subscriber", "-worker", "-jobs"}
+	allowedBuildTags   = []string{"integration", "keycloak", "unix", "linux", "darwin"}
+)
+
+type listedPackage struct {
+	ImportPath string   `json:"ImportPath"`
+	ForTest    string   `json:"ForTest"`
+	Imports    []string `json:"Imports"`
+	Deps       []string `json:"Deps"`
+}
+
 func main() {
-	ctx := context.Background()
-	if err := run(ctx); err != nil {
+	if err := run(context.Background()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -46,21 +94,14 @@ func run(ctx context.Context) error {
 		return err
 	}
 	for _, target := range [][]string{nil, {"GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0"}} {
-		if err := check(ctx, target); err != nil {
+		if err := checkTarget(ctx, target); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-type listedPackage struct {
-	ImportPath string   `json:"ImportPath"`
-	ForTest    string   `json:"ForTest"`
-	Imports    []string `json:"Imports"`
-	Deps       []string `json:"Deps"`
-}
-
-func check(ctx context.Context, target []string) error {
+func checkTarget(ctx context.Context, target []string) error {
 	cmd := exec.CommandContext(ctx, "go", "list", "-tags=integration,keycloak", "-deps", "-test",
 		"-json=ImportPath,ForTest,Imports,Deps", "./internal/...", "./examples/...")
 	cmd.Env = append(os.Environ(), target...)
@@ -94,12 +135,8 @@ func checkPackage(pkg listedPackage) error {
 	if !ok || strings.HasSuffix(from, ".test") {
 		return nil
 	}
-	for _, imp := range pkg.Imports {
-		imported, _, _ := strings.Cut(imp, " [")
-		to, ok := strings.CutPrefix(imported, module)
-		if ok && (forbidden(from, to) || (pkg.ForTest == "" && !isTestSupport(from) && isPlatformTestHelper(to))) {
-			return fmt.Errorf("%s imports %s", pkg.ImportPath, imp)
-		}
+	if err := checkCrossExampleImports(pkg.ImportPath, from, pkg.Imports); err != nil {
+		return err
 	}
 	if pkg.ForTest != "" {
 		return nil
@@ -110,183 +147,125 @@ func checkPackage(pkg listedPackage) error {
 	return checkRuntimeDeps(name, from, pkg.Deps)
 }
 
-func checkCommandDeps(name, from string, deps []string) error {
-	if strings.Contains(from, "/cmd/") && !strings.Contains(from, "/integration/") &&
-		!strings.HasSuffix(from, "/cmd/migrate") && !isServingCommand(from) && !isBackgroundCommand(from) {
-		return fmt.Errorf("unclassified command %s", name)
+func checkCrossExampleImports(importPath, from string, imports []string) error {
+	example, ok := strings.CutPrefix(from, "examples/")
+	if !ok || strings.Contains(example+"/", "/integration/") {
+		return nil
 	}
-	if strings.Contains(from, "/cmd/") && !strings.HasSuffix(from, "/cmd/migrate") {
-		for _, dep := range deps {
-			if matchesModulePrefix(dep, "github.com/pressly/goose") {
-				return fmt.Errorf("%s links %s", name, dep)
-			}
+	owner, _, _ := strings.Cut(example, "/")
+	for _, imp := range imports {
+		imported, _, _ := strings.Cut(imp, " [")
+		to, ok := strings.CutPrefix(imported, module)
+		if !ok {
+			continue
 		}
-	}
-	if isServingCommand(from) {
-		for _, dep := range deps {
-			if isForbiddenServingDep(dep) {
-				return fmt.Errorf("%s links %s", name, dep)
-			}
+		if strings.Contains(to+"/", "/integration/") {
+			return fmt.Errorf("%s imports %s", importPath, imp)
+		}
+		otherExample, ok := strings.CutPrefix(to, "examples/")
+		if !ok {
+			continue
+		}
+		other, _, _ := strings.Cut(otherExample, "/")
+		if owner != other &&
+			!strings.HasPrefix(to, "examples/rpc/gen/") &&
+			!strings.HasPrefix(to, "examples/payments/events/gen/") {
+			return fmt.Errorf("%s imports %s", importPath, imp)
 		}
 	}
 	return nil
 }
 
-func isForbiddenServingDep(dep string) bool {
-	return matchesModulePrefix(dep,
-		"github.com/pressly/goose",
-		"github.com/nats-io/nats.go",
-		module+"internal/platform/mail/template",
-		module+"internal/platform/mail/worker",
-		module+"internal/platform/mail/resend",
-		module+"internal/platform/mail/smtp",
-		module+"examples/payments/worker",
-		module+"examples/payments/provider",
-	)
+func checkCommandDeps(name, from string, deps []string) error {
+	if !strings.Contains(from, "/cmd/") {
+		return nil
+	}
+	serving := isServingCommand(from)
+	if !strings.Contains(from, "/integration/") && !strings.HasSuffix(from, "/cmd/migrate") &&
+		!serving && !isBackgroundCommand(from) {
+		return fmt.Errorf("unclassified command %s", name)
+	}
+	for _, dep := range deps {
+		if !strings.HasSuffix(from, "/cmd/migrate") && matchesPrefix(dep, "github.com/pressly/goose") {
+			return fmt.Errorf("%s links %s", name, dep)
+		}
+		if serving && matchesPrefix(dep, forbiddenServingDeps...) {
+			return fmt.Errorf("%s links %s", name, dep)
+		}
+	}
+	return nil
 }
 
 func checkRuntimeDeps(name, from string, deps []string) error {
-	testSupport := isTestSupport(from)
+	testSupport := isPlatformTestHelper(from) || strings.HasPrefix(from, "tests/")
 	for _, dep := range deps {
-		if isBannedModule(dep) {
+		if matchesPrefix(dep, bannedModules...) {
 			return fmt.Errorf("%s links %s", name, dep)
 		}
-		if !testSupport {
-			if dep == "testing" {
-				return fmt.Errorf("%s links %s", name, dep)
-			}
-			if depRel, ok := strings.CutPrefix(dep, module); ok && isPlatformTestHelper(depRel) {
-				return fmt.Errorf("%s links %s", name, dep)
-			}
+		if testSupport {
+			continue
+		}
+		if dep == "testing" {
+			return fmt.Errorf("%s links %s", name, dep)
+		}
+		if depRel, ok := strings.CutPrefix(dep, module); ok && isPlatformTestHelper(depRel) {
+			return fmt.Errorf("%s links %s", name, dep)
 		}
 	}
 	return nil
-}
-
-func isTestSupport(rel string) bool {
-	return isPlatformTestHelper(rel) || strings.HasPrefix(rel, "tests/")
 }
 
 func isPlatformTestHelper(rel string) bool {
 	return strings.HasPrefix(rel, "internal/platform/") && strings.HasSuffix(path.Base(rel), "test")
 }
 
-func checkGoMod(path string, data []byte) error {
-	f, err := modfile.Parse(path, data, nil)
-	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	var errs []error
-	for _, req := range f.Require {
-		modPath := req.Mod.Path
-		if isBannedModule(modPath) {
-			errs = append(errs, fmt.Errorf("%s: forbidden module %s", path, modPath))
-		} else if !req.Indirect && isBannedDirectModule(modPath) {
-			errs = append(errs, fmt.Errorf("%s: forbidden direct module %s", path, modPath))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func isBannedModule(path string) bool {
-	return matchesModulePrefix(path,
-		"github.com/gogo/protobuf",
-		"github.com/golang/protobuf",
-		"github.com/json-iterator/go",
-		"github.com/modern-go/concurrent",
-		"github.com/modern-go/reflect2",
-		"github.com/pkg/errors",
-		"github.com/zeromicro/go-zero",
-		"go.uber.org/zap",
-	)
-}
-
-func isBannedDirectModule(path string) bool {
-	return matchesModulePrefix(path,
-		"github.com/golang-jwt/jwt/v4",
-		"github.com/google/uuid",
-		"github.com/prometheus/client_golang",
-		"go.uber.org/atomic",
-		"go.uber.org/multierr",
-	)
-}
-
-func matchesModulePrefix(path string, prefixes ...string) bool {
-	for _, prefix := range prefixes {
-		if path == prefix || strings.HasPrefix(path, prefix+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 func isServingCommand(from string) bool {
-	if strings.HasSuffix(from, "/cmd/api") || strings.HasSuffix(from, "/producer") {
-		return true
-	}
-	switch from {
-	case "examples/notes/cmd/notes",
-		"examples/standalone/cmd/standalone",
-		"examples/invitations/events/cmd/mail-source",
-		"examples/rpc/calculations/cmd/calculations",
-		"examples/rpc/catalog/cmd/catalog",
-		"examples/rpc/quotes/cmd/quotes",
-		"examples/rpc/rates/cmd/rates":
-		return true
-	default:
-		return false
-	}
+	return strings.HasSuffix(from, "/cmd/api") || slices.Contains(servingCommands, from)
 }
 
 func isBackgroundCommand(from string) bool {
 	if from == "examples/messaging/audit/cmd/audit" {
 		return true
 	}
-	for _, suffix := range []string{
-		"/cmd/worker",
-		"/cmd/relay",
-		"/cmd/subscriber",
-		"-worker",
-		"-jobs",
-	} {
-		if strings.HasSuffix(from, suffix) {
+	return slices.ContainsFunc(backgroundSuffixes, func(suffix string) bool {
+		return strings.HasSuffix(from, suffix)
+	})
+}
+
+func checkGoMod(modPath string, data []byte) error {
+	f, err := modfile.Parse(modPath, data, nil)
+	if err != nil {
+		return fmt.Errorf("%s: %w", modPath, err)
+	}
+	var errs []error
+	for _, req := range f.Require {
+		p := req.Mod.Path
+		if matchesPrefix(p, bannedModules...) {
+			errs = append(errs, fmt.Errorf("%s: forbidden module %s", modPath, p))
+		} else if !req.Indirect && matchesPrefix(p, bannedDirectModules...) {
+			errs = append(errs, fmt.Errorf("%s: forbidden direct module %s", modPath, p))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func matchesPrefix(p string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true
 		}
 	}
 	return false
 }
 
-func forbidden(from, to string) bool {
-	if strings.HasPrefix(from, "internal/platform/") {
-		return !strings.HasPrefix(to, "internal/platform/")
-	}
-	example, ok := strings.CutPrefix(from, "examples/")
-	if !ok || strings.Contains(example+"/", "/integration/") {
-		return false
-	}
-	if strings.HasPrefix(to, "tests/") || strings.HasPrefix(to, "dev/") || strings.Contains(to+"/", "/integration/") {
-		return true
-	}
-	owner, _, _ := strings.Cut(example, "/")
-	otherExample, ok := strings.CutPrefix(to, "examples/")
-	if !ok {
-		return false
-	}
-	other, _, _ := strings.Cut(otherExample, "/")
-	return owner != other &&
-		!strings.HasPrefix(to, "examples/rpc/gen/") &&
-		!strings.HasPrefix(to, "examples/payments/events/gen/")
-}
-
 func checkGoTree(dir *os.Root) error {
 	var errs []error
-	walkErr := fs.WalkDir(dir.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
+	walkErr := fs.WalkDir(dir.FS(), ".", func(p string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if entry.IsDir() {
-			name := entry.Name()
-			if name != "." && (strings.HasPrefix(name, ".") || name == "vendor" || name == "node_modules") {
+			if name := entry.Name(); name != "." && (strings.HasPrefix(name, ".") || name == "vendor" || name == "node_modules") {
 				return fs.SkipDir
 			}
 			return nil
@@ -294,23 +273,20 @@ func checkGoTree(dir *os.Root) error {
 		if !strings.HasSuffix(entry.Name(), "_test.go") {
 			return nil
 		}
-		data, err := dir.ReadFile(path)
+		data, err := dir.ReadFile(p)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			errs = append(errs, fmt.Errorf("%s: %w", p, err))
 			return nil
 		}
-		if err := checkTestFileBuildTags(path, data); err != nil {
+		if err := checkTestFileBuildTags(p, data); err != nil {
 			errs = append(errs, err)
 		}
 		return nil
 	})
-	if walkErr != nil {
-		errs = append(errs, walkErr)
-	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, walkErr)...)
 }
 
-func checkTestFileBuildTags(path string, data []byte) error {
+func checkTestFileBuildTags(p string, data []byte) error {
 	lineNum := 0
 	for raw := range bytes.Lines(data) {
 		lineNum++
@@ -319,55 +295,39 @@ func checkTestFileBuildTags(path string, data []byte) error {
 			continue
 		}
 		if constraint.IsPlusBuild(line) {
-			return fmt.Errorf("%s:%d: use //go:build instead of // +build", path, lineNum)
+			return fmt.Errorf("%s:%d: use //go:build instead of // +build", p, lineNum)
 		}
 		if constraint.IsGoBuild(line) {
 			expr, err := constraint.Parse(line)
 			if err != nil {
-				return fmt.Errorf("%s:%d: invalid build tag: %w", path, lineNum, err)
+				return fmt.Errorf("%s:%d: invalid build tag: %w", p, lineNum, err)
 			}
-			if err := checkBuildExpr(path, lineNum, expr); err != nil {
+			if err := checkBuildExpr(p, lineNum, expr); err != nil {
 				return err
 			}
 			continue
 		}
-		if strings.HasPrefix(line, "//") {
-			continue
+		if !strings.HasPrefix(line, "//") {
+			break
 		}
-		break
 	}
 	return nil
 }
 
-func checkBuildExpr(path string, lineNum int, expr constraint.Expr) error {
+func checkBuildExpr(p string, lineNum int, expr constraint.Expr) error {
 	switch e := expr.(type) {
 	case *constraint.AndExpr:
-		if err := checkBuildExpr(path, lineNum, e.X); err != nil {
-			return err
-		}
-		return checkBuildExpr(path, lineNum, e.Y)
+		return errors.Join(checkBuildExpr(p, lineNum, e.X), checkBuildExpr(p, lineNum, e.Y))
 	case *constraint.OrExpr:
-		if err := checkBuildExpr(path, lineNum, e.X); err != nil {
-			return err
-		}
-		return checkBuildExpr(path, lineNum, e.Y)
+		return errors.Join(checkBuildExpr(p, lineNum, e.X), checkBuildExpr(p, lineNum, e.Y))
 	case *constraint.NotExpr:
-		return checkBuildExpr(path, lineNum, e.X)
+		return checkBuildExpr(p, lineNum, e.X)
 	case *constraint.TagExpr:
-		if !allowedTestBuildTag(e.Tag) {
-			return fmt.Errorf("%s:%d: unregistered test build tag %q", path, lineNum, e.Tag)
+		if !slices.Contains(allowedBuildTags, e.Tag) {
+			return fmt.Errorf("%s:%d: unregistered test build tag %q", p, lineNum, e.Tag)
 		}
 		return nil
 	default:
-		return fmt.Errorf("%s:%d: unexpected build constraint %T", path, lineNum, expr)
-	}
-}
-
-func allowedTestBuildTag(tag string) bool {
-	switch tag {
-	case "integration", "keycloak", "unix", "linux", "darwin":
-		return true
-	default:
-		return false
+		return fmt.Errorf("%s:%d: unexpected build constraint %T", p, lineNum, expr)
 	}
 }

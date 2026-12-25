@@ -9,7 +9,7 @@ Backends built from this repository copy the full platform source ([ADR 003](../
 | Layer | Owns | Delegates |
 | --- | --- | --- |
 | Business services | Use cases, data schema, transaction boundaries, permissions, OpenAPI/Protobuf contracts, freshness rules, event meaning | Transport plumbing, pool lifecycle, scheduling mechanics, signal redaction |
-| Reusable patterns | Cross-technology coordination (atomic enqueue, replay election, deduplication, thin SaaS adapters, recovery hooks) | Business rules, payload schemas, operator approvals |
+| Reusable patterns | Cross-technology coordination (atomic enqueue, replay election, deduplication, thin SaaS adapters, transactional redrive) | Business rules, payload schemas, operational remediation |
 | Platform bricks | Hardened stdlib HTTP and gRPC serving, fail-closed auth wiring, strict exact-case config, standard OTel and redacted logging, specialist database/cache/broker clients | Product policy, deployment credentials |
 | Backend delivery | Contract generation, static/boundary checks, tests, container build inputs, portable observability definitions | Provisioning, hosting, secrets, backups, rollouts, paging |
 

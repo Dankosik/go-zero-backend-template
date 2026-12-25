@@ -33,7 +33,7 @@ Never treat connection-pool exhaustion as a SQL error, and never raise pool limi
 * **Pool saturation:** Distinguish slow connection construction (TLS/network/authentication stalls) from queries holding all pool slots. Inspect active database sessions and lock blockers before adjusting limits.
 * **Operation and commit errors:** Separate statement/lock timeouts, serialization or deadlock rollbacks (confirmed non-commit), revoked privileges or non-primary targets, transport drops, and post-dispatch commit uncertainty.
 * **Lost commit replies:** Verify durable state over a fresh primary connection using the original scoped idempotency key before retrying or initiating compensating actions.
-* **Optional cache outages:** Keep authoritative writes and readiness serving, bound fallback concurrency to protect the primary database, disable stale reuse if clock trust or history continuity breaks, and rotate cache namespaces after history discontinuities.
+* **Optional cache outages:** Keep authoritative writes and readiness serving, coalesce cache misses to protect the primary database, fail open on cache errors or invalid payloads, and rotate cache namespaces after history discontinuities.
 
 ## Jobs and delivery recovery
 

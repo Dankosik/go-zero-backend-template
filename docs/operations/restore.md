@@ -8,8 +8,8 @@ Use this recovery model whenever a database, broker stream, or durable consumer 
 
 1. **Freeze writers and dispatch:** Record incident start time, affected owners, and last verified outcomes. Stop API writes, worker claims, redrives, consumer pulls, and external provider sends; revoke stale credentials and terminate active sessions so delayed transactions cannot commit.
 2. **Preserve evidence and timelines:** Retain surviving records, operator journals, and encrypted backups. Record database backup timestamps and timelines, broker stream names and generations, and consumer progress. Assign a new stream generation to every recreated or divergent stream so old sequences and advisories are never confused with new ones.
-3. **Restore owner stores in isolation:** Restore each service's full database (business state, idempotency receipts, jobs, inbox receipts, quarantine, recovery journals, and migration history) into isolated targets with fresh credentials. Verify applied migrations, role grants, and compatible readers before granting runtime access.
-4. **Restore broker and consumers:** Provision streams and durable consumers matching the approved retention, replication, deduplication, and acknowledgement profile. Fence obsolete reconciliation coverage and rebuild disposable caches from scratch.
+3. **Restore owner stores in isolation:** Restore each service's full database (business state, idempotency receipts, jobs, inbox receipts, quarantine, and migration history) into isolated targets with fresh credentials. Verify applied migrations, role grants, and compatible readers before granting runtime access.
+4. **Restore broker and consumers:** Provision streams and durable consumers matching the approved retention, replication, deduplication, and acknowledgement profile. Rebuild disposable caches from scratch and verify consumer positions against restored inbox state.
 
 ## Compare evidence and reconcile
 

@@ -33,6 +33,9 @@ func TestCheckJSON(t *testing.T) {
 	if err := checkJSON("dup.json", []byte("{\"a\":1,\"a\":2}\n")); err == nil {
 		t.Fatal("duplicate JSON key accepted")
 	}
+	if err := checkJSON("trailing.json", []byte("{\"a\":1}{\"b\":2}\n")); err == nil {
+		t.Fatal("trailing JSON document accepted")
+	}
 	if err := checkJSON(".github/renovate.json", []byte("{}\n")); err == nil {
 		t.Fatal("empty renovate config accepted")
 	}

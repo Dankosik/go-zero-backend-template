@@ -14,7 +14,7 @@ indent_size = 4
 indent_style = space
 indent_size = 2
 
-[*.{py,sql,api}]
+[*.sql]
 indent_style = space
 indent_size = 4
 

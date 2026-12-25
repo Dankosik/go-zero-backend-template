@@ -6,9 +6,9 @@ Organize the repository as one ordinary Go module with strict automated architec
 
 * **Portable platform packages:** Shared platform packages must compile and pass standalone unit tests without Docker or test-harness imports so adopting products can copy them cleanly ([ADR 003](003-distribution.md)).
 * **Isolated examples:** Reference services demonstrate real callers, contracts, SQL migrations, and business policies without cross-importing one another.
-* **Automated boundary checks:** Enforce import isolation (no platform → example or platform → harness dependencies), registered test build tags, banned module rules, and clean cross-platform compilation through repository checks.
-* **Process side-effect isolation:** Keep dependencies with process-wide side effects (such as signal-owning server runtimes, broker clients, or migration DDL runners) separated by package so producers, one-shot recovery tools, and stateless APIs link only what they actually use.
-* **Strict test verification:** Separate fast default tests from opt-in integration and live-provider suites; reject silent test skips, empty package runs, and incomplete test executions in CI.
+* **Automated boundary checks:** Enforce direct layer import isolation through linter rules, and enforce cross-example isolation, transitive dependency isolation, registered test build tags, banned module rules, and clean cross-platform compilation through pure-Go repository checks without a secondary scripting runtime.
+* **Process side-effect isolation:** Keep dependencies with process-wide side effects (such as signal-owning server runtimes, broker clients, or migration DDL runners) separated by package so producers, one-shot migrators, and stateless APIs link only what they actually use.
+* **Strict test and generation verification:** Keep repository code-generation, config-validation, and test-verification tooling in pure Go; separate fast default tests from opt-in integration and live-provider suites; reject silent test skips, empty package runs, and incomplete test executions in CI.
 
 ## Consequences
 

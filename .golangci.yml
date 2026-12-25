@@ -113,6 +113,27 @@ linters:
               desc: "use modern cryptographic primitives"
             - pkg: github.com/google/uuid
               desc: "use standard library uuid"
+            - pkg: github.com/zeromicro/go-zero
+              desc: "use standard library net/http, log/slog, and platform packages"
+        platform-isolation:
+          files:
+            - "**/internal/platform/**"
+          deny:
+            - pkg: example.com/backend/examples
+              desc: "platform packages must not import examples"
+            - pkg: example.com/backend/tests
+              desc: "platform packages must not import tests"
+            - pkg: example.com/backend/dev
+              desc: "platform packages must not import dev"
+        example-isolation:
+          files:
+            - "**/examples/**"
+            - "!**/examples/**/integration/**"
+          deny:
+            - pkg: example.com/backend/tests
+              desc: "non-integration example packages must not import tests"
+            - pkg: example.com/backend/dev
+              desc: "non-integration example packages must not import dev"
     errcheck:
       check-type-assertions: true
     exhaustive:

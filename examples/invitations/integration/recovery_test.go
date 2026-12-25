@@ -166,6 +166,11 @@ func (s *dispatchSuite) createInvitation(t *testing.T, invID, recipient string) 
 
 func (s *dispatchSuite) runUntil(t *testing.T, sender mailworker.Sender, cond string, args ...any) {
 	t.Helper()
+	var ok bool
+	check(t, s.admin.QueryRow(t.Context(), cond, args...).Scan(&ok))
+	if ok {
+		return
+	}
 	done, errFn, stopRun := startBackground(t, t.Context(), func(runCtx context.Context) error {
 		return s.mailWorker.Run(runCtx, s.pool, sender, 2, 2*time.Second)
 	})
@@ -285,8 +290,8 @@ func (s *dispatchSuite) testCoreDispatchOutcomesAndRetries(t *testing.T) {
 		AND (SELECT status='failed' AND last_error_code='mail_permanent' FROM app.mail_deliveries WHERE delivery_id=$4)
 		AND (SELECT status='sent' AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$5)
 		AND (SELECT state='discarded' FROM app.river_job WHERE args->>'delivery_id'=$6)
-		AND (SELECT attempt>=1 FROM app.river_job WHERE args->>'delivery_id'=$7)
-		AND (SELECT attempt>=1 FROM app.river_job WHERE args->>'delivery_id'=$8)`,
+		AND (SELECT state IN ('retryable', 'completed') AND attempt>=1 FROM app.river_job WHERE args->>'delivery_id'=$7)
+		AND (SELECT state IN ('retryable', 'completed') AND attempt>=1 FROM app.river_job WHERE args->>'delivery_id'=$8)`,
 		activeDelivery, revokedDelivery, expiredDelivery, rejectedDelivery, retryDelivery, exhaustedDelivery, lostDelivery, concurrentDelivery)
 
 	storedActive, ok := s.mailSrv.byKey(activeDelivery)

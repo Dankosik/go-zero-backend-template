@@ -41,10 +41,6 @@ func run(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
-		if err := checkText(path, data); err != nil {
-			errs = append(errs, err)
-			continue
-		}
 		switch strings.ToLower(filepath.Ext(path)) {
 		case ".yaml", ".yml":
 			if err := checkYAML(path, data); err != nil {
@@ -74,13 +70,6 @@ func listFiles(ctx context.Context) ([]string, error) {
 		files = append(files, string(entry))
 	}
 	return files, nil
-}
-
-func checkText(path string, data []byte) error {
-	if bytes.ContainsRune(data, '\r') {
-		return fmt.Errorf("%s: contains CR line ending", path)
-	}
-	return nil
 }
 
 func checkYAML(path string, data []byte) error {

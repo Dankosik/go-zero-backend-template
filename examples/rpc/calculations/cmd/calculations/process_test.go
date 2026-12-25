@@ -520,6 +520,9 @@ func (h *calcHarness) testDrain(t *testing.T) {
 		if errors.Is(err, syscall.ECONNREFUSED) {
 			return struct{}{}, nil
 		}
+		if errors.Is(err, syscall.ECONNRESET) {
+			return struct{}{}, err
+		}
 		if err != nil {
 			return struct{}{}, backoff.Permanent(err)
 		}

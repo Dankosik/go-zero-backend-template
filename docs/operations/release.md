@@ -9,7 +9,7 @@ The backend owner delivers tested source, immutable container build inputs, sche
 Authenticate every release package before promotion and halt on missing scope, failed verification, or digest mismatches:
 
 * **Provenance:** Source revision, built executable target, toolchain versions, target platform, verification run evidence, and dependency/vulnerability audit results.
-* **Immutable artifacts:** Deploy by verified platform-specific image digest—never mutable tags or unverified rebuilds. Keep configuration, secrets, approval files, and trust material external to container images, while versioned SQL migrations and schema verification checks travel embedded inside the immutable migrator binary.
+* **Immutable artifacts:** Deploy by verified platform-specific image digest—never mutable tags or unverified rebuilds. Keep configuration, secrets, and trust material external to container images, while versioned SQL migrations and schema verification checks travel embedded inside the immutable migrator binary.
 * **Licensing and notices:** Inventory every linked module, base image layer, and operated component per release; retain required license notices and corresponding source access for covered components (such as MPL-2.0 modules).
 
 ## Schema and database releases
@@ -20,7 +20,7 @@ Authenticate every release package before promotion and halt on missing scope, f
 
 ## Rollout, rollback, and forward repair
 
-* **Expand-contract order:** Apply additive schema changes first, deploy compatible readers (including maintenance leaders, subscribers, and recovery tools) next, enable new writers only after coexistence is verified, and contract old schemas or decoders only after rollback, backlog, quarantine, and restore windows close.
+* **Expand-contract order:** Apply additive schema changes first, deploy compatible readers (including maintenance leaders and subscribers) next, enable new writers only after coexistence is verified, and contract old schemas or decoders only after rollback, backlog, quarantine, and restore windows close.
 * **Rollback cutoff:** Rolling back to a prior binary digest and configuration is safe only while the predecessor can still read and process every stored field, receipt, job, and event written since upgrade. The first incompatible write closes the rollback window.
 * **Forward repair:** Once rollback is unsafe, fence or pause affected writers, preserve all durable state and ledgers, and ship a verified forward corrective release. Never edit receipts or queue history manually to force compatibility.
 

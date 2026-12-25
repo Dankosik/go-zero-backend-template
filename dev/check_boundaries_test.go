@@ -118,18 +118,18 @@ func TestCheckPackageEnforcesPlatformTestHelperBoundary(t *testing.T) {
 			},
 		},
 		{
-			name: "platform_prod_cannot_import_helper",
+			name: "platform_prod_cannot_link_helper",
 			pkg: listedPackage{
 				ImportPath: module + "internal/platform/web",
-				Imports:    []string{module + "internal/platform/runtime/oteltest"},
+				Deps:       []string{module + "internal/platform/runtime/oteltest"},
 			},
 			wantErr: "oteltest",
 		},
 		{
-			name: "example_prod_cannot_import_helper",
+			name: "example_prod_cannot_link_helper",
 			pkg: listedPackage{
 				ImportPath: module + "examples/notes/internal/svc",
-				Imports:    []string{module + "internal/platform/postgres/postgrestest"},
+				Deps:       []string{module + "internal/platform/postgres/postgrestest"},
 			},
 			wantErr: "postgrestest",
 		},
@@ -142,12 +142,19 @@ func TestCheckPackageEnforcesPlatformTestHelperBoundary(t *testing.T) {
 			wantErr: "links testing",
 		},
 		{
-			name: "prod_cannot_transitively_link_helper",
+			name: "example_cannot_cross_import_other_example",
 			pkg: listedPackage{
-				ImportPath: module + "internal/platform/web",
-				Deps:       []string{module + "internal/platform/runtime/oteltest"},
+				ImportPath: module + "examples/notes/internal/svc",
+				Imports:    []string{module + "examples/invitations"},
 			},
-			wantErr: "oteltest",
+			wantErr: "examples/invitations",
+		},
+		{
+			name: "example_may_import_shared_proto_gen",
+			pkg: listedPackage{
+				ImportPath: module + "examples/inventory/events/subscriber",
+				Imports:    []string{module + "examples/payments/events/gen/events/payments/v1"},
+			},
 		},
 		{
 			name: "platform_helper_cannot_link_banned_module",
@@ -192,8 +199,9 @@ func TestCheckCommandAndServingDepsPrefixBoundaries(t *testing.T) {
 		{"serving_exact_nats_rejected", serving, "github.com/nats-io/nats.go", true},
 		{"serving_subpath_nats_rejected", serving, "github.com/nats-io/nats.go/jetstream", true},
 		{"serving_nats_prefix_non_collision_allowed", serving, "github.com/nats-io/nats.go2", false},
-		{"serving_provider_prefix_non_collision_allowed", serving, module + "examples/payments/provider_extra", false},
-		{"serving_exact_provider_rejected", serving, module + "examples/payments/provider", true},
+		{"serving_payments_worker_prefix_non_collision_allowed", serving, module + "examples/payments/worker_extra", false},
+		{"serving_exact_payments_worker_rejected", serving, module + "examples/payments/worker", true},
+		{"serving_exact_resendworker_rejected", serving, module + "internal/platform/mail/resendworker", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := checkCommandDeps(module+tc.from, tc.from, []string{tc.dep})
