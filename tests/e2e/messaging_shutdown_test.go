@@ -516,7 +516,7 @@ func TestRelayDrainTimeoutSubprocess(t *testing.T) {
 		r.Main(cfgPath)
 	case "run":
 		var cfg relay.Config
-		if err := local.LoadWithOptional(cfgPath, &cfg); err != nil {
+		if err := local.Load(cfgPath, &cfg); err != nil {
 			t.Fatal(err)
 		}
 		runCtx, stopRun := context.WithCancel(t.Context())

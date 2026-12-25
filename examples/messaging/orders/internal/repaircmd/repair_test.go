@@ -10,7 +10,18 @@ import (
 
 	"example.com/backend/examples/messaging/orders/internal/repaircmd"
 	"example.com/backend/internal/platform/outbox/repair"
+	"example.com/backend/internal/platform/recovery"
 )
+
+func TestLoadsCheckedInConfig(t *testing.T) {
+	var c repaircmd.Config
+	if err := recovery.Load("../../etc/orders-repair.yaml", &c); err != nil {
+		t.Fatalf("load orders-repair.yaml: %v", err)
+	}
+	if c.Postgres.Database != "orders" || c.Operator != "dispatch" || c.ApprovalFile == "" {
+		t.Fatalf("unexpected orders-repair.yaml values: %+v", c)
+	}
+}
 
 type panicTx struct {
 	pgx.Tx

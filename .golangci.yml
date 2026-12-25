@@ -292,9 +292,6 @@ linters:
     generated: strict
     rules:
       - linters:
-          - staticcheck
-        text: 'SA5008: invalid appearance of unknown `optional` tag option'
-      - linters:
           - errcheck
         path: _test\.go$
         text: Close|Stop|RemoveAll|Serve|Signal|Kill|Wait

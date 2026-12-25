@@ -27,7 +27,7 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/mod/modfile"
 
 	"example.com/backend/internal/platform/mail/resend"

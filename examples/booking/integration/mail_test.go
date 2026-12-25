@@ -50,7 +50,7 @@ import (
 
 func TestBookingMailDelivery(t *testing.T) {
 	var checkedInWorker resendworker.Config
-	check(t, local.LoadWithOptional("../jobs/cmd/worker/worker.yaml", &checkedInWorker))
+	check(t, local.Load("../jobs/cmd/worker/worker.yaml", &checkedInWorker))
 	if checkedInWorker.Postgres.Database != "booking" || checkedInWorker.Postgres.User != "booking_worker" ||
 		checkedInWorker.Mail.AccountID != "booking-local" || checkedInWorker.Mail.BaseURL != "https://127.0.0.1:9444" {
 		t.Fatalf("unexpected booking worker.yaml config: %+v", checkedInWorker)

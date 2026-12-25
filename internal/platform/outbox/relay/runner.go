@@ -34,9 +34,9 @@ const (
 var errStartup = errors.New("job_startup_failed")
 
 type Config struct {
-	Postgres  postgres.Config
-	JetStream broker.Config
-	Telemetry *telemetry.Config
+	Postgres  postgres.Config   `yaml:"Postgres"`
+	JetStream broker.Config     `yaml:"JetStream"`
+	Telemetry *telemetry.Config `yaml:"Telemetry"`
 }
 
 type Runner struct {
@@ -197,7 +197,7 @@ func (r Runner) execute(
 		return r.report(stderr, err)
 	}
 	var cfg Config
-	if local.LoadWithOptional(file, &cfg) != nil {
+	if local.Load(file, &cfg) != nil {
 		return r.report(stderr, jobs.ErrConfig)
 	}
 	return r.report(stderr, process.runProcess(ctx, cfg))

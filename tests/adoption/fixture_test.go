@@ -3,11 +3,24 @@
 package adoption_test
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"os"
 	"testing"
 
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 )
+
+func unmarshalStrictYAML(t *testing.T, data []byte, target any) {
+	t.Helper()
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	check(t, dec.Decode(target))
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected trailing YAML document: %v", err)
+	}
+}
 
 func rewriteProduct(t *testing.T, dir string, moves ...string) {
 	t.Helper()
@@ -44,7 +57,7 @@ func (l *lab) configure(t *testing.T, c composition) {
 		return
 	}
 	var cfg map[string]any
-	check(t, yaml.UnmarshalStrict(read(t, l.config), &cfg))
+	unmarshalStrictYAML(t, read(t, l.config), &cfg)
 	if !c.Postgres {
 		delete(cfg, "Postgres")
 		cfg["ImmutableSource"] = true

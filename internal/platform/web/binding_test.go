@@ -188,7 +188,7 @@ type goctlMixedRequest struct {
 	embeddedPath
 	embeddedBody
 	Tenant string  `header:"X-Tenant"`
-	Source *string `json:"source,optional"`
+	Source *string `json:"source,optional"` //nolint:staticcheck // SA5008: goctl optional tag option
 	Caller string  `json:"-"`
 }
 

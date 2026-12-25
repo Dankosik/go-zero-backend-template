@@ -17,11 +17,11 @@ import (
 )
 
 type Config struct {
-	Address      string
-	User         string
-	PasswordFile string
-	CAFile       string
-	MaxConns     int
+	Address      string `yaml:"Address"`
+	User         string `yaml:"User"`
+	PasswordFile string `yaml:"PasswordFile"`
+	CAFile       string `yaml:"CAFile"`
+	MaxConns     int    `yaml:"MaxConns"`
 }
 
 var (

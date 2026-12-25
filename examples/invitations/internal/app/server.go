@@ -21,15 +21,15 @@ import (
 )
 
 type Config struct {
-	local.Server
-	TLS       web.TLS
-	Postgres  postgres.Config
-	Telemetry *telemetry.Config
-	TeamID    string
-	Identity  struct {
-		identity.TrustSource
-		identity.Profile
-	}
+	local.Server `yaml:",inline"`
+	TLS          web.TLS           `yaml:"TLS"`
+	Postgres     postgres.Config   `yaml:"Postgres"`
+	Telemetry    *telemetry.Config `yaml:"Telemetry"`
+	TeamID       string            `yaml:"TeamID"`
+	Identity     struct {
+		identity.TrustSource `yaml:",inline"`
+		identity.Profile     `yaml:",inline"`
+	} `yaml:"Identity"`
 }
 
 var ErrConfig = errors.New("configuration_invalid")
@@ -40,7 +40,7 @@ func LoadConfig(args []string) (Config, error) {
 		return Config{}, ErrConfig
 	}
 	var c Config
-	if local.LoadWithOptional(file, &c) != nil {
+	if local.Load(file, &c) != nil {
 		return Config{}, ErrConfig
 	}
 	return c, nil

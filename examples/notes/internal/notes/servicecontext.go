@@ -15,11 +15,11 @@ import (
 )
 
 type Config struct {
-	local.Config
-	Postgres        *postgres.Config
-	Cache           *redis.Config
-	TrustedClock    bool
-	ImmutableSource bool
+	local.Config    `yaml:",inline"`
+	Postgres        *postgres.Config `yaml:"Postgres"`
+	Cache           *redis.Config    `yaml:"Cache"`
+	TrustedClock    bool             `yaml:"TrustedClock"`
+	ImmutableSource bool             `yaml:"ImmutableSource"`
 }
 
 type ServiceContext struct {

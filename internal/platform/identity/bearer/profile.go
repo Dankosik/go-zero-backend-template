@@ -8,8 +8,8 @@ import (
 )
 
 type Profile struct {
-	ClientID string
-	Audience string
+	ClientID string `yaml:"ClientID"`
+	Audience string `yaml:"Audience"`
 }
 
 func (p Profile) Validate() error {
@@ -20,8 +20,8 @@ func (p Profile) Validate() error {
 }
 
 type DelegatedProfile struct {
-	DelegatorClientID string
-	Audience          string
+	DelegatorClientID string `yaml:"DelegatorClientID"`
+	Audience          string `yaml:"Audience"`
 }
 
 func (p DelegatedProfile) Validate() error {

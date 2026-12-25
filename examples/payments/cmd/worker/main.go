@@ -15,11 +15,11 @@ import (
 )
 
 type Config struct {
-	Postgres                 postgres.Config
-	Provider                 httpprovider.Config
-	Telemetry                *telemetry.Config
-	DispatchSettleWaitMillis int64 `json:",optional" yaml:"DispatchSettleWaitMillis"`
-	MaxDispatchAttempts      int64 `json:",optional" yaml:"MaxDispatchAttempts"`
+	Postgres                 postgres.Config     `yaml:"Postgres"`
+	Provider                 httpprovider.Config `yaml:"Provider"`
+	Telemetry                *telemetry.Config   `yaml:"Telemetry"`
+	DispatchSettleWaitMillis int64               `yaml:"DispatchSettleWaitMillis"`
+	MaxDispatchAttempts      int64               `yaml:"MaxDispatchAttempts"`
 }
 
 func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {

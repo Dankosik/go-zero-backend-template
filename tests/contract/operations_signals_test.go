@@ -1,9 +1,11 @@
 package contract_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +27,7 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 	"google.golang.org/grpc"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
@@ -101,8 +103,13 @@ func readPrometheusRules(t *testing.T, root string) prometheusRulesDoc {
 		t.Fatal(err)
 	}
 	var doc prometheusRulesDoc
-	if err := yaml.UnmarshalStrict(raw, &doc); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&doc); err != nil {
 		t.Fatal(err)
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected trailing YAML document: %v", err)
 	}
 	return doc
 }

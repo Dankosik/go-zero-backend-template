@@ -46,28 +46,68 @@ func (w failingWriter) Write([]byte) (int, error) {
 
 func TestLoadOneConfiguration(t *testing.T) {
 	t.Parallel()
+	type nestedCfg struct {
+		Window *uint32 `yaml:"WindowSeconds"`
+		Nested *struct {
+			Limit int `yaml:"Limit"`
+		} `yaml:"Nested"`
+	}
 	for _, tc := range []struct {
+		name  string
 		input string
 		valid bool
 	}{
-		{"WindowSeconds: 0\n", true},
-		{`{"WindowSeconds":0}`, true},
-		{"", false},
-		{"WindowSeconds: 0\n---\nWindowSeconds: 1", false},
-		{`{"WindowSeconds":0} {"WindowSeconds":1}`, false},
-		{"WindowSeconds: 0\nWindowSeconds: 1", false},
-		{"WindowSeconds: 0\nSecret: private-marker", false},
+		{"yaml", "WindowSeconds: 0\n", true},
+		{"json", `{"WindowSeconds":0}`, true},
+		{"nested", "WindowSeconds: 0\nNested:\n  Limit: 3\n", true},
+		{"empty", "", false},
+		{"null", "null\n", false},
+		{"tilde", "~\n", false},
+		{"empty_map", "{}\n", false},
+		{"scalar", "123\n", false},
+		{"sequence", "- WindowSeconds\n", false},
+		{"second_yaml", "WindowSeconds: 0\n---\nWindowSeconds: 1", false},
+		{"trailing_empty_doc", "WindowSeconds: 0\n---\n", false},
+		{"second_json", `{"WindowSeconds":0} {"WindowSeconds":1}`, false},
+		{"duplicate", "WindowSeconds: 0\nWindowSeconds: 1", false},
+		{"nested_duplicate", "WindowSeconds: 0\nNested:\n  Limit: 1\n  Limit: 2\n", false},
+		{"merged_duplicate", "WindowSeconds: 0\n<<: {WindowSeconds: 1}\n", false},
+		{"wrong_case", "windowseconds: 0\n", false},
+		{"unknown", "WindowSeconds: 0\nSecret: private-marker", false},
 	} {
-		var c struct {
-			Window *uint32 `yaml:"WindowSeconds"`
-		}
-		path := filepath.Join(t.TempDir(), "config")
-		if err := os.WriteFile(path, []byte(tc.input), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		err := recovery.Load(path, &c)
-		if tc.valid && (err != nil || c.Window == nil || *c.Window != 0) || !tc.valid && !errors.Is(err, recovery.ErrConfig) {
-			t.Errorf("load %q: %v", tc.input, err)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sentinel := uint32(99)
+			c := nestedCfg{Window: &sentinel}
+			path := filepath.Join(t.TempDir(), "config")
+			if err := os.WriteFile(path, []byte(tc.input), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := recovery.Load(path, &c)
+			if tc.valid {
+				if err != nil || c.Window == nil || *c.Window != 0 {
+					t.Fatalf("load %q: cfg=%+v err=%v", tc.input, c, err)
+				}
+				return
+			}
+			if !errors.Is(err, recovery.ErrConfig) {
+				t.Fatalf("load %q: got %v, want ErrConfig", tc.input, err)
+			}
+			if c.Window == nil || *c.Window != sentinel {
+				t.Fatalf("failed load %q mutated target: %+v", tc.input, c)
+			}
+		})
+	}
+
+	validPath := filepath.Join(t.TempDir(), "valid.yaml")
+	if err := os.WriteFile(validPath, []byte("WindowSeconds: 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var typedNil *nestedCfg
+	m := map[string]any{}
+	for _, target := range []any{nil, typedNil, nestedCfg{}, new(int), &m} {
+		if err := recovery.Load(validPath, target); !errors.Is(err, recovery.ErrConfig) {
+			t.Errorf("Load(%T) = %v, want ErrConfig", target, err)
 		}
 	}
 }

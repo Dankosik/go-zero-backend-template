@@ -27,7 +27,7 @@ func Main(file string, spaceID, actor int64, allowed func() bool) {
 
 func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
 	var c Config
-	if err := local.LoadWithOptional(file, &c); err != nil {
+	if err := local.Load(file, &c); err != nil {
 		return err
 	}
 

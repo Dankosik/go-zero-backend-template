@@ -726,7 +726,9 @@ func TestClientTimeoutsAndConfigDefaults(t *testing.T) {
 	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var loaded struct{ Mail resend.Config }
+	var loaded struct {
+		Mail resend.Config `yaml:"Mail"`
+	}
 	if err := local.Load(yamlPath, &loaded); err != nil {
 		t.Fatalf("local.Load with optional mail fields omitted failed: %v", err)
 	}

@@ -21,11 +21,11 @@ import (
 )
 
 type Config struct {
-	local.Config
-	Postgres    postgres.Config
-	Telemetry   *telemetry.Config
-	TenantID    string
-	PrincipalID string
+	local.Config `yaml:",inline"`
+	Postgres     postgres.Config   `yaml:"Postgres"`
+	Telemetry    *telemetry.Config `yaml:"Telemetry"`
+	TenantID     string            `yaml:"TenantID"`
+	PrincipalID  string            `yaml:"PrincipalID"`
 }
 
 var ErrConfig = errors.New("configuration_invalid")
@@ -59,7 +59,7 @@ func LoadConfig(args []string) (Config, error) {
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "", "payments api configuration")
 	var c Config
-	if flags.Parse(args) != nil || flags.NArg() != 0 || local.LoadWithOptional(*file, &c) != nil {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || local.Load(*file, &c) != nil {
 		return Config{}, ErrConfig
 	}
 	return c, nil

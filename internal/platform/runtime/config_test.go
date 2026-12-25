@@ -3,14 +3,19 @@ package local
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
 
 type ownerConfig struct {
-	Config
-	Peers   struct{ Rates Peer }
-	Display struct{ Prefix string }
+	Config `yaml:",inline"`
+	Peers  struct {
+		Rates Peer `yaml:"Rates"`
+	} `yaml:"Peers"`
+	Display struct {
+		Prefix string `yaml:"Prefix"`
+	} `yaml:"Display"`
 }
 
 func (c ownerConfig) Validate() error { return c.Peers.Rates.Validate(c.Config) }
@@ -34,47 +39,56 @@ Display:
 		accept      bool
 	}{
 		{"owner", valid, true},
+		{"document end marker", valid + "...\n", true},
 		{"extra", valid + "MaxBytez: 256\n", false},
 		{"embedded name", valid + "Config: {}\n", false},
 		{"unknown child", valid + "  Suffix: public\n", false},
 		{"missing required", strings.Replace(valid, "MaxBytes: 512\n", "", 1), false},
-		{"case", strings.Replace(valid, "MaxBytes", "maxbytes", 1), true},
+		{"wrong case listenon", strings.Replace(valid, "ListenOn", "listenon", 1), false},
+		{"wrong case maxbytes", strings.Replace(valid, "MaxBytes", "maxbytes", 1), false},
+		{"wrong case peer", strings.Replace(valid, "Rates:", "rates:", 1), false},
+		{"wrong case nested", strings.Replace(valid, "Prefix:", "prefix:", 1), false},
 		{"missing", strings.Replace(valid, "MaxBytes", "MaxBytez", 1), false},
 		{"duplicate", valid + "MaxBytes: 256\n", false},
 		{"duplicate case", valid + "maxbytes: 256\n", false},
 		{"nested duplicate", valid + "  Prefix: private\n", false},
 		{"nested case", valid + "  prefix: private\n", false},
-		{"lowercase peer", strings.Replace(valid, "Rates:", "rates:", 1), true},
 		{"ambiguous peer", strings.Replace(valid, "  Rates:", "  rates: {Target: 127.0.0.1:8083, TimeoutMillis: 400}\n  Rates:", 1), false},
 		{"ambiguous target", strings.Replace(valid, "    Target:", "    target: 127.0.0.1:8083\n    Target:", 1), false},
 		{"ambiguous timeout", strings.Replace(valid, "    TimeoutMillis:", "    timeoutmillis: 400\n    TimeoutMillis:", 1), false},
-		{"merged ambiguity", valid + "  <<: {prefix: private}\n", false},
+		{"merged duplicate", valid + "  <<: {Prefix: private}\n", false},
+		{"merged wrong case", valid + "  <<: {prefix: private}\n", false},
 		{"second", valid + "---\nMaxBytes: 256\n", false},
+		{"trailing empty doc", valid + "---\n", false},
 		{"self", strings.Replace(valid, "8081", "8080", 1), false},
 		{"address", strings.Replace(valid, "127.0.0.1", "0.0.0.0", 1), false},
 	} {
-		if err := os.WriteFile(file, []byte(tc.input), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		var c ownerConfig
-		err := Load(file, &c)
-		want := Peer{Target: "127.0.0.1:8081", TimeoutMillis: 500}
-		if (err == nil) != tc.accept || err == nil && (c.MaxBytes != 512 || c.Display.Prefix != "public" || c.Peers.Rates != want) {
-			t.Errorf("%s: config=%+v err=%v", tc.name, c, err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(file, []byte(tc.input), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var c ownerConfig
+			err := Load(file, &c)
+			want := Peer{Target: "127.0.0.1:8081", TimeoutMillis: 500}
+			if (err == nil) != tc.accept || err == nil && (c.MaxBytes != 512 || c.Display.Prefix != "public" || c.Peers.Rates != want) {
+				t.Errorf("%s: config=%+v err=%v", tc.name, c, err)
+			}
+		})
 	}
 }
 
 func TestLoadNestedSettings(t *testing.T) {
 	type target struct {
-		Address string `json:"Host"`
+		Address string `yaml:"Host"`
 	}
 	file := filepath.Join(t.TempDir(), "service.yml")
 	for _, tc := range []struct {
 		entry string
 		valid bool
 	}{
-		{"host: example.org", true},
+		{"Host: example.org", true},
+		{"host: example.org", false},
+		{"Host: example.org, Host: other.org", false},
 		{"Host: example.org, HOST: other.org", false},
 		{"Host: example.org, Address: other.org", false},
 		{"Host: example.org, wrong: 0", false},
@@ -83,7 +97,11 @@ func TestLoadNestedSettings(t *testing.T) {
 		if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		var c struct{ Group struct{ Targets []target } }
+		var c struct {
+			Group struct {
+				Targets []target `yaml:"Targets"`
+			} `yaml:"Group"`
+		}
 		err := Load(file, &c)
 		if (err == nil) != tc.valid || err == nil && (len(c.Group.Targets) != 1 || c.Group.Targets[0].Address != "example.org") {
 			t.Errorf("%s: config=%+v err=%v", tc.entry, c, err)
@@ -91,14 +109,28 @@ func TestLoadNestedSettings(t *testing.T) {
 	}
 }
 
-func TestLoadRequiresYAML(t *testing.T) {
-	for _, input := range []string{"null\n", "~\n"} {
+func TestLoadRequiresRegularNonEmptyYAMLMapping(t *testing.T) {
+	type limitConfig struct {
+		Limit int `yaml:"Limit"`
+	}
+	for _, ext := range []string{".yaml", ".yml"} {
+		file := filepath.Join(t.TempDir(), "service"+ext)
+		if err := os.WriteFile(file, []byte("Limit: 10\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var c limitConfig
+		if err := Load(file, &c); err != nil || c.Limit != 10 {
+			t.Fatalf("Load(%s) = (%+v, %v), want Limit=10", ext, c, err)
+		}
+	}
+	for _, input := range []string{"", "# comment only\n", "null\n", "~\n", "---\n", "{}\n", "123\n", "\"scalar\"\n", "- item\n"} {
 		file := filepath.Join(t.TempDir(), "service.yaml")
 		if err := os.WriteFile(file, []byte(input), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := LoadWithOptional(file, &struct{}{}); err == nil {
-			t.Error("accepted a null document")
+		var c limitConfig
+		if err := Load(file, &c); err == nil {
+			t.Errorf("accepted non-mapping or empty document %q", input)
 		}
 	}
 	for _, ext := range []string{".json", ".json5", ".toml", ""} {
@@ -110,10 +142,21 @@ func TestLoadRequiresYAML(t *testing.T) {
 		if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		var c struct{ Limit int }
+		var c limitConfig
 		if Load(file, &c) == nil {
 			t.Errorf("accepted %q input", ext)
 		}
+	}
+	dir := filepath.Join(t.TempDir(), "dir.yaml")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var c limitConfig
+	if Load(dir, &c) == nil {
+		t.Error("accepted directory named dir.yaml")
+	}
+	if Load(filepath.Join(t.TempDir(), "missing.yaml"), &c) == nil {
+		t.Error("accepted missing file")
 	}
 }
 
@@ -136,7 +179,9 @@ MaxBytes: 4096
 		if err := os.WriteFile(file, []byte(input), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		var c struct{ Server }
+		var c struct {
+			Server `yaml:",inline"`
+		}
 		if err := Load(file, &c); (err == nil) != (input == valid) {
 			t.Errorf("config %q: %v", input, err)
 		}
@@ -220,32 +265,37 @@ func TestPeerValidate(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsNilTarget(t *testing.T) {
+func TestLoadRejectsInvalidTargets(t *testing.T) {
+	type limitConfig struct {
+		Limit int `yaml:"Limit"`
+	}
 	file := filepath.Join(t.TempDir(), "service.yaml")
 	if err := os.WriteFile(file, []byte("Limit: 10\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var typedNil *struct{ Limit int }
-	for _, target := range []any{nil, typedNil, struct{ Limit int }{}} {
+	var valid limitConfig
+	if err := Load(file, &valid); err != nil || valid.Limit != 10 {
+		t.Fatalf("Load valid target = (%+v, %v), want Limit=10", valid, err)
+	}
+	var typedNil *limitConfig
+	m := map[string]any{}
+	for _, target := range []any{nil, typedNil, limitConfig{}, new(int), &m} {
 		if Load(file, target) == nil {
 			t.Errorf("Load accepted invalid target %T", target)
-		}
-		if LoadWithOptional(file, target) == nil {
-			t.Errorf("LoadWithOptional accepted invalid target %T", target)
 		}
 	}
 }
 
-func TestLoadWithOptionalStrictnessAndNilPointers(t *testing.T) {
+func TestLoadStrictnessPointersMapsAndSideEffectFree(t *testing.T) {
 	type optionalBlock struct {
-		Enabled bool
-		Limit   int64
+		Enabled bool  `yaml:"Enabled"`
+		Limit   int64 `yaml:"Limit"`
 	}
 	type optionalConfig struct {
-		Config
-		Optional *optionalBlock
-		Labels   map[string]string
-		Ignored  string `json:"-"`
+		Config   `yaml:",inline"`
+		Optional *optionalBlock    `yaml:"Optional"`
+		Labels   map[string]string `yaml:"Labels"`
+		Ignored  string            `yaml:"-"`
 	}
 	const valid = `Profile: local
 ListenOn: 127.0.0.1:8080
@@ -262,20 +312,24 @@ MaxBytes: 512
 		wantLimit int64
 	}{
 		{"omitted pointer", valid, true, false, 0},
-		{"lowercase field", strings.Replace(valid, "MaxBytes", "maxbytes", 1), true, false, 0},
+		{"null pointer", valid + "Optional: null\n", true, false, 0},
 		{"present pointer", valid + "Optional:\n  Enabled: true\n  Limit: 42\n", true, true, 42},
 		{"map keys", valid + "Labels:\n  Env: dev\n", true, false, 0},
+		{"lowercase field", strings.Replace(valid, "MaxBytes", "maxbytes", 1), false, false, 0},
 		{"unknown field", valid + "Extra: 1\n", false, false, 0},
 		{"embedded struct name", valid + "Config: {}\n", false, false, 0},
-		{"ignored json tag", valid + "Ignored: secret\n", false, false, 0},
+		{"ignored yaml tag", valid + "Ignored: secret\n", false, false, 0},
 		{"delimiter mismatch", strings.Replace(valid, "MaxBytes", "max_bytes", 1), false, false, 0},
-		{"unicode fold mismatch", strings.Replace(valid, "MaxBytes", "MaxByte\u017f", 1), false, false, 0},
-		{"kelvin fold map key", valid + "Labels:\n  \u212aey: dev\n", false, false, 0},
+		{"unicode long-s mismatch", strings.Replace(valid, "MaxBytes", "MaxByte\u017f", 1), false, false, 0},
+		{"unicode kelvin mismatch", strings.Replace(valid, "TimeoutMillis", "TimeoutMilli\u212a", 1), false, false, 0},
 		{"duplicate field", valid + "MaxBytes: 256\n", false, false, 0},
-		{"case collision", valid + "maxbytes: 256\n", false, false, 0},
-		{"map case collision", valid + "Labels:\n  Env: prod\n  env: dev\n", false, false, 0},
-		{"non-string key", valid + "1: bad\n", false, false, 0},
-		{"merged case collision", valid + "<<: {maxbytes: 256}\n", false, false, 0},
+		{"nested struct duplicate", valid + "Optional:\n  Enabled: true\n  Limit: 1\n  Limit: 2\n", false, false, 0},
+		{"map duplicate", valid + "Labels:\n  Env: prod\n  Env: dev\n", false, false, 0},
+		{"map alias duplicate", valid + "Labels:\n  &k Env: prod\n  *k: dev\n", false, false, 0},
+		{"non-string top key", valid + "1: bad\n", false, false, 0},
+		{"non-string map key", valid + "Labels:\n  1: bad\n", false, false, 0},
+		{"merged duplicate", valid + "<<: {MaxBytes: 256}\n", false, false, 0},
+		{"quoted merge key", valid + "\"<<\": {MaxBytes: 256}\n", false, false, 0},
 		{"int64 overflow", valid + "Optional:\n  Enabled: true\n  Limit: 9223372036854775808\n", false, false, 0},
 		{"validate failure", strings.Replace(valid, "Profile: local", "Profile: production", 1), false, false, 0},
 	} {
@@ -283,12 +337,20 @@ MaxBytes: 512
 			if err := os.WriteFile(file, []byte(tc.input), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			var c optionalConfig
-			err := LoadWithOptional(file, &c)
+			initial := optionalConfig{
+				Profile:  "sentinel",
+				MaxBytes: 999,
+				Labels:   map[string]string{"Keep": "yes"},
+			}
+			c := initial
+			err := Load(file, &c)
 			if (err == nil) != tc.accept {
-				t.Fatalf("LoadWithOptional = %v, want accept=%t (config=%+v)", err, tc.accept, c)
+				t.Fatalf("Load = %v, want accept=%t (config=%+v)", err, tc.accept, c)
 			}
 			if !tc.accept {
+				if !reflect.DeepEqual(c, initial) {
+					t.Fatalf("failed Load mutated target: got %+v, want %+v", c, initial)
+				}
 				return
 			}
 			if (c.Optional != nil) != tc.wantOpt {
@@ -298,41 +360,6 @@ MaxBytes: 512
 				t.Fatalf("Optional = %+v, want Enabled=true Limit=%d", c.Optional, tc.wantLimit)
 			}
 		})
-	}
-}
-
-func TestLoadSupportsGoZeroTagsAndRejectsUnicodeFoldMismatch(t *testing.T) {
-	type taggedConfig struct {
-		Name                 string
-		MaxWorkers           int `json:",default=4,range=[1:16]"` //nolint:staticcheck // SA5008: go-zero conf tag options
-		RequestTimeoutMillis int `json:",optional"`
-	}
-	file := filepath.Join(t.TempDir(), "tagged.yaml")
-	if err := os.WriteFile(file, []byte("Name: demo\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var loaded taggedConfig
-	if err := Load(file, &loaded); err != nil {
-		t.Fatalf("Load with default/range tags failed: %v", err)
-	}
-	if loaded.Name != "demo" || loaded.MaxWorkers != 4 || loaded.RequestTimeoutMillis != 0 {
-		t.Fatalf("loaded = %+v, want Name=demo MaxWorkers=4 RequestTimeoutMillis=0", loaded)
-	}
-	for _, input := range []string{
-		"Name: demo\nMaxWorker\u017f: 8\n",
-		"Name: demo\nMaxWor\u212aers: 8\n",
-		"Name: demo\nRequestTimeoutMilli\u017f: 500\n",
-	} {
-		if err := os.WriteFile(file, []byte(input), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		var folded taggedConfig
-		if err := Load(file, &folded); err == nil {
-			t.Fatalf("Load accepted Unicode case-folded key %q: %+v", input, folded)
-		}
-		if err := LoadWithOptional(file, &folded); err == nil {
-			t.Fatalf("LoadWithOptional accepted Unicode case-folded key %q: %+v", input, folded)
-		}
 	}
 }
 

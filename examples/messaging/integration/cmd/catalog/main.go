@@ -12,7 +12,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/conf"
 	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -76,7 +75,7 @@ func main() {
 func run(file string) (err error) {
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8090", TimeoutMillis: 500, MaxConcurrent: 32, MaxBytes: 4096}
 	if file != "" {
-		if err := conf.Load(file, &c); err != nil {
+		if err := local.Load(file, &c); err != nil {
 			return err
 		}
 	}

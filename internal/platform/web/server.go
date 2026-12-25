@@ -101,8 +101,8 @@ type Server struct {
 }
 
 type TLS struct {
-	CertFile string
-	KeyFile  string
+	CertFile string `yaml:"CertFile"`
+	KeyFile  string `yaml:"KeyFile"`
 }
 
 type Auth struct {
