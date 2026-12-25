@@ -23,7 +23,7 @@ First command needs Go only; integration tests require Docker and `just tools` N
 ```sh
 go test -count=1 ./examples/messaging/...
 export PATH="$PWD/.tools/bin:$PATH"
-go test -race -count=1 -tags=integration ./examples/messaging/... ./tests/resilience ./tests/compatibility/events ./tests/compatibility/jobs
+go test -race -count=1 -tags=integration ./examples/messaging/... ./tests/resilience ./tests/compatibility/messaging
 ```
 
 Run `just generate` after contract edits ([buf.gen.yaml](buf.gen.yaml)). Check existing readers against [retained events](../../tests/compatibility/events/README.md) and [job arguments](../../tests/compatibility/jobs/README.md) before deploying a new writer.

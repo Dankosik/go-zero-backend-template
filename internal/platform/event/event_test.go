@@ -60,6 +60,13 @@ func TestBinaryProfile(t *testing.T) {
 	} else if parsedAt, err := got.OccurredAt(); err != nil || !parsedAt.Equal(wantAt) {
 		t.Fatalf("escaped OccurredAt = (%v, %v), want %v", parsedAt, err, wantAt)
 	}
+	legacy.Header["Ce-Time"] = []string{"2026-12-20T23:02:03.123456789Z"}
+	wantNano := time.Date(2026, 12, 20, 23, 2, 3, 123456789, time.UTC)
+	if got, err := b.Parse(legacy); err != nil || got.TimeRaw != "2026-12-20T23:02:03.123456789Z" {
+		t.Fatalf("nanosecond occurrence lost %+v, error %v", got, err)
+	} else if parsedAt, err := got.OccurredAt(); err != nil || !parsedAt.Equal(wantNano) {
+		t.Fatalf("nanosecond OccurredAt = (%v, %v), want %v", parsedAt, err, wantNano)
+	}
 	if _, err := (event.Identity{TimeRaw: `"not-a-time"`}).OccurredAt(); !errors.Is(err, event.ErrInvalid) {
 		t.Fatalf("invalid OccurredAt returned %v, want ErrInvalid", err)
 	}

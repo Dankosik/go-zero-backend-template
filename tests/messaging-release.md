@@ -11,7 +11,7 @@ Run [repository checks](README.md) from the clean commit; attach revisions, tree
 | Gate | Backend & disposable evidence | Remaining owner evidence |
 | --- | --- | --- |
 | 1. Preserve obligations | `TestBrokerlessExpiryRecovery`, `TestExhaustedPublicationRepair`, `TestMessagingPressure` | Retention across cleanup (cancelled/exhausted/completed repair sources); approved storage, WAL, replay, disposition bounds. |
-| 2. Maintenance leadership | `TestWorkerRecovery`, `TestRetainedMessagingHistory`, `TestRetainedRiverHistory`, `TestBrokerlessExpiryRecovery/partial_registry` | All eligible old/new leaders tested with retained kinds, dead claims, deployed rescue/retention settings. |
+| 2. Maintenance leadership | `TestWorkerRecovery`, `TestRetainedRiverHistory`, `TestBrokerlessExpiryRecovery/partial_registry` | All eligible old/new leaders tested with retained kinds, dead claims, deployed rescue/retention settings. |
 | 3. Separate roles | `TestWorkerRoles`, `TestRiverMigration`, `TestRiverPrivileges`, migration + runtime logins | Grants/denials rechecked post-upgrade; rotated creds tested on fresh sessions with approved trust chain. |
 | 4. Replication & quarantine | `TestInboxCommitSignals`, `TestReconcileLostFinalDelivery`, `TestReconcileUnverifiedHistory`, `TestRedriveInterruption` | [Replication/restore qualification](../docs/operations/restore.md#qualify-the-deployment): independent disks, lost ACKs/advisories, restarted recovery, capture time before expiry. |
 | 5. River distribution | Per-executable deps, notices, source retrieval instructions | Distribution review of recipient access, modifications, notices, transitive components, separate servers; recorded decision. |

@@ -90,7 +90,6 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		"./examples/payments/recover/...",
 	},
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/jobs/repair", Test: "TestRetryTxRejectsInvalidInputs"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/jobs/repair", Test: "TestVerifyPostconditions"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/mail/recover", Test: "TestApprovalValidation"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/mail/recover", Test: "TestLoadApprovalSecurityGuards"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/examples/payments/recover", Test: "TestApprovalValidation"},

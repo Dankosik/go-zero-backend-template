@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,6 +11,31 @@ import (
 
 	"example.com/backend/internal/platform/runtime"
 )
+
+func TestCanceledBoundListener(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveBound(ctx, &http.Server{}, listener, time.Second) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("startup cancellation: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled startup waited for a future shutdown signal")
+	}
+	replacement, err := net.Listen("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal("canceled startup retained the listener")
+	}
+	replacement.Close()
+}
 
 func TestShutdownBudget(t *testing.T) {
 	for _, tc := range []struct {
