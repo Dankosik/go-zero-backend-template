@@ -2,12 +2,8 @@ package rpctls_test
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
-	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,92 +12,17 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpctls"
 )
 
-type certSpec struct {
-	name     string
-	sans     []string
-	eku      []x509.ExtKeyUsage
-	keyUsage x509.KeyUsage
-	isCA     bool
-}
-
-func writePKI(t *testing.T, now time.Time, specs ...certSpec) string {
-	t.Helper()
-	dir := t.TempDir()
-	write := func(name, kind string, data []byte) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	caPub, caKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		NotBefore:             now.Add(-time.Minute),
-		NotAfter:              now.Add(time.Hour),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageCertSign,
-	}
-	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, caPub, caKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	write("ca.pem", "CERTIFICATE", caDER)
-
-	for i, spec := range specs {
-		pub, key, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ku := spec.keyUsage
-		if ku == 0 {
-			ku = x509.KeyUsageDigitalSignature
-		}
-		tmpl := &x509.Certificate{
-			SerialNumber:          big.NewInt(int64(i) + 2),
-			NotBefore:             now.Add(-time.Minute),
-			NotAfter:              now.Add(time.Hour),
-			DNSNames:              spec.sans,
-			ExtKeyUsage:           spec.eku,
-			KeyUsage:              ku,
-			IsCA:                  spec.isCA,
-			BasicConstraintsValid: spec.isCA,
-		}
-		parent := ca
-		signer := caKey
-		if spec.isCA {
-			parent = tmpl
-			signer = key
-		}
-		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, pub, signer)
-		if err != nil {
-			t.Fatal(err)
-		}
-		write(spec.name+".pem", "CERTIFICATE", der)
-		if !spec.isCA {
-			keyDER, err := x509.MarshalPKCS8PrivateKey(key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			write(spec.name+".key", "PRIVATE KEY", keyDER)
-		}
-	}
-	return dir
-}
-
 func standardPKI(t *testing.T, now time.Time) string {
 	t.Helper()
-	return writePKI(t, now,
-		certSpec{name: "server", sans: []string{"server.test"}, eku: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
-		certSpec{name: "quotes.test", sans: []string{"quotes.test"}, eku: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
-		certSpec{name: "legacy", eku: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
-		certSpec{name: "ca-nosign", isCA: true, keyUsage: x509.KeyUsageDigitalSignature},
+	return peertest.WritePKI(t, now,
+		peertest.CertSpec{Name: "server", SANs: []string{"server.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
+		peertest.CertSpec{Name: "quotes.test", SANs: []string{"quotes.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+		peertest.CertSpec{Name: "legacy", EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+		peertest.CertSpec{Name: "ca-nosign", IsCA: true, KeyUsage: x509.KeyUsageDigitalSignature},
 	)
 }
 
@@ -147,13 +68,7 @@ func TestNormalizePeersAndMatchPeer(t *testing.T) {
 func TestCredentialsValidationAndTrustBundle(t *testing.T) {
 	now := time.Now()
 	dir := standardPKI(t, now)
-	files := func(name string) rpctls.TLS {
-		return rpctls.TLS{
-			CAFile:   filepath.Join(dir, "ca.pem"),
-			CertFile: filepath.Join(dir, name+".pem"),
-			KeyFile:  filepath.Join(dir, name+".key"),
-		}
-	}
+	files := func(name string) rpctls.TLS { return peertest.TLSFiles(dir, name) }
 
 	if creds, err := files("server").Credentials([]string{"quotes.test"}, x509.ExtKeyUsageAny); err == nil || creds != nil {
 		t.Fatalf("accepted invalid ExtKeyUsage: (%v, %v)", creds, err)
@@ -242,10 +157,10 @@ func TestCredentialsValidationAndTrustBundle(t *testing.T) {
 	})
 
 	t.Run("leaf_sans", func(t *testing.T) {
-		sanDir := writePKI(t, now,
-			certSpec{name: "wildcard_only", sans: []string{"*.backend.internal"}, eku: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
-			certSpec{name: "uppercase_only", sans: []string{"SERVER.TEST"}, eku: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
-			certSpec{name: "mixed_canonical", sans: []string{"*.backend.internal", "server.test"}, eku: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
+		sanDir := peertest.WritePKI(t, now,
+			peertest.CertSpec{Name: "wildcard_only", SANs: []string{"*.backend.internal"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
+			peertest.CertSpec{Name: "uppercase_only", SANs: []string{"SERVER.TEST"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
+			peertest.CertSpec{Name: "mixed_canonical", SANs: []string{"*.backend.internal", "server.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
 		)
 		for _, tc := range []struct {
 			name string
@@ -256,12 +171,7 @@ func TestCredentialsValidationAndTrustBundle(t *testing.T) {
 			{"mixed_canonical", true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				f := rpctls.TLS{
-					CAFile:   filepath.Join(sanDir, "ca.pem"),
-					CertFile: filepath.Join(sanDir, tc.name+".pem"),
-					KeyFile:  filepath.Join(sanDir, tc.name+".key"),
-				}
-				creds, err := f.Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
+				creds, err := peertest.TLSFiles(sanDir, tc.name).Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
 				if tc.ok != (err == nil && creds != nil) {
 					t.Fatalf("%s: got (%v, %v), want ok=%t", tc.name, creds, err, tc.ok)
 				}
@@ -271,20 +181,13 @@ func TestCredentialsValidationAndTrustBundle(t *testing.T) {
 }
 
 func TestCredentialsHandshakeEnforcesPeerAllowlist(t *testing.T) {
-	dir := writePKI(t, time.Now(),
-		certSpec{name: "server", sans: []string{"server.test"}, eku: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
-		certSpec{name: "portal", sans: []string{"portal.test", "extra.test"}, eku: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
-		certSpec{name: "both", sans: []string{"portal.test", "probe.test"}, eku: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
-		certSpec{name: "other", sans: []string{"other.test"}, eku: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+	dir := peertest.WritePKI(t, time.Now(),
+		peertest.CertSpec{Name: "server", SANs: []string{"server.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
+		peertest.CertSpec{Name: "portal", SANs: []string{"portal.test", "extra.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+		peertest.CertSpec{Name: "both", SANs: []string{"portal.test", "probe.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+		peertest.CertSpec{Name: "other", SANs: []string{"other.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
 	)
-	tlsFiles := func(name string) rpctls.TLS {
-		return rpctls.TLS{
-			CAFile:   filepath.Join(dir, "ca.pem"),
-			CertFile: filepath.Join(dir, name+".pem"),
-			KeyFile:  filepath.Join(dir, name+".key"),
-		}
-	}
-	serverCreds, err := tlsFiles("server").Credentials([]string{"portal.test", "probe.test"}, x509.ExtKeyUsageServerAuth)
+	serverCreds, err := peertest.TLSFiles(dir, "server").Credentials([]string{"portal.test", "probe.test"}, x509.ExtKeyUsageServerAuth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +200,7 @@ func TestCredentialsHandshakeEnforcesPeerAllowlist(t *testing.T) {
 		{"other", false},
 	} {
 		t.Run(tc.client, func(t *testing.T) {
-			clientCreds, err := tlsFiles(tc.client).Credentials([]string{"server.test"}, x509.ExtKeyUsageClientAuth)
+			clientCreds, err := peertest.TLSFiles(dir, tc.client).Credentials([]string{"server.test"}, x509.ExtKeyUsageClientAuth)
 			if err != nil {
 				t.Fatal(err)
 			}

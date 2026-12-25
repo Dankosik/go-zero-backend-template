@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/postgres/postgrestest"
 )
 
 const filePassword = " pgxTestCanary+%?&user=other@host "
@@ -35,38 +36,13 @@ func testFile(t *testing.T, name, contents string) string {
 
 func testConfig(t *testing.T) (context.Context, postgres.Config, *x509.Certificate) {
 	t.Helper()
-	for _, entry := range os.Environ() {
-		if key, _, _ := strings.Cut(entry, "="); strings.HasPrefix(key, "PG") {
-			t.Setenv(key, "")
-			if err := os.Unsetenv(key); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := &x509.Certificate{
-		SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback, net.IPv4(192, 0, 2, 1)},
-		DNSNames:    []string{"postgres.test"},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	postgrestest.UnsetEnv(t)
+	caFile, ca := postgrestest.WriteLoopbackCA(t, t.TempDir(), "CA +&sslmode=disable.pem", "postgres.test")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
 	return ctx, postgres.Config{
 		Address: "127.0.0.1:55432", Database: "ledger2", User: "ledger2_app", MaxConns: 1,
-		CAFile:       testFile(t, "CA +&sslmode=disable.pem", string(data)),
+		CAFile:       caFile,
 		PasswordFile: testFile(t, "password", filePassword+"\r\n"),
 	}, ca
 }

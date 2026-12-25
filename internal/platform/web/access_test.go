@@ -14,12 +14,11 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -146,16 +145,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 		_ = web.MustDegradedReason(marker)
 	}()
 
-	reader := sdkmetric.NewManualReader()
-	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	prevMeter := otel.GetMeterProvider()
-	otel.SetMeterProvider(meterProvider)
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prevMeter)
-		if err := meterProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Error(err)
-		}
-	})
+	reader := oteltest.RecordMetrics(t)
 
 	recorder := recordSpans(t)
 	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/items", Handler: func(w http.ResponseWriter, r *http.Request) {
@@ -210,22 +200,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 		t.Fatalf("unrecognized values reached span: %v", spans)
 	}
 
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(t.Context(), &rm); err != nil {
-		t.Fatal(err)
-	}
-	var degradedPoints []metricdata.DataPoint[int64]
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name == "http_degraded_responses_total" {
-				sum, ok := m.Data.(metricdata.Sum[int64])
-				if !ok {
-					t.Fatalf("unexpected metric data type %T", m.Data)
-				}
-				degradedPoints = sum.DataPoints
-			}
-		}
-	}
+	degradedPoints := oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "http_degraded_responses_total")
 	if len(degradedPoints) != 1 || degradedPoints[0].Value != 1 {
 		t.Fatalf("degraded metric points = %+v, want single count=1", degradedPoints)
 	}
@@ -239,16 +214,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 }
 
 func TestHTTPMetricsClassification(t *testing.T) {
-	reader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	prevMeter := otel.GetMeterProvider()
-	otel.SetMeterProvider(mp)
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prevMeter)
-		if err := mp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Error(err)
-		}
-	})
+	reader := oteltest.RecordMetrics(t)
 	logtest.Discard(t)
 
 	var isReady atomic.Bool
@@ -323,23 +289,10 @@ func TestHTTPMetricsClassification(t *testing.T) {
 		t.Fatalf("overload status = %d, want 503", overloaded.Code)
 	}
 
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(t.Context(), &rm); err != nil {
-		t.Fatal(err)
-	}
-	byName := map[string]metricdata.Metrics{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			byName[m.Name] = m
-		}
-	}
+	byName := oteltest.CollectMetrics(t, reader)
 
 	hasIntPoint := func(metricName string, want attribute.Set) bool {
-		sum, ok := byName[metricName].Data.(metricdata.Sum[int64])
-		if !ok {
-			t.Fatalf("missing int64 sum metric %s", metricName)
-		}
-		for _, dp := range sum.DataPoints {
+		for _, dp := range oteltest.IntSumPoints(t, byName, metricName) {
 			if dp.Attributes.Equals(&want) && dp.Value > 0 {
 				return true
 			}

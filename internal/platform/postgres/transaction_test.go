@@ -18,6 +18,7 @@ import (
 type unsentCommitError struct{ error }
 
 func TestWorkContext(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		op, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
@@ -74,6 +75,7 @@ func requireCommitResult(t *testing.T, got, outcome, cause error) {
 }
 
 func TestCommitOutcome(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		cause, outcome error
@@ -89,6 +91,7 @@ func TestCommitOutcome(t *testing.T) {
 		{"unrecognized_constraint", &pgconn.PgError{Code: "23514"}, postgres.ErrCommitUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			commits := 0
 			tx := transaction{commit: func(context.Context) error {
 				commits++
@@ -104,6 +107,7 @@ func TestCommitOutcome(t *testing.T) {
 }
 
 func TestCommitDeadlineAfterDispatch(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
@@ -116,6 +120,7 @@ func TestCommitDeadlineAfterDispatch(t *testing.T) {
 }
 
 func TestCanceledCommitAndBoundedRollback(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		parent, cancel := context.WithCancel(t.Context())
 		cancel()

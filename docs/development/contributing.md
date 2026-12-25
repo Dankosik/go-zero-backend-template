@@ -39,7 +39,7 @@
 
 Give every invariant one clear owner at the real boundary that makes the promise. Keep a test only if a plausible bug in handwritten production code turns it red and would slip past the owning layer:
 
-* **Platform packages:** Own standalone, Docker-free contracts so every platform package passes untagged unit tests when copied out into a product; never import test harnesses or cross-service flows.
+* **Platform packages:** Own standalone, Docker-free contracts so every platform package passes untagged unit tests when copied out into a product; never import test harnesses or cross-service flows. Co-located test-only helper packages inside a platform subtree may be imported only by tests, never by production packages.
 * **Reference examples:** Own example business rules, SQL schemas, role grants, and wiring without duplicating platform-package test matrices.
 * **Cross-boundary suites:** Own cross-process, authentication, contract, resilience, and end-to-end verification (end-to-end tests exercise real processes rather than direct database shortcuts).
 * **Adoption suites:** Own source-copy, module-rewrite, regeneration, and container-boundary checks.

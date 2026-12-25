@@ -499,23 +499,29 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = ln.Close() })
 		tlsLn := tls.NewListener(ln, &tls.Config{
 			MinVersion:   tls.VersionTLS12,
 			Certificates: []tls.Certificate{certSrv.TLS.Certificates[0]},
 		})
-		go func() {
+		var acceptWG sync.WaitGroup
+		acceptWG.Go(func() {
 			for {
 				conn, acceptErr := tlsLn.Accept()
 				if acceptErr != nil {
 					return
 				}
 				if tc, ok := conn.(*tls.Conn); ok {
-					_ = tc.HandshakeContext(context.Background())
+					hsCtx, cancelHS := context.WithTimeout(t.Context(), time.Second)
+					_ = tc.HandshakeContext(hsCtx)
+					cancelHS()
 				}
 				_ = conn.Close()
 			}
-		}()
+		})
+		t.Cleanup(func() {
+			_ = ln.Close()
+			acceptWG.Wait()
+		})
 		postTLSCl, err := providerhttp.NewClient(providerhttp.ClientConfig{CAFile: writeServerCA(t, certSrv), Timeout: time.Second})
 		if err != nil {
 			t.Fatal(err)

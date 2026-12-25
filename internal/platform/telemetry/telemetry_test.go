@@ -38,19 +38,15 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
 )
 
 func saveGlobals(t *testing.T) {
 	t.Helper()
-	prevTP := otel.GetTracerProvider()
-	prevMP := otel.GetMeterProvider()
-	prevProp := otel.GetTextMapPropagator()
+	oteltest.IsolateGlobals(t)
 	prevWriter := logx.Reset()
 	t.Cleanup(func() {
-		otel.SetTracerProvider(prevTP)
-		otel.SetMeterProvider(prevMP)
-		otel.SetTextMapPropagator(prevProp)
 		logx.SetWriter(prevWriter)
 	})
 }
@@ -240,20 +236,16 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 		t.Fatalf("telemetry shutdown failed: %v", err)
 	}
 
-	tracePayloads, metricPayloads := captured.snapshot()
-	if len(tracePayloads) == 0 || len(metricPayloads) == 0 {
-		t.Fatalf("expected exported OTLP traces (%d) and metrics (%d)", len(tracePayloads), len(metricPayloads))
+	traceReqs, metricReqs := unmarshalOTLP(t, captured)
+	if len(traceReqs) == 0 || len(metricReqs) == 0 {
+		t.Fatalf("expected exported OTLP traces (%d) and metrics (%d)", len(traceReqs), len(metricReqs))
 	}
 
 	var spanNames []string
 	var combined strings.Builder
 	logOut := logs.String()
 	combined.WriteString(logOut)
-	for _, raw := range tracePayloads {
-		var req coltracepb.ExportTraceServiceRequest
-		if err := proto.Unmarshal(raw, &req); err != nil {
-			t.Fatal(err)
-		}
+	for _, req := range traceReqs {
 		combined.WriteString(req.String())
 		for _, rs := range req.GetResourceSpans() {
 			for _, ss := range rs.GetScopeSpans() {
@@ -264,11 +256,7 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 		}
 	}
 	metricNames := map[string]bool{}
-	for _, raw := range metricPayloads {
-		var req colmetricspb.ExportMetricsServiceRequest
-		if err := proto.Unmarshal(raw, &req); err != nil {
-			t.Fatal(err)
-		}
+	for _, req := range metricReqs {
 		combined.WriteString(req.String())
 		for _, rm := range req.GetResourceMetrics() {
 			for _, sm := range rm.GetScopeMetrics() {
@@ -345,10 +333,32 @@ func TestOTLPExportAssignsDistinctOpaqueInstanceIDs(t *testing.T) {
 	}
 }
 
+func unmarshalOTLP(t *testing.T, capture *collectorCapture) ([]*coltracepb.ExportTraceServiceRequest, []*colmetricspb.ExportMetricsServiceRequest) {
+	t.Helper()
+	traces, metrics := capture.snapshot()
+	traceReqs := make([]*coltracepb.ExportTraceServiceRequest, len(traces))
+	for i, raw := range traces {
+		req := new(coltracepb.ExportTraceServiceRequest)
+		if err := proto.Unmarshal(raw, req); err != nil {
+			t.Fatal(err)
+		}
+		traceReqs[i] = req
+	}
+	metricReqs := make([]*colmetricspb.ExportMetricsServiceRequest, len(metrics))
+	for i, raw := range metrics {
+		req := new(colmetricspb.ExportMetricsServiceRequest)
+		if err := proto.Unmarshal(raw, req); err != nil {
+			t.Fatal(err)
+		}
+		metricReqs[i] = req
+	}
+	return traceReqs, metricReqs
+}
+
 func resourceInstanceIDs(t *testing.T, capture *collectorCapture, wantService string) (traceIDs, metricIDs map[string]bool) {
 	t.Helper()
 	traceIDs, metricIDs = map[string]bool{}, map[string]bool{}
-	traces, metrics := capture.snapshot()
+	traceReqs, metricReqs := unmarshalOTLP(t, capture)
 	checkResource := func(kind string, attrs []*commonpb.KeyValue, dst map[string]bool) {
 		var service, instance string
 		for _, kv := range attrs {
@@ -364,20 +374,12 @@ func resourceInstanceIDs(t *testing.T, capture *collectorCapture, wantService st
 		}
 		dst[instance] = true
 	}
-	for _, raw := range traces {
-		var req coltracepb.ExportTraceServiceRequest
-		if err := proto.Unmarshal(raw, &req); err != nil {
-			t.Fatal(err)
-		}
+	for _, req := range traceReqs {
 		for _, rs := range req.GetResourceSpans() {
 			checkResource("trace", rs.GetResource().GetAttributes(), traceIDs)
 		}
 	}
-	for _, raw := range metrics {
-		var req colmetricspb.ExportMetricsServiceRequest
-		if err := proto.Unmarshal(raw, &req); err != nil {
-			t.Fatal(err)
-		}
+	for _, req := range metricReqs {
 		for _, rm := range req.GetResourceMetrics() {
 			checkResource("metric", rm.GetResource().GetAttributes(), metricIDs)
 		}
@@ -427,15 +429,20 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string
 	}
 }
 
+func newLoopbackTLSServer(t *testing.T, tlsCfg *tls.Config, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = tlsCfg
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 func decodeOTLPNames(t *testing.T, capture *collectorCapture) (spans map[string]bool, metrics map[string]bool) {
 	t.Helper()
 	spans, metrics = map[string]bool{}, map[string]bool{}
-	tracePayloads, metricPayloads := capture.snapshot()
-	for _, raw := range tracePayloads {
-		var req coltracepb.ExportTraceServiceRequest
-		if err := proto.Unmarshal(raw, &req); err != nil {
-			t.Fatal(err)
-		}
+	traceReqs, metricReqs := unmarshalOTLP(t, capture)
+	for _, req := range traceReqs {
 		for _, rs := range req.GetResourceSpans() {
 			for _, ss := range rs.GetScopeSpans() {
 				for _, sp := range ss.GetSpans() {
@@ -444,11 +451,7 @@ func decodeOTLPNames(t *testing.T, capture *collectorCapture) (spans map[string]
 			}
 		}
 	}
-	for _, raw := range metricPayloads {
-		var req colmetricspb.ExportMetricsServiceRequest
-		if err := proto.Unmarshal(raw, &req); err != nil {
-			t.Fatal(err)
-		}
+	for _, req := range metricReqs {
 		for _, rm := range req.GetResourceMetrics() {
 			for _, sm := range rm.GetScopeMetrics() {
 				for _, m := range sm.GetMetrics() {
@@ -641,17 +644,14 @@ func TestOTLPRejectsTLS12Collector(t *testing.T) {
 
 	cert, caFile := newLoopbackCert(t)
 	var hits atomic.Int32
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	srv.TLS = &tls.Config{
+	srv := newLoopbackTLSServer(t, &tls.Config{
 		MinVersion:   tls.VersionTLS12,
 		MaxVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{cert},
-	}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
+	}, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
 
 	endpoint := strings.TrimPrefix(srv.URL, "https://")
 	rt, err := telemetry.Start(t.Context(), "invitations", telemetry.Config{
@@ -696,22 +696,16 @@ func TestOTLPDoesNotFollowRedirects(t *testing.T) {
 
 	cert, caFile := newLoopbackCert(t)
 	var targetHits atomic.Int32
-	targetSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	targetSrv := newLoopbackTLSServer(t, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}, func(w http.ResponseWriter, _ *http.Request) {
 		targetHits.Add(1)
 		w.WriteHeader(http.StatusOK)
-	}))
-	targetSrv.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
-	targetSrv.StartTLS()
-	t.Cleanup(targetSrv.Close)
+	})
 
 	var redirectHits atomic.Int32
-	redirectSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	redirectSrv := newLoopbackTLSServer(t, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}, func(w http.ResponseWriter, r *http.Request) {
 		redirectHits.Add(1)
 		http.Redirect(w, r, targetSrv.URL+r.URL.Path, http.StatusFound)
-	}))
-	redirectSrv.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
-	redirectSrv.StartTLS()
-	t.Cleanup(redirectSrv.Close)
+	})
 
 	rt, err := telemetry.Start(t.Context(), "invitations", telemetry.Config{
 		Enabled:          true,
@@ -767,7 +761,7 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 
 			cert, caFile := newLoopbackCert(t)
 			var traceHits, metricHits atomic.Int32
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := newLoopbackTLSServer(t, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}, func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				w.Header().Set("Content-Type", "application/x-protobuf")
 				w.WriteHeader(http.StatusOK)
@@ -780,10 +774,7 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 				if tc.bigPath == "" || r.URL.Path == tc.bigPath {
 					_, _ = w.Write(tc.payload)
 				}
-			}))
-			srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
-			srv.StartTLS()
-			t.Cleanup(srv.Close)
+			})
 
 			rt, err := telemetry.Start(t.Context(), "invitations", telemetry.Config{
 				Enabled:          true,
@@ -826,7 +817,7 @@ func TestOTLPPostTLSHangRespectsExportTimeoutAndShutdown(t *testing.T) {
 	entered := make(chan struct{}, 16)
 	aborted := make(chan struct{}, 16)
 	release := make(chan struct{})
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newLoopbackTLSServer(t, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		select {
 		case entered <- struct{}{}:
@@ -841,13 +832,8 @@ func TestOTLPPostTLSHangRespectsExportTimeoutAndShutdown(t *testing.T) {
 		case <-release:
 			w.WriteHeader(http.StatusOK)
 		}
-	}))
-	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
-	srv.StartTLS()
-	t.Cleanup(func() {
-		close(release)
-		srv.Close()
 	})
+	t.Cleanup(func() { close(release) })
 
 	endpoint := strings.TrimPrefix(srv.URL, "https://")
 	rt, err := telemetry.Start(t.Context(), "invitations", telemetry.Config{

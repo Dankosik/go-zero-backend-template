@@ -6,23 +6,14 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 func TestAttemptCorrelation(t *testing.T) {
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	defer func() {
-		if err := provider.Shutdown(t.Context()); err != nil {
-			t.Error(err)
-		}
-	}()
-	defer otel.SetTracerProvider(otel.GetTracerProvider())
-	otel.SetTracerProvider(provider)
-	http, request := provider.Tracer("api").Start(t.Context(), "create")
+	recorder := oteltest.RecordSpans(t)
+	http, request := otel.Tracer("api").Start(t.Context(), "create")
 	request.End()
 	parent := correlation.Traceparent(http)
 	deadline := time.Now().Add(time.Minute)

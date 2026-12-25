@@ -14,12 +14,10 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
-	"go.opentelemetry.io/otel"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
@@ -232,16 +230,7 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 }
 
 func TestAdmissionCorrelatesTraceAndOpRef(t *testing.T) {
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(provider)
-	t.Cleanup(func() {
-		otel.SetTracerProvider(prev)
-		if err := provider.Shutdown(context.Background()); err != nil {
-			t.Error(err)
-		}
-	})
+	recorder := oteltest.RecordSpans(t)
 	log := logtest.NewCollector(t)
 	const parentTrace = "0123456789abcdef0123456789abcdef"
 	const parentSpan = "0123456789abcdef"
@@ -431,31 +420,23 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 	})
 
 	t.Run("guard_next_rejects_duplicate_call_and_cancels_after_work", func(t *testing.T) {
-		log := logtest.NewCollector(t)
-		local.InstallSafeLogger()
 		workCalls := 0
-		bw := boundedWorker[testBoundedArgs]{
-			Worker: &testBoundedWorker{
-				mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-					return []rivertype.WorkerMiddleware{
-						river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-							if err := next(ctx); err != nil {
-								return err
-							}
-							_ = next(ctx)
-							return nil
-						}),
-					}
-				},
-				work: func(context.Context, *river.Job[testBoundedArgs]) error {
-					workCalls++
-					return nil
-				},
+		log, err := runBoundedAttempt(t, &testBoundedWorker{
+			mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+				return []rivertype.WorkerMiddleware{
+					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+						if err := next(ctx); err != nil {
+							return err
+						}
+						_ = next(ctx)
+						return nil
+					}),
+				}
 			},
-			admission: &admission{done: t.Context().Done()},
-		}
-		err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
-			return bw.Work(ctx, &river.Job[testBoundedArgs]{})
+			work: func(context.Context, *river.Job[testBoundedArgs]) error {
+				workCalls++
+				return nil
+			},
 		})
 		if workCalls != 1 {
 			t.Fatalf("workCalls = %d, want 1", workCalls)
@@ -463,47 +444,27 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		if _, ok := errors.AsType[*river.JobCancelError](err); !ok || errors.Unwrap(err).Error() != "job_failed" {
 			t.Fatalf("duplicate next returned %v, want JobCancel(job_failed)", err)
 		}
-		var entry struct {
-			Outcome string `json:"outcome"`
-			Reason  string `json:"reason"`
-		}
-		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != "job_failed" {
-			t.Fatalf("unexpected log %s", log.String())
-		}
+		assertAttemptLog(t, log, "cancelled", "job_failed", "")
 	})
 
 	t.Run("middleware_cannot_downgrade_work_job_cancel_to_retry", func(t *testing.T) {
-		log := logtest.NewCollector(t)
-		local.InstallSafeLogger()
-		bw := boundedWorker[testBoundedArgs]{
-			Worker: &testBoundedWorker{
-				mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-					return []rivertype.WorkerMiddleware{
-						river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-							_ = next(ctx)
-							return errors.New("cleanup error private")
-						}),
-					}
-				},
-				work: func(context.Context, *river.Job[testBoundedArgs]) error {
-					return river.JobCancel(testReasonError("mail_conflict"))
-				},
+		log, err := runBoundedAttempt(t, &testBoundedWorker{
+			mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+				return []rivertype.WorkerMiddleware{
+					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+						_ = next(ctx)
+						return errors.New("cleanup error private")
+					}),
+				}
 			},
-			admission: &admission{done: t.Context().Done()},
-		}
-		err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
-			return bw.Work(ctx, &river.Job[testBoundedArgs]{})
+			work: func(context.Context, *river.Job[testBoundedArgs]) error {
+				return river.JobCancel(testReasonError("mail_conflict"))
+			},
 		})
 		if _, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(err, safeTokenError("mail_conflict")) {
 			t.Fatalf("downgraded work cancel returned %v, want JobCancel(mail_conflict)", err)
 		}
-		var entry struct {
-			Outcome string `json:"outcome"`
-			Reason  string `json:"reason"`
-		}
-		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != "mail_conflict" {
-			t.Fatalf("unexpected log %s", log.String())
-		}
+		assertAttemptLog(t, log, "cancelled", "mail_conflict", "private")
 	})
 
 	t.Run("live_context_canceled_error_consumes_attempt", func(t *testing.T) {
@@ -516,13 +477,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		if !errors.Is(err, errFailed) {
 			t.Fatalf("live context canceled error returned %v, want errFailed", err)
 		}
-		var entry struct {
-			Outcome string `json:"outcome"`
-			Reason  string `json:"reason"`
-		}
-		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "failed" || entry.Reason != "job_failed" || strings.Contains(log.String(), "private") {
-			t.Fatalf("unexpected live context canceled log %s", log.String())
-		}
+		assertAttemptLog(t, log, "failed", "job_failed", "private")
 	})
 
 	t.Run("non_comparable_context_cause_preserves_inner_reason", func(t *testing.T) {
@@ -538,44 +493,23 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		if !errors.Is(err, safeTokenError("payment_unconfirmed")) {
 			t.Fatalf("non-comparable cause returned %v, want payment_unconfirmed", err)
 		}
-		var entry struct {
-			Outcome string `json:"outcome"`
-			Reason  string `json:"reason"`
-		}
-		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "failed" || entry.Reason != "payment_unconfirmed" || strings.Contains(log.String(), "private") {
-			t.Fatalf("unexpected non-comparable cause log %s", log.String())
-		}
+		assertAttemptLog(t, log, "failed", "payment_unconfirmed", "private")
 	})
 
 	t.Run("nil_middleware_element_fails_closed", func(t *testing.T) {
-		log := logtest.NewCollector(t)
-		local.InstallSafeLogger()
-		bw := boundedWorker[testBoundedArgs]{
-			Worker: &testBoundedWorker{
-				mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-					return []rivertype.WorkerMiddleware{nil}
-				},
-				work: func(context.Context, *river.Job[testBoundedArgs]) error {
-					t.Fatal("worker entered despite nil middleware")
-					return nil
-				},
+		log, err := runBoundedAttempt(t, &testBoundedWorker{
+			mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+				return []rivertype.WorkerMiddleware{nil}
 			},
-			admission: &admission{done: t.Context().Done()},
-		}
-		err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(context.Context) error {
-			t.Fatal("next entered despite nil middleware")
-			return nil
+			work: func(context.Context, *river.Job[testBoundedArgs]) error {
+				t.Fatal("worker entered despite nil middleware")
+				return nil
+			},
 		})
 		if !errors.Is(err, errFailed) {
 			t.Fatalf("nil middleware returned %v, want errFailed", err)
 		}
-		var entry struct {
-			Outcome string `json:"outcome"`
-			Reason  string `json:"reason"`
-		}
-		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "failed" || entry.Reason != "job_failed" {
-			t.Fatalf("unexpected nil middleware log %s", log.String())
-		}
+		assertAttemptLog(t, log, "failed", "job_failed", "")
 	})
 }
 

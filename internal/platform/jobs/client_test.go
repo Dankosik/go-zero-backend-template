@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/postgres/postgrestest"
 )
 
 type args struct{}
@@ -57,11 +57,7 @@ func assertRegistryPassedToStartup(t *testing.T, err error) {
 }
 
 func TestWorkerRefusesEmptyRegistryAndEarlyStop(t *testing.T) {
-	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/orders?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool.Close()
+	pool := postgrestest.ClosedPool(t)
 
 	registry := jobs.NewRegistry()
 	if err := jobs.Run(t.Context(), nil, registry); !errors.Is(err, jobs.ErrRegistry) {
@@ -116,11 +112,7 @@ func TestWorkerRefusesEmptyRegistryAndEarlyStop(t *testing.T) {
 }
 
 func TestWorkerRejectsUnsupportedExtensionsAndNilWorkers(t *testing.T) {
-	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/orders?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool.Close()
+	pool := postgrestest.ClosedPool(t)
 	t.Run("job_args_with_hooks", func(t *testing.T) {
 		r := jobs.NewRegistry()
 		jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[argsWithHooks]) error { return nil }))
@@ -161,11 +153,7 @@ func TestWorkerRejectsUnsupportedExtensionsAndNilWorkers(t *testing.T) {
 }
 
 func TestRegistryZeroValueValidationAndReuse(t *testing.T) {
-	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/orders?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool.Close()
+	pool := postgrestest.ClosedPool(t)
 
 	t.Run("zero_value_registry_reusable_across_runs", func(t *testing.T) {
 		var r jobs.Registry

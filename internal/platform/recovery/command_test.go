@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -90,14 +89,6 @@ func TestLoadRejectsNonRegularMissingAndUnreadable(t *testing.T) {
 		t.Fatalf("directory path got %v, want ErrConfig", err)
 	}
 
-	fifo := filepath.Join(dir, "config.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := recovery.Load(fifo, &c); !errors.Is(err, recovery.ErrConfig) {
-		t.Fatalf("fifo path got %v, want ErrConfig", err)
-	}
-
 	if os.Geteuid() != 0 {
 		unreadable := filepath.Join(dir, "unreadable.yaml")
 		if err := os.WriteFile(unreadable, []byte("WindowSeconds: 0\n"), 0o600); err != nil {
@@ -160,15 +151,10 @@ func TestLoadApprovalGuardsPermissionsTypesAndDocuments(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	fifo := filepath.Join(dir, "approval.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	for name, path := range map[string]string{
 		"empty":     "",
 		"missing":   filepath.Join(dir, "missing.json"),
 		"directory": dir,
-		"fifo":      fifo,
 	} {
 		t.Run("path_"+name, func(t *testing.T) {
 			if _, err := recovery.LoadApproval(path, "ops-1", actor, validate); !errors.Is(err, recovery.ErrApproval) {

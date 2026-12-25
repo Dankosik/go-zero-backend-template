@@ -3,17 +3,13 @@ package relay
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +27,8 @@ import (
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/postgres/postgrestest"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
 )
 
@@ -61,70 +59,11 @@ func validRunner() Runner {
 
 func isolateRelayTelemetry(t *testing.T) {
 	t.Helper()
-	prevTP := otel.GetTracerProvider()
-	prevMP := otel.GetMeterProvider()
-	prevProp := otel.GetTextMapPropagator()
+	oteltest.IsolateGlobals(t)
 	otel.SetMeterProvider(noop.NewMeterProvider())
-	t.Cleanup(func() {
-		otel.SetTracerProvider(prevTP)
-		otel.SetMeterProvider(prevMP)
-		otel.SetTextMapPropagator(prevProp)
-	})
 }
 
-func writeTestPGFixture(t *testing.T) (addr, caPath, passPath string) {
-	t.Helper()
-	for _, entry := range os.Environ() {
-		if key, _, _ := strings.Cut(entry, "="); strings.HasPrefix(key, "PG") {
-			t.Setenv(key, "")
-			if err := os.Unsetenv(key); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := &x509.Certificate{
-		SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	caPath = filepath.Join(dir, "ca.pem")
-	passPath = filepath.Join(dir, "password")
-	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(passPath, []byte("relay-secret-pass-canary\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr = ln.Addr().String()
-	_ = ln.Close()
-	return addr, caPath, passPath
-}
-
-func validPGConfig(owner, addr, caPath, passPath string) postgres.Config {
-	return postgres.Config{
-		Address:      addr,
-		Database:     owner,
-		User:         owner + "_worker",
-		PasswordFile: passPath,
-		CAFile:       caPath,
-		MaxConns:     1,
-	}
-}
-
-func writeRelayYAML(t *testing.T, owner, addr, caPath, passPath, extra string) string {
+func writeRelayYAML(t *testing.T, owner string, fix postgrestest.Fixture, extra string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "relay.yaml")
 	content := fmt.Sprintf(`Postgres:
@@ -140,22 +79,11 @@ JetStream:
   CertFile: %s
   KeyFile: %s
   InboxPrefix: _INBOX.%s_pub
-%s`, addr, owner, owner, passPath, caPath, caPath, caPath, passPath, owner, extra)
+%s`, fix.Address, owner, owner, fix.PasswordFile, fix.CAFile, fix.CAFile, fix.CAFile, fix.PasswordFile, owner, extra)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
-}
-
-func isClosedPool(pool *pgxpool.Pool) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	conn, err := pool.Acquire(ctx)
-	if conn != nil {
-		conn.Release()
-		return false
-	}
-	return err != nil && strings.Contains(err.Error(), "closed pool")
 }
 
 func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
@@ -198,11 +126,7 @@ func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
 	}
 
 	t.Run("routes_map_is_cloned_on_resolve", func(t *testing.T) {
-		pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/orders?sslmode=disable")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer pool.Close()
+		pool := postgrestest.UnreachablePool(t)
 
 		routes := outbox.Routes{testBinding(): "ORDERS"}
 		r := Runner{Owner: "orders", ServiceName: "orders-worker", Routes: routes, Register: SingleQueue(1)}
@@ -236,11 +160,7 @@ func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
 }
 
 func TestRunWithPublisherFailClosedAndErrorClassification(t *testing.T) {
-	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/orders?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := postgrestest.UnreachablePool(t)
 
 	t.Run("nil_inputs_and_pre_done_context", func(t *testing.T) {
 		checkCalls := 0
@@ -377,14 +297,14 @@ func TestRunStartupOrderAndShutdownCleanup(t *testing.T) {
 
 	t.Run("invalid_enabled_telemetry_rejected_before_postgres_or_access", func(t *testing.T) {
 		isolateRelayTelemetry(t)
-		addr, caPath, passPath := writeTestPGFixture(t)
+		fix := postgrestest.WriteFixture(t, "relay-secret-pass-canary\n")
 		r := validRunner()
 		r.CheckAccess = func(context.Context, *pgxpool.Pool) error {
 			t.Fatal("CheckAccess entered despite invalid telemetry")
 			return nil
 		}
 		cfg := Config{
-			Postgres:  validPGConfig("orders", addr, caPath, passPath),
+			Postgres:  fix.Config("orders", "orders_worker"),
 			Telemetry: &telemetry.Config{Enabled: true, Endpoint: "https://bad.test:4318", SampleRatio: 1},
 		}
 		if err := r.Run(t.Context(), cfg); !errors.Is(err, telemetry.ErrConfig) {
@@ -394,14 +314,14 @@ func TestRunStartupOrderAndShutdownCleanup(t *testing.T) {
 
 	t.Run("access_failure_skips_jetstream_and_closes_pool", func(t *testing.T) {
 		isolateRelayTelemetry(t)
-		addr, caPath, passPath := writeTestPGFixture(t)
+		fix := postgrestest.WriteFixture(t, "relay-secret-pass-canary\n")
 		jsLn, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer jsLn.Close()
 		var brokerDials atomic.Int32
-		go func() {
+		var acceptWG sync.WaitGroup
+		acceptWG.Go(func() {
 			for {
 				conn, acceptErr := jsLn.Accept()
 				if acceptErr != nil {
@@ -410,7 +330,11 @@ func TestRunStartupOrderAndShutdownCleanup(t *testing.T) {
 				brokerDials.Add(1)
 				_ = conn.Close()
 			}
-		}()
+		})
+		t.Cleanup(func() {
+			_ = jsLn.Close()
+			acceptWG.Wait()
+		})
 
 		var poolRef atomic.Pointer[pgxpool.Pool]
 		r := validRunner()
@@ -419,12 +343,12 @@ func TestRunStartupOrderAndShutdownCleanup(t *testing.T) {
 			return jobs.ErrAccess
 		}
 		cfg := Config{
-			Postgres: validPGConfig("orders", addr, caPath, passPath),
+			Postgres: fix.Config("orders", "orders_worker"),
 			JetStream: broker.Config{
 				URL:         "tls://" + jsLn.Addr().String(),
-				CAFile:      caPath,
-				CertFile:    caPath,
-				KeyFile:     passPath,
+				CAFile:      fix.CAFile,
+				CertFile:    fix.CAFile,
+				KeyFile:     fix.PasswordFile,
 				InboxPrefix: "_INBOX.orders_pub",
 			},
 		}
@@ -434,17 +358,17 @@ func TestRunStartupOrderAndShutdownCleanup(t *testing.T) {
 		if brokerDials.Load() != 0 {
 			t.Fatalf("JetStream dialed %d times despite CheckAccess failure", brokerDials.Load())
 		}
-		if pool := poolRef.Load(); pool == nil || !isClosedPool(pool) {
+		if pool := poolRef.Load(); pool == nil || !postgrestest.IsClosedPool(t.Context(), pool) {
 			t.Fatal("pool was not closed after CheckAccess failure")
 		}
 	})
 }
 
 func TestExecuteFlagsRedactionAndReasonPrecedence(t *testing.T) {
-	addr, caPath, passPath := writeTestPGFixture(t)
+	fix := postgrestest.WriteFixture(t, "relay-secret-pass-canary\n")
 	const canaryMarker = "RELAY_CONFIG_CANARY"
-	validPath := writeRelayYAML(t, "orders", addr, caPath, passPath, "")
-	invalidYAML := writeRelayYAML(t, "orders", addr, caPath, passPath, canaryMarker+": leak\n")
+	validPath := writeRelayYAML(t, "orders", fix, "")
+	invalidYAML := writeRelayYAML(t, "orders", fix, canaryMarker+": leak\n")
 
 	t.Run("invalid_spec_reports_registry_invalid", func(t *testing.T) {
 		var stderr bytes.Buffer

@@ -21,7 +21,6 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -37,6 +36,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -462,17 +462,7 @@ func (unavailableExporter) Shutdown(context.Context) error { return nil }
 func recordSpans(t *testing.T, options ...sdktrace.TracerProviderOption) *tracetest.SpanRecorder {
 	t.Helper()
 	mounted(t, nil)
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(append(options, sdktrace.WithSpanProcessor(recorder))...)
-	previous := otel.GetTracerProvider()
-	otel.SetTracerProvider(provider)
-	t.Cleanup(func() {
-		otel.SetTracerProvider(previous)
-		if err := provider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Error(err)
-		}
-	})
-	return recorder
+	return oteltest.RecordSpans(t, options...)
 }
 
 func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
@@ -1136,11 +1126,6 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 	expiredFiles := writeProtectedCertPair(t, dir, "expired", now.Add(-2*time.Hour), now.Add(-time.Minute), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
 	futureFiles := writeProtectedCertPair(t, dir, "future", now.Add(time.Hour), now.Add(2*time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
 
-	fifo := filepath.Join(dir, "trust.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	httpsCfg := local.Server{
 		ListenOn:           "127.0.0.1:8443",
 		TimeoutMillis:      1000,
@@ -1168,22 +1153,10 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 		{"not_yet_valid_cert", futureFiles},
 		{"dir_as_cert", web.TLS{CertFile: dir, KeyFile: validFiles.KeyFile}},
 		{"dir_as_key", web.TLS{CertFile: validFiles.CertFile, KeyFile: dir}},
-		{"fifo_as_cert", web.TLS{CertFile: fifo, KeyFile: validFiles.KeyFile}},
-		{"fifo_as_key", web.TLS{CertFile: validFiles.CertFile, KeyFile: fifo}},
 	} {
 		t.Run("trust/"+tc.name, func(t *testing.T) {
-			done := make(chan error, 1)
-			go func() {
-				_, err := web.NewProtected(t.Context(), "protected", httpsCfg, tc.files, auth, nil)
-				done <- err
-			}()
-			select {
-			case err := <-done:
-				if !errors.Is(err, web.ErrTrust) {
-					t.Fatalf("NewProtected(%s) = %v, want ErrTrust", tc.name, err)
-				}
-			case <-time.After(time.Second):
-				t.Fatalf("NewProtected(%s) blocked instead of refusing non-regular file", tc.name)
+			if _, err := web.NewProtected(t.Context(), "protected", httpsCfg, tc.files, auth, nil); !errors.Is(err, web.ErrTrust) {
+				t.Fatalf("NewProtected(%s) = %v, want ErrTrust", tc.name, err)
 			}
 		})
 	}

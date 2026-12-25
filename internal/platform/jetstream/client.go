@@ -45,17 +45,17 @@ var (
 )
 
 func Open(parent context.Context, cfg Config) (*Client, error) {
-	return openWithDialer(parent, cfg, &net.Dialer{})
+	return openWithDialer(parent, cfg, &net.Dialer{}, openTimeout)
 }
 
-func openWithDialer(parent context.Context, cfg Config, tcp *net.Dialer) (*Client, error) {
+func openWithDialer(parent context.Context, cfg Config, tcp *net.Dialer, timeout time.Duration) (*Client, error) {
 	if err := parent.Err(); err != nil {
 		return nil, err
 	}
 	if !cfg.valid() {
 		return nil, ErrConfig
 	}
-	ctx, cancel := context.WithTimeout(parent, openTimeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	flushCtx, cancelFlush := context.WithCancel(ctx)
 	defer cancelFlush()
@@ -66,8 +66,8 @@ func openWithDialer(parent context.Context, cfg Config, tcp *net.Dialer) (*Clien
 		nats.RootCAs(cfg.CAFile), nats.ClientCert(cfg.CertFile, cfg.KeyFile),
 		nats.CustomInboxPrefix(cfg.InboxPrefix), nats.IgnoreDiscoveredServers(),
 		nats.SkipHostLookup(), nats.SetCustomDialer(dialer),
-		nats.Timeout(openTimeout), nats.MaxReconnects(-1),
-		nats.ReconnectBufSize(-1), nats.DrainTimeout(openTimeout),
+		nats.Timeout(timeout), nats.MaxReconnects(-1),
+		nats.ReconnectBufSize(-1), nats.DrainTimeout(timeout),
 		nats.DisconnectErrHandler(func(*nats.Conn, error) { cancelFlush() }),
 		nats.ClosedHandler(func(*nats.Conn) { close(client.closed) }),
 		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {

@@ -2,20 +2,15 @@ package rpcclient
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/x509"
 	"encoding/json/v2"
-	"encoding/pem"
 	"errors"
 	"math"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -27,10 +22,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/baggage"
 	otelcodes "go.opentelemetry.io/otel/codes"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/net/dns/dnsmessage"
@@ -42,7 +33,9 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpctls"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 func TestClientReservesTimeForCaller(t *testing.T) {
@@ -188,35 +181,25 @@ func TestClientExpiredStageBeforeDispatch(t *testing.T) {
 }
 
 func TestClientHealthLimitsAndCancellation(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	observed := make(chan error, 1)
-	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
-		if check, ok := req.(*healthpb.HealthCheckRequest); ok && check.GetService() == "block" {
-			cancel()
-			<-ctx.Done()
-			observed <- ctx.Err()
-			return nil, ctx.Err()
-		}
-		return next(ctx, req)
-	}))
 	probe := health.NewServer()
-	healthpb.RegisterHealthServer(server, probe)
-	stopped := make(chan error, 1)
-	go func() { stopped <- server.Serve(listener) }()
-	t.Cleanup(func() {
-		server.Stop()
-		if err := <-stopped; err != nil {
-			t.Error(err)
-		}
-	})
+	addr := peertest.StartServer(t,
+		func(srv *grpc.Server) { healthpb.RegisterHealthServer(srv, probe) },
+		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+			if check, ok := req.(*healthpb.HealthCheckRequest); ok && check.GetService() == "block" {
+				cancel()
+				<-ctx.Done()
+				observed <- ctx.Err()
+				return nil, ctx.Err()
+			}
+			return next(ctx, req)
+		}),
+	)
 
 	caller := Caller{ListenOn: "127.0.0.1:8080", MaxBytes: 256, TimeoutMillis: 1500}
-	conn, err := ConnectLocal("peer", caller, Target{Target: listener.Addr().String(), TimeoutMillis: 1000})
+	conn, err := ConnectLocal("peer", caller, Target{Target: addr, TimeoutMillis: 1000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,57 +248,9 @@ func TestClientHealthLimitsAndCancellation(t *testing.T) {
 	}
 }
 
-func writeClientPKI(t *testing.T, now time.Time) string {
-	t.Helper()
-	dir := t.TempDir()
-	write := func(name, kind string, data []byte) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var ca *x509.Certificate
-	var signer ed25519.PrivateKey
-	for i, name := range []string{"ca", "server", "quotes.test"} {
-		pub, key, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert := &x509.Certificate{
-			SerialNumber: big.NewInt(int64(i) + 1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
-		}
-		switch name {
-		case "ca":
-			cert.IsCA, cert.BasicConstraintsValid, cert.KeyUsage = true, true, x509.KeyUsageCertSign
-			ca, signer = cert, key
-		case "server":
-			cert.DNSNames, cert.ExtKeyUsage = []string{"server.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
-		default:
-			cert.DNSNames, cert.ExtKeyUsage = []string{name}, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
-		}
-		raw, err := x509.CreateCertificate(rand.Reader, cert, ca, pub, signer)
-		if err != nil {
-			t.Fatal(err)
-		}
-		write(name+".pem", "CERTIFICATE", raw)
-		if name != "ca" {
-			der, err := x509.MarshalPKCS8PrivateKey(key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			write(name+".key", "PRIVATE KEY", der)
-		}
-	}
-	return dir
-}
-
 func TestClientValidationRejectsAddressMismatchAndInvalidInputs(t *testing.T) {
-	dir := writeClientPKI(t, time.Now())
-	files := rpctls.TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "quotes.test.pem"),
-		KeyFile:  filepath.Join(dir, "quotes.test.key"),
-	}
+	dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
+	files := peertest.TLSFiles(dir, "quotes.test")
 	validLocal := Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxBytes: 4096}
 	validTarget := Target{Target: "127.0.0.1:8081", TimeoutMillis: 400}
 
@@ -396,17 +331,9 @@ func TestClientValidationRejectsAddressMismatchAndInvalidInputs(t *testing.T) {
 }
 
 func TestClientDialTargetsIPv4IPv6AndDNS(t *testing.T) {
-	dir := writeClientPKI(t, time.Now())
-	clientFiles := rpctls.TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "quotes.test.pem"),
-		KeyFile:  filepath.Join(dir, "quotes.test.key"),
-	}
-	serverFiles := rpctls.TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "server.pem"),
-		KeyFile:  filepath.Join(dir, "server.key"),
-	}
+	dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
+	clientFiles := peertest.TLSFiles(dir, "quotes.test")
+	serverFiles := peertest.TLSFiles(dir, "server")
 
 	dnsConn, err := ConnectWorkerTLS("rates", 4096, Target{Target: "rates.internal:8443", TimeoutMillis: 500}, clientFiles, "server.test")
 	if err != nil {
@@ -425,16 +352,9 @@ func TestClientDialTargetsIPv4IPv6AndDNS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(grpc.Creds(serverCreds))
-	healthpb.RegisterHealthServer(srv, health.NewServer())
-	stopped := make(chan error, 1)
-	go func() { stopped <- srv.Serve(v6Listener) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		if err := <-stopped; err != nil {
-			t.Error(err)
-		}
-	})
+	peertest.ServeOn(t, v6Listener, func(srv *grpc.Server) {
+		healthpb.RegisterHealthServer(srv, health.NewServer())
+	}, grpc.Creds(serverCreds))
 
 	v6Target := v6Listener.Addr().String()
 	v6Conn, err := ConnectTLS("rates",
@@ -555,40 +475,22 @@ func startDNSHealthServer(t *testing.T, host, serviceConfig string, intercept gr
 		<-dnsDone
 	})
 
-	dir := writeClientPKI(t, time.Now())
-	srvCreds, err := (rpctls.TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "server.pem"),
-		KeyFile:  filepath.Join(dir, "server.key"),
-	}).Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
+	dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
+	srvCreds, err := peertest.TLSFiles(dir, "server").Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lis, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := grpc.NewServer(grpc.Creds(srvCreds), grpc.UnaryInterceptor(intercept))
-	healthpb.RegisterHealthServer(srv, health.NewServer())
-	stopped := make(chan error, 1)
-	go func() { stopped <- srv.Serve(lis) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		if err := <-stopped; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			t.Error(err)
-		}
-	})
+	addr := peertest.StartServer(t,
+		func(srv *grpc.Server) { healthpb.RegisterHealthServer(srv, health.NewServer()) },
+		grpc.Creds(srvCreds),
+		grpc.UnaryInterceptor(intercept),
+	)
 
-	_, port, err := net.SplitHostPort(lis.Addr().String())
+	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientFiles := rpctls.TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "quotes.test.pem"),
-		KeyFile:  filepath.Join(dir, "quotes.test.key"),
-	}
-	return net.JoinHostPort(host, port), clientFiles
+	return net.JoinHostPort(host, port), peertest.TLSFiles(dir, "quotes.test")
 }
 
 func TestClientDisablesDNSServiceConfigAndRetries(t *testing.T) {
@@ -636,24 +538,14 @@ func TestClientDisablesDNSServiceConfigAndRetries(t *testing.T) {
 
 func localHealthClient(t *testing.T, intercept grpc.UnaryServerInterceptor) healthpb.HealthClient {
 	t.Helper()
-	lis, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := grpc.NewServer(grpc.UnaryInterceptor(intercept))
-	healthpb.RegisterHealthServer(srv, health.NewServer())
-	stopped := make(chan error, 1)
-	go func() { stopped <- srv.Serve(lis) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		if err := <-stopped; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			t.Error(err)
-		}
-	})
+	addr := peertest.StartServer(t,
+		func(srv *grpc.Server) { healthpb.RegisterHealthServer(srv, health.NewServer()) },
+		grpc.UnaryInterceptor(intercept),
+	)
 
 	conn, err := ConnectLocal("rates",
 		Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 1500, MaxBytes: 4096},
-		Target{Target: lis.Addr().String(), TimeoutMillis: 1000},
+		Target{Target: addr, TimeoutMillis: 1000},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -756,24 +648,8 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 	})
 
 	t.Run("singleSpanEndOnSuccessErrorAndPanic", func(t *testing.T) {
-		recorder := tracetest.NewSpanRecorder()
-		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-		prevTP := otel.GetTracerProvider()
-		otel.SetTracerProvider(tp)
-		reader := sdkmetric.NewManualReader()
-		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		prevMP := otel.GetMeterProvider()
-		otel.SetMeterProvider(mp)
-		t.Cleanup(func() {
-			otel.SetTracerProvider(prevTP)
-			otel.SetMeterProvider(prevMP)
-			if err := tp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-				t.Error(err)
-			}
-			if err := mp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-				t.Error(err)
-			}
-		})
+		recorder := oteltest.RecordSpans(t)
+		reader := oteltest.RecordMetrics(t)
 		logtest.Discard(t)
 
 		call := callBudget("catalog", 500*time.Millisecond, true)
@@ -829,22 +705,9 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 			t.Errorf("error span status = %+v, want Error/Unavailable", spans[1].Status())
 		}
 
-		var rm metricdata.ResourceMetrics
-		if err := reader.Collect(t.Context(), &rm); err != nil {
-			t.Fatal(err)
-		}
 		var totalCalls int64
-		for _, sm := range rm.ScopeMetrics {
-			for _, m := range sm.Metrics {
-				if m.Name != "rpc_client_calls_total" {
-					continue
-				}
-				if sum, ok := m.Data.(metricdata.Sum[int64]); ok {
-					for _, dp := range sum.DataPoints {
-						totalCalls += dp.Value
-					}
-				}
-			}
+		for _, dp := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "rpc_client_calls_total") {
+			totalCalls += dp.Value
 		}
 		if totalCalls != 2 {
 			t.Fatalf("rpc_client_calls_total = %d, want 2", totalCalls)
@@ -894,28 +757,21 @@ func TestClientSuppressesHealthyCheckLogsAndSetsTLSAuthority(t *testing.T) {
 
 	t.Run("tls_authority_matches_server_name", func(t *testing.T) {
 		logtest.Discard(t)
-		dir := writeClientPKI(t, time.Now())
-		serverFiles := rpctls.TLS{
-			CAFile:   filepath.Join(dir, "ca.pem"),
-			CertFile: filepath.Join(dir, "server.pem"),
-			KeyFile:  filepath.Join(dir, "server.key"),
-		}
-		clientFiles := rpctls.TLS{
-			CAFile:   filepath.Join(dir, "ca.pem"),
-			CertFile: filepath.Join(dir, "quotes.test.pem"),
-			KeyFile:  filepath.Join(dir, "quotes.test.key"),
-		}
+		dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
+		serverFiles := peertest.TLSFiles(dir, "server")
+		clientFiles := peertest.TLSFiles(dir, "quotes.test")
 		serverCreds, err := serverFiles.Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		authorities := make(chan []string, 2)
-		lis, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv := grpc.NewServer(
+		addr := peertest.StartServer(t,
+			func(srv *grpc.Server) {
+				hs := health.NewServer()
+				hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+				healthpb.RegisterHealthServer(srv, hs)
+			},
 			grpc.Creds(serverCreds),
 			grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 				md, _ := metadata.FromIncomingContext(ctx)
@@ -923,19 +779,8 @@ func TestClientSuppressesHealthyCheckLogsAndSetsTLSAuthority(t *testing.T) {
 				return handler(ctx, req)
 			}),
 		)
-		hs := health.NewServer()
-		hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-		healthpb.RegisterHealthServer(srv, hs)
-		serveDone := make(chan error, 1)
-		go func() { serveDone <- srv.Serve(lis) }()
-		t.Cleanup(func() {
-			srv.Stop()
-			if err := <-serveDone; err != nil {
-				t.Error(err)
-			}
-		})
 
-		target := Target{Target: lis.Addr().String(), TimeoutMillis: 1000}
+		target := Target{Target: addr, TimeoutMillis: 1000}
 
 		connTLS, err := ConnectTLS("rates", Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 2000, MaxBytes: 4096}, target, clientFiles, "server.test")
 		if err != nil {

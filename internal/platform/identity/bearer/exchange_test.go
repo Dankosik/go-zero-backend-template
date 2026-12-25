@@ -2,112 +2,45 @@ package identity_test
 
 import (
 	"context"
-	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/identity/bearer/bearertest"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 type exchangeProvider struct {
-	server        *httptest.Server
-	cfg           identity.Config
-	key           signingKey
-	clock         atomic.Int64
-	tokenRequests atomic.Int32
-
-	mu           sync.Mutex
-	certsHandler http.HandlerFunc
-	tokenHandler http.HandlerFunc
+	*bearertest.Issuer
 }
 
 func newExchangeProvider(t *testing.T) *exchangeProvider {
 	t.Helper()
-	p := &exchangeProvider{key: newSigningKey(t, "k1")}
-	p.clock.Store(time.Now().Unix())
-	p.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/realms/test/protocol/openid-connect/certs":
-			p.mu.Lock()
-			h := p.certsHandler
-			p.mu.Unlock()
-			if h != nil {
-				h(w, r)
-				return
-			}
-			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{p.key.public}})
-		case "/realms/test/protocol/openid-connect/token":
-			p.tokenRequests.Add(1)
-			p.mu.Lock()
-			h := p.tokenHandler
-			p.mu.Unlock()
-			if h != nil {
-				h(w, r)
-				return
-			}
-			w.WriteHeader(http.StatusInternalServerError)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(p.server.Close)
-	roots := x509.NewCertPool()
-	roots.AddCert(p.server.Certificate())
-	p.cfg = identity.Config{
-		Issuer:          p.server.URL + "/realms/test",
-		Roots:           roots,
-		MaxAge:          2 * time.Minute,
-		RefreshInterval: time.Minute,
-		Timeout:         2 * time.Second,
-		MaxBytes:        8192,
-		Now:             func() time.Time { return time.Unix(p.clock.Load(), 0) },
-	}
-	return p
-}
-
-func (p *exchangeProvider) onToken(h http.HandlerFunc) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.tokenHandler = h
-}
-
-func (p *exchangeProvider) onCerts(h http.HandlerFunc) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.certsHandler = h
+	return &exchangeProvider{Issuer: bearertest.NewIssuer(t)}
 }
 
 func (p *exchangeProvider) trust(t *testing.T) *identity.Trust {
 	t.Helper()
-	tr, err := identity.NewTrust(p.cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(tr.Close)
-	return tr
+	return p.Trust(t, func(c *identity.Config) {
+		c.MaxBytes = 8192
+	})
 }
 
 func (p *exchangeProvider) signSubject(t *testing.T, scope string, ttl int64) string {
 	t.Helper()
-	now := p.clock.Load()
-	return p.key.sign(t, "at+jwt", jwt.MapClaims{
-		"iss": p.cfg.Issuer, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
+	now := p.Clock.Load()
+	return p.Sign(t, jwt.MapClaims{
+		"iss": p.URL, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
 		"sub": "private-user", "sid": "private-sid", "jti": "subj-jti", "scope": scope,
 		"iat": now - 5, "exp": now + ttl,
 	})
@@ -115,9 +48,9 @@ func (p *exchangeProvider) signSubject(t *testing.T, scope string, ttl int64) st
 
 func (p *exchangeProvider) signExchanged(t *testing.T, overrides map[string]any) string {
 	t.Helper()
-	now := p.clock.Load()
+	now := p.Clock.Load()
 	claims := jwt.MapClaims{
-		"iss": p.cfg.Issuer, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
+		"iss": p.URL, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
 		"sub": "private-user", "sid": "private-sid", "jti": "exch-jti", "scope": "invitations.get invitations.create",
 		"iat": now, "exp": now + 30,
 	}
@@ -128,27 +61,12 @@ func (p *exchangeProvider) signExchanged(t *testing.T, overrides map[string]any)
 			claims[k] = v
 		}
 	}
-	return p.key.sign(t, "at+jwt", claims)
+	return p.Sign(t, claims)
 }
 
 func (*exchangeProvider) authenticatedContext(t *testing.T, trust *identity.Trust, raw string) context.Context {
 	t.Helper()
-	auth, err := identity.Bearer(trust, identity.Profile{ClientID: "frontend-web", Audience: "portal-api"}, "invitations.get")
-	if err != nil {
-		t.Fatal(err)
-	}
-	gotCh := make(chan context.Context, 1)
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/invitations", nil)
-	r.Header.Set("Authorization", "Bearer "+raw)
-	w := httptest.NewRecorder()
-	auth.Middleware(func(w http.ResponseWriter, r *http.Request) {
-		gotCh <- r.Context()
-		w.WriteHeader(http.StatusOK)
-	})(w, r)
-	if w.Code != http.StatusOK || len(gotCh) == 0 {
-		t.Fatalf("bearer auth failed with HTTP %d", w.Code)
-	}
-	return <-gotCh
+	return bearertest.AuthenticatedContext(t, trust, identity.Profile{ClientID: "frontend-web", Audience: "portal-api"}, "invitations.get", raw)
 }
 
 func TestExchangerConfigurationAndZeroValue(t *testing.T) {
@@ -194,23 +112,14 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	defer func() {
-		if err := provider.Shutdown(t.Context()); err != nil {
-			t.Error(err)
-		}
-	}()
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(provider)
-	defer otel.SetTracerProvider(prev)
+	recorder := oteltest.RecordSpans(t)
 	logs := logtest.NewCollector(t)
 
 	subjectRaw := p.signSubject(t, "openid invitations.get invitations.create", 120)
 	ctx := p.authenticatedContext(t, trust, subjectRaw)
 	exchangedRaw := p.signExchanged(t, nil)
 
-	p.onToken(func(w http.ResponseWriter, r *http.Request) {
+	p.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
 		if !ok || user != "portal-api" || pass != "private-secret%2B1%2F2%3D3" {
 			t.Errorf("unexpected basic auth: ok=%t user=%q pass=%q", ok, user, pass)
@@ -288,7 +197,7 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 		}
 	}
 
-	before := p.tokenRequests.Load()
+	before := p.TokenRequests.Load()
 	if _, err := ex.Exchange(t.Context(), identity.ExchangeRequest{Audience: "invitations-rpc", Scopes: []string{"invitations.get"}}); !errors.Is(err, identity.ErrMissingSubject) {
 		t.Fatalf("missing subject = %v, want ErrMissingSubject", err)
 	}
@@ -298,10 +207,10 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 	if _, err := ex.Exchange(otherSubjCtx, identity.ExchangeRequest{Audience: "invitations-rpc", Scopes: []string{"invitations.get"}}); !errors.Is(err, identity.ErrMissingSubject) {
 		t.Fatalf("wrong-issuer subject = %v, want ErrMissingSubject", err)
 	}
-	sessionlessRaw := p.key.sign(t, "at+jwt", jwt.MapClaims{
-		"iss": p.cfg.Issuer, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
+	sessionlessRaw := p.Sign(t, jwt.MapClaims{
+		"iss": p.URL, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
 		"sub": "private-user", "jti": "no-sid-jti", "scope": "invitations.get",
-		"iat": p.clock.Load() - 5, "exp": p.clock.Load() + 120,
+		"iat": p.Clock.Load() - 5, "exp": p.Clock.Load() + 120,
 	})
 	sessionlessCtx := p.authenticatedContext(t, trust, sessionlessRaw)
 	if _, err := ex.Exchange(sessionlessCtx, identity.ExchangeRequest{Audience: "invitations-rpc", Scopes: []string{"invitations.get"}}); !errors.Is(err, identity.ErrInvalid) {
@@ -325,11 +234,11 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 	if _, err := ex.Exchange(readOnlyCtx, identity.ExchangeRequest{Audience: "invitations-rpc", Scopes: []string{"invitations.get", "invitations.create"}}); !errors.Is(err, identity.ErrScopeDenied) {
 		t.Fatalf("scope widening = %v, want ErrScopeDenied", err)
 	}
-	p.clock.Add(120)
+	p.Clock.Add(120)
 	if _, err := ex.Exchange(ctx, identity.ExchangeRequest{Audience: "invitations-rpc", Scopes: []string{"invitations.get"}}); !errors.Is(err, identity.ErrExpired) {
 		t.Fatalf("expired subject = %v, want ErrExpired", err)
 	}
-	if p.tokenRequests.Load() != before {
+	if p.TokenRequests.Load() != before {
 		t.Fatal("local guard contacted the provider")
 	}
 }
@@ -353,51 +262,25 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 		maps.Copy(claims, overrides)
 		return p.signExchanged(t, claims)
 	}
-	badReplies := map[string]func() map[string]any{
-		"wrong_token_type": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(nil), "token_type": "MAC", "issued_token_type": validIssuedType}
-		},
-		"missing_issued_type": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(nil), "token_type": "Bearer"}
-		},
-		"refresh_returned": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(nil), "token_type": "Bearer", "issued_token_type": validIssuedType, "refresh_token": "r"}
-		},
-		"id_token_returned": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(nil), "token_type": "Bearer", "issued_token_type": validIssuedType, "id_token": "i"}
-		},
-		"wrong_issued_type": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(nil), "token_type": "Bearer", "issued_token_type": "urn:ietf:params:oauth:token-type:id_token"}
-		},
-		"changed_subject": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(map[string]any{"sub": "other-user"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
-		},
-		"changed_sid": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(map[string]any{"sid": "other-sid"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
-		},
-		"extended_exp": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(map[string]any{"exp": p.clock.Load() + 61}), "token_type": "Bearer", "issued_token_type": validIssuedType}
-		},
-		"widened_scope": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(map[string]any{"scope": "invitations.get extra.scope"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
-		},
-		"unrequested_subject_scope": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(map[string]any{"scope": "invitations.get invitations.create"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
-		},
-		"returned_openid_scope": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(map[string]any{"scope": "invitations.get openid"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
-		},
-		"missing_req_scope": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(map[string]any{"scope": "invitations.create"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
-		},
-		"missing_azp": func() map[string]any {
-			return map[string]any{"access_token": baseExchanged(map[string]any{"azp": nil}), "token_type": "Bearer", "issued_token_type": validIssuedType}
-		},
+	badReplies := map[string]map[string]any{
+		"wrong_token_type":          {"access_token": baseExchanged(nil), "token_type": "MAC", "issued_token_type": validIssuedType},
+		"missing_issued_type":       {"access_token": baseExchanged(nil), "token_type": "Bearer"},
+		"refresh_returned":          {"access_token": baseExchanged(nil), "token_type": "Bearer", "issued_token_type": validIssuedType, "refresh_token": "r"},
+		"id_token_returned":         {"access_token": baseExchanged(nil), "token_type": "Bearer", "issued_token_type": validIssuedType, "id_token": "i"},
+		"wrong_issued_type":         {"access_token": baseExchanged(nil), "token_type": "Bearer", "issued_token_type": "urn:ietf:params:oauth:token-type:id_token"},
+		"changed_subject":           {"access_token": baseExchanged(map[string]any{"sub": "other-user"}), "token_type": "Bearer", "issued_token_type": validIssuedType},
+		"changed_sid":               {"access_token": baseExchanged(map[string]any{"sid": "other-sid"}), "token_type": "Bearer", "issued_token_type": validIssuedType},
+		"extended_exp":              {"access_token": baseExchanged(map[string]any{"exp": p.Clock.Load() + 61}), "token_type": "Bearer", "issued_token_type": validIssuedType},
+		"widened_scope":             {"access_token": baseExchanged(map[string]any{"scope": "invitations.get extra.scope"}), "token_type": "Bearer", "issued_token_type": validIssuedType},
+		"unrequested_subject_scope": {"access_token": baseExchanged(map[string]any{"scope": "invitations.get invitations.create"}), "token_type": "Bearer", "issued_token_type": validIssuedType},
+		"returned_openid_scope":     {"access_token": baseExchanged(map[string]any{"scope": "invitations.get openid"}), "token_type": "Bearer", "issued_token_type": validIssuedType},
+		"missing_req_scope":         {"access_token": baseExchanged(map[string]any{"scope": "invitations.create"}), "token_type": "Bearer", "issued_token_type": validIssuedType},
+		"missing_azp":               {"access_token": baseExchanged(map[string]any{"azp": nil}), "token_type": "Bearer", "issued_token_type": validIssuedType},
 	}
-	for name, reply := range badReplies {
+	for name, payload := range badReplies {
 		t.Run(name, func(t *testing.T) {
-			p.onToken(func(w http.ResponseWriter, _ *http.Request) {
-				_ = json.MarshalWrite(w, reply())
+			p.SetTokenHandler(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.MarshalWrite(w, payload)
 			})
 			if _, err := ex.Exchange(ctx, req); !errors.Is(err, identity.ErrInvalidReply) {
 				t.Fatalf("%s = %v, want ErrInvalidReply", name, err)
@@ -422,9 +305,9 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	}
 	for _, tc := range statusCases {
 		t.Run(tc.name, func(t *testing.T) {
-			p.onToken(func(w http.ResponseWriter, _ *http.Request) {
+			p.SetTokenHandler(func(w http.ResponseWriter, _ *http.Request) {
 				if tc.status == 302 {
-					w.Header().Set("Location", p.cfg.Issuer+"/elsewhere")
+					w.Header().Set("Location", p.URL+"/elsewhere")
 				}
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.body))
@@ -436,7 +319,7 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	}
 
 	t.Run("oversize", func(t *testing.T) {
-		p.onToken(func(w http.ResponseWriter, _ *http.Request) {
+		p.SetTokenHandler(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(strings.Repeat(" ", 5000)))
 		})
 		if _, err := ex.Exchange(ctx, req); !errors.Is(err, identity.ErrInvalidReply) {
@@ -447,7 +330,7 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
-		p.onToken(func(w http.ResponseWriter, r *http.Request) {
+		p.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-r.Context().Done():
 			case <-release:
@@ -476,18 +359,18 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 		subjectLong := p.signSubject(t, "openid invitations.get", 300)
 		longCtx := p.authenticatedContext(t, trust, subjectLong)
 
-		p.clock.Add(60)
-		now := p.clock.Load()
+		p.Clock.Add(60)
+		now := p.Clock.Load()
 		rotatedTok := rotatedKey.sign(t, "at+jwt", jwt.MapClaims{
-			"iss": p.cfg.Issuer, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
+			"iss": p.URL, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
 			"sub": "private-user", "sid": "private-sid", "jti": "exch-jti-2", "scope": "invitations.get",
 			"iat": now, "exp": now + 30,
 		})
-		p.onCerts(func(w http.ResponseWriter, _ *http.Request) {
+		p.SetCertsHandler(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		})
-		t.Cleanup(func() { p.onCerts(nil) })
-		p.onToken(func(w http.ResponseWriter, _ *http.Request) {
+		t.Cleanup(func() { p.SetCertsHandler(nil) })
+		p.SetTokenHandler(func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.MarshalWrite(w, map[string]any{
 				"access_token":      rotatedTok,
 				"token_type":        "Bearer",

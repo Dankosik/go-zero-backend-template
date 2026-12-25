@@ -3,12 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
-	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -24,6 +19,7 @@ import (
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/postgres/postgrestest"
 	"example.com/backend/internal/platform/telemetry"
 )
 
@@ -328,39 +324,7 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 
 func stalledPGConfig(t *testing.T) Config {
 	t.Helper()
-	for _, entry := range os.Environ() {
-		if key, _, _ := strings.Cut(entry, "="); strings.HasPrefix(key, "PG") {
-			t.Setenv(key, "")
-			if err := os.Unsetenv(key); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	caPath := filepath.Join(dir, "ca.pem")
-	passPath := filepath.Join(dir, "password")
-	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(passPath, []byte("secret-pass\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	fix := postgrestest.WriteFixture(t, "secret-pass\n")
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -384,15 +348,9 @@ func stalledPGConfig(t *testing.T) Config {
 		_ = ln.Close()
 		wg.Wait()
 	})
+	fix.Address = ln.Addr().String()
 	return Config{
-		Postgres: postgres.Config{
-			Address:      ln.Addr().String(),
-			Database:     "orders",
-			User:         "orders_worker",
-			PasswordFile: passPath,
-			CAFile:       caPath,
-			MaxConns:     1,
-		},
+		Postgres:        fix.Config("orders", "orders_worker"),
 		LogicalConsumer: "orders.created",
 		Durable:         "ORDERS_CREATED",
 		Generation:      "g1",

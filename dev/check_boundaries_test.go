@@ -140,8 +140,104 @@ func TestCheckGoComments(t *testing.T) {
 }
 
 func TestCheckRuntimeDepsBansJsonIterator(t *testing.T) {
-	err := checkRuntimeDeps(module+"internal/platform/runtime", []string{"github.com/json-iterator/go"})
+	err := checkRuntimeDeps(module+"internal/platform/runtime", "internal/platform/runtime", []string{"github.com/json-iterator/go"})
 	if err == nil || !strings.Contains(err.Error(), "json-iterator") {
 		t.Fatalf("expected banned module error, got %v", err)
+	}
+}
+
+func TestCheckPackageEnforcesPlatformTestHelperBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pkg     listedPackage
+		wantErr string
+	}{
+		{
+			name: "platform_test_may_import_helper",
+			pkg: listedPackage{
+				ImportPath: module + "internal/platform/web_test [" + module + "internal/platform/web.test]",
+				ForTest:    module + "internal/platform/web",
+				Imports:    []string{module + "internal/platform/runtime/oteltest"},
+				Deps:       []string{"testing"},
+			},
+		},
+		{
+			name: "example_test_may_import_helper",
+			pkg: listedPackage{
+				ImportPath: module + "examples/notes/internal/svc [" + module + "examples/notes/internal/svc.test]",
+				ForTest:    module + "examples/notes/internal/svc",
+				Imports:    []string{module + "internal/platform/postgres/postgrestest"},
+				Deps:       []string{"testing"},
+			},
+		},
+		{
+			name: "platform_helper_may_link_testing",
+			pkg: listedPackage{
+				ImportPath: module + "internal/platform/peer/peertest",
+				Imports:    []string{module + "internal/platform/runtime/oteltest"},
+				Deps:       []string{"testing"},
+			},
+		},
+		{
+			name: "tests_fixture_may_link_testing",
+			pkg: listedPackage{
+				ImportPath: module + "tests/fixtures/probe",
+				Imports:    []string{module + "internal/platform/runtime/oteltest"},
+				Deps:       []string{"testing"},
+			},
+		},
+		{
+			name: "platform_prod_cannot_import_helper",
+			pkg: listedPackage{
+				ImportPath: module + "internal/platform/web",
+				Imports:    []string{module + "internal/platform/runtime/oteltest"},
+			},
+			wantErr: "oteltest",
+		},
+		{
+			name: "example_prod_cannot_import_helper",
+			pkg: listedPackage{
+				ImportPath: module + "examples/notes/internal/svc",
+				Imports:    []string{module + "internal/platform/postgres/postgrestest"},
+			},
+			wantErr: "postgrestest",
+		},
+		{
+			name: "prod_cannot_link_testing",
+			pkg: listedPackage{
+				ImportPath: module + "internal/platform/web",
+				Deps:       []string{"testing"},
+			},
+			wantErr: "links testing",
+		},
+		{
+			name: "prod_cannot_transitively_link_helper",
+			pkg: listedPackage{
+				ImportPath: module + "internal/platform/web",
+				Deps:       []string{module + "internal/platform/runtime/oteltest"},
+			},
+			wantErr: "oteltest",
+		},
+		{
+			name: "platform_helper_cannot_link_banned_module",
+			pkg: listedPackage{
+				ImportPath: module + "internal/platform/peer/peertest",
+				Deps:       []string{"testing", "github.com/alicebob/miniredis/v2"},
+			},
+			wantErr: "miniredis",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkPackage(tc.pkg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("checkPackage() = %v, want substring %q", err, tc.wantErr)
+			}
+		})
 	}
 }

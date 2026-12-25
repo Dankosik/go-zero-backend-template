@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,13 +16,8 @@ import (
 	"time"
 
 	"github.com/zeromicro/go-zero/core/logx/logtest"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/baggage"
 	otelcodes "go.opentelemetry.io/otel/codes"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -36,8 +30,10 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 type captureStream struct {
@@ -176,16 +172,7 @@ func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
 
 func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 	const private = "private-baggage-marker"
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(provider)
-	t.Cleanup(func() {
-		otel.SetTracerProvider(prev)
-		if err := provider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Error(err)
-		}
-	})
+	recorder := oteltest.RecordSpans(t)
 	logtest.Discard(t)
 
 	const parentTrace = "0123456789abcdef0123456789abcdef"
@@ -195,32 +182,22 @@ func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 		"authorization", "Bearer "+private,
 	))
 	var gotTrace string
-	downstreamLis, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	downstream := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
-		md, _ := metadata.FromIncomingContext(ctx)
-		if vals := md.Get("traceparent"); len(vals) == 1 {
-			gotTrace = vals[0]
-		}
-		if len(md.Get("baggage")) != 0 {
-			t.Errorf("client forwarded baggage: %v", md.Get("baggage"))
-		}
-		return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
-	}))
-	healthpb.RegisterHealthServer(downstream, &healthpb.UnimplementedHealthServer{})
-	downstreamDone := make(chan error, 1)
-	go func() { downstreamDone <- downstream.Serve(downstreamLis) }()
-	t.Cleanup(func() {
-		downstream.Stop()
-		if err := <-downstreamDone; err != nil {
-			t.Error(err)
-		}
-	})
+	downstreamAddr := peertest.StartServer(t,
+		func(srv *grpc.Server) { healthpb.RegisterHealthServer(srv, &healthpb.UnimplementedHealthServer{}) },
+		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+			md, _ := metadata.FromIncomingContext(ctx)
+			if vals := md.Get("traceparent"); len(vals) == 1 {
+				gotTrace = vals[0]
+			}
+			if len(md.Get("baggage")) != 0 {
+				t.Errorf("client forwarded baggage: %v", md.Get("baggage"))
+			}
+			return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
+		}),
+	)
 	conn, err := rpcclient.ConnectLocal("catalog",
 		rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 1500, MaxBytes: 4096},
-		rpcclient.Target{Target: downstreamLis.Addr().String(), TimeoutMillis: 500},
+		rpcclient.Target{Target: downstreamAddr, TimeoutMillis: 500},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -261,24 +238,8 @@ func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 }
 
 func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
-	recorder := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	prevTP := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
-	reader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	prevMP := otel.GetMeterProvider()
-	otel.SetMeterProvider(mp)
-	t.Cleanup(func() {
-		otel.SetTracerProvider(prevTP)
-		otel.SetMeterProvider(prevMP)
-		if err := tp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Error(err)
-		}
-		if err := mp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Error(err)
-		}
-	})
+	recorder := oteltest.RecordSpans(t)
+	reader := oteltest.RecordMetrics(t)
 
 	logs := logtest.NewCollector(t)
 	serve := unaryServer(1, time.Second, nil, nil, nil)
@@ -321,30 +282,15 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 	if attrs["operation.ref"] != opRef || attrs["operation.outcome"] != "replayed" {
 		t.Fatalf("missing operation span attributes: %+v", attrs)
 	}
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(t.Context(), &rm); err != nil {
-		t.Fatal(err)
-	}
 	var foundOutcome int64
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != "idempotency_outcomes_total" {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if !ok {
-				continue
-			}
-			for _, dp := range sum.DataPoints {
-				svcAttr, _ := dp.Attributes.Value("rpc.service")
-				methodAttr, _ := dp.Attributes.Value("rpc.method")
-				outAttr, _ := dp.Attributes.Value("op_outcome")
-				if svcAttr.AsString() == "invitations.v1.InvitationsService" &&
-					methodAttr.AsString() == "CreateInvitation" &&
-					outAttr.AsString() == "replayed" {
-					foundOutcome += dp.Value
-				}
-			}
+	for _, dp := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "idempotency_outcomes_total") {
+		svcAttr, _ := dp.Attributes.Value("rpc.service")
+		methodAttr, _ := dp.Attributes.Value("rpc.method")
+		outAttr, _ := dp.Attributes.Value("op_outcome")
+		if svcAttr.AsString() == "invitations.v1.InvitationsService" &&
+			methodAttr.AsString() == "CreateInvitation" &&
+			outAttr.AsString() == "replayed" {
+			foundOutcome += dp.Value
 		}
 	}
 	if foundOutcome != 1 {
@@ -949,7 +895,7 @@ func TestServerBoundsIncompleteRequestRead(t *testing.T) {
 
 func TestServerReadinessAndMethodContracts(t *testing.T) {
 	logtest.Discard(t)
-	dir := certificates(t, time.Now())
+	dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
 	addr := freeTestAddr(t)
 
 	var readyA, readyB atomic.Bool
@@ -968,11 +914,7 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 	var srv *Server
 	srv, err = NewTLSServer("contracts", local.Server{
 		ListenOn: addr, TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
-	}, TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "server.pem"),
-		KeyFile:  filepath.Join(dir, "server.key"),
-	}, []string{"quotes.test"}, func(g *grpc.Server) {
+	}, peertest.TLSFiles(dir, "server"), []string{"quotes.test"}, func(g *grpc.Server) {
 		g.RegisterService(&workServiceDesc, workHandler(func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
 			return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
 		}))
@@ -1002,11 +944,7 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 	conn, err := rpcclient.ConnectTLS("contracts",
 		rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 2500, MaxBytes: 4096},
 		rpcclient.Target{Target: addr, TimeoutMillis: 1000},
-		TLS{
-			CAFile:   filepath.Join(dir, "ca.pem"),
-			CertFile: filepath.Join(dir, "quotes.test.pem"),
-			KeyFile:  filepath.Join(dir, "quotes.test.key"),
-		},
+		peertest.TLSFiles(dir, "quotes.test"),
 		"server.test",
 	)
 	if err != nil {
@@ -1108,14 +1046,9 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 		}
 		defer localConn.Close()
 		localHC := healthpb.NewHealthClient(localConn)
-		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(15 * time.Millisecond) {
-			resp, err := localHC.Check(t.Context(), &healthpb.HealthCheckRequest{})
-			if err == nil && resp.GetStatus() == healthpb.HealthCheckResponse_NOT_SERVING {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("degraded local Health/Check = (%v, %v), want NOT_SERVING", resp, err)
-			}
+		resp, err := localHC.Check(t.Context(), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+		if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
+			t.Fatalf("degraded local Health/Check = (%v, %v), want NOT_SERVING", resp, err)
 		}
 		if _, err := localHC.List(t.Context(), &healthpb.HealthListRequest{}); status.Code(err) != codes.Unimplemented {
 			t.Fatalf("unprotected Health/List = %v, want Unimplemented", err)
@@ -1346,14 +1279,11 @@ func TestServerEnforcesMaxRecvAndSendMsgSizeWithBareClient(t *testing.T) {
 	}
 	defer bareConn.Close()
 
-	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(15 * time.Millisecond) {
-		resp, err := healthpb.NewHealthClient(bareConn).Check(t.Context(), &healthpb.HealthCheckRequest{})
-		if err == nil && resp.GetStatus() == healthpb.HealthCheckResponse_SERVING {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("server did not become ready: resp=%v err=%v", resp, err)
-		}
+	readyCtx, cancelReady := context.WithTimeout(t.Context(), 3*time.Second)
+	resp, err := healthpb.NewHealthClient(bareConn).Check(readyCtx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+	cancelReady()
+	if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("server did not become ready: resp=%v err=%v", resp, err)
 	}
 
 	reply := new(healthpb.HealthCheckRequest)

@@ -97,7 +97,10 @@ else:
     if "./..." in args:
         prefix = module + "/"
         required_packages.update(
-            path.removeprefix(prefix) for path in list_packages([]) if path.startswith(prefix + "internal/platform/")
+            path.removeprefix(prefix)
+            for path, (_, has_tests) in list_packages([]).items()
+            if path.startswith(prefix + "internal/platform/")
+            and (has_tests or not path.rsplit("/", 1)[-1].endswith("test"))
         )
         required_packages.update({"tests/contract", "examples/invitations/internal/svc"})
         if "-tags=integration" in args or "integration" in args:

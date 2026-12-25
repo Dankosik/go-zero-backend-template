@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
@@ -19,6 +18,7 @@ import (
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/relay"
+	"example.com/backend/internal/platform/postgres/postgrestest"
 )
 
 func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
@@ -125,11 +125,7 @@ var (
 )
 
 func TestIncompleteRelayRefusedBeforeStartup(t *testing.T) {
-	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/orders?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool.Close()
+	pool := postgrestest.ClosedPool(t)
 	for _, worker := range []*relay.Worker{
 		{Authorize: func(context.Context, int64, outbox.PublishEventV1) error { return nil }},
 		{Publish: func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error) { return nil, nil }},

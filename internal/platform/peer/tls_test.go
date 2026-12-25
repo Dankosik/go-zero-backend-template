@@ -2,12 +2,7 @@ package peer
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/x509"
-	"encoding/pem"
-	"math/big"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,62 +17,15 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 )
 
-func certificates(t *testing.T, now time.Time) string {
-	t.Helper()
-	dir := t.TempDir()
-	write := func(name, kind string, data []byte) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var ca *x509.Certificate
-	var signer ed25519.PrivateKey
-	for i, name := range []string{"ca", "server", "quotes.test"} {
-		pub, key, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert := &x509.Certificate{
-			SerialNumber: big.NewInt(int64(i) + 1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
-		}
-		switch name {
-		case "ca":
-			cert.IsCA, cert.BasicConstraintsValid, cert.KeyUsage = true, true, x509.KeyUsageCertSign
-			ca, signer = cert, key
-		case "server":
-			cert.DNSNames, cert.ExtKeyUsage = []string{"server.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
-		default:
-			cert.DNSNames, cert.ExtKeyUsage = []string{name}, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
-		}
-		raw, err := x509.CreateCertificate(rand.Reader, cert, ca, pub, signer)
-		if err != nil {
-			t.Fatal(err)
-		}
-		write(name+".pem", "CERTIFICATE", raw)
-		if name != "ca" {
-			der, err := x509.MarshalPKCS8PrivateKey(key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			write(name+".key", "PRIVATE KEY", der)
-		}
-	}
-	return dir
-}
-
 func TestNewTLSServerValidatesConfigAndTLS(t *testing.T) {
-	dir := certificates(t, time.Now())
+	dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
 	c := local.Server{ListenOn: "[::]:8443", TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2, ShutdownWaitMillis: 4000}
-	trust := TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "server.pem"),
-		KeyFile:  filepath.Join(dir, "server.key"),
-	}
+	trust := peertest.TLSFiles(dir, "server")
 	bad := c
 	bad.MaxConcurrent = 0
 	if server, err := NewTLSServer("rates", bad, trust, []string{"quotes.test"}, func(*grpc.Server) {}); err == nil || server != nil {
@@ -95,82 +43,26 @@ func TestNewTLSServerValidatesConfigAndTLS(t *testing.T) {
 	}
 }
 
-func writeMultiPeerCerts(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	now := time.Now()
-	write := func(name, kind string, data []byte) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var ca *x509.Certificate
-	var signer ed25519.PrivateKey
-	specs := []struct {
-		name string
-		sans []string
-		eku  x509.ExtKeyUsage
-	}{
-		{"ca", nil, 0},
-		{"server", []string{"server.test"}, x509.ExtKeyUsageServerAuth},
-		{"portal.test", []string{"portal.test", "extra.unrelated.test"}, x509.ExtKeyUsageClientAuth},
-		{"probe.test", []string{"probe.test"}, x509.ExtKeyUsageClientAuth},
-		{"both.test", []string{"portal.test", "probe.test"}, x509.ExtKeyUsageClientAuth},
-		{"other.test", []string{"other.test"}, x509.ExtKeyUsageClientAuth},
-	}
-	for i, spec := range specs {
-		pub, key, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert := &x509.Certificate{
-			SerialNumber: big.NewInt(int64(i) + 1),
-			NotBefore:    now.Add(-time.Minute),
-			NotAfter:     now.Add(time.Hour),
-			DNSNames:     spec.sans,
-		}
-		if spec.name == "ca" {
-			cert.IsCA, cert.BasicConstraintsValid, cert.KeyUsage = true, true, x509.KeyUsageCertSign
-			ca, signer = cert, key
-		} else {
-			cert.KeyUsage = x509.KeyUsageDigitalSignature
-			cert.ExtKeyUsage = []x509.ExtKeyUsage{spec.eku}
-		}
-		raw, err := x509.CreateCertificate(rand.Reader, cert, ca, pub, signer)
-		if err != nil {
-			t.Fatal(err)
-		}
-		write(spec.name+".pem", "CERTIFICATE", raw)
-		if spec.name != "ca" {
-			der, err := x509.MarshalPKCS8PrivateKey(key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			write(spec.name+".key", "PRIVATE KEY", der)
-		}
-	}
-	return dir
-}
-
 func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) {
 	logtest.Discard(t)
 	if id, ok := Identity(t.Context()); ok || id != "" {
 		t.Fatalf("empty context returned identity %q, %t", id, ok)
 	}
 
-	dir := writeMultiPeerCerts(t)
+	dir := peertest.WritePKI(t, time.Now(),
+		peertest.CertSpec{Name: "server", SANs: []string{"server.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
+		peertest.CertSpec{Name: "portal.test", SANs: []string{"portal.test", "extra.unrelated.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+		peertest.CertSpec{Name: "probe.test", SANs: []string{"probe.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+		peertest.CertSpec{Name: "both.test", SANs: []string{"portal.test", "probe.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+		peertest.CertSpec{Name: "other.test", SANs: []string{"other.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+	)
 	addr := freeTestAddr(t)
 	allowed := []string{"portal.test", "probe.test"}
 	var mu sync.Mutex
 	var seen []string
 	server, err := NewTLSServer("multi", local.Server{
 		ListenOn: addr, TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
-	}, TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "server.pem"),
-		KeyFile:  filepath.Join(dir, "server.key"),
-	}, allowed, func(*grpc.Server) {}, WithUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+	}, peertest.TLSFiles(dir, "server"), allowed, func(*grpc.Server) {}, WithUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 		id, ok := Identity(ctx)
 		if !ok {
 			return nil, status.Error(codes.PermissionDenied, "missing identity")
@@ -197,12 +89,7 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 	dial := func(role string) *grpc.ClientConn {
 		t.Helper()
 		clientCfg := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
-		files := TLS{
-			CAFile:   filepath.Join(dir, "ca.pem"),
-			CertFile: filepath.Join(dir, role+".pem"),
-			KeyFile:  filepath.Join(dir, role+".key"),
-		}
-		conn, err := rpcclient.ConnectTLS("multi", clientCfg, rpcclient.Target{Target: addr, TimeoutMillis: 3000}, files, "server.test")
+		conn, err := rpcclient.ConnectTLS("multi", clientCfg, rpcclient.Target{Target: addr, TimeoutMillis: 3000}, peertest.TLSFiles(dir, role), "server.test")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -215,12 +102,7 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 			t.Fatalf("%s health check failed: %v, %v", role, resp, err)
 		}
 	}
-	workerFiles := TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "portal.test.pem"),
-		KeyFile:  filepath.Join(dir, "portal.test.key"),
-	}
-	workerConn, err := rpcclient.ConnectWorkerTLS("invitations", 4096, rpcclient.Target{Target: addr, TimeoutMillis: 1000}, workerFiles, "server.test")
+	workerConn, err := rpcclient.ConnectWorkerTLS("invitations", 4096, rpcclient.Target{Target: addr, TimeoutMillis: 1000}, peertest.TLSFiles(dir, "portal.test"), "server.test")
 	if err != nil {
 		t.Fatal(err)
 	}

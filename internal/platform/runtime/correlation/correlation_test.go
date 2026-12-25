@@ -9,11 +9,10 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 func TestOperationContextRespectsCallerReserve(t *testing.T) {
@@ -93,21 +92,12 @@ func TestParseTraceparentMatchesOTelExtractor(t *testing.T) {
 }
 
 func TestStartAttemptChildLinkAndNewRoot(t *testing.T) {
-	rec := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
-	t.Cleanup(func() {
-		otel.SetTracerProvider(prev)
-		if err := tp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Error(err)
-		}
-	})
+	rec := oteltest.RecordSpans(t)
 
 	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01"
 	remote := correlation.ParseTraceparent(parent)
 
-	activeCtx, active := tp.Tracer("local").Start(t.Context(), "caller")
+	activeCtx, active := otel.Tracer("local").Start(t.Context(), "caller")
 	defer active.End()
 
 	_, s1 := correlation.StartAttempt(activeCtx, correlation.Attempt{Scope: "test", Name: "first", Parent: parent}, trace.WithSpanKind(trace.SpanKindConsumer))
