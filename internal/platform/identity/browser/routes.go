@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"path"
@@ -116,11 +115,10 @@ func (s *Server) sessionView(w http.ResponseWriter, r *http.Request) {
 	if !ok || !web.NoBody(w, r) {
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.MarshalWrite(w, struct { //nolint:errchkjson // HTTP response write failure is tracked by response.Write
+	web.JSON(w, http.StatusOK, struct {
 		ID   uuid.UUID `json:"accountId"`
 		CSRF string    `json:"csrfToken"`
-	}{ID: id, CSRF: token})
+	}{ID: id, CSRF: token}, "")
 }
 
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request, touch bool) (uuid.UUID, string, bool) {
@@ -129,14 +127,12 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, touch bool) (
 		reject(w, r, "session", http.StatusUnauthorized)
 		return uuid.Nil(), "", false
 	}
-	var digest string
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		if !s.sameOrigin(r) {
 			reject(w, r, "csrf", http.StatusForbidden)
 			return uuid.Nil(), "", false
 		}
-		digest = csrfDigest(cookie)
-		if subtle.ConstantTimeCompare([]byte(one(r.Header.Values("X-Csrf-Token"))), []byte(digest)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(one(r.Header.Values("X-Csrf-Token"))), []byte(csrfDigest(cookie))) != 1 {
 			reject(w, r, "csrf", http.StatusForbidden)
 			return uuid.Nil(), "", false
 		}
@@ -167,10 +163,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, touch bool) (
 	}
 	var csrf string
 	if !touch {
-		if digest == "" {
-			digest = csrfDigest(cookie)
-		}
-		csrf = digest
+		csrf = csrfDigest(cookie)
 	}
 	record(r.Context(), "session", "accepted")
 	return current, csrf, true

@@ -56,7 +56,8 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 		peertest.CertSpec{Name: "both.test", SANs: []string{"portal.test", "probe.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
 		peertest.CertSpec{Name: "other.test", SANs: []string{"other.test"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
 	)
-	addr := freeTestAddr(t)
+	lis := listenLocal(t)
+	addr := lis.Addr().String()
 	allowed := []string{"portal.test", "probe.test"}
 	var mu sync.Mutex
 	var seen []string
@@ -73,18 +74,12 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 		return handle(ctx, req)
 	}))
 	if err != nil {
+		_ = lis.Close()
 		t.Fatal(err)
 	}
 	allowed[0] = "other.test"
 
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- server.Serve(t.Context()) }()
-	t.Cleanup(func() {
-		server.Stop()
-		if err := <-serveDone; err != nil {
-			t.Error(err)
-		}
-	})
+	startPeerServer(t, server, lis)
 
 	dial := func(role string) *grpc.ClientConn {
 		t.Helper()

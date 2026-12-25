@@ -26,7 +26,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	web.CloseUnread(w, r)
 	ctx := r.Context()
-	refresh, revokeUnavailable, err := s.revoke(ctx, cookie, bindingValue(r))
+	rev, err := s.revoke(ctx, cookie, bindingValue(r))
 	if err != nil {
 		if isCanceled(ctx, err) {
 			return
@@ -37,9 +37,9 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	setCookie(w, identity.SessionCookie, "")
 	setCookie(w, bindingCookie, "")
 	record(ctx, "logout", "accepted")
-	if refresh != "" {
-		s.revokeRefresh(ctx, refresh)
-	} else if revokeUnavailable {
+	if rev.refresh != "" {
+		s.revokeRefresh(ctx, rev.refresh)
+	} else if rev.unavailable {
 		record(ctx, "revocation", "unavailable")
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -57,7 +57,7 @@ func (s *Server) logoutSSO(w http.ResponseWriter, r *http.Request) {
 	}
 	web.CloseUnread(w, r)
 	ctx := r.Context()
-	if err := s.deleteSessionOnly(ctx, cookie, bindingValue(r)); err != nil {
+	if _, err := s.deleteSession(ctx, cookie, bindingValue(r)); err != nil {
 		if isCanceled(ctx, err) {
 			return
 		}
@@ -66,7 +66,7 @@ func (s *Server) logoutSSO(w http.ResponseWriter, r *http.Request) {
 	}
 	setCookie(w, identity.SessionCookie, "")
 	record(ctx, "logout", "accepted")
-	state, err := s.beginLogout(w, r, "")
+	state, err := s.beginLogout(w, r)
 	if err != nil {
 		setCookie(w, bindingCookie, "")
 		if isCanceled(ctx, err) {

@@ -65,14 +65,12 @@ func scanSession(r pgx.Row, dst *session) ([]byte, bool, error) {
 	return sealed, pending, err
 }
 
-func (s *Server) create(ctx context.Context, a attempt, account uuid.UUID, id identity.Principal, access identity.Access, rawAccess, refresh string) (string, error) {
+func (s *Server) create(ctx context.Context, a attempt, account uuid.UUID, id identity.Principal, pair tokens) (string, error) {
 	cookie := rand.Text()
 	row := s.session(cookie)
 	row.Account, row.Subject, row.SID = account, id.Subject, id.SID
 	row.KeyID, row.Version = s.cfg.ActiveKey, 1
-	sealed, err := s.seal(row, tokens{
-		Access: rawAccess, Refresh: refresh, Nonce: a.nonce, Scope: access.Scope, ExpiresAt: access.ExpiresAt,
-	})
+	sealed, err := s.seal(row, pair)
 	if err != nil {
 		return "", err
 	}
@@ -141,7 +139,7 @@ type deletedSession struct {
 	found   bool
 }
 
-func (s *Server) deleteSession(ctx context.Context, cookie, priorBinding string, returnTokens bool) (deletedSession, error) {
+func (s *Server) deleteSession(ctx context.Context, cookie, priorBinding string) (deletedSession, error) {
 	var bindingHash []byte
 	if priorBinding != "" {
 		bindingHash = cookieHash(priorBinding)
@@ -177,18 +175,13 @@ func (s *Server) deleteSession(ctx context.Context, cookie, priorBinding string,
 		return deletedSession{}, dbErr(ctx)
 	}
 	res := deletedSession{row: row}
-	if returnTokens {
-		res.sealed, res.pending, err = scanSession(tx.QueryRow(ctx,
-			`DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3 RETURNING `+sessionFields,
-			row.Hash, row.Issuer, row.ClientID), &res.row)
-		if errors.Is(err, pgx.ErrNoRows) {
-			err = nil
-		} else if err == nil {
-			res.found = true
-		}
-	} else {
-		_, err = tx.Exec(ctx, `DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3`,
-			row.Hash, row.Issuer, row.ClientID)
+	res.sealed, res.pending, err = scanSession(tx.QueryRow(ctx,
+		`DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3 RETURNING `+sessionFields,
+		row.Hash, row.Issuer, row.ClientID), &res.row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = nil
+	} else if err == nil {
+		res.found = true
 	}
 	if err != nil {
 		return deletedSession{}, dbErr(ctx)
@@ -199,21 +192,24 @@ func (s *Server) deleteSession(ctx context.Context, cookie, priorBinding string,
 	return res, nil
 }
 
-func (s *Server) revoke(ctx context.Context, cookie, priorBinding string) (string, bool, error) {
-	deleted, err := s.deleteSession(ctx, cookie, priorBinding, true)
-	if err != nil || !deleted.found {
-		return "", false, err
-	}
-	pair, err := s.open(deleted.row, deleted.sealed)
-	if err != nil || deleted.pending || pair.Refresh == "" {
-		return "", true, nil //nolint:nilerr // unreadable or pending vault state triggers re-authentication
-	}
-	return pair.Refresh, false, nil
+type revocation struct {
+	refresh     string
+	unavailable bool
 }
 
-func (s *Server) deleteSessionOnly(ctx context.Context, cookie, priorBinding string) error {
-	_, err := s.deleteSession(ctx, cookie, priorBinding, false)
-	return err
+func (s *Server) revoke(ctx context.Context, cookie, priorBinding string) (revocation, error) {
+	deleted, err := s.deleteSession(ctx, cookie, priorBinding)
+	if err != nil || !deleted.found {
+		return revocation{}, err
+	}
+	if deleted.pending {
+		return revocation{unavailable: true}, nil
+	}
+	pair, err := s.open(deleted.row, deleted.sealed)
+	if err != nil || pair.Refresh == "" {
+		return revocation{unavailable: true}, nil //nolint:nilerr // unreadable vault state triggers unavailable revocation
+	}
+	return revocation{refresh: pair.Refresh}, nil
 }
 
 func (s *Server) revokeSID(ctx context.Context, id identity.Principal) error {
@@ -244,27 +240,31 @@ func (s *Server) revokeSID(ctx context.Context, id identity.Principal) error {
 	return nil
 }
 
-func PruneSessions(ctx context.Context, pool *pgxpool.Pool) error {
+func pruneBatched(ctx context.Context, pool *pgxpool.Pool, label, query string) error {
 	if pool == nil {
-		return fmt.Errorf("prune identity sessions: pool is nil: %w", identity.ErrUnavailable)
+		return fmt.Errorf("%s: pool is nil: %w", label, identity.ErrUnavailable)
 	}
 	for {
-		tag, err := pool.Exec(ctx, `WITH batch AS (
-				SELECT cookie_hash FROM identity_sessions
-				WHERE NOT (`+activeSession+`)
-				LIMIT $1
-				FOR UPDATE SKIP LOCKED
-			)
-			DELETE FROM identity_sessions USING batch
-			WHERE identity_sessions.cookie_hash=batch.cookie_hash`, pruneBatch)
+		tag, err := pool.Exec(ctx, query, pruneBatch)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			return fmt.Errorf("prune identity sessions: %w", identity.ErrUnavailable)
+			return fmt.Errorf("%s: %w", label, identity.ErrUnavailable)
 		}
 		if tag.RowsAffected() < pruneBatch {
 			return nil
 		}
 	}
+}
+
+func PruneSessions(ctx context.Context, pool *pgxpool.Pool) error {
+	return pruneBatched(ctx, pool, "prune identity sessions", `WITH batch AS (
+			SELECT cookie_hash FROM identity_sessions
+			WHERE NOT (`+activeSession+`)
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		DELETE FROM identity_sessions USING batch
+		WHERE identity_sessions.cookie_hash=batch.cookie_hash`)
 }

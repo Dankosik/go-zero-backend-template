@@ -43,24 +43,34 @@ func extractTraceContext(ctx context.Context) context.Context {
 	return (propagation.TraceContext{}).Extract(ctx, propagation.MapCarrier{"traceparent": values[0]})
 }
 
-func recordServerMetrics(ctx context.Context, svc, method string, code codes.Code, accessReason, opOutcome string, elapsed time.Duration) {
+type serverObservation struct {
+	method       rpcmeta.Method
+	code         codes.Code
+	elapsed      time.Duration
+	callerKind   string
+	accessReason string
+	opRef        string
+	opOutcome    string
+}
+
+func recordServerMetrics(ctx context.Context, obs serverObservation) {
 	m := instruments()
 	base := []attribute.KeyValue{
-		attribute.String("rpc.service", svc),
-		attribute.String("rpc.method", method),
-		attribute.String("rpc.grpc.status_code", code.String()),
+		attribute.String("rpc.service", obs.method.Service),
+		attribute.String("rpc.method", obs.method.Name),
+		attribute.String("rpc.grpc.status_code", obs.code.String()),
 	}
-	m.serverDuration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(base...))
+	m.serverDuration.Record(ctx, obs.elapsed.Seconds(), metric.WithAttributes(base...))
 	callAttrs := base
-	if accessReason != "" {
-		callAttrs = append(callAttrs, attribute.String("access.reason", accessReason))
+	if obs.accessReason != "" {
+		callAttrs = append(callAttrs, attribute.String("access.reason", obs.accessReason))
 	}
 	m.serverCalls.Add(ctx, 1, metric.WithAttributes(callAttrs...))
-	if opOutcome != "" {
+	if obs.opOutcome != "" {
 		m.opOutcomes.Add(ctx, 1, metric.WithAttributes(
-			attribute.String("rpc.service", svc),
-			attribute.String("rpc.method", method),
-			attribute.String("op_outcome", opOutcome),
+			attribute.String("rpc.service", obs.method.Service),
+			attribute.String("rpc.method", obs.method.Name),
+			attribute.String("op_outcome", obs.opOutcome),
 		))
 	}
 }

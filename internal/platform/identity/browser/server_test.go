@@ -2,9 +2,13 @@ package browser_test
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 	"uuid"
@@ -55,6 +59,10 @@ func TestClosedByDefault(t *testing.T) {
 		func(c *browser.Config) { c.Origin = "https://app.example.test:0" },
 		func(c *browser.Config) { c.Origin = "https://app.example.test:70000" },
 		func(c *browser.Config) { c.Origin = "https://app.example.test:" },
+		func(c *browser.Config) { c.Origin = "https://[0:0::1]:8443" },
+		func(c *browser.Config) { c.Origin = "https://0.0.0.0" },
+		func(c *browser.Config) { c.Origin = "https://bad_host" },
+		func(c *browser.Config) { c.Origin = "https://app.example.test." },
 		func(c *browser.Config) { c.ActiveKey = "retired" },
 		func(c *browser.Config) { c.Keys = map[string][]byte{"k": {1}} },
 		func(c *browser.Config) { c.Keys = map[string][]byte{"": make([]byte, 32)}; c.ActiveKey = "" },
@@ -99,6 +107,17 @@ func TestClosedByDefault(t *testing.T) {
 	auth, err := browser.New(cfg, trust, pool, accounts)
 	if err != nil {
 		t.Fatal(err)
+	}
+	wantBasic := base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(cfg.ClientID) + ":" + url.QueryEscape(cfg.ClientSecret)))
+	formatted := fmt.Sprintf("%v %+v %#v %v %+v %#v", auth, auth, auth, *auth, *auth, *auth)
+	for _, sensitive := range []string{cfg.ClientSecret, wantBasic} {
+		if strings.Contains(formatted, sensitive) {
+			t.Fatalf("Server formatting exposed sensitive credential %q: %s", sensitive, formatted)
+		}
+	}
+	wantFormatted := "[redacted] [redacted] browser.Server{[redacted]} [redacted] [redacted] browser.Server{[redacted]}"
+	if formatted != wantFormatted {
+		t.Fatalf("Server formatting = %q, want %q", formatted, wantFormatted)
 	}
 	server, err := web.New("account", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
 	if err != nil {

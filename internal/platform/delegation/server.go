@@ -125,19 +125,10 @@ func (s *Server) AllowedPeers() []string {
 
 func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
-		if s == nil || len(s.peers) == 0 {
-			peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
-			return nil, status.Error(codes.PermissionDenied, "forbidden")
-		}
 		peerDNS, ok := peer.Identity(ctx)
-		if !ok {
-			peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
-			return nil, status.Error(codes.PermissionDenied, "forbidden")
-		}
-		policy, ok := s.peers[peerDNS]
-		if !ok {
-			peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
-			return nil, status.Error(codes.PermissionDenied, "forbidden")
+		var policy frozenPeer
+		if s != nil && ok {
+			policy = s.peers[peerDNS]
 		}
 		grant := policy.methods[info.FullMethod]
 		if grant != ServiceOnly && grant != RequiresUser {
@@ -153,12 +144,12 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 			peer.ObserveAccess(ctx, local.CallerService, local.AccessAllowed)
 			return handle(ctx, req)
 		}
-		raw, present, valid := bearerMetadata(md)
-		if !present {
+		raw, bearerStatus := identity.ParseBearer(md.Get("authorization"))
+		if bearerStatus == identity.BearerMissing {
 			peer.ObserveAccess(ctx, local.CallerService, local.AccessCallerKindDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
-		if !valid || s.trust == nil || policy.clientID == "" {
+		if bearerStatus != identity.BearerValid || s.trust == nil || policy.clientID == "" {
 			peer.ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
@@ -197,9 +188,4 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 		return handle(context.WithValue(ctx, callerKey{}, verified), req)
 	}
-}
-
-func bearerMetadata(md metadata.MD) (raw string, present bool, valid bool) {
-	token, bearerStatus := identity.ParseBearer(md.Get("authorization"))
-	return token, bearerStatus != identity.BearerMissing, bearerStatus == identity.BearerValid
 }

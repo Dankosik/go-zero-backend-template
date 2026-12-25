@@ -2,7 +2,6 @@ package rpcclient
 
 import (
 	"context"
-	"crypto/x509"
 	"errors"
 	"math"
 	"net/netip"
@@ -55,8 +54,8 @@ type Caller struct {
 }
 
 func ConnectLocal(peerName string, caller Caller, target Target) (*grpc.ClientConn, error) {
-	if !validPeerName(peerName) {
-		return nil, errors.New("RPC peer name must be a lowercase identifier")
+	if err := validatePeerName(peerName); err != nil {
+		return nil, err
 	}
 	if err := validateLocalCaller(caller, target); err != nil {
 		return nil, err
@@ -65,28 +64,21 @@ func ConnectLocal(peerName string, caller Caller, target Target) (*grpc.ClientCo
 }
 
 func ConnectTLS(peerName string, caller Caller, target Target, files rpctls.TLS, serverName string) (*grpc.ClientConn, error) {
-	if !validPeerName(peerName) {
-		return nil, errors.New("RPC peer name must be a lowercase identifier")
+	if err := validatePeerName(peerName); err != nil {
+		return nil, err
 	}
 	if err := validateTLSCaller(caller, target); err != nil {
 		return nil, err
 	}
-	creds, err := files.Credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
-	if err != nil {
-		return nil, err
-	}
-	return connect(peerName, caller.MaxBytes, target, true,
-		grpc.WithTransportCredentials(creds),
-		grpc.WithAuthority(serverName),
-	)
+	return connectTLS(peerName, caller.MaxBytes, target, files, serverName, true)
 }
 
 func ConnectWorkerTLS(peerName string, maxBytes int64, target Target, files rpctls.TLS, serverName string) (*grpc.ClientConn, error) {
-	if !validPeerName(peerName) {
-		return nil, errors.New("RPC peer name must be a lowercase identifier")
+	if err := validatePeerName(peerName); err != nil {
+		return nil, err
 	}
-	if maxBytes < minMaxBytes || maxBytes > maxMaxBytes {
-		return nil, errors.New("RPC client MaxBytes must be 256..1048576")
+	if err := validateMaxBytes(maxBytes); err != nil {
+		return nil, err
 	}
 	if _, _, err := endpoint.Target(target.Target); err != nil {
 		return nil, err
@@ -94,11 +86,29 @@ func ConnectWorkerTLS(peerName string, maxBytes int64, target Target, files rpct
 	if target.TimeoutMillis < minWorkerTimeoutMillis || target.TimeoutMillis > maxWorkerTimeoutMillis {
 		return nil, errors.New("RPC client timeout must be 100..10000ms")
 	}
-	creds, err := files.Credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
+	return connectTLS(peerName, maxBytes, target, files, serverName, false)
+}
+
+func validatePeerName(peerName string) error {
+	if !validPeerName(peerName) {
+		return errors.New("RPC peer name must be a lowercase identifier")
+	}
+	return nil
+}
+
+func validateMaxBytes(maxBytes int64) error {
+	if maxBytes < minMaxBytes || maxBytes > maxMaxBytes {
+		return errors.New("RPC client MaxBytes must be 256..1048576")
+	}
+	return nil
+}
+
+func connectTLS(peerName string, maxBytes int64, target Target, files rpctls.TLS, serverName string, reserveCaller bool) (*grpc.ClientConn, error) {
+	creds, err := files.ClientCredentials(serverName)
 	if err != nil {
 		return nil, err
 	}
-	return connect(peerName, maxBytes, target, false,
+	return connect(peerName, maxBytes, target, reserveCaller,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithAuthority(serverName),
 	)
@@ -112,8 +122,8 @@ func validateLocalCaller(caller Caller, target Target) error {
 	if caller.TimeoutMillis < minCallerTimeoutMillis || caller.TimeoutMillis > maxLocalTimeoutMillis {
 		return errors.New("caller TimeoutMillis must be 100..2000")
 	}
-	if caller.MaxBytes < minMaxBytes || caller.MaxBytes > maxMaxBytes {
-		return errors.New("MaxBytes must be 256..1048576")
+	if err := validateMaxBytes(caller.MaxBytes); err != nil {
+		return err
 	}
 	dst, err := endpoint.Listener(target.Target)
 	if err != nil || dst.Addr() != localAddress || target.Target == caller.ListenOn {
@@ -130,8 +140,8 @@ func validateTLSCaller(caller Caller, target Target) error {
 	if caller.TimeoutMillis < minCallerTimeoutMillis || caller.TimeoutMillis > maxDurationMillis {
 		return errors.New("caller TimeoutMillis must be >= 100")
 	}
-	if caller.MaxBytes < minMaxBytes || caller.MaxBytes > maxMaxBytes {
-		return errors.New("MaxBytes must be 256..1048576")
+	if err := validateMaxBytes(caller.MaxBytes); err != nil {
+		return err
 	}
 	host, port, err := endpoint.Target(target.Target)
 	if err != nil {
@@ -187,9 +197,9 @@ func WithReserve(ctx context.Context, reserve time.Duration) (context.Context, c
 }
 
 func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc.UnaryClientInterceptor {
-	return func(parent context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	return func(parent context.Context, fullMethod string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		start := time.Now()
-		svcName, methodName := rpcmeta.SplitFullMethod(method)
+		method := rpcmeta.ParseFullMethod(fullMethod)
 		var ctx context.Context
 		var cancel context.CancelFunc
 		caller, reserved := parent.Value(reserveKey{}).(context.Context)
@@ -205,52 +215,62 @@ func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc
 			if reserved && errors.Is(context.Cause(ctx), errCallerReserve) {
 				budgetExhausted = caller.Err() == nil
 			}
-			observeClientCall(parent, peerName, svcName, methodName, method, err, budgetExhausted, time.Since(start))
+			code := status.Code(err)
+			observeClientCall(parent, clientObservation{
+				peer:    peerName,
+				method:  method,
+				code:    code,
+				outcome: rpcOutcome(code, budgetExhausted),
+				elapsed: time.Since(start),
+			})
 			return err
 		}
-		spanCtx, span := otel.Tracer(rpcmeta.ScopeName).Start(ctx, method,
+		spanCtx, span := otel.Tracer(rpcmeta.ScopeName).Start(ctx, method.Full,
 			trace.WithSpanKind(trace.SpanKindClient),
 			trace.WithAttributes(
 				attribute.String("rpc.system", "grpc"),
 				attribute.String("rpc.peer", peerName),
-				attribute.String("rpc.service", svcName),
-				attribute.String("rpc.method", methodName),
+				attribute.String("rpc.service", method.Service),
+				attribute.String("rpc.method", method.Name),
 			),
 		)
 		defer span.End()
-		err := invoke(injectTraceContext(spanCtx), method, req, reply, conn, opts...)
+		err := invoke(injectTraceContext(spanCtx), method.Full, req, reply, conn, opts...)
 		if ctx.Err() != nil {
 			err = status.FromContextError(ctx.Err()).Err()
 		} else {
 			err = rpcmeta.PublicStatus(err)
 		}
-		elapsed := time.Since(start)
 		code := status.Code(err)
-		outcome := rpcOutcome(err, false)
-		span.SetAttributes(
-			attribute.Int("rpc.grpc.status_code", int(code)),
-			attribute.String("rpc.outcome", outcome),
-		)
-		if code != codes.OK {
-			span.SetStatus(otelcodes.Error, code.String())
+		obs := clientObservation{
+			peer:    peerName,
+			method:  method,
+			code:    code,
+			outcome: rpcOutcome(code, false),
+			elapsed: time.Since(start),
 		}
-		observeClientCall(spanCtx, peerName, svcName, methodName, method, err, false, elapsed)
+		span.SetAttributes(
+			attribute.Int("rpc.grpc.status_code", int(obs.code)),
+			attribute.String("rpc.outcome", obs.outcome),
+		)
+		if obs.code != codes.OK {
+			span.SetStatus(otelcodes.Error, obs.code.String())
+		}
+		observeClientCall(spanCtx, obs)
 		return err
 	}
 }
 
-func observeClientCall(ctx context.Context, peerName, svcName, methodName, method string, err error, budgetExhausted bool, elapsed time.Duration) {
-	code := status.Code(err)
-	outcome := rpcOutcome(err, budgetExhausted)
-	recordClientMetrics(ctx, peerName, svcName, methodName, code, outcome, elapsed)
-	if err == nil && method == health.Health_Check_FullMethodName {
+func observeClientCall(ctx context.Context, obs clientObservation) {
+	recordClientMetrics(ctx, obs)
+	if obs.code == codes.OK && obs.method.Full == health.Health_Check_FullMethodName {
 		return
 	}
-	logx.WithContext(ctx).WithDuration(elapsed).Infow("rpc client",
-		logx.Field("peer", peerName),
-		logx.Field("rpc_method", method),
-		logx.Field("grpc_code", code.String()),
-		logx.Field("outcome", outcome),
+	logx.WithContext(ctx).WithDuration(obs.elapsed).Infow("rpc client",
+		logx.Field("peer", obs.peer),
+		logx.Field("rpc_method", obs.method.Full),
+		logx.Field("grpc_code", obs.code.String()),
+		logx.Field("outcome", obs.outcome),
 	)
 }
 

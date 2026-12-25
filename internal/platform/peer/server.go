@@ -2,7 +2,6 @@ package peer
 
 import (
 	"context"
-	"crypto/x509"
 	"errors"
 	"net"
 	"regexp"
@@ -113,7 +112,7 @@ func NewTLSServer(name string, c local.Server, files TLS, allowedPeers []string,
 	if err != nil {
 		return nil, err
 	}
-	creds, err := files.Credentials(peers, x509.ExtKeyUsageServerAuth)
+	creds, err := files.ServerCredentials(peers)
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +176,34 @@ func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, 
 }
 
 func (s *Server) Serve(startup context.Context) error {
+	return s.serve(startup, func() (net.Listener, error) {
+		lis, err := (&net.ListenConfig{}).Listen(startup, "tcp", s.cfg.ListenOn)
+		if err != nil {
+			if startup.Err() != nil {
+				return nil, startup.Err()
+			}
+			return nil, ErrListen
+		}
+		return lis, nil
+	})
+}
+
+func (s *Server) serveWithListener(startup context.Context, lis net.Listener) error {
+	if lis == nil {
+		return errors.New("RPC server requires a listener")
+	}
+	opened := false
+	err := s.serve(startup, func() (net.Listener, error) {
+		opened = true
+		return lis, nil
+	})
+	if !opened {
+		_ = lis.Close()
+	}
+	return err
+}
+
+func (s *Server) serve(startup context.Context, open func() (net.Listener, error)) error {
 	if s == nil || s.register == nil {
 		return errors.New("RPC server is not initialized")
 	}
@@ -190,34 +217,22 @@ func (s *Server) Serve(startup context.Context) error {
 	if alreadyStopped {
 		return nil
 	}
-	lis, err := (&net.ListenConfig{}).Listen(startup, "tcp", s.cfg.ListenOn)
+	lis, err := open()
 	if err != nil {
 		s.markAborted()
-		if startup.Err() != nil {
-			return startup.Err()
-		}
-		return ErrListen
+		return err
 	}
 	return s.serveBound(startup, lis)
 }
 
-func (s *Server) serveWithListener(startup context.Context, lis net.Listener) error {
-	if s == nil || s.register == nil {
-		return errors.New("RPC server is not initialized")
-	}
-	if startup == nil {
-		return errors.New("RPC server startup requires a context")
-	}
-	alreadyStopped, err := s.claimStart(startup)
-	if err != nil {
-		_ = lis.Close()
+func startupInterrupt(startup context.Context) error {
+	if err := startup.Err(); err != nil {
 		return err
 	}
-	if alreadyStopped {
-		_ = lis.Close()
-		return nil
+	if isClosed(proc.Done()) {
+		return context.Canceled
 	}
-	return s.serveBound(startup, lis)
+	return nil
 }
 
 func (s *Server) claimStart(startup context.Context) (alreadyStopped bool, err error) {
@@ -230,13 +245,9 @@ func (s *Server) claimStart(startup context.Context) (alreadyStopped bool, err e
 	if s.stopped {
 		return true, nil
 	}
-	if err := startup.Err(); err != nil {
+	if err := startupInterrupt(startup); err != nil {
 		s.abortLocked()
 		return false, err
-	}
-	if isClosed(proc.Done()) {
-		s.abortLocked()
-		return false, context.Canceled
 	}
 	return false, nil
 }
@@ -278,17 +289,14 @@ func (s *Server) serveBound(startup context.Context, lis net.Listener) error {
 		_ = lis.Close()
 		return nil
 	}
-	if err := startup.Err(); err != nil {
+	if err := startupInterrupt(startup); err != nil {
 		s.abortLocked()
 		s.mu.Unlock()
 		g.Stop()
 		return errors.Join(err, lis.Close())
 	}
-	if isClosed(proc.Done()) {
-		s.abortLocked()
-		s.mu.Unlock()
-		g.Stop()
-		return errors.Join(context.Canceled, lis.Close())
+	if !s.drainAt.IsZero() {
+		h.Shutdown()
 	}
 	s.grpcServer = g
 	s.healthServer = h
@@ -297,15 +305,10 @@ func (s *Server) serveBound(startup context.Context, lis net.Listener) error {
 	proc.AddWrapUpListener(s.beginDrain)
 	proc.AddShutdownListener(s.Stop)
 
-	if err := startup.Err(); err != nil {
+	if err := startupInterrupt(startup); err != nil {
 		_ = lis.Close()
 		s.Stop()
 		return err
-	}
-	if isClosed(proc.Done()) {
-		_ = lis.Close()
-		s.Stop()
-		return context.Canceled
 	}
 
 	err := g.Serve(lis)
@@ -580,13 +583,13 @@ func unaryServer(limit int, timeout time.Duration, draining, procDone <-chan str
 	slots := syncx.NewLimit(limit)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
 		start := time.Now()
-		svcName, methodName := rpcmeta.SplitFullMethod(info.FullMethod)
-		spanCtx, span := otel.Tracer(rpcmeta.ScopeName).Start(extractTraceContext(ctx), info.FullMethod,
+		method := rpcmeta.ParseFullMethod(info.FullMethod)
+		spanCtx, span := otel.Tracer(rpcmeta.ScopeName).Start(extractTraceContext(ctx), method.Full,
 			trace.WithSpanKind(trace.SpanKindServer),
 			trace.WithAttributes(
 				attribute.String("rpc.system", "grpc"),
-				attribute.String("rpc.service", svcName),
-				attribute.String("rpc.method", methodName),
+				attribute.String("rpc.service", method.Service),
+				attribute.String("rpc.method", method.Name),
 			),
 		)
 		ctx = spanCtx
@@ -601,7 +604,16 @@ func unaryServer(limit int, timeout time.Duration, draining, procDone <-chan str
 			if code != codes.OK {
 				span.SetStatus(otelcodes.Error, code.String())
 			}
-			finishUnary(spanCtx, span, info.FullMethod, svcName, methodName, start, &access, &operation, code)
+			obs := serverObservation{
+				method:  method,
+				code:    code,
+				elapsed: time.Since(start),
+			}
+			if report := access.Load(); report != nil && report.reason != "" {
+				obs.callerKind, obs.accessReason = report.kind, report.reason
+			}
+			obs.opRef, obs.opOutcome = operation.snapshot()
+			finishUnary(spanCtx, span, obs)
 		}()
 
 		if isClosed(draining) || isClosed(procDone) {
@@ -639,53 +651,51 @@ func unaryServer(limit int, timeout time.Duration, draining, procDone <-chan str
 	}
 }
 
-func finishUnary(ctx context.Context, span trace.Span, fullMethod, svcName, methodName string, start time.Time, access *atomic.Pointer[accessReport], operation *operationReport, code codes.Code) {
-	elapsed := time.Since(start)
-	logger := logx.WithContext(ctx).WithDuration(elapsed)
-	var accessReason string
+func finishUnary(ctx context.Context, span trace.Span, obs serverObservation) {
+	logger := logx.WithContext(ctx).WithDuration(obs.elapsed)
 	var extra []attribute.KeyValue
-	if report := access.Load(); report != nil && report.reason != "" {
-		accessReason = report.reason
-		logger = logger.WithFields(logx.Field("caller_kind", report.kind), logx.Field("access_reason", report.reason))
+	if obs.accessReason != "" {
+		logger = logger.WithFields(logx.Field("caller_kind", obs.callerKind), logx.Field("access_reason", obs.accessReason))
 		extra = append(extra,
-			attribute.String("access.caller_kind", report.kind),
-			attribute.String("access.reason", report.reason),
+			attribute.String("access.caller_kind", obs.callerKind),
+			attribute.String("access.reason", obs.accessReason),
 		)
 	}
-	opRef, opOutcome := operation.snapshot()
-	if opRef != "" {
+	if obs.opRef != "" {
 		if local.OperationRef(ctx) == "" {
-			logger = logger.WithFields(logx.Field("op_ref", opRef))
+			logger = logger.WithFields(logx.Field("op_ref", obs.opRef))
 		}
-		extra = append(extra, attribute.String("operation.ref", opRef))
+		extra = append(extra, attribute.String("operation.ref", obs.opRef))
 	}
-	if opOutcome != "" {
-		logger = logger.WithFields(logx.Field("op_outcome", opOutcome))
-		extra = append(extra, attribute.String("operation.outcome", opOutcome))
+	if obs.opOutcome != "" {
+		logger = logger.WithFields(logx.Field("op_outcome", obs.opOutcome))
+		extra = append(extra, attribute.String("operation.outcome", obs.opOutcome))
 	}
-	span.SetAttributes(append(extra, attribute.Int("rpc.grpc.status_code", int(code)))...)
-	recordServerMetrics(ctx, svcName, methodName, code, accessReason, opOutcome, elapsed)
-	logger.Infow("rpc", logx.Field("method", fullMethod), logx.Field("code", code.String()))
+	span.SetAttributes(append(extra, attribute.Int("rpc.grpc.status_code", int(obs.code)))...)
+	recordServerMetrics(ctx, obs)
+	logger.Infow("rpc", logx.Field("method", obs.method.Full), logx.Field("code", obs.code.String()))
 }
 
 func authenticatePeer(ctx context.Context, allowedPeers []string) (context.Context, error) {
 	if len(allowedPeers) == 0 {
 		return ctx, nil
 	}
-	p, ok := grpcpeer.FromContext(ctx)
-	if !ok {
-		ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
-		return ctx, rpcmeta.PublicStatus(status.Error(codes.PermissionDenied, "forbidden"))
-	}
-	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
-	if !ok {
-		ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
-		return ctx, rpcmeta.PublicStatus(status.Error(codes.PermissionDenied, "forbidden"))
-	}
-	id, ok := rpctls.MatchPeer(tlsInfo.State, allowedPeers)
+	id, ok := peerIdentity(ctx, allowedPeers)
 	if !ok {
 		ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 		return ctx, rpcmeta.PublicStatus(status.Error(codes.PermissionDenied, "forbidden"))
 	}
 	return context.WithValue(ctx, identityKey{}, id), nil
+}
+
+func peerIdentity(ctx context.Context, allowedPeers []string) (string, bool) {
+	p, ok := grpcpeer.FromContext(ctx)
+	if !ok {
+		return "", false
+	}
+	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return "", false
+	}
+	return rpctls.MatchPeer(tlsInfo.State, allowedPeers)
 }

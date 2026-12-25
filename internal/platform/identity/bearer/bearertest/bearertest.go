@@ -179,16 +179,16 @@ func AuthenticatedContext(t testing.TB, trust *identity.Trust, profile identity.
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotCh := make(chan context.Context, 1)
+	var got context.Context
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/authenticated", http.NoBody)
 	req.Header.Set("Authorization", "Bearer "+rawToken)
 	w := httptest.NewRecorder()
 	auth.Middleware(func(w http.ResponseWriter, r *http.Request) {
-		gotCh <- r.Context()
+		got = r.Context() //nolint:fatcontext // captures authenticated context once synchronously
 		w.WriteHeader(http.StatusOK)
 	})(w, req)
-	if w.Code != http.StatusOK || len(gotCh) == 0 {
+	if w.Code != http.StatusOK || got == nil {
 		t.Fatalf("bearer auth failed with HTTP %d", w.Code)
 	}
-	return <-gotCh
+	return got
 }

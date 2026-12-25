@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -350,6 +351,59 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 		}
 		if strings.Contains(logs.String(), `"unavailable"`) {
 			t.Fatalf("canceled exchange logged unavailable: %s", logs.String())
+		}
+	})
+
+	t.Run("non_200_body_timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		p.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		})
+		if _, err := ex.Exchange(ctx, req); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("non-200 slow body timeout = %v, want DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("non_200_body_canceled", func(t *testing.T) {
+		logs := logtest.NewCollector(t)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		headersSent := make(chan struct{})
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		p.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = http.NewResponseController(w).Flush()
+			close(headersSent)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		})
+		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		wg.Go(func() {
+			select {
+			case <-headersSent:
+				cancel()
+			case <-release:
+			}
+		})
+		if _, err := ex.Exchange(cancelCtx, req); !errors.Is(err, context.Canceled) {
+			t.Fatalf("non-200 slow body cancel = %v, want Canceled", err)
+		}
+		if strings.Contains(logs.String(), `"rejected"`) || strings.Contains(logs.String(), `"unavailable"`) {
+			t.Fatalf("canceled non-200 body logged unexpected outcome: %s", logs.String())
 		}
 	})
 
