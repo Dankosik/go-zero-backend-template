@@ -310,7 +310,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-act.Block:
 		case <-r.Context().Done():
-			return
+			panic(http.ErrAbortHandler)
 		}
 	}
 	if hasAct && act.Status != 0 {
