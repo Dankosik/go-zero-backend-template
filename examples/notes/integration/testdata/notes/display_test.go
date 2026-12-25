@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
 
@@ -295,7 +294,7 @@ func TestPreview(t *testing.T) {
 		var intact bool
 		if err := observer.QueryRow(ctx, `SELECT revision=2 AND title='after'
 			AND NOT EXISTS(SELECT FROM app.edit WHERE space_id=1 AND actor=7 AND op=$1)
-			FROM app.note WHERE space_id=1 AND id=140`, pgtype.UUID{Bytes: staleWrite.Op, Valid: true}).Scan(&intact); err != nil || !intact {
+			FROM app.note WHERE space_id=1 AND id=140`, staleWrite.Op).Scan(&intact); err != nil || !intact {
 			t.Fatal("rejected stale rename altered committed state")
 		}
 		if got, err := notes.Get(ctx, 140); err != nil || got != after {
