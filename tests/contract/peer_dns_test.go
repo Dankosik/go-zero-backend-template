@@ -103,14 +103,17 @@ func routeResponder(t *testing.T, listener net.Listener, dir string) (*grpc.Serv
 	}
 	check := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 		md, _ := metadata.FromIncomingContext(ctx)
-		caller, _ := grpcpeer.FromContext(ctx)
+		caller, ok := grpcpeer.FromContext(ctx)
+		if !ok {
+			return nil, status.Error(codes.Internal, "missing peer context")
+		}
 		info, ok := caller.AuthInfo.(credentials.TLSInfo)
 		if !ok || info.State.ServerName != "server.test" || !slices.Equal(md.Get(":authority"), []string{"server.test"}) {
-			t.Error("service identity was replaced by the routing address")
+			return nil, status.Error(codes.Internal, "service identity was replaced by the routing address")
 		}
 		for _, values := range md {
 			if strings.Contains(strings.Join(values, " "), marker) {
-				t.Error("private input reached RPC metadata")
+				return nil, status.Error(codes.Internal, "private input reached RPC metadata")
 			}
 		}
 		return next(ctx, req)
@@ -118,8 +121,15 @@ func routeResponder(t *testing.T, listener net.Listener, dir string) (*grpc.Serv
 	s := grpc.NewServer(grpc.Creds(credentials.NewTLS(cfg)), grpc.UnaryInterceptor(check))
 	rates := new(countedRates)
 	ratesv1.RegisterRatesServiceServer(s, rates)
-	go s.Serve(listener)
-	t.Cleanup(s.Stop)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = s.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		s.Stop()
+		<-serveDone
+	})
 	return s, rates
 }
 

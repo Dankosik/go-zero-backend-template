@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,14 +35,19 @@ func change(id, expected, key int, title string) string {
 func raceEdits(t *testing.T, id int, a, b string) [2]reply {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
 	observer := session(t, "postgres")
 	blocker := session(t, "postgres")
 	execSQL(t, blocker, "BEGIN")
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		execCleanupSQL(t, blocker, "ROLLBACK")
+		wg.Wait()
+	}()
 	assertSQL(t, blocker, "SELECT revision=1 FROM app.note WHERE space_id=1 AND id=$1 FOR NO KEY UPDATE", id)
 	first, second := make(chan reply, 1), make(chan reply, 1)
-	go func() { first <- request(ctx, api, rename, a) }()
-	go func() { second <- request(ctx, replica, rename, b) }()
+	wg.Go(func() { first <- request(ctx, api, rename, a) })
+	wg.Go(func() { second <- request(ctx, replica, rename, b) })
 	held(t, observer, "notes_app", 2)
 	execSQL(t, blocker, "ROLLBACK")
 	return [2]reply{<-first, <-second}
@@ -116,12 +122,17 @@ func TestCancelEdit(t *testing.T) {
 	blocker := session(t, "postgres")
 	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,50,'initial')")
 	execSQL(t, blocker, "BEGIN")
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		execCleanupSQL(t, blocker, "ROLLBACK")
+		wg.Wait()
+	}()
 	assertSQL(t, blocker, "SELECT revision=1 FROM app.note WHERE space_id=1 AND id=50 FOR NO KEY UPDATE")
 	body := change(50, 1, 50, probe.Marker)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	done := make(chan reply, 1)
-	go func() { done <- request(ctx, api, rename, body) }()
+	wg.Go(func() { done <- request(ctx, api, rename, body) })
 	held(t, observer, "notes_app", 1)
 	cancel()
 	if r := <-done; r.status != 0 || !errors.Is(r.err, context.Canceled) {
@@ -143,6 +154,7 @@ func TestDeferred(t *testing.T) {
  END;
  $$;
  CREATE CONSTRAINT TRIGGER note_confirmed AFTER UPDATE ON app.note DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.id=20) EXECUTE FUNCTION app.reject_commit();`)
+	defer execCleanupSQL(t, admin, `DROP TRIGGER IF EXISTS note_confirmed ON app.note; DROP FUNCTION IF EXISTS app.reject_commit();`)
 	for _, tc := range []struct {
 		state  string
 		status int

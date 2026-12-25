@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"example.com/backend/tests/fixtures/mtls"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
@@ -150,8 +153,10 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 			if err != nil {
 				t.Fatalf("list deps %s: %v\n%s", tc.pkg, err, depsOut)
 			}
-			if bytes.Contains(depsOut, []byte("github.com/zeromicro/go-zero/core/proc")) {
-				t.Fatalf("%s unexpectedly links go-zero/core/proc", tc.pkg)
+			for line := range bytes.Lines(depsOut) {
+				if bytes.Equal(bytes.TrimSpace(line), []byte("github.com/zeromicro/go-zero/core/proc")) {
+					t.Fatalf("%s unexpectedly links go-zero/core/proc", tc.pkg)
+				}
 			}
 
 			bin := filepath.Join(t.TempDir(), tc.name)
@@ -169,7 +174,8 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 				var stdout, stderr bytes.Buffer
 				cmd.Stdout, cmd.Stderr = &stdout, &stderr
 				err := cmd.Run()
-				if err == nil || ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
+				exitErr, ok := errors.AsType[*exec.ExitError](err)
+				if ctx.Err() != nil || !ok || exitErr.ExitCode() != 1 {
 					t.Fatalf("%s: want exit 1, got err=%v ctx=%v stdout=%q stderr=%q", tc.name, err, ctx.Err(), stdout.String(), stderr.String())
 				}
 				if stdout.Len() != 0 {
@@ -179,11 +185,6 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 				if gotStderr != tc.denied {
 					t.Fatalf("%s stderr = %q, want %q", tc.name, gotStderr, tc.denied)
 				}
-				for _, m := range markers {
-					if strings.Contains(gotStderr, m) {
-						t.Fatalf("%s leaked marker %q in stderr: %q", tc.name, m, gotStderr)
-					}
-				}
 			})
 
 			t.Run("sigtermInterruptWithoutProcSignalHandler", func(t *testing.T) {
@@ -191,12 +192,21 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer ln.Close()
 				accepted := make(chan net.Conn, 1)
-				go func() {
+				var acceptWG sync.WaitGroup
+				acceptWG.Go(func() {
 					conn, acceptErr := ln.Accept()
 					if acceptErr == nil {
 						accepted <- conn
+					}
+				})
+				defer func() {
+					_ = ln.Close()
+					acceptWG.Wait()
+					select {
+					case conn := <-accepted:
+						_ = conn.Close()
+					default:
 					}
 				}()
 
@@ -206,35 +216,32 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 				}
 				cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, ln.Addr().String(), approvalPath), 0o600)
 
-				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-				defer cancel()
-				cmd := exec.CommandContext(ctx, bin, "-f", cfgPath)
-				cmd.Env = []string{}
-				var stdout, stderr bytes.Buffer
-				cmd.Stdout, cmd.Stderr = &stdout, &stderr
-				if err := cmd.Start(); err != nil {
-					t.Fatal(err)
-				}
-				var conn net.Conn
+				proc := probe.StartProcess(t, probe.ProcessConfig{
+					Env:       []string{},
+					WaitDelay: 5 * time.Second,
+				}, bin, "-f", cfgPath)
 				select {
-				case conn = <-accepted:
+				case conn := <-accepted:
 					defer conn.Close()
+				case <-proc.Done():
+					t.Fatalf("%s exited before dialing postgres: stdout=%q stderr=%q", tc.name, proc.Stdout(), proc.Stderr())
 				case <-time.After(3 * time.Second):
-					_ = cmd.Process.Kill()
-					_ = cmd.Wait()
-					t.Fatalf("%s did not dial postgres before interrupt; stderr=%q", tc.name, stderr.String())
+					t.Fatalf("%s did not dial postgres before interrupt; stderr=%q", tc.name, proc.Stderr())
 				}
-				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				if err := proc.Signal(syscall.SIGTERM); err != nil {
 					t.Fatal(err)
 				}
-				waitErr := cmd.Wait()
-				if waitErr == nil || ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
-					t.Fatalf("%s after SIGTERM: want exit 1, got err=%v ctx=%v stdout=%q stderr=%q", tc.name, waitErr, ctx.Err(), stdout.String(), stderr.String())
+				waitCtx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancelWait()
+				waitErr := proc.WaitContext(waitCtx)
+				exitErr, ok := errors.AsType[*exec.ExitError](waitErr)
+				if waitCtx.Err() != nil || !ok || exitErr.ExitCode() != 1 {
+					t.Fatalf("%s after SIGTERM: want exit 1, got err=%v ctx=%v stdout=%q stderr=%q", tc.name, waitErr, waitCtx.Err(), proc.Stdout(), proc.Stderr())
 				}
-				if stdout.Len() != 0 {
-					t.Fatalf("%s wrote to stdout on SIGTERM: %q", tc.name, stdout.String())
+				if proc.Stdout() != "" {
+					t.Fatalf("%s wrote to stdout on SIGTERM: %q", tc.name, proc.Stdout())
 				}
-				stderrText := stderr.String()
+				stderrText := proc.Stderr()
 				if !strings.Contains(stderrText, tc.unavailable) {
 					t.Fatalf("%s stderr on SIGTERM = %q, want %q", tc.name, stderrText, tc.unavailable)
 				}

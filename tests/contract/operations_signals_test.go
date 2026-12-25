@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode"
@@ -195,11 +196,12 @@ type promGroupBy struct {
 }
 
 type promExprUsage struct {
-	metrics       map[string]map[string]bool
-	groupByLabels map[string]bool
-	groupBys      []promGroupBy
-	alertNames    map[string]bool
-	nameRegexes   []string
+	metrics          map[string]map[string]bool
+	groupByLabels    map[string]bool
+	groupBys         []promGroupBy
+	alertNames       map[string]bool
+	nameRegexes      []string
+	missingJobFilter []string
 }
 
 func normalizeGrafanaPromQL(expr string) string {
@@ -231,7 +233,11 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 		case *metricsql.MetricExpr:
 			for _, group := range n.LabelFilterss {
 				var metricName string
+				hasJobFilter := false
 				for _, lf := range group {
+					if lf.Label == "job" && lf.IsRegexp && !lf.IsNegative && lf.Value == "$job" {
+						hasJobFilter = true
+					}
 					if lf.Label != "__name__" {
 						continue
 					}
@@ -244,6 +250,13 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 					case !lf.IsNegative && lf.IsRegexp:
 						usage.nameRegexes = append(usage.nameRegexes, lf.Value)
 					}
+				}
+				if !hasJobFilter {
+					selector := metricName
+					if selector == "" {
+						selector = string(n.AppendString(nil))
+					}
+					usage.missingJobFilter = append(usage.missingJobFilter, selector)
 				}
 				if metricName == "" {
 					continue
@@ -439,26 +452,32 @@ func emitRPCMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkCtx, cancelCheck := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelCheck()
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- srv.Serve(t.Context())
+		cancelCheck()
 	}()
+	stopServer := sync.OnceFunc(func() {
+		srv.Stop()
+		if err := <-serveErr; err != nil {
+			t.Errorf("peer server stopped with error: %v", err)
+		}
+	})
+	defer stopServer()
 
 	conn, err := rpcclient.ConnectLocal("contract",
 		rpcclient.Caller{ListenOn: callerAddr, TimeoutMillis: 2000, MaxBytes: 4096},
 		rpcclient.Target{Target: peerAddr, TimeoutMillis: 1500},
 	)
 	if err != nil {
-		srv.Stop()
 		t.Fatal(err)
 	}
 	defer conn.Close()
 
-	resp, checkErr := healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
-	srv.Stop()
-	if err := <-serveErr; err != nil {
-		t.Fatalf("peer server stopped with error: %v", err)
-	}
+	resp, checkErr := healthpb.NewHealthClient(conn).Check(checkCtx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+	stopServer()
 	if checkErr != nil || resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
 		t.Fatalf("rpc health check failed: resp=%v err=%v", resp, checkErr)
 	}
@@ -482,14 +501,14 @@ func emitPostgresMetrics(t *testing.T) func() {
 	return stopPool
 }
 
-func validatePromQLAgainstSchema(t *testing.T, origin, expr string, schema map[string]map[string]bool, alertRules map[string]bool) promExprUsage {
+func validatePromQLAgainstSchema(t *testing.T, origin, expr string, schema map[string]map[string]bool, alertRules map[string]bool) (promExprUsage, map[string]bool) {
 	t.Helper()
 	usage := parsePromQLExpr(t, expr)
+	unionLabels := map[string]bool{}
 	if len(usage.metrics) == 0 {
 		t.Errorf("%s references no metrics in %q", origin, expr)
-		return usage
+		return usage, unionLabels
 	}
-	unionLabels := map[string]bool{}
 	for metricName, labels := range usage.metrics {
 		if metricName == "ALERTS" {
 			for k := range labels {
@@ -537,7 +556,27 @@ func validatePromQLAgainstSchema(t *testing.T, origin, expr string, schema map[s
 			t.Errorf("%s groups by unknown label %q (available: %v)", origin, label, unionLabels)
 		}
 	}
-	return usage
+	return usage, unionLabels
+}
+
+func commonGroupByLabels(groupBys []promGroupBy) map[string]bool {
+	if len(groupBys) == 0 {
+		return nil
+	}
+	common := map[string]bool{}
+	for _, lbl := range groupBys[0].labels {
+		inAll := true
+		for _, gb := range groupBys[1:] {
+			if !slices.Contains(gb.labels, lbl) {
+				inAll = false
+				break
+			}
+		}
+		if inAll {
+			common[lbl] = true
+		}
+	}
+	return common
 }
 
 func TestOperationsArtifactsContract(t *testing.T) {
@@ -551,7 +590,16 @@ func TestOperationsArtifactsContract(t *testing.T) {
 	alertRuleLabels := map[string]map[string]bool{}
 	for _, r := range rulesDoc.Groups[0].Rules {
 		alertRules[r.Alert] = true
-		alertRuleLabels[r.Alert] = parsePromQLExpr(t, r.Expr).groupByLabels
+		usage := parsePromQLExpr(t, r.Expr)
+		if len(usage.groupBys) > 0 {
+			alertRuleLabels[r.Alert] = commonGroupByLabels(usage.groupBys)
+		} else {
+			lbls := map[string]bool{}
+			for metricName := range usage.metrics {
+				maps.Copy(lbls, schema[metricName])
+			}
+			alertRuleLabels[r.Alert] = lbls
+		}
 	}
 
 	t.Run("prometheus_rules", func(t *testing.T) {
@@ -613,12 +661,20 @@ func TestOperationsArtifactsContract(t *testing.T) {
 				t.Errorf("product-tunable rule %q must declare a starting for duration", r.Alert)
 			}
 			checkPrivateLabels(t, r.Alert, r.Expr)
-			usage := validatePromQLAgainstSchema(t, "rule "+r.Alert, r.Expr, schema, alertRules)
+			usage, unionLabels := validatePromQLAgainstSchema(t, "rule "+r.Alert, r.Expr, schema, alertRules)
 			for _, annKey := range []string{"summary", "description"} {
 				for _, match := range labelTplPattern.FindAllStringSubmatch(r.Annotations[annKey], -1) {
 					lbl := match[1]
-					if len(usage.groupByLabels) > 0 && !usage.groupByLabels[lbl] {
-						t.Errorf("rule %q annotation %s references $labels.%s not preserved by grouping labels %v", r.Alert, annKey, lbl, usage.groupByLabels)
+					if len(usage.groupBys) == 0 {
+						if !unionLabels[lbl] {
+							t.Errorf("rule %q annotation %s references unknown $labels.%s (available: %v)", r.Alert, annKey, lbl, unionLabels)
+						}
+						continue
+					}
+					for _, gb := range usage.groupBys {
+						if !slices.Contains(gb.labels, lbl) {
+							t.Errorf("rule %q annotation %s references $labels.%s not preserved by grouping branch %v", r.Alert, annKey, lbl, gb.labels)
+						}
 					}
 				}
 			}
@@ -677,11 +733,11 @@ func TestOperationsArtifactsContract(t *testing.T) {
 					t.Errorf("missing or duplicate refId %q on panel %d", tgt.RefID, p.ID)
 				}
 				refs[tgt.RefID] = true
-				if !strings.Contains(tgt.Expr, `job=~"$job"`) {
-					t.Errorf("panel %d/%s missing job=~\"$job\" filter: %s", p.ID, tgt.RefID, tgt.Expr)
-				}
 				checkPrivateLabels(t, p.Title+"/"+tgt.RefID, tgt.Expr)
-				usage := validatePromQLAgainstSchema(t, p.Title+"/"+tgt.RefID, tgt.Expr, schema, alertRules)
+				usage, _ := validatePromQLAgainstSchema(t, p.Title+"/"+tgt.RefID, tgt.Expr, schema, alertRules)
+				if len(usage.missingJobFilter) > 0 {
+					t.Errorf("panel %d/%s missing job=~\"$job\" filter on selectors %v in: %s", p.ID, tgt.RefID, usage.missingJobFilter, tgt.Expr)
+				}
 				allowedLegend := map[string]bool{}
 				if len(usage.groupByLabels) > 0 {
 					maps.Copy(allowedLegend, usage.groupByLabels)

@@ -41,7 +41,11 @@ func connect(t *testing.T, dsn string) *pgx.Conn {
 	t.Helper()
 	conn, err := pgx.Connect(t.Context(), dsn)
 	check(t, err)
-	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(cleanCtx)
+	})
 	return conn
 }
 
@@ -49,6 +53,13 @@ func sql(t *testing.T, c *pgx.Conn, statement string) {
 	t.Helper()
 	_, err := c.Exec(t.Context(), statement)
 	check(t, err)
+}
+
+func sqlCleanup(t *testing.T, c *pgx.Conn, statement string) {
+	t.Helper()
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+	defer cancel()
+	_, _ = c.Exec(cleanCtx, statement)
 }
 
 func assert(t *testing.T, c *pgx.Conn, statement string) {
@@ -159,15 +170,17 @@ func TestRiverPrivileges(t *testing.T) {
 		"SELECT ON app.river_job",
 		"UPDATE(kind) ON app.river_job",
 	} {
-		sql(t, owner, "REVOKE "+privilege+" FROM orders_app")
-		want := pgerrcode.InsufficientPrivilege
-		if strings.HasPrefix(privilege, "EXECUTE") {
-			want = pgerrcode.InvalidColumnReference
-		}
-		if err := insert(); state(err) != want {
-			t.Fatalf("expected denied enqueue after revoking %s, got %s", privilege, state(err))
-		}
-		sql(t, owner, "GRANT "+privilege+" TO orders_app")
+		func() {
+			sql(t, owner, "REVOKE "+privilege+" FROM orders_app")
+			defer sqlCleanup(t, owner, "GRANT "+privilege+" TO orders_app")
+			want := pgerrcode.InsufficientPrivilege
+			if strings.HasPrefix(privilege, "EXECUTE") {
+				want = pgerrcode.InvalidColumnReference
+			}
+			if err := insert(); state(err) != want {
+				t.Fatalf("expected denied enqueue after revoking %s, got %s", privilege, state(err))
+			}
+		}()
 		check(t, insert())
 	}
 	app := connect(t, c.DSN("orders_app"))
