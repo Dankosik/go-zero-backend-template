@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/attribute"
 
 	invapi "example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
@@ -26,6 +27,7 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -143,6 +145,7 @@ func (site *invitationSite) count(t *testing.T, n int) {
 }
 
 func TestProtectedInvitation(t *testing.T) {
+	reader := oteltest.RecordMetrics(t)
 	site := newSite(t)
 	api := site.mount(t, site.App, site.team)
 	logs := captureLogs(t)
@@ -222,26 +225,37 @@ func TestProtectedInvitation(t *testing.T) {
 		}
 	}
 	checkAccessLog(t, signals, []accessOutcome{
-		{401, "", ""},
-		{403, "user", "action_denied"},
-		{403, "user", "action_denied"},
-		{403, "user", "action_denied"},
-		{403, "user", "resource_denied"},
-		{201, "user", "allowed"},
-		{200, "user", "allowed"},
-		{403, "user", "action_denied"},
-		{403, "user", "action_denied"},
-		{403, "user", "action_denied"},
-		{200, "user", "allowed"},
-		{404, "user", "resource_denied"},
-		{403, "user", "replay_denied"},
-		{403, "user", "replay_denied"},
-		{201, "user", "allowed"},
-		{422, "user", "allowed"},
-		{503, "user", "source_unavailable"},
-		{503, "user", "source_unavailable"},
-		{403, "user", "action_denied"},
+		{401, "unauthorized"},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{201, ""},
+		{200, ""},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{200, ""},
+		{404, "not_found"},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{201, ""},
+		{422, "idempotency_payload_mismatch"},
+		{503, "dependency_unavailable"},
+		{503, "dependency_unavailable"},
+		{403, "forbidden"},
 	})
+	var sourceUnavailable, otherAuthErrors int64
+	for _, dp := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "auth_source_errors_total") {
+		if reason, ok := dp.Attributes.Value(attribute.Key("access.reason")); ok && reason.AsString() == "source_unavailable" {
+			sourceUnavailable += dp.Value
+		} else {
+			otherAuthErrors += dp.Value
+		}
+	}
+	if sourceUnavailable != 2 || otherAuthErrors != 0 {
+		t.Fatalf("auth_source_errors_total source_unavailable=%d other=%d, want 2 and 0", sourceUnavailable, otherAuthErrors)
+	}
 	site.count(t, 1)
 	var dbOpRef string
 	if err := site.Admin.QueryRow(t.Context(), `SELECT left(encode(sha256(convert_to(
@@ -260,8 +274,7 @@ func TestProtectedInvitation(t *testing.T) {
 
 type accessOutcome struct {
 	Status int    `json:"status"`
-	Kind   string `json:"caller_kind"`
-	Reason string `json:"access_reason"`
+	Code   string `json:"code"`
 }
 
 func checkAccessLog(t *testing.T, signals string, want []accessOutcome) {

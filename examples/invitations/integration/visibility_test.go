@@ -168,8 +168,8 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 			t.Fatalf("requireCaller let request reach Authorize (%d) or read body (%d)", authorizeCalls.Load(), reads.Load())
 		}
 		checkAccessLog(t, logs.String(), []accessOutcome{
-			{500, "unknown", "missing_caller"},
-			{500, "unknown", "missing_caller"},
+			{500, "internal"},
+			{500, "internal"},
 		})
 	})
 }

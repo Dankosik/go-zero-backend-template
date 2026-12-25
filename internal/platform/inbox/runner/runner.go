@@ -114,7 +114,11 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 	if err != nil {
 		return classifyStartupError(ctx, startup, err)
 	}
-	defer pool.Close()
+	defer func() {
+		closeCtx, done := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
+		defer done()
+		_ = postgres.ClosePool(closeCtx, pool)
+	}()
 	stopPoolMetrics := postgres.ObservePool(pool, "worker")
 	defer stopPoolMetrics()
 

@@ -124,7 +124,9 @@ func (c Command[C]) serve(ctx context.Context, file string) (err error) {
 	}
 	defer func() {
 		if !errors.Is(err, ErrDrainTimeout) {
-			pool.Close()
+			closeCtx, done := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer done()
+			_ = postgres.ClosePool(closeCtx, pool)
 		}
 	}()
 	stopPoolMetrics := postgres.ObservePool(pool, "worker")

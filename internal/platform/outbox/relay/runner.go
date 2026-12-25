@@ -120,7 +120,11 @@ func (r Runner) runProcess(ctx context.Context, cfg Config) (err error) {
 		}
 		return err
 	}
-	defer ifDrained(pool.Close)
+	defer ifDrained(func() {
+		closeCtx, done := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
+		defer done()
+		_ = postgres.ClosePool(closeCtx, pool)
+	})
 	stopPoolMetrics := postgres.ObservePool(pool, "worker")
 	defer ifDrained(stopPoolMetrics)
 
