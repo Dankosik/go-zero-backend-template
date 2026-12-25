@@ -8,7 +8,7 @@ Set `P15_DATABASE_URL` to a disposable PostgreSQL DB allowing schema creation (c
 go test -tags=keycloak -race -count=1 -timeout=5m -v ./tests/authentication/keycloak
 ```
 
-* **Prerequisites:** Chrome, OpenSSL (`req -addext`), Python + `uv`, Playwright `1.56.0` (Chrome channel), Docker with `host.docker.internal` reaching loopback (e.g. OrbStack). First run pulls Playwright and pinned Keycloak `26.8.3`. Keep HTTP debug logging off.
+* **Prerequisites:** Chrome, OpenSSL (`req -addext`), Docker with `host.docker.internal` reaching loopback (e.g. OrbStack). First run pulls pinned Keycloak `26.8.3`. Keep HTTP debug logging off.
 * **Topology:** Creates isolated realm, temp cert, synthetic creds and browser contexts per run. Loopback HTTPS terminates in-test (Chrome pins temp public key for both sites; Keycloak trusts temp CA for HTTPS callbacks); only proxy->Keycloak uses HTTP on a dynamic loopback port. The proxy pauses token replies or fails JWKS and reads tokens internally for independent refresh/Bearer/rotation checks (browser never supplies tokens to the app).
 
 | Test | Decisive checks |
