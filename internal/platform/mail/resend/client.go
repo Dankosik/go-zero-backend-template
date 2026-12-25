@@ -1,84 +1,89 @@
+// Package resend implements mailworker.Sender over the official Resend Go SDK.
 package resend
 
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
+	"crypto/tls"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/mail"
 	"net/url"
-	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
+	resendapi "github.com/resend/resend-go/v4"
+
 	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
-	"example.com/backend/internal/platform/providerhttp"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/secretfile"
+	"example.com/backend/internal/platform/tlsroots"
 )
 
 const (
-	providerName      = "resend"
-	userAgent         = "go-zero-backend-mail/1.0"
-	idempotencyWindow = 22 * time.Hour
-	defaultTimeout    = 5 * time.Second
-	maxResponseBytes  = 16 << 10
-	defaultMaxWorkers = 2
-	maxWorkersLimit   = 10
-	minTimeoutMillis  = 100
-	maxTimeoutMillis  = 7000
-	maxBaseURLLen     = 360
+	providerName     = "resend"
+	defaultBaseURL   = "https://api.resend.com"
+	defaultTimeout   = 5 * time.Second
+	minTimeoutMillis = 100
+	maxTimeoutMillis = 7000
+	maxResponseBytes = 64 << 10
+	maxRetryAfter    = time.Hour
 )
 
-var accountPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+var errResponseTooLarge = errors.New("resend response exceeded size cap")
 
+// Config configures the Resend mail sender adapter.
 type Config struct {
 	BaseURL              string `json:"BaseURL" yaml:"BaseURL"`
-	AccountID            string `json:"AccountID" yaml:"AccountID"`
 	APIKeyFile           string `json:"APIKeyFile" yaml:"APIKeyFile"`
 	CAFile               string `json:"CAFile" yaml:"CAFile"`
 	From                 string `json:"From" yaml:"From"`
 	ReplyTo              string `json:"ReplyTo" yaml:"ReplyTo"`
 	RequestTimeoutMillis int64  `json:"RequestTimeoutMillis" yaml:"RequestTimeoutMillis"`
-	MaxWorkers           int    `json:"MaxWorkers" yaml:"MaxWorkers"`
 }
 
-func (c Config) WorkerLimit() int {
-	return cmp.Or(c.MaxWorkers, defaultMaxWorkers)
-}
+// String redacts secret paths when formatted.
+func (Config) String() string { return "[redacted]" }
 
+// GoString redacts secret paths when formatted with %#v.
+func (Config) GoString() string { return "resend.Config{[redacted]}" }
+
+// LogValue redacts secret paths in structured logs.
+func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+// Timeout returns the effective HTTP request timeout.
 func (c Config) Timeout() time.Duration {
 	return cmp.Or(time.Duration(c.RequestTimeoutMillis)*time.Millisecond, defaultTimeout)
 }
 
+// Client sends transactional emails through Resend using Idempotency-Key deduplication.
 type Client struct {
-	baseURL     string
-	dedupeScope string
-	apiKey      string
-	from        string
-	replyTo     string
-	timeout     time.Duration
-	http        *http.Client
+	sdk       *resendapi.Client
+	transport *http.Transport
+	from      string
+	replyTo   string
+	timeout   time.Duration
 }
 
-func (Client) String() string        { return "[redacted]" }
-func (Client) GoString() string      { return "resend.Client{[redacted]}" }
+// String redacts credentials when formatted.
+func (Client) String() string { return "[redacted]" }
+
+// GoString redacts credentials when formatted with %#v.
+func (Client) GoString() string { return "resend.Client{[redacted]}" }
+
+// LogValue redacts credentials in structured logs.
 func (*Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
+// New validates cfg and constructs a hardened Resend Sender client.
 func New(cfg Config) (*Client, error) {
-	if strings.Contains(cfg.BaseURL, "|") {
-		return nil, jobs.ErrConfig
-	}
-	parsedURL, err := providerhttp.ParseHTTPSBaseURL(cfg.BaseURL)
-	if err != nil || len(parsedURL) > maxBaseURLLen {
-		return nil, jobs.ErrConfig
-	}
-	if !accountPattern.MatchString(cfg.AccountID) {
+	baseURL, err := parseBaseURL(cmp.Or(cfg.BaseURL, defaultBaseURL))
+	if err != nil {
 		return nil, jobs.ErrConfig
 	}
 	if !validSender(cfg.From) || (cfg.ReplyTo != "" && !validSender(cfg.ReplyTo)) {
@@ -87,47 +92,43 @@ func New(cfg Config) (*Client, error) {
 	if cfg.RequestTimeoutMillis != 0 && (cfg.RequestTimeoutMillis < minTimeoutMillis || cfg.RequestTimeoutMillis > maxTimeoutMillis) {
 		return nil, jobs.ErrConfig
 	}
-	if cfg.MaxWorkers != 0 && (cfg.MaxWorkers < 1 || cfg.MaxWorkers > maxWorkersLimit) {
-		return nil, jobs.ErrConfig
-	}
 	apiKey, err := secretfile.Read(cfg.APIKeyFile)
 	if err != nil || !strict.CleanText(apiKey) {
 		return nil, jobs.ErrConfig
 	}
-	timeout := cfg.Timeout()
-	httpClient, err := providerhttp.NewClient(providerhttp.ClientConfig{
-		CAFile:  cfg.CAFile,
-		Timeout: timeout,
-	})
+	roots, err := tlsroots.Load(cmp.Or(cfg.CAFile, "system"))
 	if err != nil {
 		return nil, jobs.ErrConfig
 	}
+	timeout := cfg.Timeout()
+	baseTransport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   min(timeout, 5*time.Second),
+		ResponseHeaderTimeout: timeout,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
+	}
+	httpClient := &http.Client{
+		Transport:     &hardenedTransport{base: baseTransport, maxBytes: maxResponseBytes},
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	sdk := resendapi.NewCustomClient(httpClient, apiKey)
+	sdk.BaseURL = baseURL
 	return &Client{
-		baseURL:     parsedURL,
-		dedupeScope: providerName + "|" + parsedURL + "|" + cfg.AccountID,
-		apiKey:      apiKey,
-		from:        cfg.From,
-		replyTo:     cfg.ReplyTo,
-		timeout:     timeout,
-		http:        httpClient,
+		sdk:       sdk,
+		transport: baseTransport,
+		from:      cfg.From,
+		replyTo:   cfg.ReplyTo,
+		timeout:   timeout,
 	}, nil
 }
 
-func (*Client) ProviderName() string {
-	return providerName
-}
-
-func (c *Client) DedupeScope() string {
-	if c == nil {
-		return ""
-	}
-	return c.dedupeScope
-}
-
-func (*Client) IdempotencyWindow() time.Duration {
-	return idempotencyWindow
-}
-
+// Timeout returns the configured per-request timeout.
 func (c *Client) Timeout() time.Duration {
 	if c == nil {
 		return 0
@@ -135,235 +136,139 @@ func (c *Client) Timeout() time.Duration {
 	return c.timeout
 }
 
+// CloseIdleConnections releases idle HTTP connections held by the underlying transport.
 func (c *Client) CloseIdleConnections() {
-	if c == nil || c.http == nil {
-		return
+	if c != nil && c.transport != nil {
+		c.transport.CloseIdleConnections()
 	}
-	c.http.CloseIdleConnections()
 }
 
-type Tag struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
-}
-
-type sendPayload struct {
-	From    string            `json:"from"`
-	To      []string          `json:"to"`
-	Subject string            `json:"subject"`
-	Text    string            `json:"text"`
-	HTML    string            `json:"html"`
-	ReplyTo string            `json:"reply_to,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Tags    []Tag             `json:"tags,omitempty"`
-}
-
-type sendResponse struct {
-	ID string `json:"id"`
-}
-
-type apiError struct {
-	StatusCode int    `json:"statusCode"`
-	Name       string `json:"name"`
-}
-
-func (c *Client) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, error) {
-	if c == nil || c.http == nil || req.IdempotencyKey == "" || len(req.IdempotencyKey) > 256 ||
-		!strict.CleanText(req.IdempotencyKey) {
-		return mailworker.Outbound{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
+// Send submits msg to Resend with DeliveryID as the Idempotency-Key.
+func (c *Client) Send(ctx context.Context, msg mailworker.Message) (mailworker.Receipt, error) {
+	if c == nil || c.sdk == nil || !strict.CleanBounded(msg.DeliveryID, 256) || !strict.ValidBareEmail(msg.To) {
+		return mailworker.Receipt{}, mailworker.ErrPermanent
 	}
-	replyTo := cmp.Or(req.ReplyTo, c.replyTo)
-	payload := sendPayload{
-		From:    c.from,
-		To:      []string{req.To},
-		Subject: req.Subject,
-		Text:    req.Text,
-		HTML:    req.HTML,
+	from := cmp.Or(msg.From, c.from)
+	replyTo := cmp.Or(msg.ReplyTo, c.replyTo)
+	if !validSender(from) || (replyTo != "" && !validSender(replyTo)) {
+		return mailworker.Receipt{}, mailworker.ErrPermanent
+	}
+	tags := []resendapi.Tag{{Name: "delivery_id", Value: msg.DeliveryID}}
+	if msg.TemplateName != "" {
+		tpl := msg.TemplateName
+		if msg.TemplateVersion > 0 {
+			tpl = fmt.Sprintf("%s_v%d", msg.TemplateName, msg.TemplateVersion)
+		}
+		tags = append(tags, resendapi.Tag{Name: "template", Value: tpl})
+	}
+	params := &resendapi.SendEmailRequest{
+		From:    from,
+		To:      []string{msg.To},
 		ReplyTo: replyTo,
-		Headers: map[string]string{"X-Entity-Ref-ID": req.ReferenceID},
-		Tags: []Tag{
-			{Name: "delivery_id", Value: req.ReferenceID},
-			{Name: "template", Value: req.TemplateTag},
-		},
+		Subject: msg.Subject,
+		Text:    msg.Text,
+		Html:    msg.HTML,
+		Headers: map[string]string{"X-Entity-Ref-ID": msg.DeliveryID},
+		Tags:    tags,
 	}
-	body, err := json.Marshal(payload, json.Deterministic(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
+	sent, err := c.sdk.Emails.SendWithOptions(ctx, params, &resendapi.SendEmailOptions{IdempotencyKey: msg.DeliveryID})
 	if err != nil {
-		return mailworker.Outbound{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
+		return mailworker.Receipt{}, classifyError(ctx, err)
 	}
-	h := sha256.New()
-	_, _ = h.Write([]byte(req.IdempotencyKey))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(body)
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	idemKey := req.IdempotencyKey
-	return mailworker.Outbound{
-		RequestSHA256: sum,
-		Send: func(ctx context.Context) (mailworker.SendResult, error) {
-			return c.sendBody(ctx, idemKey, body)
-		},
-	}, nil
+	if sent == nil || !strict.CleanBounded(sent.Id, 256) {
+		return mailworker.Receipt{}, mailworker.ErrRetryable
+	}
+	return mailworker.Receipt{Provider: providerName, MessageID: sent.Id}, nil
 }
 
-func (c *Client) sendBody(ctx context.Context, idemKey string, body []byte) (mailworker.SendResult, error) {
-	if len(body) == 0 {
-		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
-	}
-	if ctx.Err() != nil {
-		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeUnavailable}
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/emails", http.NoBody)
-	if err != nil {
-		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
-	httpReq.Header.Set("User-Agent", userAgent)
-	httpReq.Header.Set("Idempotency-Key", idemKey)
+type hardenedTransport struct {
+	base     *http.Transport
+	maxBytes int64
+}
 
-	resp, err := providerhttp.DoNonEmpty(c.http, httpReq, body, maxResponseBytes)
+func (t *hardenedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.GetBody = nil
+	resp, err := t.base.RoundTrip(clone)
 	if err != nil {
-		if errors.Is(err, providerhttp.ErrPreSend) {
-			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeUnavailable}
+		return nil, err
+	}
+	resp.Body = &limitedBody{ReadCloser: resp.Body, rem: t.maxBytes}
+	return resp, nil
+}
+
+type limitedBody struct {
+	io.ReadCloser
+	rem int64
+}
+
+func (b *limitedBody) Read(p []byte) (int, error) {
+	if b.rem < 0 {
+		return 0, errResponseTooLarge
+	}
+	if int64(len(p)) > b.rem+1 {
+		p = p[:b.rem+1]
+	}
+	n, err := b.ReadCloser.Read(p)
+	b.rem -= int64(n)
+	if b.rem < 0 {
+		return max(0, n+int(b.rem)), errResponseTooLarge
+	}
+	return n, err
+}
+
+func classifyError(ctx context.Context, err error) error {
+	if rl, ok := errors.AsType[*resendapi.RateLimitError](err); ok {
+		return &mailworker.RateLimitError{RetryAfter: parseRetryAfter(rl.RetryAfter)}
+	}
+	if apiErr, ok := errors.AsType[*resendapi.ResendError](err); ok {
+		if apiErr.StatusCode == http.StatusTooManyRequests {
+			return &mailworker.RateLimitError{}
 		}
-		if errors.Is(err, providerhttp.ErrInvalidRequest) {
-			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
+		if apiErr.StatusCode == http.StatusRequestTimeout ||
+			(apiErr.StatusCode == http.StatusConflict && apiErr.Name == "concurrent_idempotent_requests") {
+			return mailworker.ErrRetryable
 		}
-		if resp.StatusCode == http.StatusConflict {
-			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeConflict}
+		if apiErr.StatusCode >= http.StatusBadRequest && apiErr.StatusCode < http.StatusInternalServerError {
+			return mailworker.ErrPermanent
 		}
-		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeUnconfirmed}
+		return mailworker.ErrRetryable
 	}
+	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	return mailworker.ErrRetryable
+}
 
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
-		var ok sendResponse
-		if err := json.Unmarshal(resp.Body, &ok); err != nil || !validMessageID(ok.ID) {
-			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeInvalidReply}
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
 		}
-		return mailworker.SendResult{
-			ProviderName:      providerName,
-			ProviderMessageID: ok.ID,
-			Replayed:          strings.EqualFold(resp.Header.Get("Idempotent-Replayed"), "true"),
-		}, nil
+		return min(time.Duration(secs)*time.Second, maxRetryAfter)
 	}
-
-	return mailworker.SendResult{}, classifyHTTPFailure(resp.StatusCode, resp.Body)
-}
-
-func classifyHTTPFailure(status int, raw []byte) error {
-	switch status {
-	case http.StatusBadRequest, http.StatusUnprocessableEntity:
-		return &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return &mailworker.SendError{Kind: mailworker.OutcomeRetryableConfig}
-	case http.StatusConflict:
-		var parsed apiError
-		if err := json.Unmarshal(raw, &parsed); err == nil && parsed.Name == "concurrent_idempotent_requests" {
-			return &mailworker.SendError{Kind: mailworker.OutcomeConcurrent}
+	if when, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(when); d > 0 {
+			return min(d, maxRetryAfter)
 		}
-		return &mailworker.SendError{Kind: mailworker.OutcomeConflict}
-	case http.StatusTooManyRequests:
-		return &mailworker.SendError{Kind: mailworker.OutcomeRateLimited}
-	default:
-		return &mailworker.SendError{Kind: mailworker.OutcomeUnconfirmed}
 	}
+	return 0
 }
 
-func classifyRetrieveFailure(status int) error {
-	switch status {
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
-		return mailworker.ErrRejected
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return mailworker.ErrAuthOrDomain
-	case http.StatusTooManyRequests:
-		return mailworker.ErrRateLimited
-	default:
-		return mailworker.ErrUnavailable
+func parseBaseURL(raw string) (*url.URL, error) {
+	if raw == "" || !strict.CleanText(raw) {
+		return nil, jobs.ErrConfig
 	}
-}
-
-type EmailStatus struct {
-	ID        string `json:"id"`
-	MessageID string `json:"message_id"`
-	LastEvent string `json:"last_event"`
-	CreatedAt string `json:"created_at"`
-	Tags      []Tag  `json:"tags"`
-}
-
-func (s EmailStatus) AcceptedTime() time.Time {
-	if s.CreatedAt == "" {
-		return time.Time{}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, jobs.ErrConfig
 	}
-	parsed, err := time.Parse(time.RFC3339Nano, s.CreatedAt)
-	if err != nil {
-		return time.Time{}
-	}
-	return parsed.UTC()
-}
-
-func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, error) {
-	if c == nil || c.http == nil || !validMessageID(emailID) {
-		return EmailStatus{}, mailworker.ErrRejected
-	}
-	if ctx.Err() != nil {
-		return EmailStatus{}, mailworker.ErrUnavailable
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/emails/"+url.PathEscape(emailID), http.NoBody)
-	if err != nil {
-		return EmailStatus{}, mailworker.ErrRejected
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-	httpReq.Header.Set("Accept", "application/json")
-	httpReq.Header.Set("User-Agent", userAgent)
-	resp, err := c.http.Do(httpReq)
-	if err != nil {
-		return EmailStatus{}, mailworker.ErrUnavailable
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := providerhttp.ReadLimit(resp.Body, maxResponseBytes)
-	if errors.Is(err, providerhttp.ErrResponseTooLarge) {
-		return EmailStatus{}, mailworker.ErrInvalidReply
-	}
-	if err != nil {
-		return EmailStatus{}, mailworker.ErrUnavailable
-	}
-	if resp.StatusCode != http.StatusOK {
-		return EmailStatus{}, classifyRetrieveFailure(resp.StatusCode)
-	}
-	var status EmailStatus
-	if err := json.Unmarshal(raw, &status); err != nil || status.ID != emailID {
-		return EmailStatus{}, mailworker.ErrInvalidReply
-	}
-	return status, nil
-}
-
-func (c *Client) VerifyDelivery(ctx context.Context, deliveryID, emailID string) (EmailStatus, error) {
-	if c == nil || deliveryID == "" {
-		return EmailStatus{}, mailworker.ErrRejected
-	}
-	status, err := c.Retrieve(ctx, emailID)
-	if err != nil {
-		return EmailStatus{}, err
-	}
-	matched := false
-	for _, tag := range status.Tags {
-		if tag.Name != "delivery_id" {
-			continue
-		}
-		if tag.Value != deliveryID {
-			return EmailStatus{}, mailworker.ErrConflict
-		}
-		matched = true
-	}
-	if matched {
-		return status, nil
-	}
-	return EmailStatus{}, mailworker.ErrConflict
-}
-
-func validMessageID(id string) bool {
-	return strict.CleanBounded(id, 256) && id != "." && id != ".." && !strings.ContainsAny(id, "/\\?# ")
+	u.Path = strings.TrimRight(u.Path, "/") + "/"
+	return u, nil
 }
 
 func validSender(raw string) bool {

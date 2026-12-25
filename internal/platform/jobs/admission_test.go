@@ -222,6 +222,19 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 	}
 }
 
+func TestAdmissionAllowsDirectJobSnooze(t *testing.T) {
+	log := captureLogs(t)
+	a := admission{done: t.Context().Done()}
+	err := a.work(t.Context(), &rivertype.JobRow{Attempt: 1, MaxAttempts: 1}, nil, func(context.Context) error {
+		return river.JobSnooze(2 * time.Second)
+	})
+	snooze, ok := errors.AsType[*river.JobSnoozeError](err)
+	if !ok || snooze.Duration != 2*time.Second {
+		t.Fatalf("work() = %v (%T), want JobSnooze(2s)", err, err)
+	}
+	assertAttemptLog(t, log, "snoozed", "job_snoozed", "")
+}
+
 func TestAdmissionCorrelatesTraceAndOpRef(t *testing.T) {
 	recorder := oteltest.RecordSpans(t)
 	log := captureLogs(t)

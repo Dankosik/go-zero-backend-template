@@ -55,8 +55,7 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	}
 	if strings.Contains(deps, jobs+"/enqueue") != (profile != "") ||
 		strings.Contains(deps, "example.org/acme/internal/platform/delegation") ||
-		strings.Contains(deps, "example.org/acme/internal/platform/peer") ||
-		strings.Contains(deps, "example.org/acme/internal/platform/providerhttp") {
+		strings.Contains(deps, "example.org/acme/internal/platform/peer") {
 		t.Fatal("unexpected enqueue or delegation dependencies")
 	}
 	if strings.Contains(deps, mailPkg+"/enqueue") != (profile == "jobs") {
@@ -86,7 +85,7 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	switch profile {
 	case "jobs":
 		product = append(product, "jobs")
-		platform = append(platform, "jobs", "mail", "providerhttp", "recovery")
+		platform = append(platform, "jobs", "mail")
 	case "events":
 		product = append(product, "events/cmd/api", "events/cmd/migrate", "events/api", "events/contract", "events/producer", "events/migrations")
 		platform = append(platform, "event", "outbox/record", "jobs/enqueue", "jobs/migrate")

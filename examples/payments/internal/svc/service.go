@@ -370,9 +370,9 @@ func marshalReceipt(req StartRequest, accepted AcceptedPayment) (idempotency.Rec
 
 func publicStatus(dbStatus string) string {
 	switch dbStatus {
-	case "pending", "retryable":
+	case "pending":
 		return "pending"
-	case "dispatching", "reconciling", "uncertain", "processing":
+	case "uncertain", "processing":
 		return "processing"
 	case "succeeded":
 		return "succeeded"

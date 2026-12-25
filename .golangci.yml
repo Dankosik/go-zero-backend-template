@@ -314,7 +314,7 @@ linters:
         text: AppendCertsFromPEM
       - linters:
           - forbidigo
-        path: (_test\.go$|^tests/|/integration/|^internal/platform/tlsroots/roots\.go$|^internal/platform/providerhttp/client\.go$)
+        path: (_test\.go$|^tests/|/integration/|^internal/platform/tlsroots/roots\.go$)
         text: x509\.SystemCertPool
       - linters:
           - forbidigo

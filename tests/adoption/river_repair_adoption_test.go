@@ -25,19 +25,15 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		"event",
 		"jetstream",
 		"jobs/enqueue",
-		"mail/enqueue",
-		"mail/resend",
-		"mail/template",
-		"mail/worker",
 		"outbox/record",
 		"outbox/repair",
 		"postgres",
-		"providerhttp",
 		"recovery",
 		"regfile",
 		"runtime/correlation",
 		"runtime/strict",
 		"secretfile",
+		"strictyaml",
 		"tlsroots",
 	}
 	for _, rel := range platformNoTests {
@@ -47,9 +43,7 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		}
 		adoptiontest.CopyTreeSkipTests(t, filepath.Join(root, "internal", "platform", rel), filepath.Join(dir, "internal", "platform", rel), skip)
 	}
-	for _, rel := range []string{"jobs/repair", "mail/recover"} {
-		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", rel), os.DirFS(filepath.Join(root, "internal", "platform", rel))))
-	}
+	check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", "jobs", "repair"), os.DirFS(filepath.Join(root, "internal", "platform", "jobs", "repair"))))
 
 	for _, rel := range []string{
 		"examples/messaging/internal/drafted",
@@ -57,17 +51,8 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		"examples/messaging/orders/cmd/orders-repair",
 		"examples/messaging/orders/internal/obligation",
 		"examples/messaging/orders/internal/repaircmd",
-		"examples/invitations/jobs/cmd/mail-recover",
-		"examples/invitations/jobs/prepare",
-		"examples/payments/cmd/payment-recover",
-		"examples/payments/httpprovider",
-		"examples/payments/provider",
-		"examples/payments/recover",
 	} {
 		check(t, os.CopyFS(filepath.Join(dir, rel), os.DirFS(filepath.Join(root, rel))))
-	}
-	for _, rel := range []string{"examples/payments/enqueue", "examples/payments/worker"} {
-		adoptiontest.CopyTreeSkipTests(t, filepath.Join(root, rel), filepath.Join(dir, rel), nil)
 	}
 
 	rewriteProduct(t, dir)
@@ -78,14 +63,8 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 	adoptiontest.RunGoTest(t, dir, []string{
 		"-mod=readonly", "-race", "-count=1",
 		"./internal/platform/jobs/repair/...",
-		"./internal/platform/mail/recover/...",
-		"./examples/payments/recover/...",
 	},
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/jobs/repair", Test: "TestRetryTxRejectsInvalidInputs"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/mail/recover", Test: "TestApprovalValidation"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/mail/recover", Test: "TestLoadApprovalSecurityGuards"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/examples/payments/recover", Test: "TestApprovalValidation"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/examples/payments/recover", Test: "TestLoadApprovalSecurityGuards"},
 	)
 
 	commonExact := []string{
@@ -98,21 +77,7 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 			pkg:             "./examples/messaging/orders/cmd/orders-repair",
 			reqMods:         []string{"github.com/riverqueue/river"},
 			forbidMods:      []string{"github.com/pressly/goose/v3"},
-			forbidPkgs:      []string{"example.org/acme/internal/platform/jobs/migrate", "example.org/acme/internal/platform/providerhttp"},
-			forbidExactPkgs: commonExact,
-		},
-		{
-			name:            "mail-recover",
-			pkg:             "./examples/invitations/jobs/cmd/mail-recover",
-			reqMods:         []string{"github.com/riverqueue/river"},
-			forbidMods:      []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
-			forbidExactPkgs: commonExact,
-		},
-		{
-			name:            "payment-recover",
-			pkg:             "./examples/payments/cmd/payment-recover",
-			reqMods:         []string{"github.com/riverqueue/river"},
-			forbidMods:      []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbidPkgs:      []string{"example.org/acme/internal/platform/jobs/migrate"},
 			forbidExactPkgs: commonExact,
 		},
 	})

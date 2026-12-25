@@ -10,7 +10,6 @@ import (
 
 	"example.com/backend/examples/payments/events/contract"
 	v1 "example.com/backend/examples/payments/events/gen/events/payments/v1"
-	"example.com/backend/examples/payments/provider"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/jobs/enqueue"
@@ -48,19 +47,19 @@ func Encode(o payworker.Outcome) (event.Message, error) {
 	}
 	var status v1.PaymentOutcomeStatus
 	switch o.Status {
-	case provider.StatusSucceeded:
-		if !validProviderEvidence(o.EvidenceSource) || !provider.ValidNameForOutcome(o.ProviderName) ||
-			!strict.CleanBounded(o.ProviderChargeID, provider.MaxProviderChargeIDBytes) || o.DeclineCode != "" {
+	case payworker.StatusSucceeded:
+		if !validProviderEvidence(o.EvidenceSource) || !payworker.ValidProviderName(o.ProviderName) ||
+			!strict.CleanBounded(o.ProviderChargeID, payworker.MaxProviderChargeIDBytes) || o.DeclineCode != "" {
 			return event.Message{}, ErrInvalid
 		}
 		status = v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_SUCCEEDED
-	case provider.StatusDeclined:
-		if !strict.CleanBounded(o.DeclineCode, provider.MaxDeclineCodeBytes) {
+	case payworker.StatusDeclined:
+		if !strict.CleanBounded(o.DeclineCode, payworker.MaxDeclineCodeBytes) {
 			return event.Message{}, ErrInvalid
 		}
 		switch {
 		case validProviderEvidence(o.EvidenceSource):
-			if !provider.ValidNameForOutcome(o.ProviderName) || !strict.CleanBounded(o.ProviderChargeID, provider.MaxProviderChargeIDBytes) {
+			if !payworker.ValidProviderName(o.ProviderName) || !strict.CleanBounded(o.ProviderChargeID, payworker.MaxProviderChargeIDBytes) {
 				return event.Message{}, ErrInvalid
 			}
 		case o.EvidenceSource == payworker.EvidencePreSendRejected || o.EvidenceSource == payworker.EvidenceOperatorAsserted:

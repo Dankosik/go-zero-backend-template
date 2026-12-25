@@ -6,7 +6,6 @@
 --   payment_facts(tenant_id, reservation_id, order_id, payment_id, event_id, outcome, evidence_source)
 --   outbox_publication(job_id, event_id)
 --   river_job(id, kind, queue, state, attempt, max_attempts, metadata)
--- Use payment-recover inspect for unbound jobs, had_uncertain and recovery eligibility.
 CREATE OR REPLACE VIEW diagnostics.payments_saga WITH (security_barrier = true) AS
 SELECT
     p.tenant_id,

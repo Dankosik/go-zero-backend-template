@@ -31,7 +31,6 @@ import (
 
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
-	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/oteltest"
@@ -42,6 +41,16 @@ import (
 const (
 	mwQueue       = "middleware_test"
 	privateMarker = "PRIVATE_MW_SECRET_MARKER_9173"
+)
+
+type mwReasonError string
+
+func (e mwReasonError) Error() string     { return string(e) }
+func (e mwReasonError) JobReason() string { return string(e) }
+
+const (
+	errMWUnconfirmed mwReasonError = "mail_unconfirmed"
+	errMWConflict    mwReasonError = "mail_conflict"
 )
 
 type mwArgs struct {
@@ -841,7 +850,7 @@ func (e *middlewareEnv) testDomainReasonWrappedRetry(t *testing.T) {
 			if job.ID != id || job.Attempt != 1 || len(job.Errors) != 0 {
 				t.Errorf("unexpected first delivery: id=%d attempt=%d errors=%d", job.ID, job.Attempt, len(job.Errors))
 			}
-			return fmt.Errorf("smtp lost %s: %w", privateMarker, mailworker.ErrUnconfirmed)
+			return fmt.Errorf("smtp lost %s: %w", privateMarker, errMWUnconfirmed)
 		},
 	}, 1)
 	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond,
@@ -898,7 +907,7 @@ func (e *middlewareEnv) testPermanentCancelBlocksRetry(t *testing.T) {
 		work: func(context.Context, *river.Job[mwArgs]) error {
 			workCalls.Add(1)
 			effects.Add(1)
-			return fmt.Errorf("conflict %s: %w", privateMarker, river.JobCancel(mailworker.ErrConflict))
+			return fmt.Errorf("conflict %s: %w", privateMarker, river.JobCancel(errMWConflict))
 		},
 	}, 1)
 	pgtest.AwaitSQL(t, e.db, 15*time.Second, 20*time.Millisecond,
@@ -936,7 +945,7 @@ func (e *middlewareEnv) testMiddlewareShutdownCancelPreservesFailure(t *testing.
 		work: func(ctx context.Context, _ *river.Job[mwArgs]) error {
 			close(entered)
 			<-ctx.Done()
-			return fmt.Errorf("provider %s: %w", privateMarker, mailworker.ErrUnconfirmed)
+			return fmt.Errorf("provider %s: %w", privateMarker, errMWUnconfirmed)
 		},
 	}
 	stop := startWorker(t, e.workerPool, worker, 1)

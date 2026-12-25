@@ -1,5 +1,4 @@
 SELECT to_regclass('app.mail_deliveries') IS NOT NULL
-AND to_regclass('app.mail_delivery_recovery') IS NOT NULL
 AND has_any_column_privilege('booking_app', 'app.mail_deliveries', 'INSERT')
 AND NOT has_table_privilege('booking_app', 'app.mail_deliveries', 'SELECT,DELETE,TRUNCATE')
 AND NOT has_any_column_privilege('booking_app', 'app.mail_deliveries', 'UPDATE')

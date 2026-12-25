@@ -20,9 +20,8 @@ WorkloadTLS:
 # Outbound Resend provider configuration (sending_access key only; omit CAFile for https://api.resend.com).
 Mail:
   BaseURL: https://127.0.0.1:9444
-  AccountID: invitations-mail
   APIKeyFile: /config/mail_api_key
   CAFile: /config/mail.crt
   From: Invitations <no-reply@example.test>
   RequestTimeoutMillis: 5000
-  MaxWorkers: 2
+MaxWorkers: 2

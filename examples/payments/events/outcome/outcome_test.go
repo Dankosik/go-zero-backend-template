@@ -12,7 +12,6 @@ import (
 	"example.com/backend/examples/payments/events/contract"
 	v1 "example.com/backend/examples/payments/events/gen/events/payments/v1"
 	"example.com/backend/examples/payments/events/outcome"
-	"example.com/backend/examples/payments/provider"
 	payworker "example.com/backend/examples/payments/worker"
 )
 
@@ -23,7 +22,7 @@ func validSucceededOutcome() payworker.Outcome {
 		PaymentID:        uuid.NewV7().String(),
 		ReservationID:    uuid.NewV7().String(),
 		OrderID:          uuid.NewV7().String(),
-		Status:           provider.StatusSucceeded,
+		Status:           payworker.StatusSucceeded,
 		ProviderName:     "simpay",
 		ProviderChargeID: "chg_000001",
 		EvidenceSource:   payworker.EvidenceProviderDirect,
@@ -38,7 +37,7 @@ func validDeclinedOutcome() payworker.Outcome {
 		PaymentID:        uuid.NewV7().String(),
 		ReservationID:    uuid.NewV7().String(),
 		OrderID:          uuid.NewV7().String(),
-		Status:           provider.StatusDeclined,
+		Status:           payworker.StatusDeclined,
 		ProviderName:     "simpay",
 		ProviderChargeID: "chg_000002",
 		DeclineCode:      "insufficient_funds",
@@ -92,7 +91,7 @@ func TestEncodeRoundTrip(t *testing.T) {
 					PaymentID:      uuid.NewV7().String(),
 					ReservationID:  uuid.NewV7().String(),
 					OrderID:        uuid.NewV7().String(),
-					Status:         provider.StatusDeclined,
+					Status:         payworker.StatusDeclined,
 					DeclineCode:    "expired_before_dispatch",
 					EvidenceSource: payworker.EvidencePreSendRejected,
 					DecidedAt:      time.Date(2026, 12, 22, 10, 2, 0, 0, time.UTC),
@@ -106,7 +105,7 @@ func TestEncodeRoundTrip(t *testing.T) {
 					PaymentID:      uuid.NewV7().String(),
 					ReservationID:  uuid.NewV7().String(),
 					OrderID:        uuid.NewV7().String(),
-					Status:         provider.StatusDeclined,
+					Status:         payworker.StatusDeclined,
 					DeclineCode:    "cancelled_before_payment",
 					EvidenceSource: payworker.EvidenceOperatorAsserted,
 					DecidedAt:      time.Date(2026, 12, 22, 10, 3, 0, 0, time.UTC),
@@ -154,7 +153,7 @@ func TestEncodeRejectsInvalidOutcomes(t *testing.T) {
 		{"uppercase_uuid_event", func(o *payworker.Outcome) { o.EventID = "019FF8C0-7248-795E-8260-53BEC31E66A1" }, validSucceededOutcome},
 		{"non_v7_event_id", func(o *payworker.Outcome) { o.EventID = uuid.NewV4().String() }, validSucceededOutcome},
 		{"zero_decided_at", func(o *payworker.Outcome) { o.DecidedAt = time.Time{} }, validSucceededOutcome},
-		{"processing_status", func(o *payworker.Outcome) { o.Status = provider.StatusProcessing }, validSucceededOutcome},
+		{"processing_status", func(o *payworker.Outcome) { o.Status = payworker.StatusProcessing }, validSucceededOutcome},
 		{"succeeded_missing_charge_id", func(o *payworker.Outcome) { o.ProviderChargeID = "" }, validSucceededOutcome},
 		{"succeeded_missing_provider_name", func(o *payworker.Outcome) { o.ProviderName = "" }, validSucceededOutcome},
 		{"succeeded_long_provider_name", func(o *payworker.Outcome) { o.ProviderName = strings.Repeat("x", 65) }, validSucceededOutcome},

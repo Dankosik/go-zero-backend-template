@@ -95,6 +95,8 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 			"github.com/riverqueue/",
 			"github.com/nats-io/",
 			"github.com/redis/go-redis/v9",
+			"github.com/resend/resend-go/v4",
+			"github.com/wneessen/go-mail",
 			"golang.org/x/oauth2",
 		)
 	}
@@ -116,10 +118,11 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/inbox/consume", Test: "TestRetryDelayFollowsDurable"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/jetstream", Test: "TestPublishRequiresStableIdentity"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/jobs", Test: "TestServeRejectsInvalidConfigAndNilHooks"},
+			adoptiontest.RequiredTest{Package: module + "/internal/platform/mail/resend", Test: "TestConfigValidationAndRedaction"},
+			adoptiontest.RequiredTest{Package: module + "/internal/platform/mail/smtp", Test: "TestConfigValidationAndRedaction"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/mail/worker", Test: "TestWorkerValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/outbox/record", Test: "TestPublicationMessage"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/postgres", Test: "TestCommitOutcome"},
-			adoptiontest.RequiredTest{Package: module + "/internal/platform/providerhttp", Test: "TestParseHTTPSBaseURLAndNewClientValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/recovery", Test: "TestLoadOneConfiguration"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/regfile", Test: "TestReadAcceptsRegularFilesAndSymlinks"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/redis", Test: "TestNewClientRejectsInvalidConfig"},
@@ -164,6 +167,8 @@ func assertStandaloneModules(t *testing.T, full, selected *adoptedStandalone) {
 		"github.com/riverqueue/river",
 		"github.com/nats-io/nats.go",
 		"github.com/redis/go-redis/v9",
+		"github.com/resend/resend-go/v4",
+		"github.com/wneessen/go-mail",
 		"golang.org/x/oauth2",
 	} {
 		if !fullRequires[extra] {
@@ -230,6 +235,8 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 		"github.com/riverqueue/",
 		"github.com/nats-io/",
 		"github.com/redis/go-redis/v9",
+		"github.com/resend/resend-go/v4",
+		"github.com/wneessen/go-mail",
 		"golang.org/x/oauth2",
 	}
 	unusedPlatform := []string{
@@ -244,7 +251,6 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 		"internal/platform/outbox",
 		"internal/platform/peer",
 		"internal/platform/postgres",
-		"internal/platform/providerhttp",
 		"internal/platform/recovery",
 		"internal/platform/redis",
 		"internal/platform/regfile",

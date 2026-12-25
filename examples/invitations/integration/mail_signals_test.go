@@ -17,24 +17,20 @@ import (
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/internal/platform/idempotency"
-	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
 type mailBacklogRow struct {
-	DeliveryID         string
-	SourceKind         string
-	Status             string
-	CancelReason       *string
-	HadUncertain       bool
-	EffectiveUncertain *time.Time
-	UncertainSince     *time.Time
-	JobState           *string
-	MatchedJobID       *int64
+	DeliveryID    string
+	SourceKind    string
+	Status        string
+	AttemptCount  int64
+	LastErrorCode *string
+	JobState      *string
+	MatchedJobID  *int64
 }
 
 type jobAttemptKey struct {
@@ -53,8 +49,8 @@ func queryMailBacklogRO(t *testing.T, ctx context.Context, roConn *pgx.Conn, man
 				return err
 			}
 		}
-		rows, err := tx.Query(ctx, `SELECT delivery_id, source_kind, status, cancel_reason, had_uncertain,
-			effective_uncertain, uncertain_since, job_state, matched_job_id FROM diagnostics.mail_backlog`)
+		rows, err := tx.Query(ctx, `SELECT delivery_id, source_kind, status, attempt_count,
+			last_error_code, job_state, matched_job_id FROM diagnostics.mail_backlog`)
 		if err != nil {
 			return err
 		}
@@ -104,11 +100,6 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		"SELECT args FROM app.river_job",
 		"SELECT errors FROM app.river_job",
 		"SELECT metadata FROM app.river_job",
-		"SELECT last_error_code FROM app.mail_deliveries",
-		"SELECT actor FROM app.mail_delivery_recovery",
-		"SELECT reason FROM app.mail_delivery_recovery",
-		"SELECT evidence_ref FROM app.mail_delivery_recovery",
-		"SELECT dependent_outcome FROM app.mail_delivery_recovery",
 		"UPDATE app.mail_deliveries SET status = 'cancelled'",
 	} {
 		_, err := roConn.Exec(ctx, stmt)
@@ -122,18 +113,12 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 
 	enqueueMail, err := producer.New()
 	check(t, err)
-	mailSrv := mailtest.Start(t)
-	workerClient := newResendClient(t, mailSrv.Config("Invitations <no-reply@example.test>"))
+	mailSrv := startResendStub(t)
+	workerClient := newResendClient(t, mailSrv.config("Invitations <no-reply@example.test>"))
 
 	mailWorker := resendworker.Local{
 		CheckAccess: prepare.CheckSourceAccess,
 		PrepareTx:   prepare.Prepare,
-	}
-	recoverHandler := mailrecover.Handler{
-		Prepare:            prepare.Prepare,
-		Transport:          workerClient,
-		CheckAccess:        prepare.CheckSourceAccess,
-		DispatchSettleWait: 100 * time.Millisecond,
 	}
 
 	createInvitation := func(tb *testing.T, recipient string) (string, string) {
@@ -169,7 +154,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			AND job_state='available' FROM diagnostics.mail_backlog WHERE delivery_id=$1`, delID)
 		expect(t, roConn, `SELECT oldest_due IS NOT NULL AND job_count=1 FROM diagnostics.river_backlog
 			WHERE queue='mail' AND job_state='available'`)
-		runWorkerUntil(t, "SELECT status = 'accepted' FROM app.mail_deliveries WHERE delivery_id = $1", delID)
+		runWorkerUntil(t, "SELECT status = 'sent' FROM app.mail_deliveries WHERE delivery_id = $1", delID)
 
 		if rows := queryMailBacklogRO(t, ctx, roConn, "invitation"); len(rows) != 0 {
 			t.Fatalf("expected 0 backlog rows for completed delivery, got %+v", rows)
@@ -209,71 +194,15 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("dispatching_with_null_uncertain_since_detected_and_safely_confirmed", func(t *testing.T) {
-		_, delID := createInvitation(t, "dispatching-null-uncertain@example.test")
-		mailSrv.QueueFor(delID, mailtest.Action{DropAfterAccept: true})
-		runWorkerUntil(t, "SELECT status = 'uncertain' FROM app.mail_deliveries WHERE delivery_id = $1", delID)
-
-		stored, ok := mailSrv.ByKey(delID)
-		if !ok || stored.ID == "" {
-			t.Fatalf("provider did not record accepted email for %s", delID)
-		}
-
-		_, err := admin.Exec(ctx, `UPDATE app.mail_deliveries
-			SET status = 'dispatching',
-			    active_attempt_id = gen_random_uuid(),
-			    last_error_code = 'private-legacy-provider-error',
-			    uncertain_since = NULL,
-			    last_attempted_at = now() - interval '30 seconds',
-			    finalized_at = NULL
-			WHERE delivery_id = $1`, delID)
-		check(t, err)
-		_, err = admin.Exec(ctx, `UPDATE app.river_job
-			SET state = 'discarded', finalized_at = now(), metadata = '{"op_ref":"private-legacy-provider-error"}'
-			WHERE id = (SELECT river_job_id FROM app.mail_deliveries WHERE delivery_id = $1)`, delID)
-		check(t, err)
-		expect(t, roConn, `SELECT to_jsonb(d)::text NOT LIKE '%private-legacy-provider-error%'
-			AND to_jsonb(j)::text NOT LIKE '%private-legacy-provider-error%'
-			FROM diagnostics.mail_backlog d JOIN diagnostics.river_jobs j ON j.job_id=d.matched_job_id
-			WHERE d.delivery_id=$1`, delID)
-
-		backlog := queryMailBacklogRO(t, ctx, roConn, "")
-		if len(backlog) != 1 {
-			t.Fatalf("expected 1 stranded dispatching backlog row, got %+v", backlog)
-		}
-		row := backlog[0]
-		if row.DeliveryID != delID || row.Status != "dispatching" || !row.HadUncertain ||
-			row.UncertainSince != nil || row.EffectiveUncertain == nil {
-			t.Fatalf("unexpected stranded dispatching row: %+v", row)
-		}
-
-		callsBefore := mailSrv.Calls()
-		confirmed, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionConfirmAccepted,
-			Actor: "oncall-operator", Reason: "Verified provider acceptance after lost Tx 2",
-			EvidenceRef:    "provider-dashboard:" + stored.ID,
-			ExpectedStatus: "dispatching", ExpectedAttempt: 1,
-			ExpectedJobState: "discarded", ExpectedJobAttempt: 1,
-			ProviderName: workerClient.ProviderName(), ProviderMessageID: stored.ID,
-		}, recoverHandler)
-		check(t, err)
-		if confirmed.Status != "accepted" || confirmed.ProviderMessageID != stored.ID || mailSrv.Calls() != callsBefore {
-			t.Fatalf("unexpected confirmed report=%+v extra_calls=%d", confirmed, mailSrv.Calls()-callsBefore)
-		}
-		if rows := queryMailBacklogRO(t, ctx, roConn, "invitation"); len(rows) != 0 {
-			t.Fatalf("expected 0 backlog rows after confirm_accepted, got %+v", rows)
-		}
-	})
-
-	t.Run("expired_mandatory_notice_caught_by_sql_and_reissued", func(t *testing.T) {
+	t.Run("expired_mandatory_notice_caught_by_sql", func(t *testing.T) {
 		_, delID := createInvitation(t, "expired-mandatory@example.test")
 		_, err := admin.Exec(ctx, "UPDATE app.mail_deliveries SET send_by = now() - interval '1 minute' WHERE delivery_id = $1", delID)
 		check(t, err)
 
-		callsBefore := mailSrv.Calls()
-		runWorkerUntil(t, "SELECT status = 'cancelled' AND cancel_reason = 'expired' FROM app.mail_deliveries WHERE delivery_id = $1", delID)
-		if mailSrv.Calls() != callsBefore {
-			t.Fatalf("expired delivery should make 0 provider POSTs, got %d", mailSrv.Calls()-callsBefore)
+		callsBefore := mailSrv.callsTotal()
+		runWorkerUntil(t, "SELECT status = 'cancelled' AND last_error_code = 'expired' FROM app.mail_deliveries WHERE delivery_id = $1", delID)
+		if mailSrv.callsTotal() != callsBefore {
+			t.Fatalf("expired delivery should make 0 provider POSTs, got %d", mailSrv.callsTotal()-callsBefore)
 		}
 
 		if rows := queryMailBacklogRO(t, ctx, roConn, ""); len(rows) != 0 {
@@ -281,40 +210,20 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		}
 		backlog := queryMailBacklogRO(t, ctx, roConn, "invitation")
 		if len(backlog) != 1 || backlog[0].DeliveryID != delID || backlog[0].Status != "cancelled" ||
-			backlog[0].HadUncertain || backlog[0].CancelReason == nil || *backlog[0].CancelReason != "expired" ||
+			backlog[0].LastErrorCode == nil || *backlog[0].LastErrorCode != "expired" ||
 			backlog[0].JobState == nil || *backlog[0].JobState != "completed" {
 			t.Fatalf("expected mandatory expired notice in backlog SQL, got %+v", backlog)
 		}
-
-		reissued, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionReissue,
-			Actor: "oncall-operator", Reason: "Worker outage exceeded mandatory send window",
-			DependentOutcome: "Recipient still requires invitation notice",
-			EvidenceRef:      "INC-W5-MAIL-1",
-			ExpectedStatus:   "cancelled", ExpectedAttempt: 0,
-			ExpectedJobState: "completed", ExpectedJobAttempt: 1,
-			ReissueSendBy: time.Now().UTC().Add(time.Hour),
-		}, recoverHandler)
+		_, err = admin.Exec(ctx, "DELETE FROM app.mail_deliveries WHERE delivery_id = $1", delID)
 		check(t, err)
-		if reissued.ReplacementDeliveryID == "" {
-			t.Fatal("reissue did not return replacement_delivery_id")
-		}
-
-		runWorkerUntil(t, "SELECT status = 'accepted' FROM app.mail_deliveries WHERE delivery_id = $1", reissued.ReplacementDeliveryID)
-		if mailSrv.Calls() != callsBefore+1 {
-			t.Fatalf("expected exactly 1 provider POST for replacement, got %d", mailSrv.Calls()-callsBefore)
-		}
-		if rows := queryMailBacklogRO(t, ctx, roConn, "invitation"); len(rows) != 0 {
-			t.Fatalf("expected 0 backlog rows after replacement accepted, got %+v", rows)
-		}
 	})
 
-	t.Run("exhausted_pre_send_429_triggers_metric_and_recovers_via_retry", func(t *testing.T) {
+	t.Run("exhausted_429_triggers_metric_and_backlog", func(t *testing.T) {
 		_, delID := createInvitation(t, "exhausted-429@example.test")
 		_, err := admin.Exec(ctx, `UPDATE app.river_job SET max_attempts = 1
 			WHERE kind = 'mail_send_v1' AND queue = 'mail' AND args @> jsonb_build_object('delivery_id', $1::text)`, delID)
 		check(t, err)
-		mailSrv.QueueFor(delID, mailtest.Action{Status: 429, ErrorName: "rate_limit_exceeded"})
+		mailSrv.queue(delID, stubMailAction{status: 429, errorName: "rate_limit_exceeded"})
 
 		runWorkerUntil(t, `SELECT EXISTS(
 			SELECT 1 FROM app.river_job j
@@ -328,8 +237,9 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("expected exhausted mail job metric, got %v", counts)
 		}
 		backlog := queryMailBacklogRO(t, ctx, roConn, "invitation")
-		if len(backlog) != 1 || backlog[0].DeliveryID != delID || backlog[0].Status != "retryable" ||
-			backlog[0].HadUncertain || backlog[0].JobState == nil || *backlog[0].JobState != "discarded" ||
+		if len(backlog) != 1 || backlog[0].DeliveryID != delID || backlog[0].Status != "pending" ||
+			backlog[0].LastErrorCode == nil || *backlog[0].LastErrorCode != "mail_rate_limited" ||
+			backlog[0].JobState == nil || *backlog[0].JobState != "discarded" ||
 			backlog[0].MatchedJobID == nil {
 			t.Fatalf("unexpected exhausted 429 backlog row: %+v", backlog)
 		}
@@ -338,19 +248,5 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			WHERE job_id = $1`, *backlog[0].MatchedJobID)
 		expect(t, roConn, `SELECT oldest_due IS NULL FROM diagnostics.river_backlog
 			WHERE queue='mail' AND kind='mail_send_v1' AND job_state='discarded'`)
-		retried, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionRetry,
-			Actor: "oncall-operator", Reason: "Provider rate limit cleared; confirmed pre-send failure",
-			ExpectedStatus: "retryable", ExpectedAttempt: 1,
-			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
-		}, recoverHandler)
-		check(t, err)
-		if retried.JobState != "available" {
-			t.Fatalf("expected available job after retry, got %+v", retried)
-		}
-		runWorkerUntil(t, "SELECT status = 'accepted' FROM app.mail_deliveries WHERE delivery_id = $1", delID)
-		if rows := queryMailBacklogRO(t, ctx, roConn, "invitation"); len(rows) != 0 {
-			t.Fatalf("expected 0 backlog rows after retry accepted, got %+v", rows)
-		}
 	})
 }
