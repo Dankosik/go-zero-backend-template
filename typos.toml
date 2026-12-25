@@ -10,3 +10,4 @@ Mor = "Mor"
 
 [type.go.extend-identifiers]
 allo = "allo"
+LabelFilterss = "LabelFilterss"

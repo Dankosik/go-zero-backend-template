@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
@@ -220,14 +221,25 @@ func signalAndCheckDrain(t *testing.T, pid int) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
 	defer cancel()
-	for {
+	pending := errors.New("drain not yet active")
+	drained, err := backoff.Retry(ctx, func() (reply, error) {
 		r := request(ctx, api, rename, `{}`)
-		if r.status == 503 {
-			r.expect(t, 503, "unavailable")
-			break
+		if r.err != nil {
+			return reply{}, backoff.Permanent(fmt.Errorf("expected HTTP 503 or 400 while draining, got %d (%T)", r.status, r.err))
 		}
-		r.expect(t, 400, "invalid_request")
+		if r.status == http.StatusServiceUnavailable {
+			return r, nil
+		}
+		if r.status != http.StatusBadRequest {
+			return reply{}, backoff.Permanent(fmt.Errorf("expected HTTP 503 or 400 while draining, got %d", r.status))
+		}
+		r.expect(t, http.StatusBadRequest, "invalid_request")
+		return reply{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatal(err)
 	}
+	drained.expect(t, http.StatusServiceUnavailable, "unavailable")
 	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
 	get(ctx, api, "/livez").expect(t, 200, "")
 }

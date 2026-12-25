@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -114,62 +115,62 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 
 type paymentRow struct {
 	paymentID         string
-	tenantID          string
-	principalID       string
-	reservationID     string
-	orderID           *string
-	amountMinor       int64
-	currency          string
-	payBy             time.Time
-	status            string
-	dedupeScope       *string
-	activeAttemptID   *string
-	dispatchCount     int64
-	inquiryCount      int64
-	firstDispatchedAt *time.Time
-	lastDispatchedAt  *time.Time
-	lastInquiredAt    *time.Time
-	uncertainSince    *time.Time
-	notFoundSince     *time.Time
-	providerName      *string
-	providerChargeID  *string
-	declineCode       *string
-	evidenceSource    *string
-	outcomeEventID    *string
-	lastErrorCode     *string
-	riverJobID        *int64
-	createdAt         time.Time
-	finalizedAt       *time.Time
-	dbNow             time.Time
+	TenantID          string     `db:"tenant_id"`
+	PrincipalID       string     `db:"principal_id"`
+	ReservationID     string     `db:"reservation_id"`
+	OrderID           *string    `db:"order_id"`
+	AmountMinor       int64      `db:"amount_minor"`
+	Currency          string     `db:"currency"`
+	PayBy             time.Time  `db:"pay_by"`
+	Status            string     `db:"status"`
+	DedupeScope       *string    `db:"dedupe_scope"`
+	ActiveAttemptID   *string    `db:"active_attempt_id"`
+	DispatchCount     int64      `db:"dispatch_count"`
+	InquiryCount      int64      `db:"inquiry_count"`
+	FirstDispatchedAt *time.Time `db:"first_dispatched_at"`
+	LastDispatchedAt  *time.Time `db:"last_dispatched_at"`
+	LastInquiredAt    *time.Time `db:"last_inquired_at"`
+	UncertainSince    *time.Time `db:"uncertain_since"`
+	NotFoundSince     *time.Time `db:"not_found_since"`
+	ProviderName      *string    `db:"provider_name"`
+	ProviderChargeID  *string    `db:"provider_charge_id"`
+	DeclineCode       *string    `db:"decline_code"`
+	EvidenceSource    *string    `db:"evidence_source"`
+	OutcomeEventID    *string    `db:"outcome_event_id"`
+	LastErrorCode     *string    `db:"last_error_code"`
+	RiverJobID        *int64     `db:"river_job_id"`
+	CreatedAt         time.Time  `db:"created_at"`
+	FinalizedAt       *time.Time `db:"finalized_at"`
+	DBNow             time.Time  `db:"db_now"`
 }
 
 func (p paymentRow) hadUncertain() bool {
-	return p.status == "dispatching" || p.status == "reconciling" || p.status == "uncertain" || p.status == "needs_reconciliation" || p.uncertainSince != nil
+	return p.Status == "dispatching" || p.Status == "reconciling" || p.Status == "uncertain" || p.Status == "needs_reconciliation" || p.UncertainSince != nil
 }
 
 func (p paymentRow) effectiveUncertain() (time.Time, bool) {
-	if ts := cmp.Or(p.uncertainSince, p.lastDispatchedAt, p.firstDispatchedAt); ts != nil {
+	if ts := cmp.Or(p.UncertainSince, p.LastDispatchedAt, p.FirstDispatchedAt); ts != nil {
 		return *ts, true
 	}
 	return time.Time{}, false
 }
 
 type jobRow struct {
-	id          int64
-	state       rivertype.JobState
-	attempt     int
-	maxAttempts int
-	metadata    []byte
+	ID          int64              `db:"id"`
+	State       rivertype.JobState `db:"state"`
+	Attempt     int                `db:"attempt"`
+	MaxAttempts int                `db:"max_attempts"`
+	Metadata    []byte             `db:"metadata"`
 }
 
 func (j jobRow) opRef() string {
-	if len(j.metadata) == 0 {
+	if len(j.Metadata) == 0 {
 		return ""
 	}
 	var meta struct {
 		OpRef string `json:"op_ref"`
 	}
-	if json.Unmarshal(j.metadata, &meta) != nil {
+	if json.Unmarshal(j.Metadata, &meta) != nil {
 		return ""
 	}
 	return meta.OpRef
@@ -200,7 +201,7 @@ func Inspect(ctx context.Context, pool *pgxpool.Pool, paymentID string, h Handle
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-	jobs, primary, err := loadJobs(ctx, tx, paymentID, p.riverJobID, false)
+	jobs, primary, err := loadJobs(ctx, tx, paymentID, p.RiverJobID, false)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
@@ -255,14 +256,12 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 		return rep, err
 	}
 
-	jobs, primary, err := loadJobs(ctx, tx, a.PaymentID, p.riverJobID, true)
+	jobs, primary, err := loadJobs(ctx, tx, a.PaymentID, p.RiverJobID, true)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-	for _, j := range jobs {
-		if j.state == rivertype.JobStateRunning {
-			return Report{}, ErrRunning
-		}
+	if slices.ContainsFunc(jobs, func(j jobRow) bool { return j.State == rivertype.JobStateRunning }) {
+		return Report{}, ErrRunning
 	}
 	prior, err := loadDecisions(ctx, tx, a.PaymentID)
 	if err != nil {
@@ -274,8 +273,8 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 	}
 
 	jobID, jobState, jobAttempt := primaryJobSnapshot(primary)
-	if p.status != a.ExpectedStatus || p.dispatchCount != a.ExpectedDispatchCount ||
-		p.inquiryCount != a.ExpectedInquiryCount || jobState != a.ExpectedJobState || jobAttempt != a.ExpectedJobAttempt {
+	if p.Status != a.ExpectedStatus || p.DispatchCount != a.ExpectedDispatchCount ||
+		p.InquiryCount != a.ExpectedInquiryCount || jobState != a.ExpectedJobState || jobAttempt != a.ExpectedJobAttempt {
 		return Report{}, ErrIneligible
 	}
 
@@ -344,7 +343,7 @@ func replayDecisionInTx(ctx context.Context, tx pgx.Tx, a Approval, p paymentRow
 	if !sameDecision(existing, a) {
 		return Report{}, false, ErrConflict
 	}
-	jobs, primary, err := loadJobs(ctx, tx, a.PaymentID, p.riverJobID, false)
+	jobs, primary, err := loadJobs(ctx, tx, a.PaymentID, p.RiverJobID, false)
 	if err != nil {
 		return Report{}, false, ErrUnavailable
 	}
@@ -359,10 +358,10 @@ func replayDecisionInTx(ctx context.Context, tx pgx.Tx, a Approval, p paymentRow
 }
 
 func replayTerminalPayment(a Approval, p paymentRow, jobs []jobRow, primary *jobRow, prior priorSummary, verified provider.VerifiedCharge, h Handler) (Report, bool, error) {
-	if a.Action == ActionConfirmSucceeded && p.status == "succeeded" {
-		if p.providerChargeID != nil && *p.providerChargeID == a.ProviderChargeID &&
-			(p.providerName == nil || *p.providerName == a.ProviderName) &&
-			(!a.RequireProviderCheck || (p.dedupeScope != nil && *p.dedupeScope == verified.DedupeScope)) {
+	if a.Action == ActionConfirmSucceeded && p.Status == "succeeded" {
+		if p.ProviderChargeID != nil && *p.ProviderChargeID == a.ProviderChargeID &&
+			(p.ProviderName == nil || *p.ProviderName == a.ProviderName) &&
+			(!a.RequireProviderCheck || (p.DedupeScope != nil && *p.DedupeScope == verified.DedupeScope)) {
 			rep := buildReport(p, primary, len(jobs), prior)
 			populateDiagnostics(p, h, &rep)
 			rep.AlreadyApplied = true
@@ -370,11 +369,11 @@ func replayTerminalPayment(a Approval, p paymentRow, jobs []jobRow, primary *job
 		}
 		return Report{}, false, ErrConflict
 	}
-	if a.Action == ActionConfirmDeclined && p.status == "declined" {
-		if p.declineCode != nil && *p.declineCode == a.DeclineCode &&
-			sameOptionalString(p.providerName, a.ProviderName) &&
-			sameOptionalString(p.providerChargeID, a.ProviderChargeID) &&
-			(!a.RequireProviderCheck || (p.dedupeScope != nil && *p.dedupeScope == verified.DedupeScope)) {
+	if a.Action == ActionConfirmDeclined && p.Status == "declined" {
+		if p.DeclineCode != nil && *p.DeclineCode == a.DeclineCode &&
+			sameOptionalString(p.ProviderName, a.ProviderName) &&
+			sameOptionalString(p.ProviderChargeID, a.ProviderChargeID) &&
+			(!a.RequireProviderCheck || (p.DedupeScope != nil && *p.DedupeScope == verified.DedupeScope)) {
 			rep := buildReport(p, primary, len(jobs), prior)
 			populateDiagnostics(p, h, &rep)
 			rep.AlreadyApplied = true
@@ -389,7 +388,7 @@ func primaryJobSnapshot(primary *jobRow) (*int64, string, int) {
 	if primary == nil {
 		return nil, JobStateMissing, 0
 	}
-	return new(primary.id), string(primary.state), primary.attempt
+	return new(primary.ID), string(primary.State), primary.Attempt
 }
 
 func applyPaymentAction(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, verified provider.VerifiedCharge, h Handler) (string, error) {
@@ -413,7 +412,7 @@ func commitAndBuildReport(ctx context.Context, tx pgx.Tx, paymentID string, h Ha
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-	updatedJobs, updatedPrimary, err := loadJobs(ctx, tx, paymentID, updated.riverJobID, false)
+	updatedJobs, updatedPrimary, err := loadJobs(ctx, tx, paymentID, updated.RiverJobID, false)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
@@ -456,7 +455,7 @@ func readDecision(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-	jobs, primary, err := loadJobs(ctx, tx, a.PaymentID, p.riverJobID, false)
+	jobs, primary, err := loadJobs(ctx, tx, a.PaymentID, p.RiverJobID, false)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
@@ -472,10 +471,10 @@ func readDecision(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler
 
 func hasConflictingSiblingJob(jobs []jobRow, primaryID int64) bool {
 	for _, j := range jobs {
-		if j.id == primaryID {
+		if j.ID == primaryID {
 			continue
 		}
-		switch j.state {
+		switch j.State {
 		case rivertype.JobStateAvailable, rivertype.JobStateRetryable, rivertype.JobStateScheduled,
 			rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateCompleted:
 			return true
@@ -486,13 +485,13 @@ func hasConflictingSiblingJob(jobs []jobRow, primaryID int64) bool {
 }
 
 func applyRequeueInquiry(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, h Handler, settleWait time.Duration) error {
-	if !p.hadUncertain() && p.status != "processing" {
+	if !p.hadUncertain() && p.Status != "processing" {
 		return ErrIneligible
 	}
-	if primary == nil || !requeueableJobState(primary.state) {
+	if primary == nil || !requeueableJobState(primary.State) {
 		return ErrIneligible
 	}
-	if hasConflictingSiblingJob(jobs, primary.id) {
+	if hasConflictingSiblingJob(jobs, primary.ID) {
 		return ErrConflict
 	}
 	if err := checkDispatchSettled(p, settleWait); err != nil {
@@ -501,21 +500,21 @@ func applyRequeueInquiry(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jo
 	if prior.operatorRequeues >= a.Budget {
 		return ErrIneligible
 	}
-	if p.providerChargeID == nil || *p.providerChargeID == "" {
+	if p.ProviderChargeID == nil || *p.ProviderChargeID == "" {
 		if h.Provider == nil {
 			return ErrIneligible
 		}
 		caps := h.Provider.Capabilities()
-		if !caps.LookupByReference || p.dedupeScope == nil || *p.dedupeScope == "" || *p.dedupeScope != caps.DedupeScope {
+		if !caps.LookupByReference || p.DedupeScope == nil || *p.DedupeScope == "" || *p.DedupeScope != caps.DedupeScope {
 			return ErrIneligible
 		}
-	} else if h.Provider != nil && p.dedupeScope != nil && *p.dedupeScope != "" {
-		if *p.dedupeScope != payworker.EffectiveScope(h.Provider.Capabilities()) {
+	} else if h.Provider != nil && p.DedupeScope != nil && *p.DedupeScope != "" {
+		if *p.DedupeScope != payworker.EffectiveScope(h.Provider.Capabilities()) {
 			return ErrIneligible
 		}
 	}
 	nextStatus := "uncertain"
-	if p.providerChargeID != nil && *p.providerChargeID != "" {
+	if p.ProviderChargeID != nil && *p.ProviderChargeID != "" {
 		nextStatus = "processing"
 	}
 	if _, err := tx.Exec(ctx, `UPDATE app.payments
@@ -542,17 +541,17 @@ func applyRequeueInquiry(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jo
 }
 
 func applyRetryPreDispatch(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval) error {
-	if (p.status != "pending" && p.status != "retryable") || p.hadUncertain() {
+	if (p.Status != "pending" && p.Status != "retryable") || p.hadUncertain() {
 		return ErrIneligible
 	}
-	if primary == nil || !requeueableJobState(primary.state) {
+	if primary == nil || !requeueableJobState(primary.State) {
 		return ErrIneligible
 	}
-	if hasConflictingSiblingJob(jobs, primary.id) {
+	if hasConflictingSiblingJob(jobs, primary.ID) {
 		return ErrConflict
 	}
-	expiredRetry := p.status == "retryable" && p.dispatchCount > 0 && p.providerChargeID == nil
-	if prior.operatorRequeues >= a.Budget || (!p.dbNow.Before(p.payBy) && !expiredRetry) {
+	expiredRetry := p.Status == "retryable" && p.DispatchCount > 0 && p.ProviderChargeID == nil
+	if prior.operatorRequeues >= a.Budget || (!p.DBNow.Before(p.PayBy) && !expiredRetry) {
 		return ErrIneligible
 	}
 	_, err := retryRiverJob(ctx, tx, primary)
@@ -561,34 +560,34 @@ func applyRetryPreDispatch(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []
 
 func confirmationEvidence(p paymentRow, a Approval, verified provider.VerifiedCharge) (verificationMode, evidenceSource string, err error) {
 	if !a.RequireProviderCheck {
-		if a.Action == ActionConfirmDeclined && (p.status == "pending" || p.status == "retryable") &&
-			p.dispatchCount == 0 && p.uncertainSince == nil && p.providerChargeID == nil &&
+		if a.Action == ActionConfirmDeclined && (p.Status == "pending" || p.Status == "retryable") &&
+			p.DispatchCount == 0 && p.UncertainSince == nil && p.ProviderChargeID == nil &&
 			a.ProviderChargeID == "" && a.ProviderName == "" {
 			return VerificationOperatorAsserted, payworker.EvidenceOperatorAsserted, nil
 		}
 		return "", "", ErrIneligible
 	}
-	if verified.ByReference && (p.providerChargeID == nil || *p.providerChargeID != verified.ProviderChargeID) {
+	if verified.ByReference && (p.ProviderChargeID == nil || *p.ProviderChargeID != verified.ProviderChargeID) {
 		return "", "", ErrIneligible
 	}
-	if p.dedupeScope == nil || *p.dedupeScope != verified.DedupeScope ||
-		verified.AmountMinor != p.amountMinor || verified.Currency != p.currency {
+	if p.DedupeScope == nil || *p.DedupeScope != verified.DedupeScope ||
+		verified.AmountMinor != p.AmountMinor || verified.Currency != p.Currency {
 		return "", "", ErrIneligible
 	}
 	return VerificationProviderRetrieved, payworker.EvidenceOperatorVerified, nil
 }
 
 func applyConfirmSucceeded(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jobRow, a Approval, verified provider.VerifiedCharge, h Handler, settleWait time.Duration) (string, error) {
-	if p.status == "succeeded" || p.status == "declined" || p.status == "pending" || p.status == "retryable" {
+	if p.Status == "succeeded" || p.Status == "declined" || p.Status == "pending" || p.Status == "retryable" {
 		return VerificationNone, ErrIneligible
 	}
 	if err := checkDispatchSettled(p, settleWait); err != nil {
 		return VerificationNone, err
 	}
-	if p.providerChargeID != nil && *p.providerChargeID != "" && *p.providerChargeID != a.ProviderChargeID {
+	if p.ProviderChargeID != nil && *p.ProviderChargeID != "" && *p.ProviderChargeID != a.ProviderChargeID {
 		return VerificationNone, ErrConflict
 	}
-	if p.providerName != nil && *p.providerName != "" && *p.providerName != a.ProviderName {
+	if p.ProviderName != nil && *p.ProviderName != "" && *p.ProviderName != a.ProviderName {
 		return VerificationNone, ErrConflict
 	}
 	mode, evidenceSource, err := confirmationEvidence(p, a, verified)
@@ -616,14 +615,14 @@ func applyConfirmSucceeded(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []
 	}
 	if h.OnSettledTx != nil {
 		orderID := ""
-		if p.orderID != nil {
-			orderID = *p.orderID
+		if p.OrderID != nil {
+			orderID = *p.OrderID
 		}
 		if err := h.OnSettledTx(ctx, tx, payworker.Outcome{
 			EventID:          eventID.String(),
-			TenantID:         p.tenantID,
+			TenantID:         p.TenantID,
 			PaymentID:        p.paymentID,
-			ReservationID:    p.reservationID,
+			ReservationID:    p.ReservationID,
 			OrderID:          orderID,
 			Status:           provider.StatusSucceeded,
 			ProviderName:     a.ProviderName,
@@ -641,19 +640,19 @@ func applyConfirmSucceeded(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []
 }
 
 func applyConfirmDeclined(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jobRow, a Approval, verified provider.VerifiedCharge, h Handler, settleWait time.Duration) (string, error) {
-	if p.status == "succeeded" || p.status == "declined" {
+	if p.Status == "succeeded" || p.Status == "declined" {
 		return VerificationNone, ErrIneligible
 	}
-	if (p.status == "pending" || p.status == "retryable") && a.RequireProviderCheck {
+	if (p.Status == "pending" || p.Status == "retryable") && a.RequireProviderCheck {
 		return VerificationNone, ErrIneligible
 	}
 	if err := checkDispatchSettled(p, settleWait); err != nil {
 		return VerificationNone, err
 	}
-	if p.providerChargeID != nil && *p.providerChargeID != "" && a.ProviderChargeID != "" && *p.providerChargeID != a.ProviderChargeID {
+	if p.ProviderChargeID != nil && *p.ProviderChargeID != "" && a.ProviderChargeID != "" && *p.ProviderChargeID != a.ProviderChargeID {
 		return VerificationNone, ErrConflict
 	}
-	if p.providerName != nil && *p.providerName != "" && a.ProviderName != "" && *p.providerName != a.ProviderName {
+	if p.ProviderName != nil && *p.ProviderName != "" && a.ProviderName != "" && *p.ProviderName != a.ProviderName {
 		return VerificationNone, ErrConflict
 	}
 	mode, evidenceSource, err := confirmationEvidence(p, a, verified)
@@ -692,14 +691,14 @@ func applyConfirmDeclined(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []j
 	}
 	if h.OnSettledTx != nil {
 		orderID := ""
-		if p.orderID != nil {
-			orderID = *p.orderID
+		if p.OrderID != nil {
+			orderID = *p.OrderID
 		}
 		if err := h.OnSettledTx(ctx, tx, payworker.Outcome{
 			EventID:          eventID.String(),
-			TenantID:         p.tenantID,
+			TenantID:         p.TenantID,
 			PaymentID:        p.paymentID,
-			ReservationID:    p.reservationID,
+			ReservationID:    p.ReservationID,
 			OrderID:          orderID,
 			Status:           provider.StatusDeclined,
 			ProviderName:     resolvedProvName,
@@ -725,13 +724,13 @@ func sameOptionalString(saved *string, want string) bool {
 }
 
 func checkDispatchSettled(p paymentRow, settleWait time.Duration) error {
-	if p.status != "dispatching" && p.status != "reconciling" && p.status != "uncertain" && p.status != "needs_reconciliation" {
+	if p.Status != "dispatching" && p.Status != "reconciling" && p.Status != "uncertain" && p.Status != "needs_reconciliation" {
 		return nil
 	}
-	if p.status == "dispatching" && p.lastDispatchedAt == nil {
+	if p.Status == "dispatching" && p.LastDispatchedAt == nil {
 		return ErrRunning
 	}
-	if p.lastDispatchedAt != nil && p.dbNow.Sub(*p.lastDispatchedAt) < settleWait {
+	if p.LastDispatchedAt != nil && p.DBNow.Sub(*p.LastDispatchedAt) < settleWait {
 		return ErrRunning
 	}
 	return nil
@@ -743,10 +742,10 @@ func retryRiverJob(ctx context.Context, tx pgx.Tx, primary *jobRow) (*rivertype.
 		return nil, ErrUnavailable
 	}
 	retried, err := jobrepair.RetryTx(ctx, tx, client, jobrepair.Target{
-		ID:      primary.id,
+		ID:      primary.ID,
 		Kind:    payenqueue.Kind,
 		Queue:   payenqueue.Queue,
-		Attempt: primary.attempt,
+		Attempt: primary.Attempt,
 	})
 	switch {
 	case err == nil:
@@ -763,9 +762,9 @@ func retryRiverJob(ctx context.Context, tx pgx.Tx, primary *jobRow) (*rivertype.
 func cancelOpenJobs(ctx context.Context, tx pgx.Tx, jobs []jobRow) error {
 	var open []int64
 	for _, j := range jobs {
-		switch j.state {
+		switch j.State {
 		case rivertype.JobStateAvailable, rivertype.JobStateRetryable, rivertype.JobStateScheduled, rivertype.JobStatePending:
-			open = append(open, j.id)
+			open = append(open, j.ID)
 		case rivertype.JobStateRunning:
 			return ErrRunning
 		case rivertype.JobStateCancelled, rivertype.JobStateCompleted, rivertype.JobStateDiscarded:
@@ -798,22 +797,22 @@ func loadPayment(ctx context.Context, tx pgx.Tx, paymentID string, forUpdate boo
 		pay_by, status, dedupe_scope, active_attempt_id::text, dispatch_count, inquiry_count,
 		first_dispatched_at, last_dispatched_at, last_inquired_at, uncertain_since, not_found_since,
 		provider_name, provider_charge_id, decline_code, evidence_source, outcome_event_id::text,
-		last_error_code, river_job_id, created_at, finalized_at, clock_timestamp()
+		last_error_code, river_job_id, created_at, finalized_at, clock_timestamp() AS db_now
 		FROM app.payments
 		WHERE payment_id = $1`
 	if forUpdate {
 		query += ` FOR UPDATE`
 	}
-	var p paymentRow
+	rows, err := tx.Query(ctx, query, paymentID)
+	if err != nil {
+		return paymentRow{}, err
+	}
+	p, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[paymentRow])
+	if err != nil {
+		return paymentRow{}, err
+	}
 	p.paymentID = paymentID
-	err := tx.QueryRow(ctx, query, paymentID).Scan(
-		&p.tenantID, &p.principalID, &p.reservationID, &p.orderID, &p.amountMinor, &p.currency,
-		&p.payBy, &p.status, &p.dedupeScope, &p.activeAttemptID, &p.dispatchCount, &p.inquiryCount,
-		&p.firstDispatchedAt, &p.lastDispatchedAt, &p.lastInquiredAt, &p.uncertainSince, &p.notFoundSince,
-		&p.providerName, &p.providerChargeID, &p.declineCode, &p.evidenceSource, &p.outcomeEventID,
-		&p.lastErrorCode, &p.riverJobID, &p.createdAt, &p.finalizedAt, &p.dbNow,
-	)
-	return p, err
+	return p, nil
 }
 
 func loadJobs(ctx context.Context, tx pgx.Tx, paymentID string, recordedJobID *int64, forUpdate bool) ([]jobRow, *jobRow, error) {
@@ -828,11 +827,7 @@ func loadJobs(ctx context.Context, tx pgx.Tx, paymentID string, recordedJobID *i
 	if err != nil {
 		return nil, nil, err
 	}
-	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (jobRow, error) {
-		var j jobRow
-		err := row.Scan(&j.id, &j.state, &j.attempt, &j.maxAttempts, &j.metadata)
-		return j, err
-	})
+	list, err := pgx.CollectRows(rows, pgx.RowToStructByName[jobRow])
 	if err != nil {
 		return nil, nil, err
 	}
@@ -841,11 +836,8 @@ func loadJobs(ctx context.Context, tx pgx.Tx, paymentID string, recordedJobID *i
 	}
 	primary := &list[len(list)-1]
 	if recordedJobID != nil {
-		for i := range list {
-			if list[i].id == *recordedJobID {
-				primary = &list[i]
-				break
-			}
+		if idx := slices.IndexFunc(list, func(j jobRow) bool { return j.ID == *recordedJobID }); idx >= 0 {
+			primary = &list[idx]
 		}
 	}
 	return list, primary, nil
@@ -947,26 +939,36 @@ func sameDecision(r recordedDecision, a Approval) bool {
 }
 
 func insertDecision(ctx context.Context, tx pgx.Tx, a Approval, p paymentRow, jobID *int64, jobState string, jobAttempt int, verificationMode string) error {
-	var provName, provChargeID, declineCode *string
-	if a.ProviderName != "" {
-		provName = new(a.ProviderName)
-	}
-	if a.ProviderChargeID != "" {
-		provChargeID = new(a.ProviderChargeID)
-	}
-	if a.DeclineCode != "" {
-		declineCode = new(a.DeclineCode)
-	}
 	_, err := tx.Exec(ctx, `INSERT INTO app.payment_recovery
 		(decision_id, payment_id, river_job_id, action, actor, reason, dependent_outcome,
 		 evidence_ref, risk_acknowledged, prior_status, prior_job_state,
 		 prior_dispatch_count, prior_inquiry_count, prior_job_attempt,
 		 provider_name, provider_charge_id, decline_code, verification_mode)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
-		a.ID, p.paymentID, jobID, a.Action, a.Actor, a.Reason, a.DependentOutcome,
-		a.EvidenceRef, a.RiskAcknowledged, p.status, jobState,
-		p.dispatchCount, p.inquiryCount, jobAttempt,
-		provName, provChargeID, declineCode, verificationMode)
+		VALUES (
+			@decision_id, @payment_id, @river_job_id, @action, @actor, @reason, @dependent_outcome,
+			@evidence_ref, @risk_acknowledged, @prior_status, @prior_job_state,
+			@prior_dispatch_count, @prior_inquiry_count, @prior_job_attempt,
+			NULLIF(@provider_name::text, ''), NULLIF(@provider_charge_id::text, ''), NULLIF(@decline_code::text, ''), @verification_mode
+		)`, pgx.StrictNamedArgs{
+		"decision_id":          a.ID,
+		"payment_id":           p.paymentID,
+		"river_job_id":         jobID,
+		"action":               a.Action,
+		"actor":                a.Actor,
+		"reason":               a.Reason,
+		"dependent_outcome":    a.DependentOutcome,
+		"evidence_ref":         a.EvidenceRef,
+		"risk_acknowledged":    a.RiskAcknowledged,
+		"prior_status":         p.Status,
+		"prior_job_state":      jobState,
+		"prior_dispatch_count": p.DispatchCount,
+		"prior_inquiry_count":  p.InquiryCount,
+		"prior_job_attempt":    jobAttempt,
+		"provider_name":        a.ProviderName,
+		"provider_charge_id":   a.ProviderChargeID,
+		"decline_code":         a.DeclineCode,
+		"verification_mode":    verificationMode,
+	})
 	return err
 }
 
@@ -980,59 +982,59 @@ func mapWriteError(err error) error {
 func buildReport(p paymentRow, primary *jobRow, jobCount int, prior priorSummary) Report {
 	r := Report{
 		PaymentID:         p.paymentID,
-		TenantID:          p.tenantID,
-		ReservationID:     p.reservationID,
-		AmountMinor:       p.amountMinor,
-		Currency:          p.currency,
-		PayBy:             p.payBy,
-		Status:            p.status,
-		DispatchCount:     p.dispatchCount,
-		InquiryCount:      p.inquiryCount,
-		FirstDispatchedAt: p.firstDispatchedAt,
-		LastDispatchedAt:  p.lastDispatchedAt,
-		LastInquiredAt:    p.lastInquiredAt,
-		UncertainSince:    p.uncertainSince,
-		NotFoundSince:     p.notFoundSince,
+		TenantID:          p.TenantID,
+		ReservationID:     p.ReservationID,
+		AmountMinor:       p.AmountMinor,
+		Currency:          p.Currency,
+		PayBy:             p.PayBy,
+		Status:            p.Status,
+		DispatchCount:     p.DispatchCount,
+		InquiryCount:      p.InquiryCount,
+		FirstDispatchedAt: p.FirstDispatchedAt,
+		LastDispatchedAt:  p.LastDispatchedAt,
+		LastInquiredAt:    p.LastInquiredAt,
+		UncertainSince:    p.UncertainSince,
+		NotFoundSince:     p.NotFoundSince,
 		HadUncertain:      p.hadUncertain(),
-		WithinPayWindow:   p.dbNow.Before(p.payBy),
+		WithinPayWindow:   p.DBNow.Before(p.PayBy),
 		JobState:          JobStateMissing,
 		JobCount:          jobCount,
 		OperatorRequeues:  prior.operatorRequeues,
-		Closed:            p.status == "succeeded" || p.status == "declined",
+		Closed:            p.Status == "succeeded" || p.Status == "declined",
 		Decisions:         prior.records,
 	}
-	if p.orderID != nil {
-		r.OrderID = *p.orderID
+	if p.OrderID != nil {
+		r.OrderID = *p.OrderID
 	}
-	if p.dedupeScope != nil {
-		r.DedupeScope = *p.dedupeScope
+	if p.DedupeScope != nil {
+		r.DedupeScope = *p.DedupeScope
 	}
-	if p.providerName != nil {
-		r.ProviderName = *p.providerName
+	if p.ProviderName != nil {
+		r.ProviderName = *p.ProviderName
 	}
-	if p.providerChargeID != nil {
-		r.ProviderChargeID = *p.providerChargeID
+	if p.ProviderChargeID != nil {
+		r.ProviderChargeID = *p.ProviderChargeID
 	}
-	if p.declineCode != nil {
-		r.DeclineCode = *p.declineCode
+	if p.DeclineCode != nil {
+		r.DeclineCode = *p.DeclineCode
 	}
-	if p.evidenceSource != nil {
-		r.EvidenceSource = *p.evidenceSource
+	if p.EvidenceSource != nil {
+		r.EvidenceSource = *p.EvidenceSource
 	}
-	if p.outcomeEventID != nil {
-		r.OutcomeEventID = *p.outcomeEventID
+	if p.OutcomeEventID != nil {
+		r.OutcomeEventID = *p.OutcomeEventID
 	}
-	if p.lastErrorCode != nil {
-		r.LastErrorCode = *p.lastErrorCode
+	if p.LastErrorCode != nil {
+		r.LastErrorCode = *p.LastErrorCode
 	}
-	if p.riverJobID != nil {
-		r.RiverJobID = *p.riverJobID
+	if p.RiverJobID != nil {
+		r.RiverJobID = *p.RiverJobID
 	}
 	if primary != nil {
-		r.RiverJobID = primary.id
-		r.JobState = string(primary.state)
-		r.JobAttempt = primary.attempt
-		r.JobMaxAttempts = primary.maxAttempts
+		r.RiverJobID = primary.ID
+		r.JobState = string(primary.State)
+		r.JobAttempt = primary.Attempt
+		r.JobMaxAttempts = primary.MaxAttempts
 		r.OpRef = primary.opRef()
 	}
 	return r
@@ -1043,10 +1045,10 @@ func populateDiagnostics(p paymentRow, h Handler, r *Report) {
 		return
 	}
 	caps := h.Provider.Capabilities()
-	if p.dedupeScope != nil && *p.dedupeScope != "" && caps.DedupeScope != "" {
-		r.ScopeMatches = new(*p.dedupeScope == caps.DedupeScope)
+	if p.DedupeScope != nil && *p.DedupeScope != "" && caps.DedupeScope != "" {
+		r.ScopeMatches = new(*p.DedupeScope == caps.DedupeScope)
 	}
 	if effective, ok := p.effectiveUncertain(); ok && p.hadUncertain() {
-		r.WithinDedupeWindow = new(caps.IdempotencyWindow > 0 && p.dbNow.Sub(effective) < caps.IdempotencyWindow)
+		r.WithinDedupeWindow = new(caps.IdempotencyWindow > 0 && p.DBNow.Sub(effective) < caps.IdempotencyWindow)
 	}
 }

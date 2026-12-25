@@ -14,6 +14,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -823,11 +824,15 @@ func (tr *ownershipTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, q pgx.T
 
 func waitInvPoolIdle(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for pool.Stat().AcquiredConns() != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := pool.Stat().AcquiredConns(); got != 0 {
+	waitCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	pending := errors.New("connections still acquired")
+	if got, err := backoff.Retry(waitCtx, func() (int32, error) {
+		if got := pool.Stat().AcquiredConns(); got != 0 {
+			return got, pending
+		}
+		return 0, nil
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
 		t.Fatalf("pool leaked %d acquired connections", got)
 	}
 }

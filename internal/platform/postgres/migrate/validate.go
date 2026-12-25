@@ -2,14 +2,10 @@ package migrate
 
 import (
 	"bytes"
-	"regexp"
 	"strings"
-)
 
-var (
-	forbiddenSQL = regexp.MustCompile(`(?i)(^|;)\s*(begin|commit|end|rollback|abort|start\s+transaction|prepare\s+transaction|savepoint|release|set\s+transaction|drop\s+index|reindex|create\s+(?:unique\s+)?index\s+concurrently)\b`)
-	indexSQL     = regexp.MustCompile(`(?is)^create\s+(?:unique\s+)?index\s+concurrently\s+(?:if\s+not\s+exists\s+)?([a-z][a-z0-9_]{0,62})\s+on\s+app\.[a-z][a-z0-9_]*\s*[^;]+;\s*$`)
-	dollarQuote  = regexp.MustCompile(`^\$(?:[a-zA-Z_\x{80}-\x{10FFFF}][a-zA-Z_0-9\x{80}-\x{10FFFF}]*)?\$`)
+	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pgquery "github.com/wasilibs/go-pgquery"
 )
 
 type gooseState struct {
@@ -64,6 +60,9 @@ func (s *gooseState) applyDirective(line []byte, text string) bool {
 }
 
 func validateUp(data []byte) (string, bool) {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return "", false
+	}
 	var state gooseState
 	for line := range bytes.Lines(data) {
 		text := strings.TrimSpace(string(line))
@@ -87,7 +86,7 @@ func validateUp(data []byte) (string, bool) {
 	}
 	if !state.down {
 		state.sections = append(state.sections, state.body.String())
-	} else if _, ok := unquotedSQL(state.body.String()); !ok {
+	} else if _, ok := scanSQLTokens(state.body.String()); !ok {
 		return "", false
 	}
 	return validateSections(state.sections, state.concurrent)
@@ -95,104 +94,212 @@ func validateUp(data []byte) (string, bool) {
 
 func validateSections(sections []string, concurrent bool) (string, bool) {
 	var nonempty bool
+	var index string
 	for _, section := range sections {
-		sql, ok := unquotedSQL(section)
+		tokens, ok := scanSQLTokens(section)
 		if !ok {
 			return "", false
 		}
-		if sql == "" {
+		if len(tokens) == 0 {
 			continue
 		}
+		if tokens[len(tokens)-1].GetToken() != pg_query.Token_ASCII_59 {
+			return "", false
+		}
 		if concurrent {
-			m := indexSQL.FindStringSubmatch(sql)
-			if m == nil {
+			if nonempty {
 				return "", false
 			}
-			return "app." + strings.ToLower(m[1]), true
+			idx, ok := validateConcurrentIndex(section)
+			if !ok {
+				return "", false
+			}
+			index = idx
+			nonempty = true
+			continue
 		}
-		if !strings.HasSuffix(sql, ";") || strings.Trim(sql, "; \t\r\n") == "" || forbiddenSQL.MatchString(sql) {
+		if !validateOrdinarySection(section, tokens) {
 			return "", false
 		}
 		nonempty = true
 	}
-	return "", nonempty
+	return index, nonempty
 }
 
-func isSQLIdentByte(c byte) bool {
-	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 128
-}
-
-func scanDollarQuote(sql string, i int) (next int, matched, ok bool) {
-	if i > 0 && isSQLIdentByte(sql[i-1]) {
-		return i, false, true
+func scanSQLTokens(sql string) ([]*pg_query.ScanToken, bool) {
+	res, err := pgquery.Scan(sql)
+	if err != nil {
+		return nil, false
 	}
-	tag := dollarQuote.FindString(sql[i:])
-	if tag == "" {
-		return i, false, true
-	}
-	start := i + len(tag)
-	n := strings.Index(sql[start:], tag)
-	if n < 0 {
-		return 0, false, false
-	}
-	return start + n + len(tag), true, true
-}
-
-func scanQuotedLiteral(sql string, i int) (int, bool) {
-	c := sql[i]
-	escape := c == '\'' && i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i == 1 || !isSQLIdentByte(sql[i-2]))
-	for i++; ; i++ {
-		if i >= len(sql) {
-			return 0, false
+	raw := res.GetTokens()
+	tokens := make([]*pg_query.ScanToken, 0, len(raw))
+	for _, tok := range raw {
+		switch tok.GetToken() {
+		case pg_query.Token_SQL_COMMENT:
+			continue
+		case pg_query.Token_C_COMMENT:
+			return nil, false
+		default:
+			tokens = append(tokens, tok)
 		}
-		if escape && sql[i] == '\\' {
-			i++
+	}
+	return tokens, true
+}
+
+func validateConcurrentIndex(sql string) (string, bool) {
+	tree, err := pgquery.Parse(sql)
+	if err != nil || len(tree.GetStmts()) != 1 {
+		return "", false
+	}
+	idx := tree.GetStmts()[0].GetStmt().GetIndexStmt()
+	rel := idx.GetRelation()
+	if !idx.GetConcurrent() || rel.GetCatalogname() != "" || rel.GetSchemaname() != "app" || rel.GetRelname() == "" {
+		return "", false
+	}
+	return formatAppIndex(idx.GetIdxname())
+}
+
+func formatAppIndex(name string) (string, bool) {
+	if name == "" {
+		return "", false
+	}
+	if isSimpleSQLIdent(name) {
+		return "app." + name, true
+	}
+	return `app."` + strings.ReplaceAll(name, `"`, `""`) + `"`, true
+}
+
+func isSimpleSQLIdent(name string) bool {
+	if name[0] < 'a' || name[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateOrdinarySection(sql string, tokens []*pg_query.ScanToken) bool {
+	var hasStmt bool
+	start := 0
+	for i, tok := range tokens {
+		if tok.GetToken() != pg_query.Token_ASCII_59 {
 			continue
 		}
-		if sql[i] == c {
-			if i+1 == len(sql) || sql[i+1] != c {
-				return i + 1, true
+		if i > start {
+			if forbiddenStatement(sql, tokens[start:i]) {
+				return false
 			}
-			i++
+			hasStmt = true
 		}
+		start = i + 1
+	}
+	return hasStmt
+}
+
+func forbiddenStatement(sql string, stmt []*pg_query.ScanToken) bool {
+	switch stmt[0].GetToken() {
+	case pg_query.Token_BEGIN_P,
+		pg_query.Token_START,
+		pg_query.Token_COMMIT,
+		pg_query.Token_END_P,
+		pg_query.Token_ROLLBACK,
+		pg_query.Token_ABORT_P,
+		pg_query.Token_SAVEPOINT,
+		pg_query.Token_RELEASE,
+		pg_query.Token_REINDEX:
+		return true
+	case pg_query.Token_PREPARE:
+		return len(stmt) > 1 && stmt[1].GetToken() == pg_query.Token_TRANSACTION
+	case pg_query.Token_DROP:
+		return len(stmt) > 1 && stmt[1].GetToken() == pg_query.Token_INDEX
+	case pg_query.Token_CREATE:
+		return forbiddenCreate(stmt)
+	case pg_query.Token_SET:
+		return forbiddenSet(sql, stmt)
+	case pg_query.Token_RESET:
+		return forbiddenReset(sql, stmt)
+	default:
+		return false
 	}
 }
 
-func unquotedSQL(sql string) (string, bool) {
-	var out strings.Builder
-	for i := 0; i < len(sql); {
-		c := sql[i]
-		switch {
-		case strings.HasPrefix(sql[i:], "/*"):
-			return "", false
-		case strings.HasPrefix(sql[i:], "--"):
-			if nl := strings.IndexAny(sql[i:], "\r\n"); nl >= 0 {
-				i += nl
-			} else {
-				i = len(sql)
-			}
-			continue
-		case c == '$':
-			next, matched, ok := scanDollarQuote(sql, i)
-			if !ok {
-				return "", false
-			}
-			if matched {
-				out.WriteByte('?')
-				i = next
-				continue
-			}
-		case c == '\'' || c == '"':
-			next, ok := scanQuotedLiteral(sql, i)
-			if !ok {
-				return "", false
-			}
-			out.WriteByte('?')
-			i = next
-			continue
-		}
-		out.WriteByte(c)
-		i++
+func forbiddenCreate(stmt []*pg_query.ScanToken) bool {
+	if isConcurrentIndexStart(stmt) {
+		return true
 	}
-	return strings.TrimSpace(out.String()), true
+	if len(stmt) < 2 || stmt[1].GetToken() != pg_query.Token_SCHEMA {
+		return false
+	}
+	for i := 2; i < len(stmt); i++ {
+		if stmt[i].GetToken() == pg_query.Token_CREATE && isConcurrentIndexStart(stmt[i:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isConcurrentIndexStart(stmt []*pg_query.ScanToken) bool {
+	if len(stmt) >= 3 && stmt[1].GetToken() == pg_query.Token_INDEX && stmt[2].GetToken() == pg_query.Token_CONCURRENTLY {
+		return true
+	}
+	return len(stmt) >= 4 && stmt[1].GetToken() == pg_query.Token_UNIQUE && stmt[2].GetToken() == pg_query.Token_INDEX && stmt[3].GetToken() == pg_query.Token_CONCURRENTLY
+}
+
+func forbiddenSet(sql string, stmt []*pg_query.ScanToken) bool {
+	if len(stmt) < 2 {
+		return false
+	}
+	if stmt[1].GetToken() == pg_query.Token_SESSION && len(stmt) > 2 && stmt[2].GetToken() == pg_query.Token_CHARACTERISTICS {
+		return true
+	}
+	idx := 1
+	if stmt[idx].GetToken() == pg_query.Token_LOCAL || stmt[idx].GetToken() == pg_query.Token_SESSION {
+		idx++
+	}
+	if idx >= len(stmt) {
+		return false
+	}
+	if stmt[idx].GetToken() == pg_query.Token_TRANSACTION {
+		return true
+	}
+	return forbiddenTransactionGUC(sql, stmt[idx])
+}
+
+func forbiddenReset(sql string, stmt []*pg_query.ScanToken) bool {
+	if len(stmt) < 2 {
+		return false
+	}
+	if stmt[1].GetToken() == pg_query.Token_ALL {
+		return true
+	}
+	return forbiddenTransactionGUC(sql, stmt[1])
+}
+
+func forbiddenTransactionGUC(sql string, tok *pg_query.ScanToken) bool {
+	if tok.GetToken() == pg_query.Token_UIDENT {
+		return true
+	}
+	start, end := int(tok.GetStart()), int(tok.GetEnd())
+	if start < 0 || end < start || end > len(sql) {
+		return true
+	}
+	name := sql[start:end]
+	if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
+		name = strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
+	}
+	switch strings.ToLower(name) {
+	case "transaction_isolation",
+		"transaction_read_only",
+		"transaction_deferrable",
+		"default_transaction_isolation",
+		"default_transaction_read_only",
+		"default_transaction_deferrable":
+		return true
+	default:
+		return false
+	}
 }

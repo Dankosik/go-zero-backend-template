@@ -114,15 +114,12 @@ func lockTableExclusive(t *testing.T, c *pgtest.Cluster, table string) func() {
 	check(t, err)
 	_, err = tx.Exec(t.Context(), "LOCK TABLE "+table+" IN ACCESS EXCLUSIVE MODE")
 	check(t, err)
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = tx.Rollback(ctx)
-			_ = conn.Close(ctx)
-		})
-	}
+	release := sync.OnceFunc(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(ctx)
+		_ = conn.Close(ctx)
+	})
 	t.Cleanup(release)
 	return release
 }
@@ -1338,13 +1335,14 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		go func() {
 			defer close(scanDone)
 			scanner := bufio.NewScanner(stdout)
-			var heldOnce, canceledOnce sync.Once
+			closeHeld := sync.OnceFunc(func() { close(heldCh) })
+			closeCanceled := sync.OnceFunc(func() { close(jobCanceledCh) })
 			for scanner.Scan() {
 				switch strings.TrimSpace(scanner.Text()) {
 				case "HELD_CONN":
-					heldOnce.Do(func() { close(heldCh) })
+					closeHeld()
 				case "JOB_CTX_DONE":
-					canceledOnce.Do(func() { close(jobCanceledCh) })
+					closeCanceled()
 				}
 			}
 		}()

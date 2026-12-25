@@ -182,8 +182,7 @@ func TestCatalogOfferClassification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stub.reply.Store(tc.reply)
 			if tc.rpcErr != nil {
-				errVal := tc.rpcErr
-				stub.err.Store(&errVal)
+				stub.err.Store(new(tc.rpcErr))
 			} else {
 				stub.err.Store(nil)
 			}

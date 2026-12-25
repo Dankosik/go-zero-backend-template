@@ -84,7 +84,7 @@ func New(t testing.TB, clientID, audience, scope string) *Provider {
 	}
 	p.RetireSigningKey(t)
 	p.clock.Store(time.Now().UnixNano())
-	server := httptest.NewUnstartedServer(p)
+	server := httptest.NewTestServer(t, p)
 	p.server = server
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 		p.mu.Lock()
@@ -98,7 +98,6 @@ func New(t testing.TB, clientID, audience, scope string) *Provider {
 		return nil, nil
 	}}
 	server.StartTLS()
-	t.Cleanup(server.Close)
 	p.Roots.AddCert(server.Certificate())
 	p.Issuer = server.URL + "/realms/test"
 	return p

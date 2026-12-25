@@ -15,7 +15,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
-	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/messaging/audit/internal/consumer"
 	"example.com/backend/examples/messaging/internal/drafted"
@@ -53,8 +52,8 @@ func delivery(t *testing.T, seq uint64) inbox.Delivery {
 	t.Helper()
 	id := uuid.NewV7()
 	m, err := drafted.Encode(id.String(), time.Now(), &v1.OrderDrafted{
-		DraftId: uuid.New().String(), ProductId: uuid.New().String(), Quantity: proto.Int32(3),
-		AmountMinor: proto.Int64(500), Currency: "USD", OfferRevision: proto.Int64(7),
+		DraftId: uuid.New().String(), ProductId: uuid.New().String(), Quantity: new(int32(3)),
+		AmountMinor: new(int64(500)), Currency: "USD", OfferRevision: new(int64(7)),
 	})
 	check(t, err)
 	return inbox.Delivery{Message: m, LogicalConsumer: logical, Stream: drafted.Destination, Generation: "g1", Sequence: seq}
@@ -101,7 +100,7 @@ func TestAuditInbox(t *testing.T) {
 	check(t, err)
 	changed := winner
 	changed.Sequence = 3
-	payload.AmountMinor = proto.Int64(501)
+	payload.AmountMinor = new(int64(501))
 	changed.Message, err = drafted.Encode(id.ID, parseTime(t, id.TimeRaw), payload)
 	check(t, err)
 	quarantine(t, pool, changed)

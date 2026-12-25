@@ -13,12 +13,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 	"uuid"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -349,12 +351,9 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 
 	exe, err := os.Executable()
 	check(t, err)
-	baseEnv := make([]string, 0, len(os.Environ()))
-	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "PG") {
-			baseEnv = append(baseEnv, entry)
-		}
-	}
+	baseEnv := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		return strings.HasPrefix(entry, "PG")
+	})
 
 	enqueueJob := func(t *testing.T) int64 {
 		t.Helper()
@@ -374,8 +373,9 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 	spawn := func(mode, entered, returned string, withStdin bool) *subproc {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestRelayDrainTimeoutSubprocess$")
-		cmd.Env = append(append([]string(nil), baseEnv...),
-			"E2E_RELAY_DRAIN_MODE="+mode, "E2E_RELAY_DRAIN_CFG="+cfgPath, "E2E_RELAY_ENTERED_FILE="+entered)
+		cmd.Env = slices.Concat(baseEnv, []string{
+			"E2E_RELAY_DRAIN_MODE=" + mode, "E2E_RELAY_DRAIN_CFG=" + cfgPath, "E2E_RELAY_ENTERED_FILE=" + entered,
+		})
 		if returned != "" {
 			cmd.Env = append(cmd.Env, "E2E_RELAY_RETURNED_FILE="+returned)
 		}
@@ -404,26 +404,33 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 	}
 	awaitFile := func(sp *subproc, path, desc string) {
 		t.Helper()
-		deadline := time.Now().Add(15 * time.Second)
-		for {
+		waitCtx, waitCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer waitCancel()
+		exitedEarly := errors.New("subprocess exited early")
+		pending := errors.New("marker file not ready")
+		_, err := backoff.Retry(waitCtx, func() (struct{}, error) {
 			if _, err := os.Stat(path); err == nil {
-				return
+				return struct{}{}, nil
 			}
 			select {
 			case <-sp.done:
-				t.Fatalf("subprocess exited before %s: err=%v out=%q", desc, sp.waitErr, sp.out.String())
+				return struct{}{}, backoff.Permanent(exitedEarly)
 			default:
+				return struct{}{}, pending
 			}
-			if time.Now().After(deadline) {
-				if sp.stdin != nil {
-					_ = sp.stdin.Close()
-				}
-				_ = sp.cmd.Process.Kill()
-				<-sp.done
-				t.Fatalf("timed out waiting for %s; err=%v out=%q", desc, sp.waitErr, sp.out.String())
-			}
-			time.Sleep(15 * time.Millisecond)
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(15*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+		if err == nil {
+			return
 		}
+		if errors.Is(err, exitedEarly) {
+			t.Fatalf("subprocess exited before %s: err=%v out=%q", desc, sp.waitErr, sp.out.String())
+		}
+		if sp.stdin != nil {
+			_ = sp.stdin.Close()
+		}
+		_ = sp.cmd.Process.Kill()
+		<-sp.done
+		t.Fatalf("timed out waiting for %s; err=%v out=%q", desc, sp.waitErr, sp.out.String())
 	}
 
 	runJobID := enqueueJob(t)

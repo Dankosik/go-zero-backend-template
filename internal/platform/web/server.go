@@ -23,6 +23,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/runtime"
@@ -75,10 +76,10 @@ func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) ht
 		spanCtx, span := otel.Tracer(webScopeName).Start(parentCtx, route,
 			trace.WithSpanKind(trace.SpanKindServer),
 			trace.WithAttributes(
-				attribute.String("service.name", rt.name),
-				attribute.String("http.request.method", method),
-				attribute.String("http.route", route),
-				attribute.String("network.protocol.version", proto),
+				semconv.ServiceName(rt.name),
+				semconv.HTTPRequestMethodKey.String(method),
+				semconv.HTTPRoute(route),
+				semconv.NetworkProtocolVersion(proto),
 			),
 		)
 		defer span.End()
@@ -499,11 +500,11 @@ func buildObservationFields(ctx context.Context, rw *response, interrupted error
 		logger = logger.WithFields(logx.Field("context", interrupted.Error()))
 	}
 	spanAttrs := []attribute.KeyValue{
-		attribute.Int("http.response.status_code", rw.status),
+		semconv.HTTPResponseStatusCode(rw.status),
 	}
 	if rw.code != "" {
 		logger = logger.WithFields(logx.Field("code", rw.code))
-		spanAttrs = append(spanAttrs, attribute.String("error.type", rw.code))
+		spanAttrs = append(spanAttrs, semconv.ErrorTypeKey.String(rw.code))
 	}
 	if rw.accessReason != "" {
 		logger = logger.WithFields(logx.Field("caller_kind", rw.accessKind), logx.Field("access_reason", rw.accessReason))

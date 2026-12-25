@@ -64,9 +64,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, transport mailworker.Transport
 		}
 		return err
 	}
-	if maxWorkers < 1 {
-		maxWorkers = 1
-	}
+	maxWorkers = max(maxWorkers, 1)
 	r := jobs.NewRegistry()
 	r.SetStopBudget(mailworker.DefaultSoftStop, mailworker.DefaultDrain)
 	jobs.Register(r, mailenqueue.Queue, maxWorkers, &mailworker.Worker{

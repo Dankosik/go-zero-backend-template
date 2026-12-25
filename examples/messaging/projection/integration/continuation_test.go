@@ -18,7 +18,6 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
-	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/messaging/internal/drafted"
 	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
@@ -53,7 +52,7 @@ func messageWithProduct(t *testing.T, draft, product string, revision int64, qua
 	t.Helper()
 	payload := &v1.OrderDrafted{
 		DraftId: draft, ProductId: product, Quantity: new(quantity),
-		Currency: "USD", AmountMinor: new(120 * int64(quantity)), OfferRevision: proto.Int64(8),
+		Currency: "USD", AmountMinor: new(120 * int64(quantity)), OfferRevision: new(int64(8)),
 	}
 	id := uuid.NewV7()
 	var (
@@ -249,8 +248,8 @@ func TestProjectionAuthorizeRejectsUnauthorized(t *testing.T) {
 	check(t, err)
 
 	wrongSubjectMsg, err := drafted.Encode(validPub.EventID, time.Now().UTC(), &v1.OrderDrafted{
-		DraftId: entity, ProductId: "81254c63-9f7d-46c1-8134-479092e76ebb", Quantity: proto.Int32(2),
-		Currency: "USD", AmountMinor: proto.Int64(240), OfferRevision: proto.Int64(8),
+		DraftId: entity, ProductId: "81254c63-9f7d-46c1-8134-479092e76ebb", Quantity: new(int32(2)),
+		Currency: "USD", AmountMinor: new(int64(240)), OfferRevision: new(int64(8)),
 	})
 	check(t, err)
 	wrongSubjectPub, err := outbox.New("PROJECTIONS", wrongSubjectMsg)

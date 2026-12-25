@@ -14,7 +14,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/messaging/audit/internal/consumer"
 	"example.com/backend/examples/messaging/internal/drafted"
@@ -49,8 +48,8 @@ func delivery(t *testing.T, seq uint64) inbox.Delivery {
 	t.Helper()
 	id := uuid.NewV7()
 	msg, err := drafted.Encode(id.String(), time.Now(), &v1.OrderDrafted{
-		DraftId: uuid.New().String(), ProductId: uuid.New().String(), Quantity: proto.Int32(3),
-		AmountMinor: proto.Int64(500), Currency: "USD", OfferRevision: proto.Int64(1),
+		DraftId: uuid.New().String(), ProductId: uuid.New().String(), Quantity: new(int32(3)),
+		AmountMinor: new(int64(500)), Currency: "USD", OfferRevision: new(int64(1)),
 	})
 	check(t, err)
 	return inbox.Delivery{Message: msg, Stream: drafted.Destination, LogicalConsumer: "audit.order_drafted", Generation: "g1", Sequence: seq}

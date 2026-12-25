@@ -17,6 +17,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -49,47 +50,43 @@ import (
 )
 
 type managedProc struct {
-	cmd  *exec.Cmd
-	logs *probe.SyncBuffer
-	done chan error
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	logs   *probe.SyncBuffer
 }
 
 func startProc(t *testing.T, bin string, args ...string) *managedProc {
 	t.Helper()
 	logs := &probe.SyncBuffer{}
-	cmd := exec.CommandContext(t.Context(), bin, args...)
+	procCtx, cancel := context.WithCancel(t.Context())
+	cmd := exec.CommandContext(procCtx, bin, args...)
 	cmd.Stdout = logs
 	cmd.Stderr = logs
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 10 * time.Second
 	if err := cmd.Start(); err != nil {
+		cancel()
 		t.Fatalf("start %s: %v", bin, err)
 	}
-	p := &managedProc{cmd: cmd, logs: logs, done: make(chan error, 1)}
-	go func() { p.done <- cmd.Wait() }()
-	t.Cleanup(func() { p.stop(t, false) })
+	p := &managedProc{cmd: cmd, cancel: cancel, logs: logs}
+	t.Cleanup(func() {
+		p.stop(t)
+		cancel()
+	})
 	return p
 }
 
-func (p *managedProc) stop(t *testing.T, kill bool) {
+func (p *managedProc) stop(t *testing.T) {
 	t.Helper()
 	if p == nil || p.cmd == nil || p.cmd.Process == nil {
 		return
 	}
-	proc := p.cmd.Process
+	p.cancel()
+	cmd := p.cmd
 	p.cmd = nil
-	sig := os.Signal(syscall.SIGTERM)
-	if kill {
-		sig = syscall.SIGKILL
-	}
-	_ = proc.Signal(sig)
-	select {
-	case err := <-p.done:
-		if !kill && err != nil {
-			t.Fatalf("process exit error: %v\n%s", err, p.logs.String())
-		}
-	case <-time.After(10 * time.Second):
-		_ = proc.Kill()
-		err := <-p.done
-		t.Fatalf("process did not stop in time (%v)\n%s", err, p.logs.String())
+	err := cmd.Wait()
+	if err != nil && (!errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !cmd.ProcessState.Success()) {
+		t.Fatalf("process exit error: %v\n%s", err, p.logs.String())
 	}
 }
 
@@ -549,21 +546,25 @@ func (e *sagaEnv) waitConsumerIdle(t *testing.T, ctx context.Context, minDeliver
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	pending := errors.New("consumer not idle")
 	var last *js.ConsumerInfo
-	for time.Now().Before(deadline) {
-		info, err := obsCons.Info(ctx)
-		if err != nil {
-			t.Fatal(err)
+	info, err := backoff.Retry(waitCtx, func() (js.ConsumerInfo, error) {
+		cur, infoErr := obsCons.Info(waitCtx)
+		if infoErr != nil {
+			return js.ConsumerInfo{}, backoff.Permanent(infoErr)
 		}
-		last = info
-		if info.NumAckPending == 0 && info.NumPending == 0 && info.Delivered.Consumer >= minDelivered {
-			return *info
+		last = cur
+		if cur.NumAckPending == 0 && cur.NumPending == 0 && cur.Delivered.Consumer >= minDelivered {
+			return *cur, nil
 		}
-		time.Sleep(50 * time.Millisecond)
+		return js.ConsumerInfo{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("consumer did not become idle (want delivered >= %d): err=%v last=%+v", minDelivered, err, last)
 	}
-	t.Fatalf("consumer did not become idle (want delivered >= %d): %+v", minDelivered, last)
-	return js.ConsumerInfo{}
+	return info
 }
 
 type deliveryBetweenReads struct {
@@ -673,7 +674,7 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 			t.Fatal("simulator charge did not commit")
 		}
 		e.waitCond(t, e.payAdmin, "SELECT status = 'uncertain' FROM app.payments WHERE payment_id = $1", p1)
-		w1.stop(t, false)
+		w1.stop(t)
 
 		var (
 			jobState   string
@@ -704,9 +705,9 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", tenant, r1.ID)
 		e.waitCond(t, payRO, "SELECT outbox_job_state = 'completed' FROM diagnostics.payments_saga WHERE payment_id = $1", p1)
 		e.waitConsumerIdle(t, ctx, beforeDelivered+1)
-		w2.stop(t, false)
-		relay.stop(t, false)
-		sub.stop(t, false)
+		w2.stop(t)
+		relay.stop(t)
+		sub.stop(t)
 
 		eventID := e.paymentOutcomeEventID(t, ctx, p1)
 		e.assertSimulatorExact(t, ctx, r1.ID, 1, 1, 1)
@@ -845,8 +846,8 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 			JOIN app.payments p ON p.outcome_event_id::text = j.args->>'event_id'
 			WHERE p.payment_id = $1 AND j.queue = 'publish' AND j.state = 'completed'
 		)`, p1)
-		w.stop(t, false)
-		relay.stop(t, false)
+		w.stop(t)
+		relay.stop(t)
 
 		eventID := e.paymentOutcomeEventID(t, ctx, p1)
 
@@ -909,7 +910,7 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 
 		sub := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 		infoFinal := e.waitConsumerIdle(t, ctx, infoBefore.Delivered.Consumer+1)
-		sub.stop(t, false)
+		sub.stop(t)
 		if infoFinal.NumAckPending != 0 || infoFinal.NumPending != 0 || infoFinal.Delivered.Consumer <= infoBefore.Delivered.Consumer {
 			t.Fatalf("redelivery did not acknowledge cleanly: before=%+v final=%+v", infoBefore, infoFinal)
 		}
@@ -948,7 +949,7 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 
 		w1 := startProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
 		e.waitCond(t, e.payAdmin, "SELECT status = 'uncertain' FROM app.payments WHERE payment_id = $1", p1)
-		w1.stop(t, false)
+		w1.stop(t)
 		e.assertSimulatorExact(t, ctx, r1.ID, 1, 0, 1)
 
 		if wait := time.Until(payBy.Add(150 * time.Millisecond)); wait > 0 {
@@ -963,9 +964,9 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 			JOIN app.river_job j ON j.queue = 'payments' AND j.args->>'payment_id' = p.payment_id::text
 			WHERE p.payment_id = $1 AND p.status = 'needs_reconciliation' AND j.state = 'cancelled' AND j.attempt = 2
 		)`, p1)
-		w2.stop(t, false)
-		relayOpen.stop(t, false)
-		subOpen.stop(t, false)
+		w2.stop(t)
+		relayOpen.stop(t)
+		subOpen.stop(t)
 
 		e.assertSimulatorExact(t, ctx, r1.ID, 1, 1, 1)
 		e.assertPaymentRows(t, ctx, p1, "needs_reconciliation", 0, 0)
@@ -1011,8 +1012,8 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		sub := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 		e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", tenant, r1.ID)
 		e.waitConsumerIdle(t, ctx, beforeConfirmedDelivered+1)
-		relay.stop(t, false)
-		sub.stop(t, false)
+		relay.stop(t)
+		sub.stop(t)
 
 		eventID := uuid.MustParse(confirmed.OutcomeEventID)
 		e.assertSimulatorExact(t, ctx, r1.ID, 1, 2, 1)
@@ -1030,7 +1031,7 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		noLookupCfg.DisableLookupByRef = true
 		wDec := startProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, noLookupCfg))
 		e.waitCond(t, e.payAdmin, "SELECT status = 'needs_reconciliation' FROM app.payments WHERE payment_id = $1", pDec)
-		wDec.stop(t, false)
+		wDec.stop(t)
 		e.assertNoDecision(t, ctx, tenant, rDec.ID)
 		e.assertStock(t, ctx, tenant, skuDecline, 1, 0)
 
@@ -1054,8 +1055,8 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		sub2 := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 		e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", tenant, rDec.ID)
 		e.waitConsumerIdle(t, ctx, beforeDeclinedDelivered+1)
-		relay2.stop(t, false)
-		sub2.stop(t, false)
+		relay2.stop(t)
+		sub2.stop(t)
 
 		decEventID := uuid.MustParse(decRep.OutcomeEventID)
 		e.assertInboxRow(t, ctx, decEventID, rDec.ID)
@@ -1075,8 +1076,8 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		relay := startProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
 		sub := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 		e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", tenant, r1.ID)
-		w.stop(t, false)
-		relay.stop(t, false)
+		w.stop(t)
+		relay.stop(t)
 
 		eventID1 := e.paymentOutcomeEventID(t, ctx, p1)
 		e.assertDecision(t, ctx, tenant, r1.ID, stock.OutcomeReleased, stock.ReasonPaymentDeclined, eventID1, "payment:"+p1+":"+eventID1.String())
@@ -1178,7 +1179,7 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		e.waitCond(t, e.invAdmin, `SELECT count(*) = 2 FROM app.inbox_quarantine
 			WHERE event_id IN ($1, $2) AND failure_code = 'conflict'`, staleDeclineID, contradictoryID)
 		e.waitConsumerIdle(t, ctx, beforeConflictsDelivered+2)
-		sub.stop(t, false)
+		sub.stop(t)
 
 		e.assertDecision(t, ctx, tenant, r1.ID, stock.OutcomeReleased, stock.ReasonPaymentDeclined, eventID1, "payment:"+p1+":"+eventID1.String())
 		e.assertNoDecision(t, ctx, tenant, r2.ID)
@@ -1279,9 +1280,9 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		sub2 := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 		e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", tenant, r2.ID)
 		e.waitConsumerIdle(t, ctx, beforeR2Delivered+1)
-		w2.stop(t, false)
-		relay2.stop(t, false)
-		sub2.stop(t, false)
+		w2.stop(t)
+		relay2.stop(t)
+		sub2.stop(t)
 
 		eventID2 := e.paymentOutcomeEventID(t, ctx, p2)
 		e.assertSimulatorExact(t, ctx, r2.ID, 1, 0, 1)
@@ -1501,7 +1502,7 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		beforeRedriveDelivered := e.consumerDelivered(t, ctx)
 		sub := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 		e.waitConsumerIdle(t, ctx, beforeRedriveDelivered+1)
-		sub.stop(t, false)
+		sub.stop(t)
 		e.assertStock(t, ctx, tenant, sku, 1, 1)
 	})
 
@@ -1596,15 +1597,22 @@ func (e *sagaEnv) testSubscriberStartupConnectionCleanup(t *testing.T) {
 	}
 	waitNATSIdle := func(t *testing.T, ctx context.Context) int64 {
 		t.Helper()
-		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		pending := errors.New("nats connections still open")
+		var lastOpen int
+		total, err := backoff.Retry(waitCtx, func() (int64, error) {
 			open, total := natsConnections(t, ctx)
+			lastOpen = open
 			if open == 0 {
-				return total
+				return total, nil
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("NATS did not settle to 0 open connections before test: %d open", open)
-			}
+			return 0, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+		if err != nil {
+			t.Fatalf("NATS did not settle to 0 open connections before test: %d open (%v)", lastOpen, err)
 		}
+		return total
 	}
 	pgObserver := func(t *testing.T, ctx context.Context) (func() (int, int64), int64) {
 		t.Helper()
@@ -1643,16 +1651,21 @@ func (e *sagaEnv) testSubscriberStartupConnectionCleanup(t *testing.T) {
 		if err := invSub.Run(subCtx, baseConfig()); !errors.Is(err, subscriber.ErrAccess) {
 			t.Fatalf("run with revoked stock update grant: got %v, want ErrAccess", err)
 		}
-		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-			pgOpen, pgTotal := pgSessions()
-			natsOpen, natsTotal := natsConnections(t, subCtx)
+		waitCtx, cancelWait := context.WithTimeout(subCtx, 3*time.Second)
+		defer cancelWait()
+		pending := errors.New("connections still open")
+		var pgOpen, natsOpen int
+		var pgTotal, natsTotal int64
+		if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
+			pgOpen, pgTotal = pgSessions()
+			natsOpen, natsTotal = natsConnections(t, subCtx)
 			if pgOpen == 0 && natsOpen == 0 && pgTotal > pgBefore && natsTotal == natsBefore {
-				return
+				return struct{}{}, nil
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("after revoked grant run: PostgreSQL %d open, %d new sessions, NATS %d open, %d new connections (want 0)",
-					pgOpen, pgTotal-pgBefore, natsOpen, natsTotal-natsBefore)
-			}
+			return struct{}{}, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			t.Fatalf("after revoked grant run: PostgreSQL %d open, %d new sessions, NATS %d open, %d new connections (want 0): %v",
+				pgOpen, pgTotal-pgBefore, natsOpen, natsTotal-natsBefore, err)
 		}
 	})
 
@@ -1667,16 +1680,21 @@ func (e *sagaEnv) testSubscriberStartupConnectionCleanup(t *testing.T) {
 		if err := invSub.Run(subCtx, cfg); !errors.Is(err, jetstream.ErrUnavailable) {
 			t.Fatalf("run with missing durable: got %v, want jetstream.ErrUnavailable", err)
 		}
-		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-			pgOpen, pgTotal := pgSessions()
-			natsOpen, natsTotal := natsConnections(t, subCtx)
+		waitCtx, cancelWait := context.WithTimeout(subCtx, 3*time.Second)
+		defer cancelWait()
+		pending := errors.New("connections still open")
+		var pgOpen, natsOpen int
+		var pgTotal, natsTotal int64
+		if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
+			pgOpen, pgTotal = pgSessions()
+			natsOpen, natsTotal = natsConnections(t, subCtx)
 			if pgOpen == 0 && natsOpen == 0 && pgTotal > pgBefore && natsTotal > natsBefore {
-				return
+				return struct{}{}, nil
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("after bind failure run: PostgreSQL %d open, %d new sessions, NATS %d open, %d new connections",
-					pgOpen, pgTotal-pgBefore, natsOpen, natsTotal-natsBefore)
-			}
+			return struct{}{}, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			t.Fatalf("after bind failure run: PostgreSQL %d open, %d new sessions, NATS %d open, %d new connections: %v",
+				pgOpen, pgTotal-pgBefore, natsOpen, natsTotal-natsBefore, err)
 		}
 	})
 }

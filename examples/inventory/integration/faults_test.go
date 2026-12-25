@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -107,14 +108,13 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		key := uuid.NewV7()
 		body := `{"orderId":"` + orderID.String() + `","sku":"` + sku + `","quantity":1}`
 		rec := httptest.NewRecorder()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
+		var wg sync.WaitGroup
+		wg.Go(func() {
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reservations", strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Idempotency-Key", `"`+key.String()+`"`)
 			serveGated(rec, req)
-		}()
+		})
 
 		waitCommitBlocked(t, operator, operator.PgConn().PID())
 		gate.Hold()
@@ -132,7 +132,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		w.assertConservation(t, tenant, sku, 1, 0)
 
 		gate.Drop()
-		<-done
+		wg.Wait()
 		if rec.Code != http.StatusInternalServerError || rec.Header().Get("Location") != "" {
 			t.Fatalf("lost commit response = %d location=%q body=%s, want 500 without Location", rec.Code, rec.Header().Get("Location"), rec.Body.String())
 		}
@@ -186,14 +186,13 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		path := "/v1/reservations/" + h1.ID.String() + "/release"
 		body := `{"orderId":"` + order1.String() + `","reason":"payment_declined","evidenceRef":"pay-loss-1"}`
 		rec := httptest.NewRecorder()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
+		var wg sync.WaitGroup
+		wg.Go(func() {
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Idempotency-Key", `"`+relKey.String()+`"`)
 			serveGated(rec, req)
-		}()
+		})
 
 		waitCommitBlocked(t, operator, operator.PgConn().PID())
 		gate.Hold()
@@ -204,7 +203,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		w.assertConservation(t, tenant, sku, 1, 1)
 
 		gate.Drop()
-		<-done
+		wg.Wait()
 		var problem struct {
 			Code string `json:"code"`
 		}

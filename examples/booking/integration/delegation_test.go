@@ -46,8 +46,9 @@ import (
 const bookingPortalSecret = "booking-portal-secret-canary"
 
 type bookingChild struct {
-	cmd  *exec.Cmd
-	logs bytes.Buffer
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	logs   bytes.Buffer
 }
 
 func (p *bookingChild) stop(t *testing.T) string {
@@ -55,12 +56,11 @@ func (p *bookingChild) stop(t *testing.T) string {
 	if p.cmd == nil || p.cmd.Process == nil {
 		return p.logs.String()
 	}
-	_ = p.cmd.Process.Signal(syscall.SIGTERM)
-	guard := time.AfterFunc(6*time.Second, func() { _ = p.cmd.Process.Kill() })
-	defer guard.Stop()
-	err := p.cmd.Wait()
+	p.cancel()
+	cmd := p.cmd
 	p.cmd = nil
-	if err != nil {
+	err := cmd.Wait()
+	if err != nil && (!errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !cmd.ProcessState.Success()) {
 		t.Fatalf("child process exited with error: %v\n%s", err, p.logs.String())
 	}
 	return p.logs.String()
@@ -252,10 +252,17 @@ func TestBookingDelegation(t *testing.T) {
 	check(t, os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: provider.Certificate().Raw}), 0o600))
 
 	startChild := func(env ...string) *bookingChild {
-		p := &bookingChild{cmd: exec.Command(os.Args[0], "-test.run=^TestBookingDelegation$")}
+		procCtx, cancel := context.WithCancel(t.Context())
+		cmd := exec.CommandContext(procCtx, os.Args[0], "-test.run=^TestBookingDelegation$")
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 6 * time.Second
+		p := &bookingChild{cmd: cmd, cancel: cancel}
 		p.cmd.Env = append(os.Environ(), env...)
 		p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
-		check(t, p.cmd.Start())
+		if err := p.cmd.Start(); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
 		t.Cleanup(func() {
 			if p.cmd != nil {
 				p.stop(t)

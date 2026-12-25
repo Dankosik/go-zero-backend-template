@@ -19,15 +19,11 @@ func (s *Store) Run(ctx context.Context, consumer js.Consumer, logical, generati
 	if err != nil {
 		return err
 	}
-	runCtx, stop := context.WithCancel(ctx)
-	defer stop()
-	var group errgroup.Group
+	group, runCtx := errgroup.WithContext(ctx)
 	group.Go(func() error {
-		defer stop()
 		return s.repairLoop(runCtx, logical)
 	})
 	group.Go(func() error {
-		defer stop()
 		return subscriber.Run(runCtx, consumer, logical, generation, s.Apply)
 	})
 	return group.Wait()

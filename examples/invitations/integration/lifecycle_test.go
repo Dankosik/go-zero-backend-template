@@ -91,10 +91,16 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 	c.Identity.Issuer = issuer.URL + "/realms/test"
 	assertClosed := func(t *testing.T) {
 		t.Helper()
-		for deadline := time.Now().Add(time.Second); hasSession() || connections.Load() != 0; time.Sleep(10 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatal("PostgreSQL or issuer connection survived startup failure")
+		waitCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		pending := errors.New("still open")
+		if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
+			if hasSession() || connections.Load() != 0 {
+				return struct{}{}, pending
 			}
+			return struct{}{}, nil
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			t.Fatal("PostgreSQL or issuer connection survived startup failure")
 		}
 	}
 	for _, tc := range []struct {

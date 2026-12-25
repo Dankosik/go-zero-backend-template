@@ -28,7 +28,7 @@ func TestConfirmFailsClosedWithoutSessionMiddleware(t *testing.T) {
 	}
 	const payload = `{"value":5}`
 	body := strings.NewReader(payload)
-	r := httptest.NewRequest(http.MethodPost, "/v1/confirm", body)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/confirm", body)
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Account-Id", "217485ff-fde7-47a5-b473-b9a91a1eb971")
 	w := httptest.NewRecorder()

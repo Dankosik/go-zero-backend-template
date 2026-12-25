@@ -202,12 +202,12 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 	login := func(t *testing.T, api http.Handler, idp *identitytest.Provider) (*http.Cookie, string) {
 		t.Helper()
 		w := httptest.NewRecorder()
-		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/auth/login", http.NoBody))
+		api.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/auth/login", http.NoBody))
 		if w.Code != http.StatusFound {
 			t.Fatalf("login returned %d", w.Code)
 		}
 		cb := idp.Authorize(t, w.Header().Get("Location"), "employee", "sid-1")
-		cbReq := httptest.NewRequest(http.MethodGet, cb, http.NoBody)
+		cbReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, cb, http.NoBody)
 		for _, c := range w.Result().Cookies() {
 			cbReq.AddCookie(c)
 		}
@@ -225,7 +225,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		if sess == nil {
 			t.Fatal("missing session cookie")
 		}
-		sReq := httptest.NewRequest(http.MethodGet, origin+"/auth/session", http.NoBody)
+		sReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/auth/session", http.NoBody)
 		sReq.AddCookie(sess)
 		w = httptest.NewRecorder()
 		api.ServeHTTP(w, sReq)
@@ -244,7 +244,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 	t.Run("readiness", func(t *testing.T) {
 		api, _, pool := setupServer(t, nil, nil)
 		w := httptest.NewRecorder()
-		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", http.NoBody))
+		api.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/readyz", http.NoBody))
 		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("readyz returned %d cache-control=%q, want 200 no-store", w.Code, w.Header().Get("Cache-Control"))
 		}
@@ -252,7 +252,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		w = httptest.NewRecorder()
-		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", http.NoBody))
+		api.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/readyz", http.NoBody))
 		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("readyz without confirmations returned %d cache-control=%q, want 503 no-store", w.Code, w.Header().Get("Cache-Control"))
 		}
@@ -260,12 +260,12 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		w = httptest.NewRecorder()
-		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", http.NoBody))
+		api.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/readyz", http.NoBody))
 		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("readyz after restore returned %d cache-control=%q, want 200 no-store", w.Code, w.Header().Get("Cache-Control"))
 		}
 		w = httptest.NewRecorder()
-		unauth := httptest.NewRequest(http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
+		unauth := httptest.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
 		unauth.Header.Set("Content-Type", "application/json")
 		api.ServeHTTP(w, unauth)
 		if w.Code != http.StatusUnauthorized || w.Header().Get("Cache-Control") != "no-store" {
@@ -282,7 +282,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		if _, err := pool.Exec(t.Context(), "ALTER TABLE confirmations RENAME TO confirmations_offline"); err != nil {
 			t.Fatal(err)
 		}
-		r := httptest.NewRequest(http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
 		r.Header.Set("Origin", origin)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.Header.Set("Content-Type", "application/json")
@@ -308,7 +308,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			return ghostID, nil
 		}, nil)
 		sess, csrf := login(t, api, idp)
-		r := httptest.NewRequest(http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
 		r.Header.Set("Origin", origin)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.Header.Set("Content-Type", "application/json")

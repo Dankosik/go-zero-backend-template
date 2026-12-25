@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -128,7 +127,16 @@ func CanInviteEmail(email string) bool {
 	stage, err := filepath.EvalSymlinks(t.TempDir())
 	check(t, err)
 	write(t, stage+"/invitations.api", spec)
-	write(t, stage+"/go.mod", []byte("module example.org/acme\n\ngo "+strings.TrimPrefix(runtime.Version(), "go")+"\n"))
+	parsed, err := modfile.Parse("go.mod", read(t, filepath.Join(service, "..", "..", "go.mod")), nil)
+	check(t, err)
+	stageMod := &modfile.File{}
+	check(t, stageMod.AddModuleStmt(parsed.Module.Mod.Path))
+	if parsed.Go != nil {
+		check(t, stageMod.AddGoStmt(parsed.Go.Version))
+	}
+	formatted, err := stageMod.Format()
+	check(t, err)
+	write(t, filepath.Join(stage, "go.mod"), formatted)
 	run(t, stage, "go", "work", "init", ".")
 	run(t, stage, "env", "HOME="+stage, "TMPDIR="+stage, "GOWORK="+stage+"/go.work", "goctl", "api", "go", "--api", "invitations.api", "--dir", productService)
 	for _, name := range []string{"handler/routes.go", "types/types.go"} {

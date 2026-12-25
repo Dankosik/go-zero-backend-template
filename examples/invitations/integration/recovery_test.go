@@ -258,18 +258,13 @@ func TestInvitationDispatch(t *testing.T) {
 	logs := logtest.NewCollector(t)
 	createInvitationAt := func(tb *testing.T, enqueueCtx context.Context, invID, email string) string {
 		tb.Helper()
-		tx, err := app.Begin(ctx)
-		check(tb, err)
-		_, err = tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
-			VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, email)
-		if err == nil {
-			err = enqueue(enqueueCtx, tx, invID)
-		}
-		if err != nil {
-			check(tb, tx.Rollback(ctx))
-			tb.Fatal(err)
-		}
-		check(tb, tx.Commit(ctx))
+		check(tb, pgx.BeginFunc(ctx, app, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
+				VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, email); err != nil {
+				return err
+			}
+			return enqueue(enqueueCtx, tx, invID)
+		}))
 		return deliveryIDForAt(tb, invID)
 	}
 	createInvitationWithCtx := func(enqueueCtx context.Context, invID, email string) string {

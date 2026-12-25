@@ -235,3 +235,98 @@ func TestLoadRejectsNilTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadWithOptionalStrictnessAndNilPointers(t *testing.T) {
+	type optionalBlock struct {
+		Enabled bool
+		Limit   int64
+	}
+	type optionalConfig struct {
+		Config
+		Optional *optionalBlock
+		Labels   map[string]string
+		Ignored  string `json:"-"`
+	}
+	const valid = `Profile: local
+ListenOn: 127.0.0.1:8080
+TimeoutMillis: 1000
+MaxConcurrent: 32
+MaxBytes: 512
+`
+	file := filepath.Join(t.TempDir(), "optional.yaml")
+	for _, tc := range []struct {
+		name      string
+		input     string
+		accept    bool
+		wantOpt   bool
+		wantLimit int64
+	}{
+		{"omitted pointer", valid, true, false, 0},
+		{"lowercase field", strings.Replace(valid, "MaxBytes", "maxbytes", 1), true, false, 0},
+		{"present pointer", valid + "Optional:\n  Enabled: true\n  Limit: 42\n", true, true, 42},
+		{"map keys", valid + "Labels:\n  Env: dev\n", true, false, 0},
+		{"unknown field", valid + "Extra: 1\n", false, false, 0},
+		{"embedded struct name", valid + "Config: {}\n", false, false, 0},
+		{"ignored json tag", valid + "Ignored: secret\n", false, false, 0},
+		{"delimiter mismatch", strings.Replace(valid, "MaxBytes", "max_bytes", 1), false, false, 0},
+		{"unicode fold mismatch", strings.Replace(valid, "MaxBytes", "MaxByte\u017f", 1), false, false, 0},
+		{"duplicate field", valid + "MaxBytes: 256\n", false, false, 0},
+		{"case collision", valid + "maxbytes: 256\n", false, false, 0},
+		{"map case collision", valid + "Labels:\n  Env: prod\n  env: dev\n", false, false, 0},
+		{"non-string key", valid + "1: bad\n", false, false, 0},
+		{"merged case collision", valid + "<<: {maxbytes: 256}\n", false, false, 0},
+		{"int64 overflow", valid + "Optional:\n  Enabled: true\n  Limit: 9223372036854775808\n", false, false, 0},
+		{"validate failure", strings.Replace(valid, "Profile: local", "Profile: production", 1), false, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(file, []byte(tc.input), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var c optionalConfig
+			err := LoadWithOptional(file, &c)
+			if (err == nil) != tc.accept {
+				t.Fatalf("LoadWithOptional = %v, want accept=%t (config=%+v)", err, tc.accept, c)
+			}
+			if !tc.accept {
+				return
+			}
+			if (c.Optional != nil) != tc.wantOpt {
+				t.Fatalf("Optional = %+v, want present=%t", c.Optional, tc.wantOpt)
+			}
+			if tc.wantOpt && (!c.Optional.Enabled || c.Optional.Limit != tc.wantLimit) {
+				t.Fatalf("Optional = %+v, want Enabled=true Limit=%d", c.Optional, tc.wantLimit)
+			}
+		})
+	}
+}
+
+func TestLoadSupportsGoZeroTagsAndRejectsUnicodeFoldMismatch(t *testing.T) {
+	type taggedConfig struct {
+		Name                 string
+		MaxWorkers           int `json:",default=4,range=[1:16]"` //nolint:staticcheck // SA5008: go-zero conf tag options
+		RequestTimeoutMillis int `json:",optional"`
+	}
+	file := filepath.Join(t.TempDir(), "tagged.yaml")
+	if err := os.WriteFile(file, []byte("Name: demo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var loaded taggedConfig
+	if err := Load(file, &loaded); err != nil {
+		t.Fatalf("Load with default/range tags failed: %v", err)
+	}
+	if loaded.Name != "demo" || loaded.MaxWorkers != 4 || loaded.RequestTimeoutMillis != 0 {
+		t.Fatalf("loaded = %+v, want Name=demo MaxWorkers=4 RequestTimeoutMillis=0", loaded)
+	}
+	for _, input := range []string{
+		"Name: demo\nMaxWorker\u017f: 8\n",
+		"Name: demo\nRequestTimeoutMilli\u017f: 500\n",
+	} {
+		if err := os.WriteFile(file, []byte(input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var folded taggedConfig
+		if err := Load(file, &folded); err == nil {
+			t.Fatalf("Load accepted Unicode case-folded key %q: %+v", input, folded)
+		}
+	}
+}

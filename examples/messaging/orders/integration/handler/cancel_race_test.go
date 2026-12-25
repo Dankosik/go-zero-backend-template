@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -158,12 +159,7 @@ func installCommitBarrier(t *testing.T, db *pgx.Conn, lockID int64, status strin
 			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.status='%s')
 			EXECUTE FUNCTION app.hold_transition_%d()`, lockID, lockID, lockID, lockID, status, lockID))
 	check(t, err)
-	released := false
-	release := func() {
-		if released {
-			return
-		}
-		released = true
+	release := sync.OnceFunc(func() {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanCancel()
 		var unlocked bool
@@ -174,7 +170,7 @@ func installCommitBarrier(t *testing.T, db *pgx.Conn, lockID int64, status strin
 			DROP FUNCTION IF EXISTS app.hold_transition_%d()`, lockID, lockID)); err != nil {
 			t.Errorf("drop barrier %d: %v", lockID, err)
 		}
-	}
+	})
 	t.Cleanup(release)
 	return release
 }

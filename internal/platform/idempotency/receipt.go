@@ -88,13 +88,6 @@ func (saved Receipt) Match(match Match) (Receipt, error) {
 	return saved, nil
 }
 
-func jsonTextParam(v jsontext.Value) *string {
-	if v == nil {
-		return nil
-	}
-	return new(string(v))
-}
-
 func SaveTx(ctx context.Context, tx pgx.Tx, scope Scope, candidate Receipt) (receipt Receipt, inserted bool, err error) {
 	tag, err := tx.Exec(ctx, `INSERT INTO app.request_receipt
 		(tenant_id, principal_id, operation, idempotency_key, comparison_version,
@@ -102,7 +95,7 @@ func SaveTx(ctx context.Context, tx pgx.Tx, scope Scope, candidate Receipt) (rec
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 		ON CONFLICT (tenant_id, principal_id, operation, idempotency_key) DO NOTHING`,
 		scope.TenantID, scope.PrincipalID, scope.Operation, scope.Key, candidate.ComparisonVersion,
-		jsonTextParam(candidate.Intent), candidate.ResponseVersion, candidate.HTTPStatus, jsonTextParam(candidate.Response))
+		candidate.Intent, candidate.ResponseVersion, candidate.HTTPStatus, candidate.Response)
 	if err != nil {
 		return Receipt{}, false, err
 	}
