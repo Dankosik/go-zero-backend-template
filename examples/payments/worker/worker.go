@@ -41,18 +41,15 @@ const (
 	defaultCallTimeout = 5 * time.Second
 	maxCallTimeout     = 7 * time.Second
 	persistTimeout     = 1500 * time.Millisecond
-	DefaultSoftStop    = 6 * time.Second
-	DefaultDrain       = 8 * time.Second
 )
 
 // ChargeRequest describes a single idempotent charge attempt sent to Gateway.
 type ChargeRequest struct {
-	IdempotencyKey string
-	PaymentID      string
-	ReservationID  string
-	AmountMinor    int64
-	Currency       string
-	PaymentToken   string
+	PaymentID     string
+	ReservationID string
+	AmountMinor   int64
+	Currency      string
+	PaymentToken  string
 }
 
 // ChargeResult reports a gateway charge or status-inquiry outcome.
@@ -68,13 +65,14 @@ type ChargeResult struct {
 }
 
 // Gateway is the payment-provider boundary used by Worker.
-// Status lets Worker inquire by IdempotencyKey before ever retrying an uncertain Charge.
+// Charge uses PaymentID as its stable idempotency key. Worker queries Status
+// with the same PaymentID before retrying an uncertain Charge.
 // Status must return found == false, err == nil only when the gateway confirms no charge
-// exists for idempotencyKey (making it safe to issue Charge); uncertain or unreachable
+// exists for paymentID (making it safe to issue Charge); uncertain or unreachable
 // inquiries must return a non-nil err.
 type Gateway interface {
 	Charge(ctx context.Context, req ChargeRequest) (ChargeResult, error)
-	Status(ctx context.Context, idempotencyKey string) (res ChargeResult, found bool, err error)
+	Status(ctx context.Context, paymentID string) (res ChargeResult, found bool, err error)
 }
 
 // Outcome is passed to OnSettledTx inside the atomic settlement transaction.
@@ -133,23 +131,21 @@ func CheckFactAccess(ctx context.Context, pool *pgxpool.Pool) error {
 
 // RecordFactTx writes the immutable settlement fact row in the settlement transaction.
 func RecordFactTx(ctx context.Context, tx pgx.Tx, o Outcome) error {
-	var provName, provCharge, declineCode *string
-	if o.ProviderName != "" {
-		provName = new(o.ProviderName)
-	}
-	if o.ProviderChargeID != "" {
-		provCharge = new(o.ProviderChargeID)
-	}
-	if o.DeclineCode != "" {
-		declineCode = new(o.DeclineCode)
-	}
 	_, err := tx.Exec(ctx, `INSERT INTO app.payment_facts
 		(event_id, payment_id, tenant_id, reservation_id, order_id, outcome,
 		 provider_name, provider_charge_id, decline_code, evidence_source, decided_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
 		o.EventID, o.PaymentID, o.TenantID, o.ReservationID, o.OrderID, string(o.Status),
-		provName, provCharge, declineCode, o.EvidenceSource, o.DecidedAt.UTC())
+		nullableText(o.ProviderName), nullableText(o.ProviderChargeID), nullableText(o.DeclineCode),
+		o.EvidenceSource, o.DecidedAt.UTC())
 	return err
+}
+
+func nullableText(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return new(s)
 }
 
 // Worker processes payment_settle_v1 jobs with inquiry-before-retry and atomic OnSettledTx.
@@ -229,12 +225,11 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	res, chargeErr := w.Gateway.Charge(callCtx, ChargeRequest{
-		IdempotencyKey: row.id,
-		PaymentID:      row.id,
-		ReservationID:  row.reservationID,
-		AmountMinor:    row.amountMinor,
-		Currency:       row.currency,
-		PaymentToken:   row.token,
+		PaymentID:     row.id,
+		ReservationID: row.reservationID,
+		AmountMinor:   row.amountMinor,
+		Currency:      row.currency,
+		PaymentToken:  row.token,
 	})
 	cancel()
 	if chargeErr != nil {
@@ -278,42 +273,32 @@ func (w *Worker) settleTx(ctx context.Context, job *river.Job[payenqueue.Args], 
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
 	defer cancel()
 	decidedAt := time.Now().UTC()
-	eventID := uuid.NewV7().String()
+	o := Outcome{
+		EventID:          uuid.NewV7().String(),
+		TenantID:         row.tenantID,
+		PaymentID:        row.id,
+		ReservationID:    row.reservationID,
+		OrderID:          row.orderID,
+		Status:           res.Status,
+		ProviderName:     res.ProviderName,
+		ProviderChargeID: res.ProviderChargeID,
+		DeclineCode:      res.DeclineCode,
+		EvidenceSource:   evidence,
+		DecidedAt:        decidedAt,
+	}
 	return postgres.Transact(persistCtx, w.Pool, func(tx pgx.Tx) error {
-		var provName, provCharge, declineCode *string
-		if res.ProviderName != "" {
-			provName = new(res.ProviderName)
-		}
-		if res.ProviderChargeID != "" {
-			provCharge = new(res.ProviderChargeID)
-		}
-		if res.DeclineCode != "" {
-			declineCode = new(res.DeclineCode)
-		}
 		tag, err := tx.Exec(persistCtx, `UPDATE app.payments
 			SET status = $2, payment_token = NULL, provider_name = $3, provider_charge_id = $4,
 				decline_code = $5, evidence_source = $6, outcome_event_id = $7,
 				last_error_code = NULL, river_job_id = $8, finalized_at = $9
 			WHERE payment_id = $1 AND status NOT IN ('succeeded', 'declined')`,
-			row.id, string(res.Status), provName, provCharge, declineCode,
-			evidence, eventID, job.ID, decidedAt)
+			o.PaymentID, string(o.Status), nullableText(o.ProviderName), nullableText(o.ProviderChargeID),
+			nullableText(o.DeclineCode), o.EvidenceSource, o.EventID, job.ID, o.DecidedAt)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 1 {
-			if err := w.OnSettledTx(persistCtx, tx, Outcome{
-				EventID:          eventID,
-				TenantID:         row.tenantID,
-				PaymentID:        row.id,
-				ReservationID:    row.reservationID,
-				OrderID:          row.orderID,
-				Status:           res.Status,
-				ProviderName:     res.ProviderName,
-				ProviderChargeID: res.ProviderChargeID,
-				DeclineCode:      res.DeclineCode,
-				EvidenceSource:   evidence,
-				DecidedAt:        decidedAt,
-			}); err != nil {
+			if err := w.OnSettledTx(persistCtx, tx, o); err != nil {
 				return err
 			}
 		}
@@ -375,30 +360,4 @@ func (w *Worker) recordAttempt(ctx context.Context, id string, jobID int64, inqu
 			id, jobID, inc, code)
 		return err
 	})
-}
-
-// DemoGateway is a deterministic in-process Gateway for standalone example binaries.
-// Real products replace this with their payment SDK adapter implementing Gateway.
-type DemoGateway struct{}
-
-// Charge approves tokens unless prefixed with "tok_decline_".
-func (DemoGateway) Charge(_ context.Context, req ChargeRequest) (ChargeResult, error) {
-	if strings.HasPrefix(req.PaymentToken, "tok_decline_") {
-		return ChargeResult{
-			Status:           StatusDeclined,
-			ProviderName:     "demo",
-			ProviderChargeID: "chg_" + req.PaymentID,
-			DeclineCode:      "card_declined",
-		}, nil
-	}
-	return ChargeResult{
-		Status:           StatusSucceeded,
-		ProviderName:     "demo",
-		ProviderChargeID: "chg_" + req.PaymentID,
-	}, nil
-}
-
-// Status reports not-found for unknown charges in the stateless demo gateway.
-func (DemoGateway) Status(_ context.Context, _ string) (ChargeResult, bool, error) {
-	return ChargeResult{}, false, nil
 }

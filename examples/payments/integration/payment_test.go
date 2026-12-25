@@ -52,7 +52,7 @@ func newStubGateway() *stubGateway {
 
 func (g *stubGateway) Charge(_ context.Context, req payworker.ChargeRequest) (payworker.ChargeResult, error) {
 	g.mu.Lock()
-	g.chargeCalls[req.IdempotencyKey]++
+	g.chargeCalls[req.PaymentID]++
 	fn := g.chargeFn
 	g.mu.Unlock()
 	return fn(req)
@@ -152,14 +152,14 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		defer gwMu.Unlock()
 		switch req.PaymentToken {
 		case "tok_lost_reply_succeeded":
-			settledAtGW[req.IdempotencyKey] = payworker.ChargeResult{
+			settledAtGW[req.PaymentID] = payworker.ChargeResult{
 				Status:           payworker.StatusSucceeded,
 				ProviderName:     "stubpay",
 				ProviderChargeID: "chg_lost_" + req.PaymentID[:8],
 			}
 			return payworker.ChargeResult{}, errors.New("connection reset after charge committed")
 		case "tok_lost_before_provider":
-			if gw.chargeCalls[req.IdempotencyKey] == 1 {
+			if gw.chargeCalls[req.PaymentID] == 1 {
 				return payworker.ChargeResult{}, errors.New("dial reset before reaching provider")
 			}
 			return payworker.ChargeResult{

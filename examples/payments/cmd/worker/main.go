@@ -1,22 +1,15 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	payenqueue "example.com/backend/examples/payments/enqueue"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/telemetry"
-)
-
-const (
-	defaultMaxWorkers = 2
-	maxWorkersLimit   = 10
 )
 
 type Config struct {
@@ -26,11 +19,12 @@ type Config struct {
 }
 
 func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
-	if cfg.MaxWorkers < 0 || cfg.MaxWorkers > maxWorkersLimit {
-		return jobs.ErrConfig
+	maxWorkers, err := payworker.ResolveMaxWorkers(cfg.MaxWorkers)
+	if err != nil {
+		return err
 	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err := payworker.CheckAccess(startup, pool)
+	err = payworker.CheckAccess(startup, pool)
 	if err == nil {
 		err = payworker.CheckFactAccess(startup, pool)
 	}
@@ -38,10 +32,8 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	r := jobs.NewRegistry()
-	r.SetStopBudget(payworker.DefaultSoftStop, payworker.DefaultDrain)
 	// Real products plug their payment SDK adapter implementing payworker.Gateway here.
-	jobs.Register(r, payenqueue.Queue, cmp.Or(cfg.MaxWorkers, defaultMaxWorkers), &payworker.Worker{
+	r := payworker.NewRegistry(maxWorkers, &payworker.Worker{
 		Pool:        pool,
 		Gateway:     payworker.DemoGateway{},
 		OnSettledTx: payworker.RecordFactTx,

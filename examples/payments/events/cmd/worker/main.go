@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"time"
 
@@ -15,11 +14,6 @@ import (
 	"example.com/backend/internal/platform/telemetry"
 )
 
-const (
-	defaultMaxWorkers = 2
-	maxWorkersLimit   = 10
-)
-
 type Config struct {
 	Postgres   postgres.Config   `yaml:"Postgres"`
 	MaxWorkers int               `yaml:"MaxWorkers"`
@@ -27,8 +21,9 @@ type Config struct {
 }
 
 func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
-	if cfg.MaxWorkers < 0 || cfg.MaxWorkers > maxWorkersLimit {
-		return jobs.ErrConfig
+	maxWorkers, err := payworker.ResolveMaxWorkers(cfg.MaxWorkers)
+	if err != nil {
+		return err
 	}
 	onSettled, err := outcome.NewOnSettledTx()
 	if err != nil {
@@ -44,7 +39,7 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 		return err
 	}
 	// Real products plug their payment SDK adapter implementing payworker.Gateway here.
-	r := jobregistry.PaymentWorker(cmp.Or(cfg.MaxWorkers, defaultMaxWorkers), &payworker.Worker{
+	r := jobregistry.PaymentWorker(maxWorkers, &payworker.Worker{
 		Pool:        pool,
 		Gateway:     payworker.DemoGateway{},
 		OnSettledTx: onSettled,

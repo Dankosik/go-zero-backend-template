@@ -10,9 +10,7 @@ import (
 )
 
 func PaymentWorker(maxWorkers int, worker river.Worker[payenqueue.Args]) *jobs.Registry {
-	r := jobs.NewRegistry()
-	r.SetStopBudget(payworker.DefaultSoftStop, payworker.DefaultDrain)
-	jobs.Register(r, payenqueue.Queue, maxWorkers, worker)
+	r := payworker.NewRegistry(maxWorkers, worker)
 	jobs.RegisterMaintenance[outbox.PublishEventV1](r)
 	return r
 }

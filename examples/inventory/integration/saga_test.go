@@ -88,8 +88,8 @@ func (g *sagaGateway) counts(paymentID string) (charges, statuses int) {
 
 func (g *sagaGateway) Charge(_ context.Context, req payworker.ChargeRequest) (payworker.ChargeResult, error) {
 	g.mu.Lock()
-	g.charges[req.IdempotencyKey]++
-	act := g.actions[req.IdempotencyKey]
+	g.charges[req.PaymentID]++
+	act := g.actions[req.PaymentID]
 	prov := act.providerName
 	if prov == "" {
 		prov = "stubpay"
@@ -103,7 +103,7 @@ func (g *sagaGateway) Charge(_ context.Context, req payworker.ChargeRequest) (pa
 		res.Status = payworker.StatusDeclined
 		res.DeclineCode = act.declineCode
 	}
-	g.settled[req.IdempotencyKey] = res
+	g.settled[req.PaymentID] = res
 	committed := act.committed
 	drop := act.dropAfterCommit
 	g.mu.Unlock()

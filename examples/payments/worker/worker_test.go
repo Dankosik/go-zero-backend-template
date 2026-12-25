@@ -15,6 +15,28 @@ import (
 	"example.com/backend/internal/platform/jobs"
 )
 
+func TestResolveMaxWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured int
+		want       int
+		wantErr    error
+	}{
+		{"default", 0, 2, nil},
+		{"minimum", 1, 1, nil},
+		{"maximum", 10, 10, nil},
+		{"negative", -1, 0, jobs.ErrConfig},
+		{"over_limit", 11, 0, jobs.ErrConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := payworker.ResolveMaxWorkers(tc.configured)
+			if got != tc.want || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ResolveMaxWorkers(%d) = (%d, %v), want (%d, %v)", tc.configured, got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestWorkerValidation(t *testing.T) {
 	pool := &pgxpool.Pool{}
 	noopSettle := func(context.Context, pgx.Tx, payworker.Outcome) error { return nil }
