@@ -298,12 +298,12 @@ func copyBookingBase(t *testing.T, root, dir string) {
 	for _, file := range []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql"} {
 		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
 	}
-	for _, pkg := range []string{"endpoint", "idempotency", "regfile", "runtime", "secretfile", "tlsroots", "postgres", "telemetry", "web", "identity/bearer"} {
+	for _, pkg := range []string{"endpoint", "idempotency", "regfile", "runtime", "secretfile", "strictyaml", "tlsroots", "postgres", "telemetry", "web", "identity/bearer"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	dst := filepath.Join(dir, bookingProductApp)
 	src := filepath.Join(root, "examples", "booking")
-	for _, file := range []string{"booking.go", "booking_unit_test.go", "verify.sql"} {
+	for _, file := range []string{"booking.go", "booking_unit_test.go", "migrations.go", "verify.sql"} {
 		write(t, filepath.Join(dst, file), read(t, filepath.Join(src, file)))
 	}
 	for _, sub := range []string{"api", "cmd", "migrations", "internal/api", "internal/app", "internal/handler", "internal/svc"} {

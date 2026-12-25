@@ -112,15 +112,9 @@ func TestObservePool(t *testing.T) {
 	}
 	defer pool.Close()
 	logs := captureLogs(t)
-	_, cause := postgres.Classify(ctx, &pgconn.PgError{
+	obs := postgres.Observer{Pool: pool, Message: "ledger postgres"}
+	_ = obs.Observe(ctx, "write", time.Now().Add(-time.Millisecond), &pgconn.PgError{
 		Code: "42501", Message: "secret@example.test", Detail: "SELECT secret",
-	})
-	postgres.Observe(ctx, pool, postgres.Observation{
-		Message: "ledger postgres",
-		Phase:   "write",
-		Elapsed: time.Millisecond,
-		Outcome: "unavailable",
-		Cause:   cause,
 	})
 	var event map[string]any
 	if json.Unmarshal(logs.Bytes(), &event) != nil || bytes.Contains(logs.Bytes(), []byte("secret")) || bytes.Contains(logs.Bytes(), []byte("pgxTestCanary")) {
@@ -241,13 +235,7 @@ func TestObservePoolAndOperationMetrics(t *testing.T) {
 		t.Fatalf("Observer.Acquire(0) = (%v, %v), want error", conn, err)
 	}
 	_ = obs.Observe(ctx, "write", time.Now().Add(-5*time.Millisecond), &pgconn.PgError{Code: "57014"})
-	postgres.Observe(ctx, pool, postgres.Observation{
-		Message: "ledger postgres",
-		Phase:   "commit",
-		Elapsed: 10 * time.Millisecond,
-		Outcome: "outcome_unknown",
-		Cause:   "connection",
-	})
+	_ = obs.Observe(ctx, "commit", time.Now().Add(-10*time.Millisecond), errors.Join(postgres.ErrCommitUnknown, pgconn.ErrConnClosed))
 
 	metricsByName := oteltest.CollectMetrics(t, reader)
 
@@ -350,23 +338,24 @@ func TestObserveIsolatesConsecutiveMeterProviders(t *testing.T) {
 	}
 	defer pool.Close()
 
-	for _, outcome := range []string{"ok", "outcome_unknown"} {
-		t.Run(outcome, func(t *testing.T) {
+	obs := postgres.Observer{Pool: pool, Message: "ledger postgres"}
+	for _, tc := range []struct {
+		outcome string
+		err     error
+	}{
+		{"ok", nil},
+		{"outcome_unknown", errors.Join(postgres.ErrCommitUnknown, pgconn.ErrConnClosed)},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
 			reader := oteltest.RecordMetrics(t)
-			postgres.Observe(ctx, pool, postgres.Observation{
-				Message: "ledger postgres",
-				Phase:   "commit",
-				Elapsed: time.Millisecond,
-				Outcome: outcome,
-				Cause:   "none",
-			})
+			_ = obs.Observe(ctx, "commit", time.Now().Add(-time.Millisecond), tc.err)
 			points := oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "db_commit_outcomes_total")
 			if len(points) != 1 || points[0].Value != 1 {
 				t.Fatalf("db_commit_outcomes_total = %+v, want single point", points)
 			}
 			got, _ := points[0].Attributes.Value("db.outcome")
-			if got.AsString() != outcome {
-				t.Fatalf("db.outcome = %q, want %q", got.AsString(), outcome)
+			if got.AsString() != tc.outcome {
+				t.Fatalf("db.outcome = %q, want %q", got.AsString(), tc.outcome)
 			}
 		})
 	}

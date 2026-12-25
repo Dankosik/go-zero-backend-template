@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgerrcode"
@@ -84,7 +85,10 @@ func write[T any](op context.Context, conn writeConn, commitReserve time.Duratio
 		return result, err
 	}
 	phase, start = "write", time.Now()
-	if _, err = tx.Exec(work, "SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'"); err != nil {
+	wt := lookupWriteTimeouts(obs.Pool)
+	setLocal := fmt.Sprintf("SET LOCAL lock_timeout='%s'; SET LOCAL statement_timeout='%s'",
+		formatPGMillis(wt.lockMillis), formatPGMillis(wt.statementMillis))
+	if _, err = tx.Exec(work, setLocal); err != nil {
 		return result, err
 	}
 	value, changed, err := save(work, tx)

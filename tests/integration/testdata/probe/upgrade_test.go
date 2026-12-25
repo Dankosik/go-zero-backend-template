@@ -74,7 +74,7 @@ func ddlWaiter(t *testing.T, terminate bool) {
 	assertSQL(t, observer, `SELECT NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='app.note'::regclass AND attname='subtitle')
     AND to_regprocedure('app.subtitle_label()') IS NULL
     AND (SELECT array_agg(version_id ORDER BY id)=ARRAY[0,1,2]::bigint[] AND bool_and(is_applied) FROM migrations.goose_db_version)
-    AND (SELECT array_agg(version ORDER BY version)=ARRAY[1,2,3]::bigint[] FROM migrations.release_file)
+    AND (SELECT array_agg(version ORDER BY version)=ARRAY[1,2]::bigint[] FROM migrations.applied_checksums)
     AND pg_try_advisory_xact_lock($1)`, lock.DefaultLockID)
 }
 
@@ -126,14 +126,14 @@ func TestUpgrade(t *testing.T) {
     SAVEPOINT ddl;
     LOCK TABLE app.note IN ACCESS SHARE MODE;
     SAVEPOINT admission;
-    LOCK TABLE migrations.release_file IN ACCESS EXCLUSIVE MODE`)
+    LOCK TABLE migrations.applied_checksums IN ACCESS EXCLUSIVE MODE`)
 	defer execCleanupSQL(t, gate, "ROLLBACK")
 	execSQL(t, observer, "SELECT pg_advisory_lock($1)", lock.DefaultLockID)
 	defer execCleanupSQL(t, observer, "SELECT pg_advisory_unlock($1)", lock.DefaultLockID)
 	t.Log("old reader ready")
 	waitForSQL(t, observer, `SELECT count(*)=2 FROM pg_stat_activity WHERE usename='notes_migrator' AND query ILIKE '%pg_try_advisory_lock%'`)
 	assertSQL(t, observer, "SELECT pg_advisory_unlock($1)", lock.DefaultLockID)
-	pid := lockedMigrator(t, observer, gate, "migrations.release_file")
+	pid := lockedMigrator(t, observer, gate, "migrations.applied_checksums")
 	execSQL(t, gate, "ROLLBACK TO admission")
 	if lockedMigrator(t, observer, gate, "app.note") != pid {
 		t.Fatal("migration changed session between admission and DDL")

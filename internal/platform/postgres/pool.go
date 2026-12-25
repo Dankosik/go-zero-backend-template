@@ -6,9 +6,13 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,22 +23,87 @@ import (
 )
 
 type Config struct {
-	Address      string `json:"Address" yaml:"Address"`
-	Database     string `json:"Database" yaml:"Database"`
-	User         string `json:"User" yaml:"User"`
-	PasswordFile string `json:"PasswordFile" yaml:"PasswordFile"`
-	CAFile       string `json:"CAFile" yaml:"CAFile"`
-	MaxConns     int32  `json:"MaxConns" yaml:"MaxConns"`
+	Address                     string `json:"Address" yaml:"Address"`
+	Database                    string `json:"Database" yaml:"Database"`
+	User                        string `json:"User" yaml:"User"`
+	PasswordFile                string `json:"PasswordFile" yaml:"PasswordFile"`
+	CAFile                      string `json:"CAFile" yaml:"CAFile"`
+	MaxConns                    int32  `json:"MaxConns" yaml:"MaxConns"`
+	ConnectTimeoutMillis        int    `json:"ConnectTimeoutMillis,omitzero" yaml:"ConnectTimeoutMillis,omitempty"`
+	LockTimeoutMillis           int    `json:"LockTimeoutMillis,omitzero" yaml:"LockTimeoutMillis,omitempty"`
+	StatementTimeoutMillis      int    `json:"StatementTimeoutMillis,omitzero" yaml:"StatementTimeoutMillis,omitempty"`
+	IdleInTxTimeoutMillis       int    `json:"IdleInTxTimeoutMillis,omitzero" yaml:"IdleInTxTimeoutMillis,omitempty"`
+	WriteLockTimeoutMillis      int    `json:"WriteLockTimeoutMillis,omitzero" yaml:"WriteLockTimeoutMillis,omitempty"`
+	WriteStatementTimeoutMillis int    `json:"WriteStatementTimeoutMillis,omitzero" yaml:"WriteStatementTimeoutMillis,omitempty"`
 }
 
-const maxPostgresBackends = 1<<18 - 1
+const (
+	maxPostgresBackends          = 1<<18 - 1
+	defaultConnectTimeoutMillis  = 500
+	defaultLockTimeoutMillis     = 75
+	defaultStatementTimeoutMs    = 250
+	defaultIdleInTxTimeoutMillis = 2000
+	defaultWriteLockTimeoutMs    = 650
+	defaultWriteStatementMs      = 750
+	defaultMigrationLockMs       = 1000
+	defaultMigrationStatementMs  = 5000
+	maxConnectTimeoutMillis      = 60000
+	maxLockTimeoutMillis         = 60000
+	maxStatementTimeoutMillis    = 300000
+	maxIdleInTxTimeoutMillis     = 300000
+)
+
+type writeTimeouts struct {
+	lockMillis      int
+	statementMillis int
+}
 
 var (
 	ErrConfig         = errors.New("postgres_config")
 	ErrTarget         = errors.New("postgres_target")
 	ErrAcquireTimeout = errors.New("postgres acquire wait exceeded")
 	ownerName         = regexp.MustCompile("^[a-z][a-z0-9]{0,30}$")
+	poolWriteTimeouts sync.Map
 )
+
+func resolveMillis(val, def, maxVal int) (int, bool) {
+	if val == 0 {
+		return def, true
+	}
+	if val < 0 || val > maxVal {
+		return 0, false
+	}
+	return val, true
+}
+
+func formatPGMillis(ms int) string {
+	if ms%1000 == 0 {
+		return strconv.Itoa(ms/1000) + "s"
+	}
+	return strconv.Itoa(ms) + "ms"
+}
+
+func recordWriteTimeouts(pool *pgxpool.Pool, wt writeTimeouts) {
+	key := weak.Make(pool)
+	poolWriteTimeouts.Store(key, wt)
+	runtime.AddCleanup(pool, func(k weak.Pointer[pgxpool.Pool]) {
+		poolWriteTimeouts.Delete(k)
+	}, key)
+}
+
+func lookupWriteTimeouts(pool *pgxpool.Pool) writeTimeouts {
+	if pool != nil {
+		if raw, ok := poolWriteTimeouts.Load(weak.Make(pool)); ok {
+			if wt, ok := raw.(writeTimeouts); ok {
+				return wt
+			}
+		}
+	}
+	return writeTimeouts{
+		lockMillis:      defaultWriteLockTimeoutMs,
+		statementMillis: defaultWriteStatementMs,
+	}
+}
 
 func NewPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	return runtimePool(ctx, owner, owner+"_app", cfg)
@@ -48,6 +117,7 @@ func ClosePool(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return nil
 	}
+	poolWriteTimeouts.Delete(weak.Make(pool))
 	done := make(chan struct{})
 	go func() {
 		pool.Close()
@@ -72,7 +142,7 @@ type poolAcquireError struct {
 func (e poolAcquireError) Error() string { return e.err.Error() }
 func (e poolAcquireError) Unwrap() error { return e.err }
 
-func Acquire(ctx context.Context, pool *pgxpool.Pool, maxWait time.Duration) (*pgxpool.Conn, error) {
+func acquire(ctx context.Context, pool *pgxpool.Pool, maxWait time.Duration) (*pgxpool.Conn, error) {
 	if pool == nil {
 		return nil, ErrTarget
 	}
@@ -109,20 +179,52 @@ func acquireError(ctx, wait context.Context) error {
 }
 
 func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool.Pool, error) {
-	pool, err := connectionConfig(ctx, owner, login, cfg)
+	lockMs, ok1 := resolveMillis(cfg.LockTimeoutMillis, defaultLockTimeoutMillis, maxLockTimeoutMillis)
+	stmtMs, ok2 := resolveMillis(cfg.StatementTimeoutMillis, defaultStatementTimeoutMs, maxStatementTimeoutMillis)
+	idleMs, ok3 := resolveMillis(cfg.IdleInTxTimeoutMillis, defaultIdleInTxTimeoutMillis, maxIdleInTxTimeoutMillis)
+	writeLockMs, ok4 := resolveMillis(cfg.WriteLockTimeoutMillis, defaultWriteLockTimeoutMs, maxLockTimeoutMillis)
+	writeStmtMs, ok5 := resolveMillis(cfg.WriteStatementTimeoutMillis, defaultWriteStatementMs, maxStatementTimeoutMillis)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
+		return nil, ErrConfig
+	}
+	poolCfg, err := connectionConfig(ctx, owner, login, cfg)
 	if err != nil {
 		return nil, err
 	}
-	params := pool.ConnConfig.RuntimeParams
-	params["lock_timeout"] = "75ms"
-	params["statement_timeout"] = "250ms"
-	params["idle_in_transaction_session_timeout"] = "2s"
-	pool.AfterConnect = checkTarget(owner, login, false)
-	return pgxpool.NewWithConfig(ctx, pool)
+	params := poolCfg.ConnConfig.RuntimeParams
+	params["lock_timeout"] = formatPGMillis(lockMs)
+	params["statement_timeout"] = formatPGMillis(stmtMs)
+	params["idle_in_transaction_session_timeout"] = formatPGMillis(idleMs)
+	var verified atomic.Bool
+	check := checkTarget(owner, login, false)
+	poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if verified.Load() {
+			return nil
+		}
+		if err := check(ctx, conn); err != nil {
+			return err
+		}
+		verified.Store(true)
+		return nil
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return nil, err
+	}
+	recordWriteTimeouts(pool, writeTimeouts{lockMillis: writeLockMs, statementMillis: writeStmtMs})
+	return pool, nil
 }
 
 func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	if cfg.MaxConns != 1 {
+		return nil, ErrConfig
+	}
+	lockMs, ok1 := resolveMillis(cfg.LockTimeoutMillis, defaultMigrationLockMs, maxLockTimeoutMillis)
+	stmtMs, ok2 := resolveMillis(cfg.StatementTimeoutMillis, defaultMigrationStatementMs, maxStatementTimeoutMillis)
+	_, ok3 := resolveMillis(cfg.IdleInTxTimeoutMillis, defaultIdleInTxTimeoutMillis, maxIdleInTxTimeoutMillis)
+	_, ok4 := resolveMillis(cfg.WriteLockTimeoutMillis, defaultWriteLockTimeoutMs, maxLockTimeoutMillis)
+	_, ok5 := resolveMillis(cfg.WriteStatementTimeoutMillis, defaultWriteStatementMs, maxStatementTimeoutMillis)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 		return nil, ErrConfig
 	}
 	pool, err := connectionConfig(ctx, owner, owner+"_migrator", cfg)
@@ -130,8 +232,8 @@ func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.P
 		return nil, err
 	}
 	params := pool.ConnConfig.RuntimeParams
-	params["lock_timeout"] = "1s"
-	params["statement_timeout"] = "5s"
+	params["lock_timeout"] = formatPGMillis(lockMs)
+	params["statement_timeout"] = formatPGMillis(stmtMs)
 	var opened atomic.Bool
 	pool.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
 		if opened.Load() {
@@ -154,8 +256,12 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, ok := ctx.Deadline(); !ok || !ownerName.MatchString(owner) || cfg.Database != owner || cfg.User != user ||
+	connectMs, ok := resolveMillis(cfg.ConnectTimeoutMillis, defaultConnectTimeoutMillis, maxConnectTimeoutMillis)
+	if !ok || !ownerName.MatchString(owner) || cfg.Database != owner || cfg.User != user ||
 		cfg.MaxConns < 1 || cfg.MaxConns > maxPostgresBackends {
+		return nil, ErrConfig
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		return nil, ErrConfig
 	}
 	host, port, err := endpoint.Target(cfg.Address)
@@ -210,7 +316,7 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 		return nil, err
 	}
 	conn.Password = password
-	conn.ConnectTimeout = 500 * time.Millisecond
+	conn.ConnectTimeout = time.Duration(connectMs) * time.Millisecond
 	pool.MaxConns = cfg.MaxConns
 	pool.MinConns = 0
 	pool.MinIdleConns = 0

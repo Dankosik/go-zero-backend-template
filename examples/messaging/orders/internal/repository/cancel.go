@@ -138,13 +138,18 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	if err != nil {
 		return CancelResponse{}, "", err
 	}
-	defer conn.Release()
+	defer func() {
+		if conn != nil {
+			conn.Release()
+		}
+	}()
 
 	lookupStart := time.Now()
 	saved, lookupErr := idempotency.Lookup(work, conn, scope)
 	if lookupErr == nil {
 		resp, replayErr := replayCancel(work, conn, req, saved)
 		conn.Release()
+		conn = nil
 		if replayErr := db.Observe(work, "replay", lookupStart, replayErr); replayErr != nil {
 			recordCancelOutcome(parent, replayErr)
 			return CancelResponse{}, "", replayErr
@@ -154,10 +159,13 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	}
 	if !errors.Is(lookupErr, pgx.ErrNoRows) {
 		conn.Release()
+		conn = nil
 		return CancelResponse{}, "", db.Observe(work, "replay", lookupStart, lookupErr)
 	}
 
-	got, err := postgres.Write(op, conn, cancelCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (cancelWriteOutcome, bool, error) {
+	writeConn := conn
+	conn = nil
+	got, err := postgres.Write(op, writeConn, cancelCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (cancelWriteOutcome, bool, error) {
 		return cancelTx(ctx, tx, scope, req, candResp, candReceipt)
 	})
 	if err != nil {

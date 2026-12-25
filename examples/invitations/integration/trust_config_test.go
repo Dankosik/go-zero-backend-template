@@ -39,7 +39,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	admin := connectConn(t, cluster.AdminDSN("invitations"))
 	_, err := admin.Exec(ctx, "REVOKE CONNECT ON DATABASE invitations FROM invitations_app, invitations_worker")
 	check(t, err)
-	if out, err := cluster.MigrationFrom(t, "../jobs", "..", "invitations").CombinedOutput(); err != nil {
+	if out, err := cluster.Migration(t, "../jobs", "invitations").CombinedOutput(); err != nil {
 		t.Fatalf("migrate Invitations Jobs: %v\n%s", err, out)
 	}
 	_, err = admin.Exec(ctx, "GRANT CONNECT ON DATABASE invitations TO invitations_app, invitations_worker")

@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/booking"
+	bookingjobs "example.com/backend/examples/booking/jobs"
 	"example.com/backend/examples/booking/jobs/prepare"
 	"example.com/backend/examples/booking/jobs/producer"
 	bookingrpc "example.com/backend/examples/booking/rpc"
@@ -70,7 +72,8 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 	cluster.Prepare(t, "booking", "app,worker")
 	applied, err := migrate.Run(t.Context(), migrate.Options{
 		Owner: "booking", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
-		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../jobs",
+		Migrations: booking.MigrationsFS, ExtraMigrations: []fs.FS{bookingjobs.MigrationsFS},
+		VerifySQL: booking.VerifySQL, ExtraVerifySQL: []string{bookingjobs.VerifySQL},
 		Config: cluster.Config("booking_migrator"),
 	})
 	check(t, err)

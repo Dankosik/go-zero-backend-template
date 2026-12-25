@@ -170,12 +170,17 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	if err != nil {
 		return AcceptedPayment{}, "", err
 	}
-	defer conn.Release()
+	defer func() {
+		if conn != nil {
+			conn.Release()
+		}
+	}()
 
 	lookupStart := time.Now()
 	if saved, err := idempotency.Lookup(work, conn, scope); err == nil {
 		replayed, err := s.replay(work, conn, actor, saved, req)
 		conn.Release()
+		conn = nil
 		if err := db.Observe(work, "replay", lookupStart, err); err != nil {
 			recordPaymentOutcome(parent, err)
 			return AcceptedPayment{}, "", err
@@ -184,13 +189,16 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		return replayed, idempotency.OutcomeReplayed, nil
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		conn.Release()
+		conn = nil
 		return AcceptedPayment{}, "", db.Observe(work, "lookup", lookupStart, err)
 	}
 
 	if req.OrderID == "" {
 		return AcceptedPayment{}, "", ErrInvalid
 	}
-	res, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (startResult, bool, error) {
+	writeConn := conn
+	conn = nil
+	res, err := postgres.Write(op, writeConn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (startResult, bool, error) {
 		return s.startPaymentTx(ctx, db, tx, actor, scope, req)
 	})
 	if err != nil {

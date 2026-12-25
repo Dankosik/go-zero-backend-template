@@ -104,19 +104,10 @@ func (l *lab) compile(t *testing.T, dir, output string, args ...string) {
 
 func (l *lab) migrate(t *testing.T, owner, expect string) {
 	t.Helper()
-	service := l.checkout + "/examples/" + owner
 	options := []string{
-		"--workdir", "/service", "--mount", bind(l.scratch+"/migrate", "/migrate"),
+		"--mount", bind(l.scratch+"/migrate", "/migrate"),
 		"--mount", bind(l.scratch+"/"+owner+"_migrator", "/run/migration"),
-		"--mount", bind(service+"/migrations", "/service/migrations"),
-		"--mount", bind(service+"/verify.sql", "/service/verify.sql"),
 		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432",
-	}
-	if l.extension != "" {
-		for _, file := range []string{"migrations", "verify.sql"} {
-			path := "/" + l.extension + "/" + file
-			options = append(options, "--mount", bind(service+path, "/service"+path))
-		}
 	}
 	id := l.start(t, "65532:65532", "/migrate", options, l.runtime)
 	code := 0
@@ -335,9 +326,11 @@ func TestData(t *testing.T) {
 		l.psql(t, "notes", "REVOKE TEMP ON DATABASE notes FROM notes_migrator;")
 		edit := l.checkout + "/examples/notes/migrations/00002_edits.sql"
 		check(t, os.Rename(edit, l.scratch+"/edits.sql"))
+		l.compile(t, l.checkout, l.scratch+"/migrate", "build", "./examples/notes/cmd/migrate")
 		l.migrate(t, "notes", "applied=1")
 		l.migrate(t, "notes", "applied=0")
 		check(t, os.Rename(l.scratch+"/edits.sql", edit))
+		l.compile(t, l.checkout, l.scratch+"/migrate", "build", "./examples/notes/cmd/migrate")
 		l.migrate(t, "notes", "applied=1")
 		l.migrate(t, "notes", "applied=0")
 		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app; INSERT INTO app.note(space_id,id,title) VALUES (1,1,'first'),(1,2,'second'),(2,1,'private');")

@@ -260,7 +260,7 @@ func setupRollbackEnv(t *testing.T, ctx context.Context) *rollbackEnv {
 func (e *rollbackEnv) verifyAcquireTimeoutAndCommitReserve(t *testing.T, ctx context.Context) {
 	t.Helper()
 	e.trace.reset(renameTraceConfig{holdAcquire: true})
-	conn, err := postgres.Acquire(ctx, e.pool, 50*time.Millisecond)
+	conn, err := (postgres.Observer{Pool: e.pool}).Acquire(ctx, 50*time.Millisecond, 0)
 	if conn != nil || !errors.Is(err, postgres.ErrAcquireTimeout) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil ||
 		e.trace.snapshot().holdAcquire || e.pool.Stat().AcquiredConns() != 0 {
 		t.Fatal("late acquisition did not return the slot and report only the wait timeout")

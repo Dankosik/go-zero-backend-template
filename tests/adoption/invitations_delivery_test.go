@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -32,12 +31,17 @@ func TestInvitationObligations(t *testing.T) {
 				wantApplied = "applied=4"
 			}
 			i.migrate(t, "invitations", wantApplied)
-			for _, checkFile := range []string{"verify.sql", profile + "/verify.sql"} {
-				bad := *i.lab
-				bad.checkout = t.TempDir()
-				check(t, os.CopyFS(bad.checkout+"/"+productService, os.DirFS(i.checkout+"/"+productService)))
-				write(t, bad.checkout+"/"+productService+"/"+checkFile, []byte("SELECT false;"))
-				bad.migrate(t, "invitations", "migration_postconditions")
+			extensionRevoke, extensionGrant := "REVOKE SELECT ON app.invitation_mail_source FROM invitations_worker", "GRANT SELECT ON app.invitation_mail_source TO invitations_worker"
+			if profile == "events" {
+				extensionRevoke, extensionGrant = "REVOKE SELECT (binding) ON app.outbox_publication FROM invitations_worker", "GRANT SELECT (binding) ON app.outbox_publication TO invitations_worker"
+			}
+			for _, change := range []struct{ revoke, grant string }{
+				{"REVOKE SELECT ON app.invitation_accounts FROM invitations_app", "GRANT SELECT ON app.invitation_accounts TO invitations_app"},
+				{extensionRevoke, extensionGrant},
+			} {
+				i.psql(t, "invitations", change.revoke+";")
+				i.migrate(t, "invitations", "migration_postconditions")
+				i.psql(t, "invitations", change.grant+";")
 			}
 			i.migrate(t, "invitations", "applied=0")
 			i.psql(t, "invitations", "GRANT CONNECT ON DATABASE invitations TO invitations_app")

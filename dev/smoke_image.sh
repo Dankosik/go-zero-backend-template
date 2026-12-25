@@ -69,8 +69,7 @@ docker build --iidfile "$scratch/migrate.id" -f build/Dockerfile \
 migrate_image=$(<"$scratch/migrate.id")
 check_image "$migrate_image"
 plan=$(docker run --rm "${options[@]}" --network none "$migrate_image" --plan)
-[[ "$plan" == '{"roles":["app"]}' ]]
-docker run --rm -i "${options[@]}" --network none "$migrate_image" --check <examples/invitations/migrations/00001_invitation.sql
+[[ "$plan" == '{"roles":["app"],"files":["00001_invitation.sql","00002_authorization.sql"]}' ]]
 migrate_rc=0
 migrate_err=$(docker run --rm "${options[@]}" --network none "$migrate_image" 2>&1) || migrate_rc=$?
 [[ "$migrate_rc" -eq 1 && "$migrate_err" == postgres_config ]]

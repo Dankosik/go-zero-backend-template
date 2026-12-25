@@ -345,3 +345,32 @@ func TestWriteCommitPanicDoesNotEmitCommitOK(t *testing.T) {
 		t.Fatalf("db_commit_outcomes_total unexpectedly emitted after commit panic: %+v", m)
 	}
 }
+
+func TestWriteUsesConfiguredWriteTimeouts(t *testing.T) {
+	discardWriteLogs(t)
+	pool := writeTestPool(t)
+	recordWriteTimeouts(pool, writeTimeouts{lockMillis: 900, statementMillis: 2000})
+	t.Cleanup(func() { _ = ClosePool(t.Context(), pool) })
+
+	var gotSQL string
+	conn := stubConn{
+		beginTx: func(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+			return stubTx{
+				exec: func(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+					gotSQL = sql
+					return pgconn.CommandTag{}, nil
+				},
+			}, nil
+		},
+	}
+	v, err := write(t.Context(), conn, 100*time.Millisecond, Observer{Pool: pool}, func(context.Context, pgx.Tx) (int, bool, error) {
+		return 1, true, nil
+	})
+	if err != nil || v != 1 {
+		t.Fatalf("write = (%d, %v), want (1, nil)", v, err)
+	}
+	want := "SET LOCAL lock_timeout='900ms'; SET LOCAL statement_timeout='2s'"
+	if gotSQL != want {
+		t.Fatalf("write SET LOCAL = %q, want %q", gotSQL, want)
+	}
+}

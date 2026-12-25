@@ -213,7 +213,6 @@ jobs:
         run: |-
           set -euo pipefail
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...
-          go build -o /dev/null ./examples/invitations/cmd/migrate
           go build -o /dev/null ./dev/check_boundaries.go
           go build -o /dev/null ./dev/checkconfigs
       - name: Save static Go build cache
