@@ -85,13 +85,15 @@ func (f filteredFS) isSkipped(name string) bool {
 	if name == "." {
 		return false
 	}
-	parts := strings.Split(name, "/")
-	for i, part := range parts {
-		if i < len(parts)-1 && f.skipDirs[part] {
+	var last string
+	hasPrev := false
+	for part := range strings.SplitSeq(name, "/") {
+		if hasPrev && f.skipDirs[last] {
 			return true
 		}
+		last = part
+		hasPrev = true
 	}
-	last := parts[len(parts)-1]
 	if f.skipDirs[last] {
 		if info, err := fs.Lstat(f.fsys, name); err == nil && info.IsDir() {
 			return true

@@ -27,6 +27,8 @@ func WaitClosed(t *testing.T, addr string, timeout time.Duration) {
 			return struct{}{}, stillOpen
 		case errors.Is(err, syscall.ECONNRESET):
 			return struct{}{}, stillOpen
+		case ctx.Err() == nil && isNetTimeout(err):
+			return struct{}{}, stillOpen
 		default:
 			return struct{}{}, backoff.Permanent(err)
 		}
@@ -37,4 +39,9 @@ func WaitClosed(t *testing.T, addr string, timeout time.Duration) {
 		}
 		t.Fatalf("check listener shutdown: %v", err)
 	}
+}
+
+func isNetTimeout(err error) bool {
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
 }

@@ -2,6 +2,7 @@ package probe
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,16 +32,17 @@ type Post struct {
 }
 
 func call(ctx context.Context, post Post) HTTPResult {
+	return callWith(ctx, &client, post)
+}
+
+func callWith(ctx context.Context, hc *http.Client, post Post) HTTPResult {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+os.Getenv("SMOKE_ADDR")+post.Path, strings.NewReader(post.Body))
 	if err != nil {
 		return HTTPResult{Err: err}
 	}
-	if post.Media == "" {
-		post.Media = "application/json"
-	}
-	req.Header.Set("Content-Type", post.Media)
+	req.Header.Set("Content-Type", cmp.Or(post.Media, "application/json"))
 	Mark(req)
-	return Send(req, 65536)
+	return SendWith(hc, req, 65536)
 }
 
 func (r HTTPResult) check(t *testing.T, status int, want string) {
@@ -81,9 +84,10 @@ func readiness(t *testing.T, status int) {
 }
 
 type Hold struct {
-	armed   chan struct{}
-	entered chan struct{}
-	release chan struct{}
+	armed       chan struct{}
+	entered     chan struct{}
+	enteredOnce sync.Once
+	release     chan struct{}
 }
 
 func (h *Hold) Wait(ctx context.Context) error {
@@ -92,11 +96,10 @@ func (h *Hold) Wait(ctx context.Context) error {
 	default:
 		return ctx.Err()
 	}
-	select {
-	case h.entered <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	h.enteredOnce.Do(func() { close(h.entered) })
 	select {
 	case <-h.release:
 		return nil
@@ -179,6 +182,8 @@ func waitForPeers(t *testing.T, post Post) {
 func drain(t *testing.T, post Post, peers map[string]string, deps map[string]Dependency) {
 	t.Helper()
 	armed, release := make(chan struct{}), make(chan struct{})
+	releaseAll := sync.OnceFunc(func() { close(release) })
+	defer releaseAll()
 	holds := make(map[string]*Hold, len(peers))
 	for id, peer := range peers {
 		if deps[id].Register == nil {
@@ -195,6 +200,7 @@ func drain(t *testing.T, post Post, peers map[string]string, deps map[string]Dep
 		stopped := make(chan error, 1)
 		go func() { stopped <- server.Serve(listener) }()
 		t.Cleanup(func() {
+			releaseAll()
 			server.Stop()
 			select {
 			case err := <-stopped:
@@ -211,22 +217,29 @@ func drain(t *testing.T, post Post, peers map[string]string, deps map[string]Dep
 	close(armed)
 	result := make(chan HTTPResult, 1)
 	if len(holds) != 0 {
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		drainClient := &http.Client{CheckRedirect: client.CheckRedirect}
+		defer drainClient.CloseIdleConnections()
+		reqCtx, cancelReq := context.WithTimeout(t.Context(), 15*time.Second)
 		go func() {
 			defer close(result)
-			result <- call(ctx, post)
+			result <- callWith(reqCtx, drainClient, post)
 		}()
 		defer func() {
-			cancel()
+			releaseAll()
+			cancelReq()
 			for range result {
 			}
 		}()
+		enterTimer := time.NewTimer(3 * time.Second)
+		defer enterTimer.Stop()
 		for id, h := range holds {
 			select {
 			case <-h.entered:
 			case <-result:
 				t.Fatalf("operation completed before reaching %s", id)
-			case <-ctx.Done():
+			case <-enterTimer.C:
+				t.Fatalf("controlled RPC to %s did not start", id)
+			case <-reqCtx.Done():
 				t.Fatalf("controlled RPC to %s did not start", id)
 			}
 		}
@@ -238,7 +251,7 @@ func drain(t *testing.T, post Post, peers map[string]string, deps map[string]Dep
 	WaitClosed(t, os.Getenv("SMOKE_ADDR"), 2*time.Second)
 	if len(holds) != 0 {
 		fmt.Println("SMOKE_FINISH_REQUEST")
-		close(release)
+		releaseAll()
 		(<-result).check(t, post.Status, post.Want)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -45,7 +46,7 @@ func TestOrdersShutdown(t *testing.T) {
 	check(t, err)
 	defer listener.Close()
 	conflict := l.start(t, "orders", nil, "-f", l.ordersConfig(t, l.pg.Config("orders_app"), listener.Addr().String()))
-	if conflict.wait(t) == nil || conflict.cmd.ProcessState.ExitCode() != 1 {
+	if exitErr, ok := errors.AsType[*exec.ExitError](conflict.wait(t)); !ok || exitErr.ExitCode() != 1 {
 		t.Fatal("expected a controlled failure on an occupied port")
 	}
 	output := conflict.output(t)
@@ -59,13 +60,16 @@ func TestOrdersShutdown(t *testing.T) {
 
 	for _, signal := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
 		t.Run(signal.String(), func(t *testing.T) {
+			var wg sync.WaitGroup
+			t.Cleanup(wg.Wait)
 			gate := l.pg.Gate(t, "orders_app")
 			defer gate.Drop()
 			addr, api := l.startOrders(t, gate.Config, nil)
 			release := barrier(t, db, "draft_request", true)
 			result := make(chan reply, 1)
 			id := uuid.New().String()
-			go func() { result <- request(t.Context(), addr, id, draftBody) }()
+			reqCtx := t.Context()
+			wg.Go(func() { result <- request(reqCtx, addr, id, draftBody) })
 			blocked(t, db, "orders_app", true)
 			gate.Hold()
 			release()
@@ -229,8 +233,13 @@ func (l *lab) overlap(t *testing.T, addr string, sub jetstream.Consumer) {
 	log := first.output(t)
 	gate.Drop()
 	drained := exit == nil && strings.Contains(log, "audit_drained")
-	ws, wsOK := first.cmd.ProcessState.Sys().(syscall.WaitStatus)
-	forced := exit != nil && wsOK && ws.Signal() == syscall.SIGTERM &&
+	exitErr, hasExitErr := errors.AsType[*exec.ExitError](exit)
+	var ws syscall.WaitStatus
+	var wsOK bool
+	if hasExitErr {
+		ws, wsOK = exitErr.Sys().(syscall.WaitStatus)
+	}
+	forced := hasExitErr && wsOK && ws.Signal() == syscall.SIGTERM &&
 		strings.Contains(log, "going to force kill the process")
 	if strings.Count(log, "inbox_received") != 1 || !strings.Contains(log, "inbox_uncertain") || (!drained && !forced) {
 		t.Fatalf("subscriber failed to bound shutdown with one admitted delivery: %v\n%s", exit, log)
@@ -314,7 +323,9 @@ func TestMessagingShutdown(t *testing.T) {
 	l.finalDelivery(t, addr, sub, stream)
 	l.broker.Pause(t)
 	check(t, worker.cmd.Process.Signal(syscall.SIGTERM))
-	if err := worker.wait(t); err == nil || worker.cmd.ProcessState.ExitCode() != 1 {
+	if err := worker.wait(t); err == nil {
+		t.Fatalf("expected a controlled relay drain failure, got nil")
+	} else if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
 		t.Fatalf("expected a controlled relay drain failure, got %v", err)
 	}
 	log := worker.output(t)
@@ -366,7 +377,8 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 	type subproc struct {
 		cmd     *exec.Cmd
 		stdin   io.WriteCloser
-		out     probe.SyncBuffer
+		stdout  probe.SyncBuffer
+		stderr  probe.SyncBuffer
 		done    chan struct{}
 		waitErr error
 	}
@@ -384,9 +396,9 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 			var err error
 			sp.stdin, err = cmd.StdinPipe()
 			check(t, err)
-			cmd.Stdout = &sp.out
 		}
-		cmd.Stderr = &sp.out
+		cmd.Stdout = &sp.stdout
+		cmd.Stderr = &sp.stderr
 		check(t, cmd.Start())
 		go func() { sp.waitErr = cmd.Wait(); close(sp.done) }()
 		t.Cleanup(func() {
@@ -423,14 +435,14 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 			return
 		}
 		if errors.Is(err, exitedEarly) {
-			t.Fatalf("subprocess exited before %s: err=%v out=%q", desc, sp.waitErr, sp.out.String())
+			t.Fatalf("subprocess exited before %s: err=%v stdout=%q stderr=%q", desc, sp.waitErr, sp.stdout.String(), sp.stderr.String())
 		}
 		if sp.stdin != nil {
 			_ = sp.stdin.Close()
 		}
 		_ = sp.cmd.Process.Kill()
 		<-sp.done
-		t.Fatalf("timed out waiting for %s; err=%v out=%q", desc, sp.waitErr, sp.out.String())
+		t.Fatalf("timed out waiting for %s; err=%v stdout=%q stderr=%q", desc, sp.waitErr, sp.stdout.String(), sp.stderr.String())
 	}
 
 	runJobID := enqueueJob(t)
@@ -451,7 +463,7 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 	check(t, runSub.stdin.Close())
 	<-runSub.done
 	if runSub.waitErr != nil {
-		t.Fatalf("drain-timeout run subprocess failed: %v out=%q", runSub.waitErr, runSub.out.String())
+		t.Fatalf("drain-timeout run subprocess failed: %v stdout=%q stderr=%q", runSub.waitErr, runSub.stdout.String(), runSub.stderr.String())
 	}
 	_, err = db.Exec(ctx, `UPDATE app.river_job SET state='discarded', finalized_at=now() WHERE id=$1`, runJobID)
 	check(t, err)
@@ -462,9 +474,9 @@ func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
 	awaitFile(mainSub, enteredMain, "Main blocked publish entry")
 	check(t, mainSub.cmd.Process.Signal(syscall.SIGTERM))
 	<-mainSub.done
-	if mainSub.waitErr == nil || mainSub.cmd.ProcessState == nil || mainSub.cmd.ProcessState.ExitCode() != 1 ||
-		mainSub.out.String() != "orders relay failed job_drain_timeout\n" {
-		t.Fatalf("Main drain timeout got err=%v state=%v stderr=%q", mainSub.waitErr, mainSub.cmd.ProcessState, mainSub.out.String())
+	exitErr, hasExit := errors.AsType[*exec.ExitError](mainSub.waitErr)
+	if !hasExit || exitErr.ExitCode() != 1 || mainSub.stderr.String() != "orders relay failed job_drain_timeout\n" {
+		t.Fatalf("Main drain timeout got err=%v stderr=%q stdout=%q", mainSub.waitErr, mainSub.stderr.String(), mainSub.stdout.String())
 	}
 	_, err = db.Exec(ctx, `UPDATE app.river_job SET state='discarded', finalized_at=now() WHERE id=$1`, mainJobID)
 	check(t, err)

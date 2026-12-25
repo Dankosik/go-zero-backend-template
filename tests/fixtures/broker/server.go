@@ -3,7 +3,6 @@
 package broker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -14,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -38,12 +38,25 @@ const (
 	ProjectionRecovery   = "projection_recovery"
 )
 
+var repoRoot = sync.OnceValues(func() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "go", "env", "GOMOD").Output()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Dir(strings.TrimSpace(string(out))), nil
+})
+
 type Server struct {
 	MonitorURL string
 	dir        string
 	address    string
-	cmd        *exec.Cmd
-	done       chan error
+
+	mu     sync.Mutex
+	cmd    *exec.Cmd
+	done   chan error
+	paused bool
 }
 
 func Start(t testing.TB) *Server {
@@ -62,11 +75,11 @@ func prepare(t testing.TB, projection bool) *Server {
 	if output, err := s.run(t, "nats-server", "--version"); err != nil || strings.TrimSpace(string(output)) != "nats-server: v2.15.4" {
 		t.Fatalf("require nats-server v2.15.4 on PATH, run mise install --locked: %v", err)
 	}
-	mod, err := exec.CommandContext(t.Context(), "go", "env", "GOMOD").Output()
+	root, err := repoRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := filepath.Join(filepath.Dir(strings.TrimSpace(string(mod))), "deploy", "nats", "testdata")
+	source := filepath.Join(root, "deploy", "nats", "testdata")
 	if err := os.CopyFS(s.dir, os.DirFS(source)); err != nil {
 		t.Fatal(err)
 	}
@@ -252,15 +265,26 @@ func (s *Server) Restart(t testing.TB) {
 	cmd := exec.Command("nats-server", "-c", "nats.conf", "--ports_file_dir", ".")
 	cmd.Dir = s.dir
 	cmd.Env = []string{"NATS_STORE=store", "NATS_PORT=" + port}
-	var startup bytes.Buffer
-	cmd.Stderr = &startup
-	if err := cmd.Start(); err != nil {
+	stderrFile, err := os.CreateTemp(s.dir, "nats-stderr-*.log")
+	if err != nil {
 		t.Fatal(err)
 	}
-	s.cmd = cmd
+	stderrPath := stderrFile.Name()
+	cmd.Stderr = stderrFile
+	if err := cmd.Start(); err != nil {
+		_ = stderrFile.Close()
+		t.Fatal(err)
+	}
+	_ = stderrFile.Close()
+
 	done := make(chan error, 1)
+	s.mu.Lock()
+	s.cmd = cmd
 	s.done = done
+	s.paused = false
+	s.mu.Unlock()
 	go func() { done <- cmd.Wait() }()
+
 	path := filepath.Join(s.dir, fmt.Sprintf("nats-server_%d.ports", cmd.Process.Pid))
 	type natsPorts struct {
 		Nats       []string `json:"nats"`
@@ -285,11 +309,17 @@ func (s *Server) Restart(t testing.TB) {
 		}
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
 	if exited {
+		s.mu.Lock()
 		s.cmd = nil
-		t.Fatalf("broker startup: %v %s", exitErr, startup.Bytes())
+		s.done = nil
+		s.paused = false
+		s.mu.Unlock()
+		stderrBytes, _ := os.ReadFile(stderrPath)
+		t.Fatalf("broker startup: %v %s", exitErr, stderrBytes)
 	}
 	if err != nil {
-		t.Fatal("broker did not report a port")
+		stderrBytes, _ := os.ReadFile(stderrPath)
+		t.Fatalf("broker did not report a port: %v %s", err, stderrBytes)
 	}
 	s.address = ports.Nats[0]
 	if len(ports.Monitoring) == 1 {
@@ -299,29 +329,57 @@ func (s *Server) Restart(t testing.TB) {
 
 func (s *Server) Pause(t testing.TB) {
 	t.Helper()
+	s.mu.Lock()
+	if s.cmd == nil || s.cmd.Process == nil {
+		s.mu.Unlock()
+		t.Fatal("broker is not running")
+	}
 	p := s.cmd.Process
 	if err := p.Signal(syscall.SIGSTOP); err != nil {
+		s.mu.Unlock()
 		t.Fatal(err)
 	}
+	s.paused = true
+	s.mu.Unlock()
 	t.Cleanup(func() {
-		if err := p.Signal(syscall.SIGCONT); err != nil {
-			t.Error(err)
+		s.mu.Lock()
+		resume := s.paused && s.cmd != nil && s.cmd.Process == p
+		if resume {
+			s.paused = false
+		}
+		s.mu.Unlock()
+		if resume {
+			if err := p.Signal(syscall.SIGCONT); err != nil {
+				t.Error(err)
+			}
 		}
 	})
 }
 
 func (s *Server) Stop(t testing.TB) {
 	t.Helper()
-	if s.cmd == nil {
+	s.mu.Lock()
+	cmd := s.cmd
+	done := s.done
+	wasPaused := s.paused
+	s.cmd = nil
+	s.done = nil
+	s.paused = false
+	s.mu.Unlock()
+	if cmd == nil {
 		return
 	}
-	p := s.cmd.Process
-	s.cmd = nil
+	p := cmd.Process
+	if wasPaused {
+		if err := p.Signal(syscall.SIGCONT); err != nil {
+			t.Error(err)
+		}
+	}
 	if err := p.Signal(os.Interrupt); err != nil {
 		t.Error(err)
 	}
 	select {
-	case err := <-s.done:
+	case err := <-done:
 		if err != nil {
 			t.Error(err)
 		}
@@ -329,6 +387,6 @@ func (s *Server) Stop(t testing.TB) {
 		if err := p.Kill(); err != nil {
 			t.Error(err)
 		}
-		t.Errorf("broker failed to stop: %v", <-s.done)
+		t.Errorf("broker failed to stop: %v", <-done)
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,10 +15,11 @@ import (
 
 type Gate struct {
 	Config  postgres.Config
-	hold    atomic.Bool
-	waiting chan struct{}
+	mu      sync.Mutex
+	holding bool
+	dropped bool
 	release chan struct{}
-	once    sync.Once
+	waiting chan struct{}
 	cancel  context.CancelFunc
 }
 
@@ -28,7 +28,7 @@ func (c *Cluster) Gate(t *testing.T, login string) *Gate {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	check(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
-	g := &Gate{Config: c.Config(login), waiting: make(chan struct{}, 1), release: make(chan struct{}), cancel: cancel}
+	g := &Gate{Config: c.Config(login), waiting: make(chan struct{}, 1), cancel: cancel}
 	g.Config.Address = listener.Addr().String()
 	var sessions sync.WaitGroup
 	sessions.Go(func() {
@@ -75,12 +75,23 @@ type replies struct {
 }
 
 func (r *replies) Write(b []byte) (int, error) {
-	if g := r.gate; g.hold.Load() {
+	g := r.gate
+	g.mu.Lock()
+	var release chan struct{}
+	if g.holding {
+		release = g.release
+	}
+	g.mu.Unlock()
+	if release != nil {
 		select {
 		case g.waiting <- struct{}{}:
 		default:
 		}
-		<-g.release
+		select {
+		case <-release:
+		case <-r.ctx.Done():
+			return 0, r.ctx.Err()
+		}
 		if err := r.ctx.Err(); err != nil {
 			return 0, err
 		}
@@ -88,22 +99,51 @@ func (r *replies) Write(b []byte) (int, error) {
 	return r.app.Write(b)
 }
 
-func (g *Gate) Hold() { g.hold.Store(true) }
+func (g *Gate) Hold() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.dropped || g.holding {
+		return
+	}
+	select {
+	case <-g.waiting:
+	default:
+	}
+	g.holding = true
+	g.release = make(chan struct{})
+}
 
 func (g *Gate) Wait(t *testing.T) {
 	t.Helper()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
 	select {
 	case <-g.waiting:
-	case <-time.After(2 * time.Second):
+	case <-t.Context().Done():
+		t.Fatalf("cancelled waiting for PostgreSQL reply: %v", t.Context().Err())
+	case <-timer.C:
 		t.Fatal("no PostgreSQL reply withheld")
 	}
 }
 
 func (g *Gate) Release() {
-	g.once.Do(func() { close(g.release) })
+	g.mu.Lock()
+	if g.holding {
+		g.holding = false
+		close(g.release)
+		g.release = nil
+	}
+	g.mu.Unlock()
 }
 
 func (g *Gate) Drop() {
 	g.cancel()
-	g.Release()
+	g.mu.Lock()
+	g.dropped = true
+	if g.holding {
+		g.holding = false
+		close(g.release)
+		g.release = nil
+	}
+	g.mu.Unlock()
 }

@@ -2,18 +2,16 @@ package paymenttest
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/json/v2"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/payments/httpprovider"
+	"example.com/backend/tests/fixtures/internal/providerstub"
 	"example.com/backend/tests/fixtures/probe"
 )
 
@@ -72,12 +71,11 @@ type Server struct {
 	OperatorAPIKeyFile string
 	OperatorAPIKey     string
 
-	pool *pgxpool.Pool
-	srv  *httptest.Server
+	creds *providerstub.Credentials
+	pool  *pgxpool.Pool
+	srv   *httptest.Server
 
 	mu             sync.Mutex
-	apiKey         string
-	operatorKey    string
 	idempotencyTTL time.Duration
 	inFlight       map[string]struct{}
 	chargeActions  map[string][]ChargeAction
@@ -97,47 +95,32 @@ func Start(t *testing.T, pool *pgxpool.Pool) *Server {
 		AccountID:      "merchant-test-01",
 		APIKey:         key,
 		OperatorAPIKey: opKey,
+		creds:          providerstub.NewCredentials(key, opKey),
 		pool:           pool,
-		apiKey:         key,
-		operatorKey:    opKey,
 		idempotencyTTL: 24 * time.Hour,
 		inFlight:       make(map[string]struct{}),
 		chargeActions:  make(map[string][]ChargeAction),
 		inquiryActions: make(map[string][]InquiryAction),
 	}
-	s.srv = httptest.NewTestServer(t, s.routes())
-	s.srv.StartTLS()
-	dir := t.TempDir()
-	caPath := filepath.Join(dir, "payment_ca.crt")
-	keyPath := filepath.Join(dir, "payment_api_key")
-	opKeyPath := filepath.Join(dir, "payment_operator_api_key")
-	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.srv.Certificate().Raw})
-	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, []byte(key+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(opKeyPath, []byte(opKey+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	s.srv, s.CAFile, s.APIKeyFile, s.OperatorAPIKeyFile = providerstub.StartTLS(t, "payment", s.routes(), s.creds)
 	s.URL = s.srv.URL
-	s.CAFile = caPath
-	s.APIKeyFile = keyPath
-	s.OperatorAPIKeyFile = opKeyPath
 	return s
 }
 
+func (s *Server) CurrentAPIKey() string {
+	return s.creds.CurrentAPIKey()
+}
+
+func (s *Server) CurrentAPIKeyFile() string {
+	return s.creds.CurrentAPIKeyFile()
+}
+
 func (s *Server) Config() httpprovider.Config {
-	s.mu.Lock()
-	keyFile := s.APIKeyFile
-	accountID := s.AccountID
-	s.mu.Unlock()
 	return httpprovider.Config{
 		ProviderName:         "simpay",
 		BaseURL:              s.URL,
-		AccountID:            accountID,
-		APIKeyFile:           keyFile,
+		AccountID:            s.AccountID,
+		APIKeyFile:           s.creds.CurrentAPIKeyFile(),
 		CAFile:               s.CAFile,
 		RequestTimeoutMillis: 2000,
 		MaxWorkers:           2,
@@ -146,15 +129,11 @@ func (s *Server) Config() httpprovider.Config {
 }
 
 func (s *Server) OperatorConfig() httpprovider.Config {
-	s.mu.Lock()
-	keyFile := s.OperatorAPIKeyFile
-	accountID := s.AccountID
-	s.mu.Unlock()
 	return httpprovider.Config{
 		ProviderName:         "simpay",
 		BaseURL:              s.URL,
-		AccountID:            accountID,
-		APIKeyFile:           keyFile,
+		AccountID:            s.AccountID,
+		APIKeyFile:           s.OperatorAPIKeyFile,
 		CAFile:               s.CAFile,
 		RequestTimeoutMillis: 2000,
 		MaxWorkers:           1,
@@ -163,16 +142,7 @@ func (s *Server) OperatorConfig() httpprovider.Config {
 
 func (s *Server) RotateAPIKey(t *testing.T) string {
 	t.Helper()
-	newKey := string(probe.Password())
-	path := filepath.Join(t.TempDir(), "payment_api_key_rotated")
-	if err := os.WriteFile(path, []byte(newKey+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	s.apiKey = newKey
-	s.APIKeyFile = path
-	s.mu.Unlock()
-	return newKey
+	return s.creds.RotateAPIKey(t)
 }
 
 func (s *Server) QueueCharge(key string, actions ...ChargeAction) {
@@ -220,7 +190,7 @@ func (s *Server) ChargesForReference(ctx context.Context, merchantRef string) ([
 func (s *Server) SettleCharge(ctx context.Context, chargeID, status, declineCode string) error {
 	var dec *string
 	if declineCode != "" {
-		dec = &declineCode
+		dec = new(declineCode)
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE app.provider_charges
 		SET status = $2, decline_code = $3, settled_at = clock_timestamp()
@@ -251,25 +221,13 @@ func (s *Server) ExpireIdempotencyKey(ctx context.Context, key string) error {
 func (s *Server) popChargeAction(key string) (ChargeAction, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list := s.chargeActions[key]
-	if len(list) == 0 {
-		return ChargeAction{}, false
-	}
-	act := list[0]
-	s.chargeActions[key] = list[1:]
-	return act, true
+	return providerstub.PopAction(s.chargeActions, key)
 }
 
 func (s *Server) popInquiryAction(key string) (InquiryAction, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list := s.inquiryActions[key]
-	if len(list) == 0 {
-		return InquiryAction{}, false
-	}
-	act := list[0]
-	s.inquiryActions[key] = list[1:]
-	return act, true
+	return providerstub.PopAction(s.inquiryActions, key)
 }
 
 type wireCharge struct {
@@ -283,56 +241,20 @@ type wireCharge struct {
 	SettledAt      string `json:"settled_at,omitempty"`
 }
 
-func (s *Server) accountID() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.AccountID
-}
-
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/charges", s.handleInquiryByRef)
 	mux.HandleFunc("GET /v1/charges/{id}", s.handleInquiryByID)
 	mux.HandleFunc("POST /v1/charges", s.handleCharge)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		expectedKey := s.apiKey
-		operatorKey := s.operatorKey
-		s.mu.Unlock()
-
-		auth := r.Header.Get("Authorization")
-		isWorkerKey := expectedKey != "" && auth == "Bearer "+expectedKey
-		isOperatorKey := operatorKey != "" && auth == "Bearer "+operatorKey
-		if !isWorkerKey && !isOperatorKey {
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"code":"unauthorized"}`))
-			return
-		}
-		if r.Header.Get("User-Agent") == "" {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"code":"missing_user_agent"}`))
-			return
-		}
-		if _, pattern := mux.Handler(r); pattern == "" || r.Method == http.MethodHead {
-			if !isWorkerKey {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"code":"restricted_api_key"}`))
-				return
-			}
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		if !isWorkerKey && r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"code":"restricted_api_key"}`))
-			return
-		}
-		mux.ServeHTTP(w, r)
+	return s.creds.AuthMiddleware(mux, providerstub.AuthResponses{
+		Unauthorized:     `{"code":"unauthorized"}`,
+		MissingUserAgent: `{"code":"missing_user_agent"}`,
+		RestrictedAPIKey: `{"code":"restricted_api_key"}`,
 	})
 }
 
 func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request) {
-	accountID := s.accountID()
+	accountID := s.AccountID
 	merchantRef := r.URL.Query().Get("merchant_ref")
 	if merchantRef == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -342,11 +264,7 @@ func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request) {
 	if hasAct && act.Status != 0 {
 		s.recordAudit(r.Context(), "status_inquiry", accountID, merchantRef, "", "", act.Status)
 		w.WriteHeader(act.Status)
-		code := act.ErrorCode
-		if code == "" {
-			code = "provider_error"
-		}
-		_, _ = fmt.Fprintf(w, `{"code":%q}`, code)
+		_, _ = fmt.Fprintf(w, `{"code":%q}`, cmp.Or(act.ErrorCode, "provider_error"))
 		return
 	}
 
@@ -382,13 +300,13 @@ func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordAudit(r.Context(), "status_inquiry", accountID, merchantRef, resRef, "", http.StatusOK)
-	if act.HoldUntilDisconnect != nil {
+	if hasAct && act.HoldUntilDisconnect != nil {
 		close(act.HoldUntilDisconnect)
 		<-r.Context().Done()
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if act.RawReply != "" {
+	if hasAct && act.RawReply != "" {
 		_, _ = io.WriteString(w, act.RawReply)
 		return
 	}
@@ -398,13 +316,13 @@ func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInquiryByID(w http.ResponseWriter, r *http.Request) {
-	accountID := s.accountID()
+	accountID := s.AccountID
 	chargeID := r.PathValue("id")
 	act, hasAct := s.popInquiryAction(chargeID)
 	if hasAct && act.Status != 0 {
 		s.recordAudit(r.Context(), "status_inquiry", accountID, chargeID, "", "", act.Status)
 		w.WriteHeader(act.Status)
-		_, _ = fmt.Fprintf(w, `{"code":%q}`, act.ErrorCode)
+		_, _ = fmt.Fprintf(w, `{"code":%q}`, cmp.Or(act.ErrorCode, "provider_error"))
 		return
 	}
 	var (
@@ -419,6 +337,16 @@ func (s *Server) handleInquiryByID(w http.ResponseWriter, r *http.Request) {
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		s.recordAudit(r.Context(), "status_inquiry", accountID, chargeID, "", "", http.StatusNotFound)
+		if hasAct && act.HoldUntilDisconnect != nil {
+			close(act.HoldUntilDisconnect)
+			<-r.Context().Done()
+			return
+		}
+		if hasAct && act.RawReply != "" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, act.RawReply)
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"code":"not_found"}`))
 		return
@@ -434,12 +362,21 @@ func (s *Server) handleInquiryByID(w http.ResponseWriter, r *http.Request) {
 		wc.AmountMinor++
 	}
 	s.recordAudit(r.Context(), "status_inquiry", accountID, wc.MerchantRef, wc.ReservationRef, "", http.StatusOK)
+	if hasAct && act.HoldUntilDisconnect != nil {
+		close(act.HoldUntilDisconnect)
+		<-r.Context().Done()
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
+	if hasAct && act.RawReply != "" {
+		_, _ = io.WriteString(w, act.RawReply)
+		return
+	}
 	_ = json.MarshalWrite(w, wc)
 }
 
 func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
-	accountID := s.accountID()
+	accountID := s.AccountID
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -496,11 +433,7 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
 	if hasAct && act.Status != 0 {
 		s.recordAudit(r.Context(), "charge_command", accountID, req.MerchantRef, req.ReservationRef, idemKey, act.Status)
 		w.WriteHeader(act.Status)
-		code := act.ErrorCode
-		if code == "" {
-			code = "provider_error"
-		}
-		_, _ = fmt.Fprintf(w, `{"code":%q}`, code)
+		_, _ = fmt.Fprintf(w, `{"code":%q}`, cmp.Or(act.ErrorCode, "provider_error"))
 		return
 	}
 
@@ -509,7 +442,7 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
+	defer rollbackTx(r.Context(), tx)
 
 	var (
 		savedHash     []byte
@@ -528,7 +461,7 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
 
 	if err == nil && dbNow.Before(expiresAt) {
 		if !bytes.Equal(savedHash, sum[:]) {
-			_ = tx.Rollback(r.Context())
+			rollbackTx(r.Context(), tx)
 			s.recordAudit(r.Context(), "charge_command", accountID, req.MerchantRef, req.ReservationRef, idemKey, http.StatusConflict)
 			w.WriteHeader(http.StatusConflict)
 			_, _ = w.Write([]byte(`{"code":"idempotency_payload_mismatch"}`))
@@ -560,15 +493,7 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		if hasAct && act.Committed != nil {
-			close(act.Committed)
-		}
-		if hasAct && act.DropAfterCommit {
-			panic(http.ErrAbortHandler)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Idempotent-Replayed", "true")
-		_ = json.MarshalWrite(w, wc)
+		finishChargeReply(w, r, wc, true, act, hasAct)
 		return
 	}
 
@@ -579,12 +504,10 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
 		status = "processing"
 	case hasAct && act.DeclineCode != "":
 		status = "declined"
-		d := act.DeclineCode
-		declineCode = &d
+		declineCode = new(act.DeclineCode)
 	case req.PaymentToken == "tok_synth_decline":
 		status = "declined"
-		d := "insufficient_funds"
-		declineCode = &d
+		declineCode = new("insufficient_funds")
 	case req.PaymentToken == "tok_synth_async":
 		status = "processing"
 	}
@@ -594,10 +517,7 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	chargeID := fmt.Sprintf("chg_%06d", seq)
-	if act.ChargeID != "" {
-		chargeID = act.ChargeID
-	}
+	chargeID := cmp.Or(act.ChargeID, fmt.Sprintf("chg_%06d", seq))
 	visibleDelaySec := act.VisibleDelay.Seconds()
 	var settledAt *time.Time
 	err = tx.QueryRow(r.Context(), `INSERT INTO app.provider_charges
@@ -639,10 +559,28 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	wc := wireCharge{
+		ID:             chargeID,
+		MerchantRef:    req.MerchantRef,
+		ReservationRef: req.ReservationRef,
+		AmountMinor:    req.AmountMinor,
+		Currency:       req.Currency,
+		Status:         status,
+	}
+	if declineCode != nil {
+		wc.DeclineCode = *declineCode
+	}
+	if settledAt != nil {
+		wc.SettledAt = settledAt.UTC().Format(time.RFC3339Nano)
+	}
+	finishChargeReply(w, r, wc, false, act, hasAct)
+}
+
+func finishChargeReply(w http.ResponseWriter, r *http.Request, wc wireCharge, replayed bool, act ChargeAction, hasAct bool) {
 	if hasAct && act.Committed != nil {
 		close(act.Committed)
 	}
-	if act.HoldCommittedAttempt != nil {
+	if hasAct && act.HoldCommittedAttempt != nil {
 		select {
 		case act.HoldCommittedAttempt <- r.Header.Get("X-Attempt-Id"):
 			<-r.Context().Done()
@@ -662,28 +600,21 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request) {
 	if hasAct && act.DropAfterCommit {
 		panic(http.ErrAbortHandler)
 	}
-	if act.RawReply != "" {
-		w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json")
+	if replayed {
+		w.Header().Set("Idempotent-Replayed", "true")
+	}
+	if hasAct && act.RawReply != "" {
 		_, _ = io.WriteString(w, act.RawReply)
 		return
 	}
-
-	wc := wireCharge{
-		ID:             chargeID,
-		MerchantRef:    req.MerchantRef,
-		ReservationRef: req.ReservationRef,
-		AmountMinor:    req.AmountMinor,
-		Currency:       req.Currency,
-		Status:         status,
-	}
-	if declineCode != nil {
-		wc.DeclineCode = *declineCode
-	}
-	if settledAt != nil {
-		wc.SettledAt = settledAt.UTC().Format(time.RFC3339Nano)
-	}
-	w.Header().Set("Content-Type", "application/json")
 	_ = json.MarshalWrite(w, wc)
+}
+
+func rollbackTx(ctx context.Context, tx pgx.Tx) {
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = tx.Rollback(rbCtx)
 }
 
 func (s *Server) recordAudit(ctx context.Context, kind, accountID, merchantRef, reservationRef, idemKey string, status int) {

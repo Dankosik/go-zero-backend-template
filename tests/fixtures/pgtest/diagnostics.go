@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -22,7 +23,8 @@ func DiagnosticReader(t *testing.T, admin *pgx.Conn, files ...string) *pgx.Conn 
 	owner := pgx.Identifier{cfg.Database + "_migrator"}.Sanitize()
 	reader := pgx.Identifier{cfg.User}.Sanitize()
 	db := pgx.Identifier{cfg.Database}.Sanitize()
-	root := filepath.Dir(run(t, "", "go", "env", "GOMOD"))
+	root, err := repoRoot()
+	check(t, err)
 	check(t, pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "CREATE ROLE "+reader+" LOGIN PASSWORD '"+cfg.Password+"'; GRANT CONNECT ON DATABASE "+db+" TO "+reader+
 			"; CREATE SCHEMA diagnostics; GRANT USAGE ON SCHEMA diagnostics TO "+reader+
@@ -45,6 +47,10 @@ func DiagnosticReader(t *testing.T, admin *pgx.Conn, files ...string) *pgx.Conn 
 	}))
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	check(t, err)
-	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(cleanCtx)
+	})
 	return conn
 }

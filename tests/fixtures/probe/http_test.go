@@ -1,13 +1,16 @@
 package probe
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestLocalOperationDuringPeerOutage(t *testing.T) {
@@ -123,5 +126,41 @@ func TestOptionalPeerRecovery(t *testing.T) {
 	HTTP(t, healthy, deps)
 	if calls.Load() != 4 || previews.Load() != 2 {
 		t.Fatalf("want an outage, two recovery observations and fresh checks, got %d final and %d preview calls", calls.Load(), previews.Load())
+	}
+}
+
+func TestHoldAllowsReentryWithoutDeadlock(t *testing.T) {
+	t.Parallel()
+	h := &Hold{
+		armed:   make(chan struct{}),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	if err := h.Wait(t.Context()); err != nil {
+		t.Fatalf("unarmed Wait returned %v, want nil", err)
+	}
+	close(h.armed)
+
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for range 2 {
+		wg.Go(func() {
+			errCh <- h.Wait(ctx)
+		})
+	}
+	select {
+	case <-h.entered:
+	case <-ctx.Done():
+		t.Fatal("Hold.entered was not signaled")
+	}
+	close(h.release)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("Wait returned %v, want nil", err)
+		}
 	}
 }

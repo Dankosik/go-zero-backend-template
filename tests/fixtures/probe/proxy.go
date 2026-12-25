@@ -3,7 +3,9 @@ package probe
 import (
 	"context"
 	"io"
+	"maps"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,56 +42,62 @@ func StartCountingProxy(t *testing.T, target string) *CountingProxy {
 			if err != nil {
 				return
 			}
-			upstream, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(pCtx, "tcp", target)
-			if err != nil {
-				_ = client.Close()
-				continue
-			}
-			p.mu.Lock()
-			if p.closed {
-				p.mu.Unlock()
-				_ = client.Close()
-				_ = upstream.Close()
-				return
-			}
-			p.conns[client] = struct{}{}
-			p.conns[upstream] = struct{}{}
-			p.total.Add(1)
-			p.active.Add(1)
-			p.mu.Unlock()
 			p.wg.Go(func() {
-				defer func() {
-					_ = client.Close()
-					_ = upstream.Close()
-					p.mu.Lock()
-					delete(p.conns, client)
-					delete(p.conns, upstream)
-					p.mu.Unlock()
-					p.active.Add(-1)
-				}()
-				var done sync.WaitGroup
-				done.Go(func() {
-					if _, err := io.Copy(upstream, client); err != nil {
-						_ = upstream.Close()
-						_ = client.Close()
-						return
-					}
-					closeWrite(upstream)
-				})
-				done.Go(func() {
-					if _, err := io.Copy(client, upstream); err != nil {
-						_ = client.Close()
-						_ = upstream.Close()
-						return
-					}
-					closeWrite(client)
-				})
-				done.Wait()
+				p.handle(pCtx, target, client)
 			})
 		}
 	})
 	t.Cleanup(p.Close)
 	return p
+}
+
+func (p *CountingProxy) handle(ctx context.Context, target string, client net.Conn) {
+	upstream, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", target)
+	if err != nil {
+		_ = client.Close()
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = client.Close()
+		_ = upstream.Close()
+		return
+	}
+	p.conns[client] = struct{}{}
+	p.conns[upstream] = struct{}{}
+	p.total.Add(1)
+	p.active.Add(1)
+	p.mu.Unlock()
+
+	defer func() {
+		_ = client.Close()
+		_ = upstream.Close()
+		p.mu.Lock()
+		delete(p.conns, client)
+		delete(p.conns, upstream)
+		p.mu.Unlock()
+		p.active.Add(-1)
+	}()
+
+	var done sync.WaitGroup
+	done.Go(func() {
+		if _, err := io.Copy(upstream, client); err != nil {
+			_ = upstream.Close()
+			_ = client.Close()
+			return
+		}
+		closeWrite(upstream)
+	})
+	done.Go(func() {
+		if _, err := io.Copy(client, upstream); err != nil {
+			_ = client.Close()
+			_ = upstream.Close()
+			return
+		}
+		closeWrite(client)
+	})
+	done.Wait()
 }
 
 func closeWrite(c net.Conn) {
@@ -114,11 +122,8 @@ func (p *CountingProxy) Close() {
 		_ = p.ln.Close()
 		p.mu.Lock()
 		p.closed = true
-		conns := make([]net.Conn, 0, len(p.conns))
-		for c := range p.conns {
-			conns = append(conns, c)
-			delete(p.conns, c)
-		}
+		conns := slices.Collect(maps.Keys(p.conns))
+		clear(p.conns)
 		p.mu.Unlock()
 		for _, c := range conns {
 			_ = c.Close()

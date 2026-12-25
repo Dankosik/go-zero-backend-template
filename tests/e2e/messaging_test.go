@@ -4,11 +4,14 @@ package e2e_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json/v2"
+	"errors"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,9 +65,30 @@ func barrier(t *testing.T, db *pgx.Conn, table string, commit bool) func() {
  END;
  $$;
  CREATE CONSTRAINT TRIGGER hold_insert AFTER INSERT ON app.`+table+mode+` FOR EACH ROW EXECUTE FUNCTION app.hold_insert();`)
+	var once sync.Once
+	drop := func(ctx context.Context) error {
+		var unlocked bool
+		if err := db.QueryRow(ctx, "SELECT pg_advisory_unlock(711)").Scan(&unlocked); err != nil {
+			return err
+		}
+		if !unlocked {
+			return errors.New("advisory lock 711 was not held")
+		}
+		_, err := db.Exec(ctx, "DROP TRIGGER IF EXISTS hold_insert ON app."+table+"; DROP FUNCTION IF EXISTS app.hold_insert()")
+		return err
+	}
+	t.Cleanup(func() {
+		once.Do(func() {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+			defer cancel()
+			_ = drop(cleanCtx)
+		})
+	})
 	return func() {
-		assertSQL(t, db, "SELECT pg_advisory_unlock(711)")
-		execSQL(t, db, "DROP TRIGGER hold_insert ON app."+table+"; DROP FUNCTION app.hold_insert()")
+		t.Helper()
+		once.Do(func() {
+			check(t, drop(t.Context()))
+		})
 	}
 }
 
@@ -80,6 +104,8 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 	t.Helper()
 	ctx := t.Context()
 	db := l.admin(t, "orders")
+	var reqWG sync.WaitGroup
+	t.Cleanup(reqWG.Wait)
 	gate := l.pg.Gate(t, "orders_app")
 	first, _ := l.startOrders(t, gate.Config, nil)
 	other, replica := l.startOrders(t, l.pg.Config("orders_app"), nil)
@@ -88,15 +114,25 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 		t.Fatal("expected sanitized 404 response")
 	}
 	execSQL(t, db, `ALTER TABLE app.river_job ADD CONSTRAINT block_publication CHECK (kind <> 'publish_event_v1') NOT VALID`)
+	var dropConstraintOnce sync.Once
+	t.Cleanup(func() {
+		dropConstraintOnce.Do(func() {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+			defer cancel()
+			_, _ = db.Exec(cleanCtx, "ALTER TABLE app.river_job DROP CONSTRAINT IF EXISTS block_publication")
+		})
+	})
 	request(ctx, other, key, draftBody).expect(t, 503, "unavailable")
 	assertSQL(t, db, `SELECT NOT EXISTS(TABLE app.order_draft) AND NOT EXISTS(TABLE app.draft_request) AND NOT EXISTS(TABLE app.river_job)`)
-	execSQL(t, db, "ALTER TABLE app.river_job DROP CONSTRAINT block_publication")
+	dropConstraintOnce.Do(func() {
+		execSQL(t, db, "ALTER TABLE app.river_job DROP CONSTRAINT block_publication")
+	})
 
 	release := barrier(t, db, "draft_request", true)
 	lost, repeat := make(chan reply, 1), make(chan reply, 1)
-	go func() { lost <- request(ctx, first, key, draftBody) }()
+	reqWG.Go(func() { lost <- request(ctx, first, key, draftBody) })
 	blocked(t, db, "orders_app", true)
-	go func() { repeat <- request(ctx, other, key, draftBody) }()
+	reqWG.Go(func() { repeat <- request(ctx, other, key, draftBody) })
 	await(t, "replicas racing for the same key", func() bool {
 		return verified(t, db, `SELECT count(*)=2 FROM pg_stat_activity WHERE usename='orders_app' AND state='active' AND wait_event_type='Lock'`)
 	})

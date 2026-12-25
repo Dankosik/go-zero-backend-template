@@ -3,11 +3,10 @@
 package e2e_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/v2"
-	"os"
-	"os/exec"
+	"errors"
+	"maps"
 	"strings"
 	"syscall"
 	"testing"
@@ -25,7 +24,20 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
+
+func connectAdmin(t *testing.T, ctx context.Context, dsn string) *pgx.Conn {
+	t.Helper()
+	conn, err := pgx.Connect(ctx, dsn)
+	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(cleanCtx)
+	})
+	return conn
+}
 
 func TestRecoveryCommands(t *testing.T) {
 	t.Parallel()
@@ -37,46 +49,46 @@ func TestRecoveryCommands(t *testing.T) {
 	s := broker.Start(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	audit, err := pgx.Connect(ctx, pg.AdminDSN("audit"))
-	check(t, err)
-	defer audit.Close(ctx)
-	orders, err := pgx.Connect(ctx, pg.AdminDSN("orders"))
-	check(t, err)
-	defer orders.Close(ctx)
+	audit := connectAdmin(t, ctx, pg.AdminDSN("audit"))
+	orders := connectAdmin(t, ctx, pg.AdminDSN("orders"))
 
-	invoke := func(name string, cfg map[string]any, failure string, interrupt func(*os.Process), flags ...string) []byte {
+	invoke := func(name string, cfg map[string]any, failure string, interrupt func(*probe.Process), flags ...string) []byte {
 		t.Helper()
-		deadline, stop := context.WithTimeout(ctx, 5*time.Second)
-		defer stop()
-		cmd := exec.CommandContext(deadline, bin+"/"+name, append([]string{"-f", config(t, cfg)}, flags...)...)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		check(t, cmd.Start())
+		proc := probe.StartProcess(t, probe.ProcessConfig{}, bin+"/"+name, append([]string{"-f", config(t, cfg)}, flags...)...)
 		if interrupt != nil {
-			interrupt(cmd.Process)
+			interrupt(proc)
 		}
-		err := cmd.Wait()
-		if bytes.Contains(stdout.Bytes(), []byte(marker)) || bytes.Contains(stderr.Bytes(), []byte(marker)) {
+		waitCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+		err := proc.WaitContext(waitCtx)
+		if errors.Is(err, context.DeadlineExceeded) {
+			_ = proc.Stop()
+			t.Fatalf("%s timed out: stdout %q, stderr %q", name, proc.Stdout(), proc.Stderr())
+		}
+		stdout, stderr := proc.Stdout(), proc.Stderr()
+		if strings.Contains(stdout, marker) || strings.Contains(stderr, marker) {
 			t.Fatalf("%s exposed private configuration", name)
 		}
-		if bytes.Contains(stderr.Bytes(), []byte("Got signal")) || bytes.Contains(stderr.Bytes(), []byte("shutting down...")) {
-			t.Fatalf("%s invoked go-zero proc signal handler: %s", name, stderr.String())
+		if strings.Contains(stderr, "Got signal") || strings.Contains(stderr, "shutting down...") {
+			t.Fatalf("%s invoked go-zero proc signal handler: %s", name, stderr)
 		}
 		if failure != "" {
-			if err == nil || cmd.ProcessState.ExitCode() != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), failure) {
-				t.Fatalf("%s: expected %q on stderr, got %v, stdout %q, stderr %q", name, failure, err, stdout.String(), stderr.String())
+			code, ok := proc.ExitCode()
+			if err == nil || !ok || code != 1 || stdout != "" || !strings.Contains(stderr, failure) {
+				t.Fatalf("%s: expected %q on stderr, got %v, stdout %q, stderr %q", name, failure, err, stdout, stderr)
 			}
-		} else if err != nil || stdout.Len() == 0 {
-			t.Fatalf("%s: %v, stderr %q", name, err, stderr.String())
+		} else if err != nil || stdout == "" {
+			t.Fatalf("%s: %v, stderr %q", name, err, stderr)
 		}
-		return stdout.Bytes()
+		return []byte(stdout)
 	}
-	loseReply := func(db *pgx.Conn, login, table string, cfg map[string]any, commit bool) func(*os.Process) {
+	loseReply := func(db *pgx.Conn, login, table string, cfg map[string]any, commit bool) (map[string]any, func(*probe.Process)) {
 		t.Helper()
 		gate := pg.Gate(t, login)
-		cfg["Postgres"] = gate.Config
+		gatedCfg := maps.Clone(cfg)
+		gatedCfg["Postgres"] = gate.Config
 		release := barrier(t, db, table, commit)
-		return func(p *os.Process) {
+		return gatedCfg, func(p *probe.Process) {
 			t.Helper()
 			blocked(t, db, login, commit)
 			gate.Hold()
@@ -89,7 +101,8 @@ func TestRecoveryCommands(t *testing.T) {
 	}
 	cfg := map[string]any{"JetStream": s.Config(broker.Recovery), "LogicalConsumer": auditName, "Durable": auditDurable, "Generation": "g1"}
 	invoke("audit-reconcile", cfg, "verify subscription", nil, "-init")
-	invoke("audit-reconcile", cfg, "reconciliation incomplete", loseReply(audit, "audit_worker", "inbox_subscription", cfg, false), "-init", "-start", "1")
+	gatedCfg, interrupt := loseReply(audit, "audit_worker", "inbox_subscription", cfg, false)
+	invoke("audit-reconcile", gatedCfg, "reconciliation incomplete", interrupt, "-init", "-start", "1")
 	assertSQL(t, audit, `SELECT pass_count=0 FROM app.inbox_subscription`)
 
 	app, err := postgres.NewPool(ctx, "orders", pg.Config("orders_app"))
@@ -129,7 +142,8 @@ func TestRecoveryCommands(t *testing.T) {
 	invoke("audit-redrive", cfg, "recovery_denied", nil)
 	a.ID, a.Action, a.Budget = uuid.New().String(), "redrive", 1
 	cfg["Approval"] = a
-	invoke("audit-redrive", cfg, "inbox commit uncertain", loseReply(audit, "audit_worker", "inbox_recovery", cfg, true))
+	gatedCfg, interrupt = loseReply(audit, "audit_worker", "inbox_recovery", cfg, true)
+	invoke("audit-redrive", gatedCfg, "inbox commit uncertain", interrupt)
 	assertSQL(t, audit, `SELECT result='started' AND finished_at IS NULL AND NOT EXISTS(TABLE app.inbox)
 		AND NOT EXISTS(TABLE app.audit_entry) FROM app.inbox_recovery WHERE decision_id=$1`, a.ID)
 
@@ -143,12 +157,13 @@ func TestRecoveryCommands(t *testing.T) {
 	decision["approval_id"] = uuid.New().String()
 	cfg["ApprovalFile"] = config(t, decision)
 	release := barrier(t, orders, "publication_repair", false)
-	invoke("orders-repair", cfg, uncertain, func(p *os.Process) {
+	invoke("orders-repair", cfg, uncertain, func(p *probe.Process) {
 		blocked(t, orders, "orders_worker", false)
 		check(t, p.Signal(syscall.SIGTERM))
 	})
 	release()
 	assertSQL(t, orders, `SELECT NOT EXISTS(SELECT FROM app.publication_repair WHERE approval_id=$1)`, decision["approval_id"])
-	invoke("orders-repair", cfg, uncertain, loseReply(orders, "orders_worker", "publication_repair", cfg, true))
+	gatedCfg, interrupt = loseReply(orders, "orders_worker", "publication_repair", cfg, true)
+	invoke("orders-repair", gatedCfg, uncertain, interrupt)
 	assertSQL(t, orders, `SELECT count(*)=2 AND count(*) FILTER(WHERE approval_id=$1)=1 FROM app.publication_repair`, decision["approval_id"])
 }
