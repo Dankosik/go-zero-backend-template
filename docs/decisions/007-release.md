@@ -2,33 +2,27 @@
 
 ## Decision
 
-The backend repository delivers runnable server code, buildable artifacts and the application’s operating contract. A separate infrastructure repository provisions resources, deploys the product and operates the environment. The adopting product decides when an artifact is safe to release.
-
-A successful backend check establishes only the behavior it observed. Record separately what still depends on the selected identity provider, mail transport, deployment environment and recovery objectives.
+The backend repository delivers runnable code, buildable artifacts, and the operating contract; a separate infrastructure repository provisions, deploys, and operates the environment. Each adopting product decides release safety and owns packaging, inventories, provenance, vulnerability scans, distribution, and shipped-byte checks.
 
 ## What crosses the boundary
 
-| The backend supplies | The infrastructure owner supplies |
+| Backend supplies | Infrastructure owner supplies |
 | --- | --- |
-| Build inputs, tested image identity, listener and health contract, shutdown behavior | Registry, network, rollout, scaling and process supervision |
-| Required settings, trust inputs, roles and grants, migrations and verification queries | Provisioned stores, identities, secrets, certificates and backups |
-| Stream, consumer and retention requirements for selected workloads | Broker operation, capacity, replication and storage policy |
-| Signals, application dashboards, alert rules and recovery instructions | Monitoring systems, routing, escalation and operational response |
+| Build inputs, tested image identity, listener/health contracts, shutdown behavior | Registry, network, rollout, scaling, process supervision |
+| Settings, trust inputs, roles/grants, migrations, verification queries | Provisioned stores, identities, secrets, certificates, backups |
+| Stream, consumer, and retention requirements for selected workloads | Broker operation, capacity, replication, storage policy |
+| Signals, application dashboards, alert rules, recovery instructions | Monitoring systems, routing, escalation, operational response |
 
-[Verify the selected image group](../operations/release.md) with its peers and database siblings. Keep the executable identity, configuration, migration inputs, notices and corresponding source for each shipped artifact. Check shared changes against their callers. Use full repository verification to cover the common runtime and retained examples.
-
-Adopters [take source](003-distribution.md). The [image smoke](010-build.md) covers a representative command. The adopting product owns release packaging, inventories, provenance, vulnerability checks, distribution and verification of the bytes it ships.
+[Verify each image group](../operations/release.md) with peers and DB siblings, keeping executable identity, config, migration inputs, notices, and source per artifact. Test shared changes against callers and run full repo checks for common runtime and examples. Adopters [own their source](003-distribution.md) and [image smoke](010-build.md) tests representative commands only, so products have no template release window.
 
 ## Safe application changes
 
-Choose a rollout strategy from real readers, writers and state. A [source copy](003-distribution.md) has no dependency on a template release window.
+* **Expand first:** Deploy compatible readers—including worker leaders and recovery commands handling pending jobs—before emitting new data across overlapping versions.
+* **Test coexistence:** Exercise real coexisting versions; keep decoders while retries or restores can return older inputs.
+* **Rollback vs. forward repair:** Roll back only to a binary that reads current state; otherwise pause affected writes and repair forward. Reconcile uncertain external effects before retrying.
 
-* Where versions overlap, introduce compatible readers before emitting new data. Include worker leaders and recovery commands that can encounter outstanding jobs.
-* Test the actual combinations that can coexist. Retain decoders while a product can still receive, retry or restore their inputs.
-* Roll back only to a binary that can read the current state. Otherwise pause affected writes and repair forward. An uncertain external effect requires reconciliation before a retry that could duplicate it.
-
-Keep ordinary operating failures in the reusable examples. A product that promises specific recovery times, multi-region failover or convergence after independent restores owns the additional design and evidence.
+Examples cover ordinary failures; specific recovery times, multi-region failover, or convergence after independent restores require product-owned design and evidence.
 
 ## Evidence
 
-Verify the backend against the [test plan](../../tests/README.md) at the relevant scope. The infrastructure owner verifies the selected artifact, trust, configuration and recovery in its environment. The [Messaging release decision](../../tests/messaging-release.md) remains in force for the profile it covers. Rewriting this document does not approve any deployment.
+Verify backend scope against the [test plan](../../tests/README.md); backend checks prove only observed behavior, leaving IdP, mail transport, environment, trust, config, and recovery to the infrastructure owner. The [Messaging release decision](../../tests/messaging-release.md) governs its profile.

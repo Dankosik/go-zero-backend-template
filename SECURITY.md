@@ -2,39 +2,33 @@
 
 [Operations](docs/operations/README.md) · [Identity](internal/platform/identity/README.md) · [Backend handoff](docs/operations/release.md)
 
-Use synthetic data and identities for the examples. Keep demonstration credentials and fault controls out of deployed products. The repository includes no operational identity provider or deployment credentials.
-
-Standalone, Quotes and Rates use the [local profile](docs/decisions/foundation.md) for anonymous operations on 127.0.0.1. Any local process can call them. Use trusted code, local configuration and API contracts. Nonlocal listeners, remote RPC targets and other profiles are refused. No configuration flag installs authentication. Do not expose the listeners via a proxy or port forwarding. The [Invitations API](examples/invitations/README.md) requires its own HTTPS, issuer and database trust inputs. Verify the [pinned tools](dev/README.md) before generation.
+Examples use synthetic data/identities; no operational IdP or deployment credentials ship here—exclude demo credentials and fault controls from products. Standalone, Quotes and Rates use the anonymous `127.0.0.1` [local profile](docs/decisions/foundation.md) (no auth flag; never proxy or port-forward; trusted code/config/contracts only). [Invitations](examples/invitations/README.md) requires HTTPS, issuer and DB trust inputs. Verify [pinned tools](dev/README.md) before generation.
 
 ## Before accepting real traffic
 
-* Select a trusted identity provider and validate issuer, audience, token profile, expiry and key rotation. Verify service identities separately. Authorize every resource action and replay using the current policy.
-* Require verified TLS outside isolated local profiles. Pin trust roots where appropriate. Separate migration, provisioning, publisher, subscriber and application privileges. A service has no access to a neighbor's tables.
-* Load secrets from the deployment environment. Keep real secrets, access-bearing URLs and sensitive payloads out of examples, images, logs, traces, errors and CI artifacts.
-* Bound body sizes, request time, outbound destinations, connection pools, concurrency, retries and queue growth. Review proxy trust, cross-origin and browser credential policies for the actual client.
-* Run non-root images with resource limits. Validate dependencies and images, keep an update owner and separate release permissions from pull-request checks.
-* Define backup, restore, retention and deletion policies for business state, events, jobs, logs and deduplication keys. Test how recovery affects replay before enabling it.
+* Validate IdP issuer, audience, token profile, expiry and key rotation; verify service identities separately and authorize every action and replay against current policy.
+* Enforce verified TLS outside local profiles (pin trust roots where appropriate); separate migration, provisioning, publisher, subscriber and app privileges with no cross-service table access.
+* Load secrets from deployment env; keep secrets, access-bearing URLs and sensitive payloads out of examples, images, logs, traces, errors and CI artifacts.
+* Bound body sizes, request time, outbound targets, pools, concurrency, retries and queues; review proxy trust, CORS and browser credential policies for the client.
+* Run non-root images with resource limits; validate deps/images, assign an update owner and separate release permissions from PR checks.
+* Define backup, restore, retention and deletion policies for state, events, jobs, logs and deduplication keys; test recovery impact on replay first.
 
-The adopting team owns its domain names, secrets, registry, issuer, policies, isolation, recovery objectives and incident response. Review these settings when adopting this source and on every relevant upgrade.
+Adopters own domains, secrets, trust roots, login/password files, registries, issuers, policies, isolation, recovery objectives and incident response—review on adoption and relevant upgrades.
 
 ## Repository checks
 
-The [database profile](internal/platform/postgres/README.md) requires verified TLS and SCRAM even in the fixture. The operator owns trust roots, server login rules and password files. Each service needs a separate database and independent migration and application logins. The test namespace uses only synthetic credentials. Keep the administrative socket private to the disposable server. Never pass application, migration or operator secrets to a neighboring process. Review privileges and new certificate connections before retiring old sessions. The [rotation and interruption tests](tests/data.md#process-failures) cover the compiled local development profile. A new mode or telemetry exporter needs its own marker checks before enabling it.
-
-The [workflow guide](.github/workflows/README.md) identifies which revisions and checks run. Gitleaks checks the working tree in `just check`. The pull request and merge group workflow also scans the changed history. Keep scanner diagnostics redacted. A clean scan can miss private material in encoded data, logs and images.
-
-Run `just audit` for the Go source and dependency checks in [the Just recipes](justfile). Review findings against the actual product graph, tool versions and deployment environment. Check results apply to the inputs and advisory data available at the time. A failed download or interrupted scan leaves that check unresolved.
-
-The [image smoke](dev/smoke_image.sh) exercises one example. Before redistribution, the product owner reviews the actual shipped binary, image layers, dependencies, third-party notices and base image license terms. The template's license covers only the template. Keep any distribution evidence with the product release.
+* **PostgreSQL:** Follows [database profile](internal/platform/postgres/README.md) with synthetic creds. Keep the disposable admin socket private, never share app/migration/operator secrets across processes and verify grants/new-cert connections before retiring old sessions. [Rotation/interruption tests](tests/data.md#process-failures) cover the local profile only; new modes or exporters need their own marker checks.
+* **Scanners and audits:** See [workflow scope](.github/workflows/README.md). `just check` runs working-tree Gitleaks; PR/merge-group scans changed history. Keep diagnostics redacted—clean scans miss secrets in encoded data, logs or images. `just audit` ([justfile](justfile)) checks Go source/deps against current advisories; assess findings vs product graph, tool versions and deployment env (failed downloads or interrupted scans remain unresolved).
+* **Images and licenses:** [dev/smoke_image.sh](dev/smoke_image.sh) exercises representative non-root images (Standalone, Invitations migrator, Quotes/Rates RPC). Before redistribution, owners audit binaries, layers, deps, third-party notices and base-image licenses and retain release evidence; this template’s license covers only the template.
 
 ## Risk acceptance and incident response
 
-Review changes to the workflows, dependency pins, build inputs and scanner configuration independently. Document unresolved exposure, owner, mitigation and review deadline in the affected product's release decision. A passing template check cannot authorize deployment.
+Independently review workflow, pin, build-input and scanner-config changes. Record unresolved exposure, owner, mitigation and deadline in the product release decision; passing template checks never authorize deployment.
 
-On a suspected leak, stop promotion, contact the owner privately, revoke or rotate the credential and review history, logs and retained artifacts. Removing the file leaves earlier commits exposed. Investigate on a trusted machine with redaction enabled. Keep the original value out of tickets and reports.
-
-For a new advisory on a published digest, freeze promotion, locate affected inventories and notify owners privately. Review exposure and choose a verified rollback or a patched release with a new digest. If build tooling was compromised, isolate the builder, rotate affected access and repeat verification on a clean trusted runner before resuming.
+* **Suspected leak:** Stop promotion, notify owner privately, revoke/rotate credentials, audit git history/logs/artifacts (deleting a file leaves earlier commits exposed), investigate on a trusted redacted host and omit raw values from tickets/reports.
+* **Published-digest advisory:** Freeze promotion, locate affected inventories, notify owners privately, assess exposure and ship a verified rollback or patched digest.
+* **Compromised build tooling:** Isolate builder, rotate affected access and re-verify on a clean trusted runner before resuming.
 
 ## Reporting
 
-Report a suspected vulnerability [privately on GitHub](https://github.com/Dankosik/go-zero-backend-template/security/advisories/new) to the repository maintainer, @Dankosik. Include the affected commit, the observed impact and a minimal reproduction with synthetic data. Keep vulnerability details out of public issues and pull requests. Never include live credentials or customer data.
+Report vulnerabilities [privately on GitHub](https://github.com/Dankosik/go-zero-backend-template/security/advisories/new) to `@Dankosik` with affected commit, impact and minimal synthetic repro. Keep details out of public issues/PRs; never include live credentials or customer data.

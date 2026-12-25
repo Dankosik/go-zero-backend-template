@@ -1,76 +1,69 @@
 # Architecture and ownership
 
-[Project overview](../../README.md) · [Technology decision register](../technology.md) · [Decisions](../decisions/README.md) · [Delivery plan](../roadmap.md)
+[Overview](../../README.md) · [Technology](../technology.md) · [Decisions](../decisions/README.md) · [Roadmap](../roadmap.md)
 
-An agent assembles the backend with ordinary Go code and [product-owned source](../decisions/003-distribution.md). A monolith calls local packages directly. When a product needs separate services, each owns its data and exposes an explicit contract. The same technical implementation can serve both arrangements.
+Assemble backends with ordinary Go and [product-owned source](../decisions/003-distribution.md): direct package calls in a monolith, or data-isolated services behind explicit contracts using the same code.
 
 ## Implemented local path
 
-[Invitations](../../examples/invitations/internal/app/server.go) and Standalone share the HTTP router, admission rules, header bounds and drain. Invitations serves HTTPS, verifies a Bearer access token against configured issuer trust and checks current database rights. Standalone needs no store. See the [runtime decision](../decisions/foundation.md#protected-transports) and [operating contract](../operations/README.md#protected-service-runtime).
-
-For durable delivery, follow the [Messaging guide](messaging/README.md) and [acceptance boundaries](messaging/ownership.md). Check the [qualification evidence](messaging/qualification.md) before relying on a particular guarantee.
-
-The [standalone API](../../examples/standalone/cmd/standalone/main.go) requires only its own YAML configuration. [Quotes](../../examples/rpc/quotes/cmd/quotes/main.go) and [Rates](../../examples/rpc/rates/cmd/rates/main.go) run as different processes. Quotes exposes go-zero REST routes. Rates registers its generated unary service on the [gRPC server](../../internal/platform/peer/server.go). Selecting a peer adds a typed client. Each API owns the [readiness checks](../decisions/foundation.md#signals-and-recovery) for the operations it serves.
-
-1. The [Quote handler](../../examples/rpc/quotes/internal/handler/quotehandler.go) accepts strict JSON, verifies presence and translates public errors. It assembles the operation with a single lookup function.
-2. The [use case](../../examples/rpc/quotes/internal/logic/quotelogic.go) checks the source, tier and amount before deciding whether to call out. The free path stays local. Fee arithmetic and rounding are independent of HTTP and RPC.
-3. The [Rates adapter](../../examples/rpc/quotes/internal/clients/rates.go) calls the shared stub and verifies presence and tier identity. Quotes bounds the rate before multiplication. [Rates logic](../../examples/rpc/rates/internal/logic/getratelogic.go) owns the price table.
-4. [ServiceContext](../../examples/rpc/quotes/internal/svc/servicecontext.go) owns one client connection. REST returns from drain before that connection closes. No service imports another service.
-
-[Runtime decisions](../decisions/foundation.md) cover each adjustment to native defaults. [Generation](../../dev/README.md) maps goctl output to these paths. The [Orders and Audit examples](../../examples/messaging) use explicit worker commands with their own configuration and database login. Integration tests add synthetic data and effect probes.
+* **HTTP:** [Invitations](../../examples/invitations/internal/app/server.go) and [Standalone](../../examples/standalone/cmd/standalone/main.go) share the HTTP stack ([runtime decisions](../decisions/foundation.md#protected-transports), [operating contract](../operations/README.md#protected-service-runtime)). Standalone needs only YAML, no store; Invitations adds HTTPS, Bearer trust verification and database rights checks.
+* **Messaging:** Follow the [Messaging guide](messaging/README.md) (ownership and acceptance boundaries) and [qualification evidence](messaging/qualification.md). [Orders and Audit](../../examples/messaging) run explicit workers, configs and database logins; integration tests add synthetic data and effect probes.
+* **Unary RPC:** [Quotes](../../examples/rpc/quotes/cmd/quotes/main.go) (go-zero REST) and [Rates](../../examples/rpc/rates/cmd/rates/main.go) (unary [gRPC server](../../internal/platform/peer/server.go)) run separately; selecting a peer adds a typed client. Each API owns [readiness](../decisions/foundation.md#signals-and-recovery) ([runtime overrides](../decisions/foundation.md), [goctl generation](../../dev/README.md)):
+  1. [Quote handler](../../examples/rpc/quotes/internal/handler/quotehandler.go): strict JSON, presence checks, public error mapping, single-lookup assembly.
+  2. [Use case](../../examples/rpc/quotes/internal/logic/quotelogic.go): validates source, tier, amount before RPC; free path stays local; transport-independent fee/rounding math.
+  3. [Rates adapter](../../examples/rpc/quotes/internal/clients/rates.go): calls shared stub, checks presence and tier; Quotes bounds rate before multiplication; [Rates logic](../../examples/rpc/rates/internal/logic/getratelogic.go) owns prices.
+  4. [ServiceContext](../../examples/rpc/quotes/internal/svc/servicecontext.go): owns one client connection, closed after REST drain; no cross-service imports.
 
 ## Four responsibilities
 
-The [data profile](../decisions/011-postgres.md) adds an optional connection constructor and a separately built tool. The [Notes example](../../examples/notes) shows the process wiring and SQL. The process owns the pool and shutdown. Include [authorization waits](adoption/postgres.md) when sizing the write budget. A transaction participant receives the active transaction and cannot select a different connection.
+Per [ADR 011](../decisions/011-postgres.md), each service owns its pool and shutdown ([Notes](../../examples/notes)), budgets for [authorization waits](adoption/postgres.md) and passes one active `pgx.Tx` to transaction participants (no alternate connection).
 
 | Layer | Owns | Delegates |
 | --- | --- | --- |
-| Business services | Use cases, data, transaction boundaries, permissions, public contracts, freshness and the meaning of events | Scheduling, connections, transport plumbing and routine diagnostics |
-| Reusable patterns | Coordination across technologies, including atomic enqueue, replay, deduplication and recovery | Domain decisions and underlying protocols |
-| Technology foundation | go-zero and goctl for service conventions, specialist clients for storage and delivery | Product policy and deployment credentials |
-| Backend delivery | Contract generation, tool versions, tests, builds, configuration requirements and diagnostic definitions | Provisioning, deployment, backups and operation of infrastructure |
+| Business services | Use cases, data, transaction boundaries, permissions, contracts, freshness, event meaning | Scheduling, connections, transport plumbing, diagnostics |
+| Reusable patterns | Cross-technology coordination (atomic enqueue, replay, deduplication, recovery) | Domain decisions, protocols |
+| Technology foundation | go-zero/goctl conventions, specialist storage/delivery clients | Product policy, deployment credentials |
+| Backend delivery | Contract generation, tool versions, tests, builds, config specs, diagnostics | Provisioning, deployment, backups, operations |
 
-For example, the service passes a native pgx transaction to the Outbox when an event is required. The product decides which state transition creates the event. The shared package records the obligation. A worker handles delivery and retries. The [infrastructure owner](../decisions/007-release.md) operates the database and broker.
+Example: a service passes `pgx.Tx` to Outbox; the package records the obligation, a worker delivers/retries, and the [infrastructure owner](../decisions/007-release.md) runs database and broker.
 
 ## Choose the simplest suitable API
 
+Prefer go-zero where it reduces work; keep native APIs accessible ([ADR 001](../decisions/001-go-zero.md)).
+
 | Responsibility | First choice | Template responsibility |
 | --- | --- | --- |
-| HTTP | go-zero REST and goctl API generation | Define the public error contract, authorization order, body limits and strict input policy per operation. |
-| [RPC service client design](service-clients/README.md) | grpc-go and generated service bindings | Own Protobuf compatibility, deadlines, peer identity, message bounds and response checks. |
-| Configuration and assembly | conf, typed config and ServiceContext | Validate cross-field constraints. Construct only selected resources. Use explicit constructors. |
-| Logging and telemetry | logx and unsampled native correlation locally, [OTLP](../decisions/006-observability.md) when export is selected | Select one exporter path per signal, redact sensitive fields and prevent duplicate spans or counters. |
-| Discovery and balancing | go-zero clients with explicit targets or a configured discovery backend | Use simple local addresses by default. Keep a registry optional. |
-| Resilience | go-zero middleware, breaker, rate limits and load shedding | [Scope failure history to the calls it predicts](../patterns/research/circuit-breaker.md#which-calls-should-share-history). [Reserve capacity at shared bottlenecks](../patterns/research/bulkhead.md#where-to-reserve-capacity). Keep saved replays independent of an unavailable downstream. |
-| [Lifecycle](../patterns/research/graceful-shutdown.md#who-accepts-finishes-and-reclaims-work) | Framework startup and shutdown facilities | Register resources once. Coordinate the worker, broker, exporter and database shutdown order. |
-
-Prefer go-zero where it reduces total work. A common package is appropriate for repeated setup or a real technical gap. Keep native APIs available to callers. See [ADR 001](../decisions/001-go-zero.md).
+| HTTP | go-zero REST + goctl | Public errors, authorization order, body limits, strict input per operation. |
+| [RPC service client design](service-clients/README.md) | grpc-go + generated bindings | Protobuf compatibility, deadlines, peer identity, message bounds, reply checks. |
+| Configuration and assembly | `conf`, typed config, `ServiceContext` | Cross-field validation, selected-only resources, explicit constructors. |
+| Logging and telemetry | `logx`, unsampled correlation; [OTLP](../decisions/006-observability.md) optional | One exporter per signal, redaction, no duplicate spans/counters. |
+| Discovery and balancing | go-zero clients (targets or discovery) | Local addresses by default; optional registry. |
+| Resilience | go-zero middleware, breaker, limits, shedding | [Scope failure history](../patterns/research/circuit-breaker.md#which-calls-should-share-history); [reserve bottlenecks](../patterns/research/bulkhead.md#where-to-reserve-capacity); isolate replays from downstream outages. |
+| [Lifecycle](../patterns/research/graceful-shutdown.md#who-accepts-finishes-and-reclaims-work) | Framework startup/shutdown | Register once; order worker, broker, exporter and database shutdown. |
 
 ## Repository map
 
-[Examples](../../examples/README.md) own application contracts, generated bindings, command entry points, SQL and business policy. They share technical mechanisms through [internal/platform](../../internal/platform/README.md). Platform packages can import one another and must stay independent of applications and test harnesses. Keep synthetic identities and fault controls in [tests](../../tests/README.md) and example integration harnesses. Use the [development tools](../../dev/README.md) for contract generation and checks.
+* [Examples](../../examples/README.md): contracts, generated bindings, commands, SQL, business policy.
+* [internal/platform](../../internal/platform/README.md): shared mechanisms; internal cross-imports only (never apps or test harnesses).
+* [tests](../../tests/README.md): synthetic identities, fault controls. · [dev](../../dev/README.md): generation, checks.
 
-[ADR 003](../decisions/003-distribution.md) covers the source a product owns. [ADR 009](../decisions/009-repository.md) covers what each command builds. This checkout uses one runtime module. Across service boundaries, keep storage private, communicate through contracts and release each service independently.
-
-For example, the API can enqueue a job and the worker can execute it. Both use the product's copy of [Jobs](../../internal/platform/jobs/README.md). Keeping the enqueue operation in its [own package](../../internal/platform/jobs/enqueue/) lets the API use the caller's transaction without starting a worker or loading provider credentials.
+Single runtime module ([ADR 003](../decisions/003-distribution.md), [ADR 009](../decisions/009-repository.md)); isolate storage across services, communicate via contracts and release independently. API and worker share [Jobs](../../internal/platform/jobs/README.md); [`jobs/enqueue`](../../internal/platform/jobs/enqueue/) lets the API enqueue in the caller's transaction without a worker or provider credentials.
 
 ## Service layout
 
-Include only the parts that have a caller.
+Include only called parts; keep full `ServiceContext` out of domain code (adapters may use go-zero directly) and separate [generated files](../../dev/README.md#file-ownership) from edited code.
 
 | Path | Role |
 | --- | --- |
-| `cmd`, `etc`, `config` | Select a process, load settings, validate prerequisites and start the framework. Configuration examples contain no real credentials. |
-| `svc` | Compose ServiceContext and inject the dependencies each operation actually needs. Keep infrastructure clients at the edge. |
-| `handler`, `types` | Translate the wire format, authenticate, validate request shape and return public errors. |
-| `logic` | Coordinate a use case, including authorization for the action, transaction scope and dependency failure policy. |
-| `domain` | Extract invariants when they have independent meaning or multiple entry points. Simple operations can stay in logic. |
-| `repository`, `migrations` | Persist owned state and enforce database constraints. Keep transaction-bound writes on one handle. |
-| `clients` | Convert peer responses into local values and check that each reply belongs to the request. |
-| `consumer` | Decode an event and call the same business rules through the Inbox boundary. |
-
-Avoid passing an entire ServiceContext into domain code. A service may use go-zero directly in its adapters. Keep [contract-derived files](../../dev/README.md#file-ownership) separate from the application code that an agent edits.
+| `cmd`, `etc`, `config` | Process entry, config load, prerequisites, startup; no real credentials in examples. |
+| `svc` | Compose `ServiceContext`; inject only used dependencies; keep infrastructure clients at edge. |
+| `handler`, `types` | Wire format, authentication, request validation, public errors. |
+| `logic` | Action authorization, transaction scope, dependency failure policy. |
+| `domain` | Invariants with independent meaning or multiple entry points; simple operations stay in `logic`. |
+| `repository`, `migrations` | Owned state and database constraints; transaction-bound writes on one handle. |
+| `clients` | Map peer replies to local values; verify reply matches request. |
+| `consumer` | Decode events; invoke business rules via Inbox. |
 
 ## Complete means usable
 
-A capability ships with its configuration, dependency rules, ownership, examples, migration and access needs, telemetry, tests, shutdown behavior and recovery instructions. Removing it must remove its startup requirements. Every guarantee names the component that repairs a failure. No cloud provider, Kubernetes cluster or particular production topology is mandatory.
+Ship configuration, dependency rules, ownership, examples, migrations/access, telemetry, tests, shutdown and recovery. Removing a capability removes its startup requirements. Every guarantee names its repair component. No cloud, Kubernetes or fixed topology is mandatory.

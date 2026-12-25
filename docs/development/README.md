@@ -1,17 +1,21 @@
 # Developer workflow
 
-[First request](../../README.md#first-request) · [Examples](../../examples/README.md) · [Tool ownership](../../dev/README.md) · [Contributing](contributing.md)
+[First request](../../README.md#first-request) · [Examples](../../examples/README.md) · [Distribution](../decisions/003-distribution.md) · [Trust setup](trust.md) · [Tool ownership](../../dev/README.md) · [Contributing](contributing.md)
 
 ## Use a pattern in a product
 
-Pick [Standalone](#take-the-http-operation) for anonymous loopback HTTP or [Invitations](#take-the-protected-operation) for a protected PostgreSQL write. Decide how much of [the library](../../internal/platform/README.md) the product will own. Both paths use the same [regeneration and build steps](#generate-the-http-bindings).
+Choose a variant and [`internal/platform`](../../internal/platform/README.md) scope ([ADR 003](../decisions/003-distribution.md)):
 
-* **Selected packages.** Follow the recipe as written. It includes the dependencies of the chosen example. When adapting it, take the internal packages needed by both the operation and its portable tests.
-* **Whole library.** Follow the same recipe and [include the rest of the library](#include-the-whole-library) before changing imports. Services share this copy. Each command still chooses which components to start.
+| Variant | Capabilities | Next step after common copy |
+| --- | --- | --- |
+| [Standalone](#take-the-http-operation) | Anonymous loopback HTTP (no DB/peer/broker) | Standalone → [Generate](#generate-the-http-bindings) |
+| [Invitations base](#take-the-protected-operation) | Authenticated HTTPS + PostgreSQL write/replay | Base → [Generate](#generate-the-http-bindings) |
+| [Invitations + Jobs](#add-a-local-job) | Protected write + local River/Resend mail | Base → Jobs → [Extension](#use-the-selected-extension) |
+| [Invitations + Events](#record-an-event-for-another-service) | Protected write + Outbox (+ optional split mail service) | Base → Events → [Extension](#use-the-selected-extension) |
+| [Display cache](#add-an-optional-display-cache) | Optional Valkey cache-aside beside PostgreSQL | Add to any product serving a public delay-tolerant card |
 
-These recipes create a fresh module. In an existing product, reuse its shared packages and [port the relevant changes](#port-a-fix) without overwriting local edits or applied migrations.
-
-Use Bash with Perl, Go and the [pinned generators](#set-up-the-tools) on PATH. Start in the template root. Keep the same shell for the selected blocks. The following creates a fresh product outside the checkout. The license and module files preserve notices and initial dependency versions.
+* **Scope:** Take the recipe's minimal packages (+ portable tests), or run [Include the whole library](#include-the-whole-library) before rewriting imports so services share one copy while starting only needed components. In existing products, reuse shared packages and [port fixes](#port-a-fix) without overwriting local edits or applied migrations.
+* **Prereqs:** Bash, Perl, Go, and [pinned generators](#set-up-the-tools) on `PATH`. Run selected blocks in one shell from the template root:
 
 ```bash
 set -e
@@ -32,11 +36,11 @@ svc=examples/$name
 cp -R "$svc" "$product/examples/"
 ```
 
-Continue with [generation](#generate-the-http-bindings). After the build, run `go run ./examples/standalone/cmd/standalone` in the product (or pass `-f <path>` explicitly if you move the service out of `examples/standalone`) and repeat the [first request](../../README.md#first-request). Add a lower bound in [Double](../../examples/standalone/internal/logic/doublelogic.go) and test the boundary and one value below it. The operation needs no database, peer or broker.
+Run [generation](#generate-the-http-bindings), start `go run ./examples/standalone/cmd/standalone` (pass `-f <path>` if moved out of `examples/standalone`), and repeat the [first request](../../README.md#first-request). Test customization by adding a lower bound in [`Double`](../../examples/standalone/internal/logic/doublelogic.go) (verify boundary and one below).
 
 ### Take the protected operation
 
-The [Invitations API](../../examples/invitations/README.md) authenticates a Bearer token and checks current access before saving or replaying a decision. The [browser flow](../../examples/browser-confirm/) serves a separate operation. Start with the [common copy](#use-a-pattern-in-a-product), then take the following base. Add **at most one** extension before generation.
+[Invitations](../../examples/invitations/README.md) checks a Bearer token and current access before writing or replaying ([browser flow](../../examples/browser-confirm/) is separate). Copy the base below, then add **at most one** extension before generation.
 
 #### Persist invitations in PostgreSQL
 
@@ -52,11 +56,11 @@ cp deploy/postgres.sql "$product/deploy/"
 role=$svc
 ```
 
-For the base API, [go straight to generation](#generate-the-http-bindings). Goose belongs in the migration command. Telemetry stays disabled by default, and the API starts without a collector, broker or browser session.
+Base API only: jump to [generation](#generate-the-http-bindings) (Goose stays in `migrate`; telemetry defaults off; starts without collector, broker, or browser session).
 
 #### Add a local job
 
-Take the [River mail example](../../examples/invitations/jobs/) to record a durable mail obligation alongside the invitation. The copy includes a [worker command](../../examples/invitations/jobs/cmd/worker/) wired to the shared [local Resend worker](../../internal/platform/mail/resendworker/) with its own PostgreSQL login and [Resend HTTPS client](../../internal/platform/mail/README.md). The product chooses the recipient policy, templates and provider settings.
+Copies [River mail](../../examples/invitations/jobs/) + [worker](../../examples/invitations/jobs/cmd/worker/) wired to [resendworker](../../internal/platform/mail/resendworker/) (dedicated PostgreSQL login, [Resend client](../../internal/platform/mail/README.md); product owns recipient policy, templates, provider settings):
 
 ```bash
 role=$svc/jobs
@@ -64,11 +68,11 @@ cp -R "$role" "$dst/"
 cp -R "$p"/{jobs,mail,providerhttp,recovery} "$product/$p/"
 ```
 
-Continue with [the selected extension](#use-the-selected-extension).
+Continue to [Use the selected extension](#use-the-selected-extension).
 
 #### Record an event for another service
 
-Take just the [producer side](../../examples/invitations/events/) to record an immutable publication and a River job. The API can commit while JetStream is offline. Deploy a relay (`events/cmd/worker`) and a consuming service separately — for example the [event-driven mail service](../../examples/invitations/events/mail/README.md) with [`rpc/mailserver`](../../examples/invitations/rpc/mailserver/server.go) (verified in [`TestInvitationEventMailAdoption`](../../tests/adoption/event_mail_adoption_test.go)). See [Outbox](../../internal/platform/outbox/README.md) and [Inbox](../../internal/platform/inbox/README.md) for the corresponding worker and acknowledgement contracts.
+Copies the [producer](../../examples/invitations/events/) (immutable publication + River job; commits with JetStream offline). Deploy relay (`events/cmd/worker`) and consumers separately — e.g. [event-driven mail](../../examples/invitations/events/mail/README.md) with [`rpc/mailserver`](../../examples/invitations/rpc/mailserver/server.go) ([`TestInvitationEventMailAdoption`](../../tests/adoption/event_mail_adoption_test.go)); contracts in [Outbox](../../internal/platform/outbox/README.md) and [Inbox](../../internal/platform/inbox/README.md):
 
 ```bash
 role=$svc/events
@@ -80,7 +84,7 @@ cp -R "$p/outbox/record" "$product/$p/outbox/"
 cp -R "$p/jobs"/{enqueue,migrate} "$product/$p/jobs/"
 ```
 
-To run the [separate mail service](../../examples/invitations/events/mail/README.md) as well, add these directories after the producer copy and before generation. The Invitations service hosts the mail source. The subscriber and mail worker own a different database. Copy just the preparation package from local Jobs to reuse the invitation templates.
+Optional [split mail service](../../examples/invitations/events/mail/README.md) (Invitations hosts mail source; subscriber/worker own a separate DB; reuses `jobs/prepare` templates) — add before generation:
 
 ```bash
 mkdir -p "$dst/rpc" "$dst/jobs" "$product/$p/inbox"
@@ -96,7 +100,7 @@ cp -R "$p/outbox"/{relay,repair} "$product/$p/outbox/"
 
 #### Add an optional display cache
 
-Copy the Valkey client, display cache mechanism and server config into a product that serves a public, explicitly delay-tolerant card alongside its authoritative PostgreSQL paths. See [display cache-aside](../../internal/platform/redis/display/README.md) and [Notes](../../examples/notes/internal/notes/display.go) for wiring, pool reservation (`Postgres.MaxConns >= 2` with `MaxInFlight < Postgres.MaxConns`) and post-commit invalidation. Leave `examples/notes/integration` and `tests/fixtures/` outside the product.
+Adds Valkey cache-aside ([display cache](../../internal/platform/redis/display/README.md), [Notes wiring](../../examples/notes/internal/notes/display.go)). Keep `Postgres.MaxConns >= 2`, `MaxInFlight < Postgres.MaxConns`, and post-commit invalidation; omit `examples/notes/integration` and `tests/fixtures/`:
 
 ```bash
 mkdir -p "$product/deploy"
@@ -106,29 +110,27 @@ cp deploy/valkey.conf "$product/deploy/"
 
 #### Use the selected extension
 
-Keep the base and extension directories intact. Run the selected migrator from `examples/invitations`. It reads both migration directories in version order and checks both `verify.sql` files. Jobs and Events each supply version 00003. Choose one. For a fresh product, continue to [generation](#generate-the-http-bindings).
+Keep base and extension directories intact; run the migrator from `examples/invitations` (applies both migration dirs in version order and runs both `verify.sql`). **Jobs and Events both supply version `00003` — pick one.** Proceed to [generation](#generate-the-http-bindings).
 
-**Adding delivery later.** With only the base packages, `go mod tidy` removes River. A full library copy retains it. If River is absent, run this once in the product module after copying the extension and rewriting imports, before the next tidy. If the product already uses River, review its versions against the [pinned migration plan](../../internal/platform/jobs/migrate/river.go).
+**Adding delivery later:** `go mod tidy` drops River from base-only copies (whole-library keeps it). If absent, run once after copying the extension and rewriting imports, before tidying (existing River users: check [`river.go`](../../internal/platform/jobs/migrate/river.go)):
 
 ```bash
 go get github.com/riverqueue/river{,/riverdriver/riverpgxv5}@v0.51.2
 ```
 
-Preserve applied SQL. Provision the worker role and check the new migration plan against the existing database before enabling either writer. Existing invitations retain their original decisions. Adding a producer affects new writes.
+Preserve applied SQL, provision the worker role, and inspect `--plan` before starting writers (existing invitations keep prior decisions; new producer affects new writes).
 
 ### Include the whole library
 
-For a fresh product taking all of `internal/platform`, run this once from the template root after copying the example. Skip this step for a selected subset.
+Optional: run once from the template root to copy all of `internal/platform` (including portable tests and reference SQL) under one product tree; skip for a subset. Contracts, configs, migrations, and competing `00003` extensions stay separate choices.
 
 ```bash
 cp -R "$p/." "$product/$p/"
 ```
 
-This copies the library, including its portable tests and reference SQL. Keep one copy under the product root and import it from the commands that need it. Choose application contracts, configuration, migration history and processes separately. For example, the two Invitations extensions still supply competing migration versions even when both sets of library packages are available.
-
 ### Generate the HTTP bindings
 
-If you chose the [whole library](#include-the-whole-library), finish copying it before switching to the new module. The remaining steps use only the product, installed tools and module dependencies. Change the import prefix in Go files, Protobuf `go_package` options and Buf configurations together.
+Finish any [whole-library copy](#include-the-whole-library) first, then rewrite Go imports, `.proto` `go_package`, and `buf.gen.yaml` together:
 
 ```bash
 cd "$product"
@@ -145,9 +147,7 @@ fi
 
 #### Regenerate HTTP routes and types
 
-Run this Bash block from the product module root after each HTTP contract edit with goctl v1.11.0 on PATH. The copy steps above set `name` and `svc`. For a new product, set them to the contract basename and module-relative service directory, for example `name=appointments` and `svc=services/appointments`. Use `svc=.` for a single contract at the module root.
-
-The temporary workspace keeps goctl scaffolding and backups outside the product. Its physical path lets Go and goctl agree on the module through symlinks. Separate home and temp directories keep Go from ignoring the staged `go.mod`.
+Run from the product root after HTTP contract edits with `goctl` v1.11.0 on `PATH` (`name` = contract basename, `svc` = module-relative dir, e.g. `name=appointments`, `svc=services/appointments`, or `svc=.` at root). Physical-path staging with isolated `HOME`/`TMPDIR` keeps backups out of the repo and avoids symlink/module mismatches:
 
 ```bash
 (
@@ -177,7 +177,7 @@ The temporary workspace keeps goctl scaffolding and backups outside the product.
 )
 ```
 
-After generation succeeds, review both files and verify the product.
+Review generated files, keep them with `go.mod`/`go.sum`, drop local `replace` directives, and verify (in this template checkout, use [Just](../../dev/README.md#mapping-goctl-to-this-repository)):
 
 ```bash
 go mod tidy
@@ -186,15 +186,12 @@ go test -mod=readonly -count=1 ./...
 go build -mod=readonly ./...
 ```
 
-Keep the generated files, `go.mod` and `go.sum`. Review the resolved dependencies and remove any local replacements. Use the same Buf command after changing an event. In the template checkout, [use Just](../../dev/README.md#mapping-goctl-to-this-repository) for regeneration.
-
-The [paired Standalone adoption test](../../tests/adoption/library_adoption_test.go) verifies both adoption paths (whole `internal/platform` and selected packages with portable tests) side by side, alongside the [Invitations adoption test](../../tests/adoption/invitations_adoption_test.go) and [Payments standalone adoption test](../../examples/payments/integration/payment_adoption_test.go). Their [module](../../tests/fixtures/adoptiontest/modules.go) and [nested `go test -json`](../../tests/fixtures/adoptiontest/events.go) helpers check the resulting modules, binaries and exact executed tests. Keep these helpers in the template test suite.
-
-With the whole library, `go mod tidy` accounts for packages and tests outside the chosen command. Review those dependencies as part of the product's maintenance cost. Inspect the command separately with `go list -deps` and the built binary with `go version -m`. For example, Standalone should still answer the [first request](../../README.md#first-request) without a database or broker.
+* **Adoption tests:** [`library_adoption_test.go`](../../tests/adoption/library_adoption_test.go) (whole vs selected), [`invitations_adoption_test.go`](../../tests/adoption/invitations_adoption_test.go), and [`payment_adoption_test.go`](../../examples/payments/integration/payment_adoption_test.go) check modules, binaries, and nested `go test -json` via [`modules.go`](../../tests/fixtures/adoptiontest/modules.go) and [`events.go`](../../tests/fixtures/adoptiontest/events.go) (keep in template tests).
+* **Binary audit:** Whole-library `go mod tidy` pulls extra packages; inspect actual deps via `go list -deps` and `go version -m` (Standalone needs no DB/broker).
 
 ### Run and verify the API
 
-For Invitations, build the selected pair in the product module. Use the same service root for all three migration commands. Inspect the linked dependencies. Only the migration command should include Goose. No API needs the NATS client. The base pair also excludes River and browser OAuth.
+Build selected Invitations binaries (run all three migrators from `$svc`; confirm via `go version -m` that only `migrate` links Goose, no API links NATS, and base excludes River + browser OAuth):
 
 ```bash
 bin=$(mktemp -d)
@@ -208,26 +205,23 @@ if [[ "$role" == "$svc/jobs" ]]; then
 fi
 ```
 
-1. Provision a disposable database with the [operator SQL](../../deploy/postgres.sql) and roles from the plan. Follow the [migration procedure](../../internal/platform/postgres/migrate/README.md) with the migration login and `$svc` as working directory. Check the history and grants before [allowing the runtime roles to connect](../operations/release.md#postgresql-artifacts).
-   For Jobs, configure [worker.yaml](../../examples/invitations/jobs/cmd/worker/worker.yaml) with the worker credentials, pool budget and Resend endpoint settings. Start `"$bin/worker" -f "$role/cmd/worker/worker.yaml"` in its own process before enabling the API. After a successful request, verify a completed River job and the accepted or cancelled row in `app.mail_deliveries`. Send TERM to drain.
-2. Fill in [invitations.yaml](../../examples/invitations/cmd/api/invitations.yaml) with the HTTPS key pair, issuer and CA, client ID, audience, team UUID and serving connection. Supply account mapping in `app.invitation_accounts` and current permissions in `app.team_members`. From the product root run `"$bin/api" -f "$svc/cmd/api/invitations.yaml"`.
-3. Exercise the [client contract](../contracts/invitations.md). Expect 401 without a credential, 403 without permission and 201 for an authorized write. Restart, read the returned ID and retry with the original key. Check one invitation, a replayed 201, a 422 for a different permitted address and denial after revocation. Verify any selected obligation separately from its eventual effect.
-4. Change the [recipient rule](../../examples/invitations/internal/svc/email.go), add positive and negative operation tests and regenerate. For example, restrict addresses with a plus sign to the `+invite` suffix and add an optional source field to the request. The template's [independent adoption test](../../tests/adoption/invitations_adoption_test.go) demonstrates the three builds. Keep its credentials, fault injection and [test fixtures](../../tests/fixtures/) outside the product.
-5. When packaging containers for handoff, copy [`build/Dockerfile`](../../build/Dockerfile) and [`.dockerignore`](../../.dockerignore) into the product root and follow the [container build and launch recipes](../../build/README.md) (each command passes its own arguments explicitly; migrators mount `migrations/` and `verify.sql` at `-w /work` with no `-f` flag).
+1. **DB & worker:** Provision/migrate via [`deploy/postgres.sql`](../../deploy/postgres.sql), [trust setup](trust.md), and [migrate](../../internal/platform/postgres/migrate/README.md) before [granting runtime `CONNECT`](../operations/release.md#postgresql-artifacts). For Jobs, configure [`worker.yaml`](../../examples/invitations/jobs/cmd/worker/worker.yaml), start `"$bin/worker" -f "$role/cmd/worker/worker.yaml"` before the API, confirm completed River job + `accepted`/`cancelled` in `app.mail_deliveries`, and drain with `TERM`.
+2. **API:** Configure [`invitations.yaml`](../../examples/invitations/cmd/api/invitations.yaml) (HTTPS pair, issuer/CA, client ID, audience, team UUID, DB), seed `app.invitation_accounts` and `app.team_members`, and run `"$bin/api" -f "$svc/cmd/api/invitations.yaml"`.
+3. **Contract:** Per [Invitations contract](../contracts/invitations.md), verify `401` unauth, `403` forbidden, `201` write; restart, read ID, retry original key (`1` row, replayed `201`, `422` different permitted email, denial after revocation); verify obligations separately.
+4. **Customize:** Edit [`email.go`](../../examples/invitations/internal/svc/email.go) (e.g. allow only `+invite` plus-addressing + optional source field), add tests, and regenerate; omit template fixtures/fault injection ([`tests/fixtures/`](../../tests/fixtures/)).
+5. **Containers:** Copy [`build/Dockerfile`](../../build/Dockerfile) and [`.dockerignore`](../../.dockerignore) per [`build/README.md`](../../build/README.md) (explicit args; migrators mount `migrations/` + `verify.sql` at `-w /work`, no `-f`).
 
 ### Port a fix
 
-Within one product, correct the shared package once, test the affected callers and rebuild the binaries that use it. For a separate product, bring over the fix and its regression test only where the same failure applies. The [paired Standalone adoption test](../../tests/adoption/library_adoption_test.go) exercises this workflow across two services in one product and a selective RED-to-GREEN port into a separate product module with independent business rules.
-
-Reproduce the failure in the product first. For example, test a repeated charset parameter with [the web decoder cases](../../internal/platform/web/json_test.go). Port the matching [decoder](../../internal/platform/web/json.go) change and repeat the mounted request. Expect 415 for the duplicate and a valid response for a single supported charset. Retain the product's rules and configuration.
-
-For a database change, preserve every applied version, name and byte. Test populated data and outstanding work with the old and new binaries. [Invitations migration 00002](../../examples/invitations/migrations/00002_authorization.sql) refuses a populated legacy table. Reconcile text identities and obligations before allowing UUID writers. If an older binary cannot read the new decisions, stop affected writes and [repair forward](../operations/release.md#rollback-and-repair).
+* **Same product:** Fix the shared package once, test callers, rebuild binaries.
+* **Separate product:** Reproduce first, port fix + regression test only, retain local rules/config ([`library_adoption_test.go`](../../tests/adoption/library_adoption_test.go) RED-to-GREEN). Example: duplicate `charset` in [`web/json_test.go`](../../internal/platform/web/json_test.go) / [`web/json.go`](../../internal/platform/web/json.go) → `415` on duplicate, valid on single charset.
+* **Database:** Preserve applied versions, names, and bytes; test populated data and pending work with old + new binaries. [`00002_authorization.sql`](../../examples/invitations/migrations/00002_authorization.sql) rejects populated legacy tables (reconcile text identities/obligations before UUID writers). If older binaries cannot read new decisions, stop writes and [repair forward](../operations/release.md#rollback-and-repair).
 
 ## Work in this checkout
 
 ### Set up the tools
 
-Review [mise.toml](../../mise.toml) and the [tool guide](../../dev/README.md). Use a trusted checkout, Bash, Git, curl, Python 3.11+ and a C compiler for race tests. With mise activated in the shell, run the following from the root.
+Needs trusted checkout, Bash, Git, `curl`, Python 3.11+, and a C compiler for `-race` ([`mise.toml`](../../mise.toml), [`dev/README.md`](../../dev/README.md)). With `mise` active:
 
 ```bash
 mise trust
@@ -236,27 +230,27 @@ just tools
 export PATH="$PWD/.tools/bin:$PATH"
 ```
 
-Use `just tools check` when you only need code generation without `govulncheck`, or point `TOOLS_BIN` to a shared tool directory across sibling worktrees with identical tool pins.
+Use `just tools check` to skip `govulncheck`, or share `TOOLS_BIN` across matching worktrees ([Contributing](contributing.md#branches-and-parallel-agents)).
 
 ### Add an HTTP operation
 
-In [standalone.api](../../examples/standalone/standalone.api) add a handler and route inside the service block, then run `just generate http`.
+Add inside [`standalone.api`](../../examples/standalone/standalone.api) and run `just generate http`:
 
 ```text
     @handler Triple
     post /v1/triple (DoubleRequest) returns (DoubleResponse)
 ```
 
-Implement `TripleHandler` alongside [DoubleHandler](../../examples/standalone/internal/handler/doublehandler.go). Reuse envelope checks and problem responses. Require the value, widen to int64 before multiplication and test signed values, zero, boundaries and missing input. The [operation test](../../examples/standalone/internal/handler/operation_test.go) should see 15 for 5 and a 400 problem for duplicate keys.
+Implement `TripleHandler` beside [`DoubleHandler`](../../examples/standalone/internal/handler/doublehandler.go) (reuse envelope/problem helpers, require value, widen to `int64` before multiplying; test signed/zero/boundaries/missing — [`operation_test.go`](../../examples/standalone/internal/handler/operation_test.go) expects `15` for `5`, `400` on duplicate keys).
 
 ### Add a unary operation
 
-For a separate service, edit [rates.proto](../../examples/rpc/api/proto/rates/v1/rates.proto). Run `just generate`, inspect the generated dispatch and implement the requested method. Update the [caller](../../examples/rpc/quotes/internal/clients/rates.go) with the request context and response checks. See [RPC](../../examples/rpc/README.md) for shared deadlines, required versus optional answers and connection ownership. Test actual mixed-version calls before a product rollout.
+Edit [`rates.proto`](../../examples/rpc/api/proto/rates/v1/rates.proto), run `just generate`, implement the server method, update [`clients/rates.go`](../../examples/rpc/quotes/internal/clients/rates.go) (context + response checks), follow [RPC](../../examples/rpc/README.md) (deadlines, required/optional replies, connection ownership), and test mixed-version calls.
 
 ### Add storage or messaging
 
-Choose the data owner. Apply the [PostgreSQL procedure](../../internal/platform/postgres/README.md) before starting writers. Check the transaction, retries and shutdown with real dependencies. For work that must survive a restart follow the [Messaging examples](../architecture/messaging/product.md). [Check outstanding work](../architecture/messaging/product.md#retire-a-process) before retiring a process.
+Assign data owner, apply [PostgreSQL](../../internal/platform/postgres/README.md) before starting writers, and test tx/retries/shutdown against real deps. For restart-durable work follow [Messaging](../architecture/messaging/README.md) and [check outstanding work](../architecture/messaging/operations.md#retire-a-process) before retiring a process.
 
 ### Verify a change
 
-Run the closest package test first. Check regenerated outputs with `python3 -IB dev/generate.py check`. Use `just check` for the Docker-free suite and `just test-integration` for disposable dependencies. See [test ownership](../../tests/README.md#test-ownership) and [workflow scope](../../.github/workflows/README.md) for provider and image checks.
+Run closest package tests first, check generation via `python3 -IB dev/generate.py check`, run `just check` (Docker-free) and `just test-integration` (disposable deps). Scope: [test ownership](../../tests/README.md#test-ownership), [workflows](../../.github/workflows/README.md).

@@ -1,41 +1,38 @@
 # Quarantine, reconciliation and recovery
 
-[Messaging guide](README.md) · [Failure matrix](failures.md) · [Retention budgets](operations.md) · [Restore acceptance](verification.md)
+[Messaging guide](README.md) · [Contracts](contracts.md) · [Delivery](delivery.md) · [Operations](operations.md) · [Restore runbook](../../operations/restore.md)
 
-The subscriber owns each required effect until it can show an applied effect, a verified prior outcome or an authorized disposition. Keep all other cases visible as unresolved. See the [local checks and deployment exercises](../../operations/restore.md) before relying on these procedures.
+Subscribers own every required effect until they prove an applied effect, verified prior outcome, or authorized disposition; all other cases stay visibly unresolved. CLI procedures live in [reconcile](../../../internal/platform/inbox/reconcile/README.md) and [Audit](../../../examples/messaging/audit/README.md) ([controlled redrive](../../../examples/messaging/audit/README.md#controlled-redrive)).
 
-## What survives a restart
+## Durable authority and failure taxonomy
 
-| Boundary | Durable authority and next action |
+| Boundary | Durable authority & action |
 | --- | --- |
-| Orders commits, reply lost | The owner database holds the winning draft, saved response and River obligations together. A permitted retry uses the same scoped key and intent to recover the reply. A divergent restore can lose that history. Fence disputed keys until the owner establishes the original decision. |
-| Relay sends, PubAck or completion lost | River can retry the same authorized job, ID and bytes. A stream may contain more than one physical copy. A matching PubAck proves broker acceptance only. After exhaustion, the [Orders operator](../../../tests/compatibility/jobs/README.md#orders-operator-procedure) compares the saved decision, retained stream and downstream results before authorizing a retry or disposition. |
-| Audit commits, ACK lost | The Inbox identity and local effect commit together. Redelivery with identical content can acknowledge the existing outcome. A conflict goes to quarantine. A required follow-up must be in the same commit or a crash could lose it. |
-| Last pull fails, notice lost | The [independent scan](../../../internal/platform/inbox/reconcile/README.md) compares retained originals with subscriber evidence even when the handler has stopped. It captures missing work for authorized repair. Expired or conflicting evidence stays unresolved. |
-| Provider accepts, reply lost | A provider owns its external outcome. Preserve the attempt and reference, stop further sends and compensation, then inquire under that reference. An absent local result cannot prove provider failure. For transactional email recovery see [mail recovery](../../../internal/platform/mail/recover/README.md); follow the [provider exercise](../../operations/restore.md#qualify-the-deployment) for the actual integration. |
+| Orders commits, reply lost | Owner DB holds draft, saved reply, River jobs; retry under `K` recovers reply; fence disputed keys on divergent restore |
+| Relay sends, `PubAck`/completion lost | River retries identical job/`E`/bytes; post-exhaustion [Orders operator](../../../tests/compatibility/jobs/README.md#orders-operator-procedure) compares decision, stream, and subscriber evidence |
+| Audit commits, ACK lost | Inbox + effect commit together; identical redelivery re-ACKs, conflict quarantines; mandatory follow-ups share tx |
+| Last pull fails, notice lost | [Independent scan](../../../internal/platform/inbox/reconcile/README.md) compares retained stream against subscriber DB even with handler stopped |
+| Provider accepts, reply lost | Provider owns outcome; keep reference, stop sends/compensation, inquire by reference ([mail recovery](../../../internal/platform/mail/recover/README.md), [provider exercise](../../operations/restore.md#qualify-the-deployment)) |
 
-**Rebuildable views.** If the only promise is the latest state, an owner can rebuild from an authoritative snapshot plus changes after its verified revision. Fence or mark the view stale during rebuild and check it before serving. This gives up proof of each intermediate transition and can cost a full reload. Audit needs every fact. The [Projection example](../../../examples/messaging/projection/) owes a continuation for every accepted revision, so it parks successors and recovers predecessors. Replacing either history with current state would hide missing work.
-
-## Choose a recovery path
+**Rebuildable views vs history-bearing subscribers:** Latest-state views can reload from an authoritative snapshot + post-revision changes while fenced/marked stale, giving up proof of intermediate transitions. Audit needs every fact and [Projection](../../../examples/messaging/projection/) owes a continuation per revision (parking successors, recovering predecessors)—reloading current state hides missing work.
 
 | Failure | Response |
 | --- | --- |
-| Transient outage with known rollback | Bounded retry, delayed NAK where applicable |
-| Unknown COMMIT, PubAck or provider outcome | Reconcile under the original identity |
-| Permanently invalid payload or ambiguous headers | Retain a complete copy in restricted quarantine |
-| Unsupported version | Quarantine and check reader rollout |
-| Conflicting reuse of an identity | Preserve both records and involve the producer |
-| Missing predecessor | Park and recover the causal gap |
-| Wrong permissions, missing stream or systemic failure | Stop or limit the affected path and repair infrastructure |
-| River discarded or JetStream MaxDeliver | Transfer the outstanding obligation to a named recovery owner |
+| Transient outage, known rollback | Bounded retry, `NakWithDelay` where applicable |
+| Unknown `COMMIT`, `PubAck`, or provider outcome | Reconcile under original identity |
+| Permanently invalid payload or ambiguous headers | Commit full copy to restricted quarantine pre-`Term` |
+| Unsupported version | Quarantine; check reader rollout |
+| Conflicting identity reuse | Preserve both records; involve producer |
+| Missing predecessor | Park successor; recover causal gap |
+| Bad permissions, missing stream, systemic outage | Stop/limit affected path; fix infra |
+| River discarded or JetStream `MaxDeliver` | Transfer obligation to named recovery owner |
 
-A surge in failures may be a deployment problem. [Zalando's incident report](https://engineering.zalando.com/posts/2026/12/fabric-event-streams.html) describes 26 minutes of gateway misrouting that produced 404 responses for valid messages. Treating them as poison diverted good traffic and amplified work. Alert on shared failure patterns separately from single malformed records.
+Alert shared failure patterns separately from single malformed records: [Zalando's December 2026 report](https://engineering.zalando.com/posts/2026/12/fabric-event-streams.html) documents 26 minutes of gateway misrouting returning `404` for valid messages—treating systemic faults as poison diverted good traffic and amplified recovery work.
 
 ## Retain the originals
 
-**Producer.** Keep exhausted River rows with versioned arguments, original bytes, route, attempts and status. Use restricted inspection and a durable decision log. Avoid a second producer quarantine containing the same payload. Before retry, check status, business decision, any confirmed publication and any external outcome. [JobRetryTx](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L1669-L1692) can record the operator decision and re-enable a job atomically. It can re-enable several terminal states and leaves running jobs untouched. Restrict its use to authorized cases and verify the returned result. A normal buyer request cannot initiate it.
-
-**Consumer.** Capture enough data to recover after the broker copy expires. The [Audit schema and redrive journal](../../../examples/messaging/audit/migrations/) retain the following evidence.
+* **Producer:** Retain exhausted River rows (versioned args, bytes, route, attempts, status) + durable decision log (no duplicate producer quarantine). Check status, business decision, confirmed publication, and external outcomes before retry. [`JobRetryTx` (`client.go#L1669-L1692`)](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L1669-L1692) records decision and re-enables terminal states atomically (leaves running untouched; operator-only, verify result, never buyer-triggered).
+* **Consumer:** Persist complete originals in [Audit quarantine](../../../examples/messaging/audit/migrations/) before broker expiry:
 
 ```text
 quarantine_id, logical_consumer
@@ -46,21 +43,19 @@ first_seen_at, last_seen_at, attempt_count, recovery_deadline (nullable)
 resolution_state, redrive_id
 ```
 
-Preserve original header spellings and repeated values when available. A malformed message may lack a usable ID. Identify the physical record independently using logical subscriber, source generation and sequence or a stable retained copy ID. Record a new operator-controlled generation when replacing a stream or recovering a divergent history. A sequence alone can point to a different message. Keep the [full multivalue header evidence](contracts.md#preserve-time-and-header-evidence) the transport exposed. Use the same generation for advisory resolution, coverage records and quarantine. An advisory whose generation cannot be established after a restore requires investigation before associating it with a new sequence.
-
-For a permanent failure or a failed final attempt, store the complete copy, commit it, then send Term. Do not terminate on a failed or uncertain copy commit. An already committed copy makes another quarantine attempt safe. Restrict and encrypt stored content, keep sensitive payloads out of alerts and audit inspection, replay and disposal separately.
+Preserve [full multivalue headers](contracts.md#preserve-time-and-header-evidence). Because malformed deliveries may lack `event_id`, key physical copies by `(logical_consumer, stream_generation, stream_sequence)` or retained copy ID. Bump operator-controlled `stream_generation` on stream replacement or divergent restore across advisories, coverage, and quarantine (investigate advisories with unknown generation post-restore). Commit quarantine **before** `Term`—never `Term` on failed/uncertain commit (already-committed copy makes retry safe). Encrypt/restrict copies, omit sensitive payloads from alerts, audit inspection/replay/disposal separately.
 
 ## The lost final delivery
 
-Retain maximum-delivery [advisories](https://docs.nats.io/learn/monitoring/advisories-and-events) on a dedicated `JS_ADVISORIES` stream. The event names the consumer and stream sequence. Retrieve the actual body promptly. A saved pointer may outlive that body.
+Store max-delivery [advisories](https://docs.nats.io/learn/monitoring/advisories-and-events) on `JS_ADVISORIES` and fetch referenced bodies promptly before stream expiry.
 
-Consider `MaxDeliver=2`. The first handler fails. Kill the second before its transaction commits. Lose the advisory and successfully process later messages. The subscriber can now have zero pending, zero ACK pending and no Inbox, effect or quarantine for E, even while the Limits stream still holds E.
+**Counterexample (`MaxDeliver=2`):** Attempt 1 fails; attempt 2 dies before `COMMIT`; advisory is lost; later messages succeed. Durable now shows 0 pending, 0 ACK pending, and no Inbox/effect/quarantine for `E` while the stream still holds `E`.
 
-In NATS Server 2.15.4, [timeout processing](https://github.com/nats-io/nats-server/blob/v2.15.4/server/consumer.go#L6374-L6380) can invoke [hasMaxDeliveries](https://github.com/nats-io/nats-server/blob/v2.15.4/server/consumer.go#L2461-L2485) without another pull. It attempts a one-time advisory and removes the sequence from pending. [Advisory dispatch](https://github.com/nats-io/nats-server/blob/v2.15.4/server/consumer.go#L2037-L2054) may skip sending when there is no interest. Its [outgoing queue](https://github.com/nats-io/nats-server/blob/v2.15.4/server/stream.go#L8593-L8604) does not wait for advisory-stream persistence. [ConsumerInfo](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/consumer_config.go#L41-L65) exposes aggregates. An ACK floor or pending count cannot enumerate missing effects.
+In `nats-server v2.15.4`, [timeout processing (`consumer.go#L6374-L6380`)](https://github.com/nats-io/nats-server/blob/v2.15.4/server/consumer.go#L6374-L6380) calls [`hasMaxDeliveries` (`#L2461-L2485`)](https://github.com/nats-io/nats-server/blob/v2.15.4/server/consumer.go#L2461-L2485) without another pull, emits a one-time advisory, and deletes the sequence from pending; [advisory dispatch (`#L2037-L2054`)](https://github.com/nats-io/nats-server/blob/v2.15.4/server/consumer.go#L2037-L2054) can skip without interest; its [outgoing queue (`stream.go#L8593-L8604`)](https://github.com/nats-io/nats-server/blob/v2.15.4/server/stream.go#L8593-L8604) does not await advisory-stream persistence; [`ConsumerInfo` (`consumer_config.go#L41-L65`)](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/consumer_config.go#L41-L65) reports aggregates only.
 
 ### Why AckFloor cannot bound the scan
 
-Keep sequence 1 pending with a delayed NAK. Deliver sequence 2 to its limit, kill its last handler and lose the advisory. Removing 2 leaves 1 pending. [moveAckFloor](https://github.com/nats-io/nats-server/blob/v2.15.4/server/consumer.go#L4040-L4053) can leave the floor at zero, hiding 2 until 1 finishes. In the other direction a timed-out handler can still commit after the broker advances its floor. Treat AckFloor as a diagnostic. Check the whole retained interval up to a fixed LastSeq using the original subscription start and filter.
+Hold seq 1 pending via delayed NAK, exhaust seq 2 to `MaxDeliver`, kill its last handler, and lose its advisory. Removing 2 leaves 1 pending, pinning [`moveAckFloor` (`consumer.go#L4040-L4053`)](https://github.com/nats-io/nats-server/blob/v2.15.4/server/consumer.go#L4040-L4053) at `0` and hiding 2 until 1 finishes. Conversely, a timed-out handler can still commit after `AckFloor` advances. Treat `AckFloor` as diagnostic only; scan the full retained interval to captured `LastSeq` using subscription start and filter.
 
 ## Reconcile independently
 
@@ -81,26 +76,22 @@ flowchart TD
     R --> V[Prove local outcome before closing]
 ```
 
-1. Run a subscription-owned command such as `audit/audit-reconcile` independently of the consumer and its restart loop. Schedule it externally for the fixture. Monitor the last completed pass, its duration, covered source generation and earliest unresolved deadline from outside the handler. Read broker data without holding an open database transaction. Use short transactions for durable observations and decisions. No cross-service SQL is needed.
-2. Persist the agreed inclusive subscription start, filter and source generation at provisioning. Read FirstSeq and capture LastSeq at the beginning of each pass. Do not count pre-subscription messages as failures. Detect a generation change before reusing prior coverage.
-3. For an advisory use exact `GetMsg(ctx, sequence)`. For a small filtered stream use [WithGetMsgSubject](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/jetstream_options.go#L127-L135). It finds the next matching sequence at or after the requested position. Advance from the returned sequence plus one and stop at the captured upper bound. Distinguish an exhausted range from a failed lookup.
-4. For each eligible original, compare the committed Inbox content, durable pending gaps and quarantine records. A mismatched duplicate still needs its own evidence. Revisit recent messages that could still be active.
-5. After the allowed processing interval, capture missing outcomes idempotently before expiry. Absence identifies unresolved work and does not prove that the broker exhausted deliveries. Recheck the Inbox when authorizing repair. A slow handler can still win.
-6. On small histories repeat the whole retained scan. A largest-seen checkpoint can skip earlier unresolved messages. Introduce bounded ranges with explicit unresolved positions only if measured scan duration threatens retention.
-7. Before declaring coverage, reread FirstSeq and the generation. If 100 expired between reading FirstSeq=100 and receiving 101, returning 101 or no match does not prove coverage of 100. Record any newly unverifiable interval. On a generation change abandon the pass and reconcile the histories. Never advance past unresolved work solely because a larger sequence was seen.
-8. For an expired original, consult the producer's retained history through its owner. For an inaccessible source, mark the pass incomplete and retry within the capture deadline. A failed lookup is insufficient evidence of expiry. A scan of surviving broker records cannot discover a publication lost from every available copy.
+Run `audit/audit-reconcile` ([reconcile README](../../../internal/platform/inbox/reconcile/README.md)) outside the consumer restart loop; monitor last pass, duration, generation, and earliest unresolved deadline externally. Read JetStream outside SQL txs, write via short txs, no cross-service SQL:
+
+* Persist inclusive start, filter, and `stream_generation` at provisioning; capture `FirstSeq`/`LastSeq` at pass start; skip pre-subscription messages; detect generation change before reusing coverage.
+* Use exact `GetMsg(ctx, seq)` for advisories and [`WithGetMsgSubject` (`jetstream_options.go#L127-L135`)](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/jetstream_options.go#L127-L135) for small filtered streams (advance `seq + 1` to `LastSeq`; distinguish exhausted range from lookup error).
+* Compare against Inbox, parked gaps, and quarantine; revisit active window; capture missing outcomes idempotently post-grace (absence ≠ exhaustion—slow handler may still commit, so recheck Inbox before repair). Repeat full retained scan on modest histories (largest-seen checkpoints skip earlier gaps).
+* **Mid-scan expiry:** Reread `FirstSeq` and generation before recording coverage. If `FirstSeq` moves `100 → 101` mid-scan, reading `101` or no match does not prove coverage of `100`—record an unverified range; abandon pass on generation change. Consult producer owner for expired originals; mark lookup errors incomplete and retry before capture deadline (failed lookup ≠ expiry; scans cannot recover events lost from every copy).
 
 ## Unverified history
 
-Keep durable coverage evidence per logical consumer, generation and filter. Record the subscription start and the boundary of the last completed pass together with outstanding positions still awaiting normal processing or capture. A maximum sequence alone is insufficient. A completed pass means every eligible position was accounted for, including any explicitly recorded uncertainty. It does not resolve those uncertainties.
+Track coverage per `(logical_consumer, stream_generation, filter)` with start, last completed pass boundary, and active unresolved positions (`app.inbox_reconcile_gaps`: logical consumer, stream, generation, filter, positive ordered inclusive `from`/`to`, detection time, reason, state, resolver, resolution time, note). Completed passes account for all eligible positions—including recorded uncertainty—without resolving them.
 
-Use `app.inbox_reconcile_gaps` or an equivalent owner record. Store logical consumer, stream, generation, filter, inclusive from/to sequences, detection time, reason, state, resolver, resolution time and note. Require positive ordered bounds. Make repeated observations idempotent and avoid losing earlier unresolved positions. Use a single interval for a lost range. If verified coverage ends at 100 and FirstSeq is 500, account for the unverified part of 101–499 excluding already proven decisions and pre-subscription history. The range is an upper bound on possible affected positions in a filtered stream. It cannot establish 399 lost effects.
-
-Treat an exact expired advisory reference as a one-position case. A filtered read can also skip unrelated subjects. Never infer loss from a sequence jump alone. Keep source coverage gaps separate from missing business revisions. Alert on open count, oldest age and approaching expiry. Close only with proof from surviving records or an authorized, documented disposition of residual uncertainty. Reopening traffic cannot rely on an unexplained gap.
+Collapse lost spans idempotently: verified coverage ending at `100` with `FirstSeq=500` records the unverified subset of `101–499` excluding proven decisions and pre-subscription history (upper bound in filtered streams, not proof of 399 lost effects). Expired advisory = 1-position case; filtered sequence jumps ≠ loss; separate source gaps from missing business revisions. Alert on open count, oldest age, expiry margin; close only on surviving proof or authorized disposition; never reopen traffic over unexplained gaps.
 
 ## Controlled redrive
 
-Find the original, reconcile any existing effect, repair the cause and authorize a bounded set. Record actor, reason, old identity, scope, attempt budget and date. Allow one active recovery decision, retaining evidence across operator interruption. Run a canary, compare persisted outcomes and only then increase speed within spare capacity. Stop on recurrence, provider uncertainty or unresolved causal gaps. Forbid automatic replay of malformed envelopes and conflicting identities. Require producer investigation and explicit disposition. Never repair evidence in place.
+Locate original, reconcile effects, fix root cause, authorize bounded canary within spare capacity (actor, reason, old ID, scope, attempt budget, date; see [audit-redrive](../../../examples/messaging/audit/README.md#controlled-redrive)). Stop on recurrence, provider uncertainty, or unresolved causal gaps. Never auto-replay malformed/conflicting records or edit evidence in place (business corrections are new linked facts).
 
 ```mermaid
 stateDiagram-v2
@@ -115,41 +106,14 @@ stateDiagram-v2
     Investigating --> ResolvedDiscarded: Owner disposition recorded
 ```
 
-1. **Admit.** Atomically claim an open case and save a unique attempt ID, actor, time, authorization and consumed budget before dispatch. A strict limit counts starts even after a crash. Retain the original reason, evidence and attempt history. Recover stale requests by reconciling that attempt first.
-2. **Apply.** In one local transaction lock the case, require the same active attempt, enter the ordinary Inbox path, apply the local effect and required follow-up, and mark the case resolved with time and actor. A matching earlier decision permits closure without another effect. Require the conditional closure update to succeed or roll back. A mismatch keeps the case open.
-3. **Known rollback.** In a separate short transaction record the sanitized failure and return to investigation only if that attempt still owns the open case. Do not increment the same attempt twice. A crash before this write leaves a visible started attempt.
-4. **Unknown outcome.** On a lost COMMIT reply, read case, attempt, Inbox, effect and continuations on the authoritative store. Allow an earlier writer to settle or exclude it under the case lock. Record uncertainty conditionally without overwriting a committed closure. Never treat a single missing result as proof of rollback. If River has cleaned up a completed continuation, keep the attempt open and seek archived evidence. Record a conflict only when retained evidence contradicts the expected transition. Reconcile any provider action separately.
-5. **Disposition.** A discard requires actor, timestamp, reason and an account of affected dependents. It cannot erase the original record or count as a successful application.
+1. **Admit:** Atomically claim open case + persist unique attempt ID, actor, time, authorization, consumed budget pre-dispatch (counts starts even after crash); reconcile stale requests first.
+2. **Apply:** One local tx locks case, checks active attempt ID, runs normal Inbox + effect + mandatory follow-up, and conditionally marks resolved (matching prior decision closes without re-applying; failed conditional update rolls back).
+3. **Known rollback:** Separate short tx records sanitized failure and returns to `Investigating` only if attempt still owns open case (never double-increment).
+4. **Unknown outcome:** On lost `COMMIT` reply, inspect case, attempt, Inbox, effect, and continuations on primary under case lock; record uncertainty conditionally without overwriting committed closure, never treat one missing row as rollback, keep open if River already cleaned completed continuation, record conflict only on contradiction, reconcile providers separately.
+5. **Disposition:** Discard logs actor, timestamp, reason, affected dependents; never erases original or counts as applied.
 
-Replay the saved message through the normal validation, authorization, revision checks and Inbox of the affected logical subscriber. Preserve ID, route, attributes and original bytes. A public republish could wake unrelated successful consumers or be suppressed entirely by broker deduplication. [Monzo describes the same selective recovery concern](https://monzo.com/blog/how-we-built-a-queue-on-top-of-kafka). Count redrives across transport attempts to avoid a poison loop. Once an Inbox transaction commits a mail obligation in `app.mail_deliveries`, repeated event deliveries or Inbox redrives must acknowledge the existing receipt without resuming or resetting an uncertain or failed mail delivery; recover mail deliveries independently through [mail recovery](../../../internal/platform/mail/recover/README.md).
-
-A business correction is a new, authorized fact linked to the old one. Never edit payload under its former ID. Verify a committed effect, a prior matching decision, confirmed compensation or authorized rejection before closing quarantine. Check dependent waiting work. If release of a blocked successor would be unsafe, keep that entity blocked.
+**Selective replay & mail invariant:** Replay through affected subscriber's normal validation/auth/revision/Inbox keeping original ID, route, attrs, and bytes—public republish wakes unrelated consumers or gets dropped by dedup ([Monzo selective recovery](https://monzo.com/blog/how-we-built-a-queue-on-top-of-kafka)). Count redrives across transport attempts to prevent poison loops. Once an Inbox tx commits a mail obligation in `app.mail_deliveries`, repeated deliveries or Inbox redrives must ACK the existing receipt without resuming or resetting an uncertain/failed mail delivery; recover mail via [mail recovery](../../../internal/platform/mail/recover/README.md). Recheck blocked successors before releasing them.
 
 ## Restore independently backed-up stores
 
-Use the [deployment owner's restore procedure](../../operations/restore.md). Restore each owner's business state with its replay records, River jobs and publication evidence, Inbox, effects, quarantines, pending gaps and recovery decisions as applicable. Preserve permissions, configuration, approved manifests and the decoders required by the recovered history. Use encrypted off-host backups. [PostgreSQL PITR](https://www.postgresql.org/docs/18/continuous-archiving.html) restores a cluster timeline. To recover one service on a shared server restore a copy in isolation and validate extraction. [JetStream recovery](https://docs.nats.io/learn/backup-recovery/disaster-recovery) has an independent history.
-
-```mermaid
-flowchart LR
-    O[Orders at T1] --> R[Isolated reconciliation]
-    J[JetStream at T2] --> R
-    A[Audit at T3] --> R
-    X[External provider history] --> R
-    R --> D{Sufficient evidence?}
-    D -->|Yes| F[Recover proven missing work]
-    D -->|No| H[Fence disputed effects and escalate]
-    F --> V[Check results and grants]
-    V --> P[Resume traffic gradually]
-```
-
-| Restored difference | Risk and required action |
-| --- | --- |
-| Producer behind the stream | Events survived a lost decision. Reconcile with subscribers and journals before accepting another K |
-| Stream behind the producer | Compare confirmed jobs with retained messages. Recover missing bytes from jobs or archive, republish using original IDs and check actual results |
-| Consumer database behind broker progress | A durable cursor may skip lost effects. Open a recovery consumer at a verified earlier boundary under the same logical Inbox identity |
-| Durable cursor behind Inbox | Keep the restored ledger, compare content and suppress repeats |
-| Quarantine behind the source | Reconcile saved copies and the operator journal before reissuing work |
-| Provider ahead of the local store | Fence external sends and resolve by the original provider reference |
-| Histories cannot establish the truth | Record known or potential loss, preserve disputed evidence and require owner disposition |
-
-Close affected admissions, suspend claims, redrives and outgoing effects, and exclude previous writers including delayed owners. Preserve surviving records. Restore in isolation, verify versions, grants, stream settings and reader support. Compare owner-produced exports of decisions, publications, receipts and provider outcomes. Rebuild disposable caches after discontinuity. Repair only proven gaps, list every remaining unknown and test a limited restart. Restore traffic with owner agreement after measuring loss and recovery time. A backup alone establishes neither RPO nor RTO.
+Follow the [restore runbook](../../operations/restore.md) for the full divergence matrix and operator procedure. [PostgreSQL PITR](https://www.postgresql.org/docs/18/continuous-archiving.html) restores a cluster timeline (extract single services from isolated restores on shared servers) while [JetStream DR](https://docs.nats.io/learn/backup-recovery/disaster-recovery) restores an independent broker timeline—Orders (`T1`), JetStream (`T2`), Audit (`T3`), and external providers do not converge automatically. Restore each owner's data, receipts, River jobs, Inbox, effects, quarantines, gaps, decisions, grants, manifests, and decoders from encrypted off-host backups; fence admissions, claims, redrives, external sends, and stale writers; reconcile owner exports in isolation; rebuild disposable caches; repair only proven gaps, record residual unknowns, and measure actual loss and recovery time (backups alone prove neither RPO nor RTO).

@@ -1,21 +1,18 @@
 # Isolated local containers
 
-The [test guide](../tests/README.md) separates local processes, integration checks with disposable dependencies and a representative [image smoke test](../dev/smoke_image.sh). Use a trusted local Docker daemon that can bind the checkout and temporary files. Keep production credentials and data out of these exercises.
+Disposable local configs for `just test-integration` ([tools](../dev/README.md), [tests](../tests/README.md), [image smoke](../dev/smoke_image.sh)). Use a trusted local Docker daemon without production data or credentials; neither suite qualifies a deployment.
 
-## What runs
+| File | Local role | Suite & handoff |
+| --- | --- | --- |
+| [`postgres.sql`](postgres.sql) | Operator, migrator, restricted logins; withhold `CONNECT` until verified | [Data](../tests/data.md) · [Migrations](../docs/operations/release.md#postgresql-artifacts) |
+| [`valkey.conf`](valkey.conf) | Scoped cache credential, commands, and keys (outage leaves authoritative path up) | [Display cache](../tests/data.md#optional-display) |
+| [`nats/`](nats/) | [Broker handoff](nats/README.md) & [local profile](nats/testdata/README.md); verify committed effect, publish, or receipt (ticks only show activity) | [Messaging](../tests/messaging.md) |
 
-Run `just test-integration` from the repository root with the [development tools](../dev/README.md). Integration tests run compiled programs directly or mount them into an existing runtime. The image smoke test separately exercises the [Dockerfile](../build/Dockerfile). Neither exercise qualifies a deployment.
-
-## Data commands
-
-* [Notes and Invitations](../tests/data.md) use disposable PostgreSQL databases, an operator, a migration job and restricted runtime logins. Review the [provisioning SQL](postgres.sql) and [migration handoff](../docs/operations/release.md#postgresql-artifacts) before applying the pattern. Withhold runtime access until the owner verifies the schema and grants.
-* The [display cache](../tests/data.md#optional-display) uses a separate Valkey credential with limited commands and key scope. A cache outage leaves the authoritative path available.
-* [Messaging](../tests/messaging.md) adds separate worker roles and a [disposable JetStream profile](nats/testdata/README.md). Check the committed effect, original publication or subscriber receipt after interruption. A timer tick only proves activity.
-
-For a real service the operator supplies isolation, credentials, trust roots, approved endpoints, storage, backup and recovery. Follow the [protected runtime procedure](../docs/operations/README.md#protected-service-runtime) and [broker handoff](nats/README.md).
+Operators supply real isolation, trust roots, endpoints, storage, and backups ([protected runtime](../docs/operations/README.md#protected-service-runtime)).
 
 ## Recovery
 
-After interruption, first confirm that the original test process has exited. A Docker create request can finish after the client times out. Once the daemon responds, inspect `docker ps -a --no-trunc` again. Match full container IDs, image, mount paths and network ownership to the interrupted run with `docker inspect`.
-
-Remove only confirmed disposable containers and their own anonymous volumes. Stop probes and clients before stores, then remove the network namespace owner last. Keep unrelated volumes and shared images intact. If ownership is uncertain, leave the resource in place. Preserve independently provisioned data and migration history. Follow the [restore procedure](../docs/operations/restore.md) for a product database.
+1. Confirm the test process exited (a Docker create can complete after client timeout).
+2. Re-check `docker ps -a --no-trunc`; match full IDs, image, mounts, and network ownership via `docker inspect`.
+3. Remove only confirmed disposable containers and their anonymous volumes in order: **probes/clients → stores → network namespace owner last**.
+4. Leave unrelated volumes, shared images, uncertain resources, and external data/migration history intact; see [restore](../docs/operations/restore.md) for product databases.

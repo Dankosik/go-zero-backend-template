@@ -1,17 +1,27 @@
 # Valkey and Redis connectivity
 
-[Catalog](../README.md) · [Display cache](display/README.md) · [Cache policy](../../../docs/patterns/cache-aside.md)
+[Catalog](../README.md) · [Display cache](display/README.md) · [Cache policy](../../../docs/patterns/cache-aside.md) · [ADR 008](../../../docs/decisions/008-cache.md)
 
-Use the [direct go-redis 9.24.1 client](client.go), [display cache-aside mechanism](display/README.md) and [Valkey 9.2.2 configuration](../../../deploy/valkey.conf). PostgreSQL is an independent choice. [ADR 008](../../../docs/decisions/008-cache.md) explains the client and license decision. Redis 8.12.2 requires separate qualification and operator approval before claiming compatibility.
+Direct `go-redis 9.24.1` ([client.go](client.go)), [display cache-aside](display/README.md), and [Valkey 9.2.2](../../../deploy/valkey.conf) (independent of PostgreSQL). `Redis 8.12.2` is unqualified; requires separate qualification and operator approval.
 
-One process owns one client per endpoint, login and trust policy. Copy [endpoint](../endpoint/endpoint.go), [secretfile](../secretfile/secret.go) and [tlsroots](../tlsroots/roots.go) with this package: `Address` accepts one approved lowercase DNS name or canonical non-wildcard IP with a nonzero port and verifies the matching DNS or IP SAN over TLS. Use DB 0 and a separate display ACL. Configure the local server with the trusted CA, certificate and key and an operator-owned users.acl. Disable the anonymous default user. Reset the application user, grant only GET, SET and DEL for its prefix and provision a random password separately. The [disposable setup](../../../tests/adoption/cache_test.go) uses a separate operator. Keep secrets out of YAML, arguments, source, images and diagnostics.
+## Endpoint, TLS, and ACL
 
-The foreground command has retries disabled and one dial attempt. The client can initiate recovery dials after failures. HELLO, AUTH and TLS establishment consume part of the first command budget. Disable identity announcements, maintenance negotiation and raw library logging. The connection pool and active cap follow MaxConns. There is no separate pipeline capacity. Start with a 15 ms pool wait, 100 ms dial, 120 ms read and 90 ms write timeout. The display operation sets tighter child deadlines and a response reserve. Tune these limits with the cold connection and outage tests.
+* One client per process, endpoint, login, and trust policy; copy [endpoint](../endpoint/endpoint.go), [secretfile](../secretfile/secret.go), [tlsroots](../tlsroots/roots.go).
+* `Address`: approved lowercase DNS or canonical non-wildcard IP + nonzero port; verifies DNS/IP SAN over TLS.
+* DB `0`, operator-owned `users.acl` ([disposable setup](../../../tests/adoption/cache_test.go)): disable `default`, reset app user, grant only `GET`/`SET`/`DEL` on prefix, provision random password separately. No secrets in YAML, args, source, images, or diagnostics.
 
-Use the isolated cache only for disposable payloads. The local profile has a 32 MiB eviction threshold within 128 MiB of container memory, allkeys-lru and no persistence. Never store coordination or durable obligations there.
+## Defaults
 
-On rotation expect the old process to retain its configured trust. The [credential exercise](../../../tests/data.md#process-failures) checks that a new connection rejects a retired CA or password. Distinguish `cache_tls` from `cache_auth`, `cache_timeout` and other `cache_error` reads. Recheck the operator's certificate chain, IP SAN and login rules without exposing driver text. Keep the source limits active while replacing processes.
+| Setting | Behavior |
+| --- | --- |
+| `MaintNotificationsConfig.Mode` | `maintnotifications.ModeDisabled` (portability; no maintenance negotiation) |
+| `ContextTimeoutEnabled` | `true`; identity announcements and raw library logging disabled |
+| `MaxRetries` / `DialerRetries` | `-1` (foreground retries off; recovery dials possible) / `1` (`HELLO`/`AUTH`/TLS count in first budget). Explicit retries only — never blindly replay non-idempotent commands (e.g. counter increments). |
+| Pool & timeouts | Pool/active cap = `MaxConns` (no separate pipeline cap). Starter: **15 ms** pool wait, **100 ms** dial, **120 ms** read, **90 ms** write (display sets tighter child budgets + response reserve; tune via cold-conn/outage tests). |
+| Local Valkey | **32 MiB** eviction in **128 MiB** RAM, `allkeys-lru`, no persistence — disposable payloads only, never coordination or durable work. |
 
-Set `MaintNotificationsConfig.Mode` to `maintnotifications.ModeDisabled` for portability, `ContextTimeoutEnabled=true`, `MaxRetries=-1` and `DialerRetries=1`. Bound dialing, pool wait, reads and writes. Make retries explicit. A lost reply to a counter increment can hide a completed mutation. Never replay a non-idempotent command blindly. Distinguish a missing key from an outage and emit bounded connection and command metrics without keys or values.
+## Rotation, errors, and checks
 
-Exercise a hit, miss, paused server, recovery, failed certificate verification and shutdown. An unavailable cache allows bounded fallback. A mandatory coordination use case needs its own failure policy. Keep durable work out of an evictable cache.
+* Running processes keep prior trust on rotation; [credential exercise](../../../tests/data.md#process-failures) checks new conns reject retired CA/password (keep source limits active).
+* Classify `cache_tls`, `cache_auth`, `cache_timeout`, `cache_error` separately from misses; emit bounded metrics without driver text, keys, or values.
+* Test hit, miss, paused server, recovery, TLS failure, shutdown. Unavailable cache allows bounded fallback; mandatory coordination needs its own policy.

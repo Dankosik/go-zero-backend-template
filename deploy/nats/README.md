@@ -1,17 +1,23 @@
 # JetStream deployment
 
-Use NATS Server 2.15.4, NATS CLI 0.5.2 and nats.go 1.56.0 for the local profile. See [tool setup](../../dev/README.md) for test binaries. The [client](../../internal/platform/jetstream/README.md) connects to a single TLS endpoint. Deploy broker resources and issue a separate client certificate per role before starting workers.
+Pins: **NATS Server 2.15.4**, **NATS CLI 0.5.2**, **nats.go 1.56.0** ([tools](../../dev/README.md)). The [client](../../internal/platform/jetstream/README.md) dials one TLS endpoint; provision broker resources and per-role client certs before starting workers.
 
 ## Provision
 
-1. Assign an owner to the stream and each durable. Choose a start boundary, approved subjects, recovery window, capacity and a generation identifier. Create a file-backed Limits stream with DiscardNew. Bound messages, bytes, message size and age. Set the duplicate window explicitly. Retaining accepted messages requires active monitoring of expiry and recovery progress.
-2. Set `verify_and_map: true` on a server with a trusted CA and an identified server certificate. Map each client certificate to a scoped user. Give each user subscription rights only below its own `_INBOX.<role>.>` prefix. The client receives the prefix without the wildcard. Keep CA signing keys and the provisioning certificate outside all applications.
-3. Give publishers the chosen event subjects. Give a pull worker only consumer info, next and ACK subjects for its named durable. Authorize ordinary stream info and message lookup for recovery on selected streams. A recovery identity can read all subjects within each selected stream. Use separate streams for separate trust boundaries. Keep direct access disabled.
-4. Provision the stream, a separate stream retaining maximum-delivery advisories, and each durable using the deployment identity. Run `nats stream add --config=stream.json` and `nats consumer add STREAM --config=consumer.json` with reviewed local files. Supply `--no-context`, `--server`, `--tlsca`, `--tlscert`, `--tlskey` and `--inbox-prefix` explicitly. Verify the resulting limits, consumer configuration and both positive and negative role checks.
-5. Budget one active handler per process, one pull at a time and at most two pending acknowledgements across the durable for the supplied client profile. Configure `max_batch=1`, `max_bytes=131072`, a finite `max_expires`, explicit ACK, finite deliveries, no inactivity cleanup and a first delivery policy of all retained messages. Use message sizes that leave space for subject, headers and reply metadata. Make every backoff interval cover the full processing budget.
+1. **Streams:** Assign stream/durable owner, start boundary, subjects, recovery window, capacity, and generation ID. Create file-backed `Limits` + `DiscardNew` streams bounding messages, bytes, size, age, and explicit duplicate window; monitor expiry and recovery.
+2. **mTLS & inboxes:** Set `verify_and_map: true` (trusted CA, identified server cert); map each client cert to a user subscribing only under `_INBOX.<role>.>` (pass prefix without wildcard). Keep CA signing keys and provisioning cert outside apps.
+3. **ACLs:** Disable direct access; isolate trust boundaries on separate streams (table below).
+4. **Provision via CLI:** Under the deployment identity, create event stream, max-delivery advisory stream, and durables from reviewed local JSON: `nats stream add --config=stream.json` and `nats consumer add STREAM --config=consumer.json` with `--no-context`, `--server`, `--tlsca`, `--tlscert`, `--tlskey`, `--inbox-prefix`. Verify limits, consumer config, and positive/negative role checks.
+5. **Budgets:** `1` active handler/process, `1` pull at a time, `<=2` pending ACKs/durable; `max_batch=1`, `max_bytes=131072`, finite `max_expires`, explicit ACK, finite deliveries, no inactivity cleanup, deliver-all, headroom for subject/headers/reply metadata, and backoff > full processing budget.
 
-## Stop and recover
+| Role | Scope |
+| --- | --- |
+| Publisher | Approved event subjects |
+| Pull worker | Consumer info, next, ACK for its named durable |
+| Recovery | Ordinary stream info & lookup on selected streams (reads all stream subjects) |
 
-Stop acquisition, join admitted work and await connection drain. Leave uncertain deliveries unacknowledged. Preserve stored history and subscription state when stopping a rollout. Compare the saved stream generation before resuming after replacement. Check retained records and local receipts independently of advisory delivery. Reissue credentials with an overlap period and exercise reconnect before removing old trust.
+## Stop, rotate, and recover
 
-The local profile uses one loopback server and explicit synchronous storage. Qualify multi-node storage, loss budgets, throughput, certificate rotation and recovery on the target deployment before relying on them.
+See [JetStream client](../../internal/platform/jetstream/README.md) (drain, uncertain deliveries) and [restore](../../docs/operations/restore.md). Preserve stored history and subscription state across rollouts, compare saved stream generation after replacement, and check retained records and receipts independently of advisories. Rotate certs with overlap and verify reconnect before dropping old trust.
+
+Local profile runs one loopback server with synchronous storage—qualify multi-node storage, loss budgets, throughput, cert rotation, and recovery on target deployments.

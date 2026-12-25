@@ -1,22 +1,10 @@
 # Orders draft producer
 
-The [handler](internal/handler/draft.go) calls the supplied authorization function before reading the body. Return a verified tenant and principal plus a product permission check. A missing identity gives 401. Missing or denied permission gives 403 even for a saved receipt. The [integration command](integration/cmd/orders/main.go) uses a [synthetic buyer](integration/buyer/access.go) and an isolated Catalog. From the repository root, check the Catalog deadline on loopback and then exercise the mounted route. The second command requires Docker.
+The [handler](internal/handler/draft.go) runs caller-supplied authorization before reading the body (`401` missing identity; `403` missing/denied permission even on saved receipts). [integration/cmd/orders](integration/cmd/orders/main.go) uses a [synthetic buyer](integration/buyer/access.go) and isolated Catalog.
 
-```sh
-go test -count=1 -run '^TestCatalogBudget$' ./examples/messaging/orders/internal/logic
-go test -count=1 -tags=integration -run '^TestOrders(CatalogDeadline|Replay)$' ./examples/messaging/orders/integration/handler
-go test -count=1 -tags=integration -run '^TestDraftCancelTransition$' ./examples/messaging/orders/integration/handler
-```
+## Save a draft (`POST /v1/drafts`)
 
-`TestOrdersCatalogDeadline` holds a Catalog lookup until the RPC expires. It checks the HTTP response and the database with and without a concurrent winner. It also checks unavailability and recovery.
-
-`TestOrdersReplay` builds [Catalog](../integration/cmd/catalog/main.go), provisions the Orders database and mounts the REST route on two independent service contexts. It blocks publication inside the winning transaction, observes two competing inserts waiting in PostgreSQL and checks the committed rows from a fresh connection. It also checks refusal, rollback, access revocation and replay with Catalog stopped. The [process rehearsal](../../../tests/e2e/messaging_test.go) exercises a lost COMMIT reply and the relay separately.
-
-`TestDraftCancelTransition` races `POST /v1/drafts/:draftId/cancel` against the real [expiry worker](internal/expiryworker/worker.go) with each side winning, holds a winning cancel at `COMMIT` to lose the database reply while a second replica replays the same key, checks the deadline boundary after a rolled-back row lock, checks an overdue draft while the worker is stopped, checks stale-revision delivery, verifies that a `409` refusal leaves the key unbound across `expiry.Extend` before a successful cancel and replay, revokes product access before replay and exercises readiness grant checks, lock timeouts and observability.
-
-## Save a draft
-
-Set `Peers.Catalog.Target` in [orders.yaml](etc/orders.yaml) to the [test Catalog](../integration/cmd/catalog/main.go) listener. Its default address is `127.0.0.1:8090`. With the fixture running, send one scoped, quoted UUID. Keep it across retries.
+Point `Peers.Catalog.Target` in [orders.yaml](etc/orders.yaml) at [test Catalog](../integration/cmd/catalog/main.go) (default `127.0.0.1:8090`), then send a scoped, quoted UUID to `127.0.0.1:8080` (keep buyer, key, and payload across retries):
 
 ```sh
 buyer=fixture-buyer
@@ -27,33 +15,26 @@ curl -i http://127.0.0.1:8080/v1/drafts \
   --data '{"productId":"00000000-0000-4000-8000-000000000001","quantity":1,"amountMinor":100,"currency":"USD","offerRevision":7}'
 ```
 
-The fixture accepts a positive int32 quantity and a nonnegative expected unit amount in USD minor units. Explicit zero is an offer check. Missing or null amount fails validation. The synthetic grant covers this product only. If configured, `ORDERS_ACCESS_FILE` must contain exactly `allow` on each attempt. Catalog appends one line per lookup to `CATALOG_CALLS` when configured.
-
-An authorized retry reads the saved decision on the primary before requesting capacity or calling Catalog. Startup and `/readyz` execute a bounded, zero-row query under the API login to check access to the columns used for replay. An empty receipt table passes. The API stays ready while only Catalog is down.
-
-On a miss, Orders uses [rpcclient.WithReserve](../../../internal/platform/peer/rpcclient/client.go) to keep 900 ms of its 1,800 ms request budget for persistence and the response. This replaces the ordinary 50 ms reserve. Catalog gets the remaining time up to 400 ms. With 900 ms or less left, Orders skips Catalog.
-
-After a skipped or failed lookup, Orders uses the original request context to check for a concurrent winner while time remains. If the key is still unbound, a depleted budget or expired RPC gives 504 `timeout`. An unavailable Catalog gives 503 `dependency_unavailable`. Neither failure leaves a receipt. The accepted price is the peer snapshot at lookup time. Placement would require its own decision.
-
-The [route test](integration/handler/draft_test.go) checks a saved key and a new intent during a Catalog outage. Catalog may still be connecting after Orders reports ready. Retain the same buyer, key and payload across retries so a late commit can be recovered.
-
-The API claims the creation key on the draft under Read Committed. The claim covers tenant, principal and key for this one operation. A losing insert reads the receipt in a subsequent statement and rolls back its empty transaction. The winner stores a draft with a 30-minute deadline, one immutable publication job, one scheduled expiry job and a receipt in one transaction. The receipt binds the operation, comparison and response versions, input, 201 result, event ID, publication job ID and independent digest. Only job history holds the wire bytes. The fixture retains successful receipts indefinitely. An edit or expiry leaves the historical reply unchanged.
+- **Fixture inputs & hooks:** positive `int32` quantity, nonnegative USD minor amount (`0` checks offer; missing/null fails); synthetic grant covers that product only. `ORDERS_ACCESS_FILE` (if set) must contain exact `allow` per attempt; `CATALOG_CALLS` appends one line per lookup.
+- **Replay & readiness:** retries read the primary receipt before capacity/Catalog checks. Startup and `/readyz` run a bounded zero-row column query under API login (empty table passes; API stays ready while Catalog is down or connecting).
+- **Budgets & fallback:** on miss, [rpcclient.WithReserve](../../../internal/platform/peer/rpcclient/client.go) reserves `900 ms` of the `1,800 ms` request budget for persistence/response (replacing default `50 ms`); Catalog gets remaining time up to `400 ms` (`<= 900 ms` left skips Catalog). Post-skip/failure rechecks primary for a concurrent winner on the original context; unbound budget expiry returns `504 timeout`, unavailable Catalog returns `503 dependency_unavailable` (no receipt written). Price is lookup-time snapshot; placement needs its own decision.
+- **Persistence:** Read Committed `(tenant, principal, key)` claim; losers read winning receipt and roll back. Winner commits draft (`30m` deadline), publication job, expiry job, and receipt (op, comparison/response versions, input, `201` result, event ID, publication job ID, independent digest; wire bytes live only in job history; successful receipts kept indefinitely; edits/expiry preserve historical reply).
 
 | Status | Meaning |
 | --- | --- |
-| 201 | The original draft fields, ID, deadline, revision and status. Publication and Audit may still be pending. |
-| 400 | Invalid key or input. |
-| 401 / 403 | Missing credentials or denied access to the requested or previously saved product. |
-| 409 `version_conflict` | Refresh the offer. This refusal leaves the key unbound. |
-| 409 `idempotency_in_progress` | This replica is processing the same intent. Retry with the same key. |
-| 422 `idempotency_payload_mismatch` | The buyer can access both products and a committed request used this key with different terms. |
-| 500 `outcome_unknown` | Reconcile only the original intent and key on the primary. A miss can race an unfinished commit. |
-| 502 / 503 | Invalid peer reply or dependency unavailable. Retry within budget. |
-| 504 | The deadline prevented acceptance before COMMIT. |
+| `201` | Original draft fields, ID, deadline, revision, status (publication/Audit may lag). |
+| `400` | Invalid key or input. |
+| `401` / `403` | Missing credentials or denied access to requested/saved product. |
+| `409 version_conflict` | Offer mismatch; leaves key unbound. |
+| `409 idempotency_in_progress` | Same replica processing intent; retry with same key. |
+| `422 idempotency_payload_mismatch` | Access to both products; key committed with different terms. |
+| `500 outcome_unknown` | Reconcile original intent/key on primary (miss can race commit). |
+| `502` / `503` | Invalid peer reply or dependency unavailable; retry in budget. |
+| `504` | Deadline prevented acceptance pre-`COMMIT`. |
 
-## Cancel an active draft
+## Cancel an active draft (`POST /v1/drafts/:draftId/cancel`)
 
-Send one scoped, quoted UUID in `Idempotency-Key` and the observed `expectedRevision` to `POST /v1/drafts/:draftId/cancel`. The [cancel store](internal/repository/cancel.go) reuses [the shared receipt table](migrations/00004_draft_cancel.sql) and [postgres.Write](../../../internal/platform/postgres/transaction.go) under Read Committed without adding an event, queue or worker cancellation.
+[cancel.go](internal/repository/cancel.go) reuses `app.request_receipt` ([00004_draft_cancel.sql](migrations/00004_draft_cancel.sql)) and [postgres.Write](../../../internal/platform/postgres/transaction.go) under Read Committed (no event, queue, or worker cancellation):
 
 ```sh
 curl -i "http://127.0.0.1:8080/v1/drafts/$draft_id/cancel" \
@@ -63,40 +44,60 @@ curl -i "http://127.0.0.1:8080/v1/drafts/$draft_id/cancel" \
   --data '{"expectedRevision":1}'
 ```
 
-The API looks up `cancel_draft` in `app.request_receipt` on the primary first. On a miss, `idempotency.SaveTx` elects one writer per `(tenant_id, principal_id, 'cancel_draft', idempotency_key)` before `SELECT ... FOR UPDATE` locks the draft row and `UPDATE app.order_draft` enforces `status = 'draft'`, `revision = expectedRevision` and `expires_at > clock_timestamp()`. Only a successful `200` cancellation binds the idempotency key and saves a receipt. A refused first attempt leaves an unused key free. A retry evaluates current access, state, revision and deadline again. For example, after `expiry.Extend` raises the draft to `expectedRevision` with a future deadline, the same unbound key can succeed. If access is later revoked, the server denies replay without removing the existing binding. Restoring access lets the caller retrieve the original result. Both `Lookup` and the conflict branch of `SaveTx` authorize the saved draft's `principal_id` and `product_id` before comparing `{draftId, expectedRevision}` and return the historical receipt without reading live `status` or `revision`.
+Checks `cancel_draft` on primary first; on miss, `idempotency.SaveTx` elects writer per `(tenant_id, principal_id, 'cancel_draft', idempotency_key)`, locks draft via `SELECT ... FOR UPDATE`, and updates `app.order_draft` requiring `status = 'draft'`, `revision = expectedRevision`, and `expires_at > clock_timestamp()`. Only `200` binds key; refusals leave it unbound (succeeds after `expiry.Extend` raises revision/deadline). Revoked access denies replay without removing binding (restoring access recovers result). Both `Lookup` and `SaveTx` conflict authorize saved `principal_id` + `product_id` before comparing `{draftId, expectedRevision}`, returning historical receipt without reading live `status`/`revision`.
 
 | Status | Meaning |
 | --- | --- |
-| 200 | The historical `{draftId, status:"cancelled", revision}` saved for this key. |
-| 400 | Invalid key, draft ID, query string or `expectedRevision`. |
-| 401 / 403 | Missing credentials, missing grant or revoked access to the saved or requested draft's product. |
-| 404 | Draft absent or owned by another principal. |
-| 409 `conflict` | The draft is already expired or past PostgreSQL `clock_timestamp()`. Leaves the key unbound. |
-| 409 `version_conflict` | The draft is not at `expectedRevision` or is already cancelled under another key. Leaves the key unbound. |
-| 422 `idempotency_payload_mismatch` | The caller can access both targets and this key was committed for a different draft or revision. |
-| 500 `outcome_unknown` | Commit outcome is unknown; retry only the original request and key on the primary. |
-| 503 `dependency_unavailable` | Database unavailable or lock wait exceeded `lock_timeout`; retry with the same key. |
-| 504 `timeout` | The request deadline expired before COMMIT. |
+| `200` | Historical `{draftId, status:"cancelled", revision}`. |
+| `400` | Invalid key, draft ID, query string, or `expectedRevision`. |
+| `401` / `403` | Missing credentials/grant or revoked product access. |
+| `404` | Draft absent or owned by another principal. |
+| `409 conflict` | Expired or past `clock_timestamp()`; key unbound. |
+| `409 version_conflict` | Wrong `expectedRevision` or cancelled under another key; key unbound. |
+| `422 idempotency_payload_mismatch` | Access to both targets; key committed for another draft/revision. |
+| `500 outcome_unknown` | Unknown commit; retry original request/key on primary. |
+| `503 dependency_unavailable` | DB unavailable or `lock_timeout` exceeded; retry same key. |
+| `504 timeout` | Deadline expired pre-`COMMIT`. |
 
-## Publication and expiry
+## Publication and workers
 
-Both commands use the [Orders worker grants](migrations/00002_river.sql) and the [Orders registry](internal/jobregistry/registry.go). The API saves obligations under the application login. It needs neither a broker connection nor a worker registry.
+Both binaries share [worker grants](migrations/00002_river.sql) and [jobregistry](internal/jobregistry/registry.go) (API uses app login without broker/registry). Either can become DB maintenance leader; register executed kinds and sibling `jobs.RegisterMaintenance` kinds per [leader policy](../../../internal/platform/jobs/README.md#leader-policy-and-rollout) and [relay lifecycle](../../../internal/platform/outbox/README.md#shared-relay-runner-relayrunner).
 
-* [orders-jobs](cmd/orders-jobs/main.go) uses [PostgreSQL alone](etc/orders-jobs.yaml) to execute expiry checks on `default`. Before starting River it checks the worker login can read the draft identity, state, revision and deadline and update the status and revision. Missing grants stop startup before a claim can consume the last attempt. The process can rescue a stranded publication while JetStream is offline.
-* [orders-worker](cmd/orders-worker/main.go) uses [PostgreSQL and JetStream](etc/orders-worker.yaml) to execute `publish`. It checks access to the publication binding before starting River. Before each send it checks the saved route, typed payload and digest against the immutable receipt. A failed or uncertain send stays subject to River retry and recovery. Investigate exhausted jobs through [orders-repair](cmd/orders-repair/main.go).
+- **[orders-jobs](cmd/orders-jobs/main.go) ([orders-jobs.yaml](etc/orders-jobs.yaml)):** PG-only expiry on `default`; checks draft read/update grants pre-start; rescues stranded publications while JetStream is offline.
+- **[orders-worker](cmd/orders-worker/main.go) ([orders-worker.yaml](etc/orders-worker.yaml)):** PG + JetStream `publish`; checks binding access at startup and route/payload/digest per send; exhausted jobs use [orders-repair](cmd/orders-repair/main.go). JetStream drain failure/`1s` timeout exits `1` reporting `jetstream_drain` separately from startup errors ([shutdown rehearsal](../../../tests/e2e/messaging_shutdown_test.go); verify recorded publication pre-retry).
+- **Fixture-only fault hooks ([integration/cmd](integration/cmd)):** `EXPIRY_HOLD_FIRST=1`, `RELAY_BEFORE_PUBLISH_FILE`, `RELAY_PUBACK_FILE`, `RELAY_REVOKE_ORDERS=1`.
+- Run `just generate` to rebuild [Catalog](../../rpc/api/proto/catalog/v1/catalog.proto) and [event](../api/events/orders/events/v1/order_drafted.proto) bindings.
 
-If JetStream drain fails or exceeds its one-second budget, `orders-worker` exits with status 1 and reports `jetstream_drain` separately from any startup failure. The [shutdown rehearsal](../../../tests/e2e/messaging_shutdown_test.go) pauses the broker after successful publication. Check the recorded publication result before retrying.
+## Draft expiry
 
-Either command can become the maintenance leader for the entire database. When adding a kind, register its handler on the executing command and its argument type with `jobs.RegisterMaintenance` on every other leader. Deploy those readers before enabling any new writes. Retain decoders and aliases for all retryable, parked or restorable work. Before rollback, stop incompatible writes and keep compatible leaders until the older readers can handle every retained job.
+Producer saves deadline and [versioned check](internal/expiry/schedule.go) in one tx (PostgreSQL sets precision). Worker checks PG tx time, tenant, draft, status, and expected revision; transition increments revision once, committing completion, wake-up, and effect atomically. After commit error, worker checks primary once for completed job + draft with a dedicated `250 ms` budget even if cancelled; missing proof leaves recovery to River and service owner.
 
-The [worker rehearsal](../integration/worker_recovery_test.go) builds both commands and their [fault injection variants](integration/cmd). With the [messaging prerequisites](../README.md#verify-from-the-repository-root) available, run it from the repository root.
+| Intervention | Evidence |
+| --- | --- |
+| Rollback save, re-save, `SIGKILL` pre-deadline | Empty tables post-rollback; job scheduled (0 attempts) post-crash; next leader completes once at/after deadline, exits cleanly on `SIGTERM`. |
+| Pause rev-4 claimant across extend/cancel | Old check completes without expiry; rev-5 expires extended draft (linked span); [cancel.go](internal/repository/cancel.go) stays terminal ([cancel_race_test.go](integration/handler/cancel_race_test.go)). |
+| Early claim or dropped successor coverage | Early check schedules replacement at deadline; uncovered revision unchanged with retained failure evidence. |
+| Replace completion state or drop `COMMIT` reply | Rejected completion rolls back expiry; cancelled attempt confirms transition on fresh conn; cutting all conns leaves unconfirmed. |
+| Unknown retained kind at leader start | Startup fails pre-election; other queue's running job untouched. |
+| Kill claimant during `COMMIT` + pre-final `Work` | One tx aborts; next leader rescues interrupted work, schedules pending check, retains exhausted job without transition. |
+| Age terminal jobs, overlapping drain, block cancel | Cleanup removes old completions only; successor finishes interrupted final attempt without failure; forced exit leaves running claim. |
+| Explicit cancel or panic with marker | River cancels former, discards latter on last attempt; markers never enter persisted errors. |
+
+Fault tests synthetically age `attempted_at` by `2m` and `finalized_at` by `30d` (normal River lease; establishes no delivery/recovery SLA). **Operator rules:** (1) inspect status, revision, deadline, and active/exhausted checks, preserving evidence and fixing missing rows/successor coverage before retry or scheduling current revision; (2) never edit an old job's expected revision in place—every edit keeping a draft open covers its new revision in the same commit; (3) future placement must check the authoritative deadline at its own decision point even when an overdue check is pending.
+
+## Verify locally
+
+With Docker (and [messaging prerequisites](../README.md#verify-from-the-repository-root) for `TestWorkerRecovery`), run from the repository root:
 
 ```sh
+go test -count=1 -run '^TestCatalogBudget$' ./examples/messaging/orders/internal/logic
+go test -count=1 ./internal/platform/jobs ./examples/messaging/orders/integration/expiry
+go test -count=1 -tags=integration -run '^TestOrders(CatalogDeadline|Replay)$' ./examples/messaging/orders/integration/handler
+go test -count=1 -tags=integration -run '^TestDraftCancelTransition$' ./examples/messaging/orders/integration/handler
+go test -count=1 -tags=integration ./examples/messaging/orders/integration/expiryworker
 go test -tags=integration -count=1 -timeout=15m -run '^TestWorkerRecovery$' ./examples/messaging/integration
 ```
 
-The test kills real claimants and moves their `attempted_at` timestamps back two minutes to exercise rescue. River elects the replacement on its usual lease. The run establishes no production recovery time.
-
-Only the fixture uses `EXPIRY_HOLD_FIRST=1` to block the first local attempt, `RELAY_BEFORE_PUBLISH_FILE` and `RELAY_PUBACK_FILE` to pause delivery, and `RELAY_REVOKE_ORDERS=1` to deny authorization.
-
-Use `just generate` to rebuild the [Catalog](../../rpc/api/proto/catalog/v1/catalog.proto) and [event](../api/events/orders/events/v1/order_drafted.proto) bindings.
+- `TestOrdersCatalogDeadline` / `TestOrdersReplay` ([draft_test.go](integration/handler/draft_test.go)): Catalog deadline with/without winner, unavailability/recovery, two service contexts, blocked publication with competing inserts, revocation, replay with Catalog stopped (lost `COMMIT` + relay in [messaging_test.go](../../../tests/e2e/messaging_test.go)).
+- `TestDraftCancelTransition` ([cancel_race_test.go](integration/handler/cancel_race_test.go)): cancel vs real expiry races, lost `COMMIT` + replica replay, deadline post-rolled-back lock, overdue with stopped worker, stale revision, `409` unbound key across `expiry.Extend`, revocation, readiness grants, lock timeouts, observability.
+- [expiryworker/recovery_test.go](integration/expiryworker/recovery_test.go) & [TestWorkerRecovery](../integration/worker_recovery_test.go): isolated PG/admin controller (no NATS) for all 8 expiry interventions; real fault binaries with `2m` rescue aging.

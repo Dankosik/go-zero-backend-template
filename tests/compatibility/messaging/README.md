@@ -1,19 +1,17 @@
 # Read retained messaging history
 
-[Local prerequisites](../../messaging.md#reproduce-a-failure) · [Rollout decision](../../messaging-release.md) · [Restore procedure](../../../docs/operations/restore.md)
+[Prerequisites](../../messaging.md#reproduce-a-failure) · [Rollout decision](../../messaging-release.md) · [Restore](../../../docs/operations/restore.md)
 
-With Docker and the pinned NATS tools on PATH, run from the repository root.
+Requires Docker and pinned NATS tools on `PATH` (repo root):
 
 ```sh
 GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local go test -mod=readonly -tags=integration \
   -count=1 -v -run '^TestRetained(Messaging|River)History$' ./tests/compatibility/messaging
 ```
 
-The [test](release_test.go) exercises the **current readers** against [stored work](testdata/previous.sql). Orders and Projection have independent histories.
+[`release_test.go`](release_test.go) and [`history_test.go`](history_test.go) run **current readers** against independent Orders and Projection histories in [`testdata/previous.sql`](testdata/previous.sql):
 
-* Read the original 201 under the application role after the draft expired. Run `orders-jobs` with the [saved expiry and publication jobs](../jobs/) and no broker. Check the overdue draft changes once and the publication remains unclaimed. Start JetStream and `orders-worker`, then compare the accepted ID, destination, immutable headers and bytes with the saved job. Read the original response again.
-* Before applying the Projection redrive migration, quarantine a [first revision](../events/) and park its successor. Apply the migration with those rows present. Reopen the store, authorize one redrive, repair the pending revision and verify the resulting quantity, receipts, continuation jobs and closed case. The [history checks](history_test.go) also compare original headers, payload and event time.
+* **Orders:** Read original `201` under app role post-expiry; run `orders-jobs` with [saved expiry/publication jobs](../jobs/) without a broker (overdue draft updates once, publication unclaimed); start JetStream + `orders-worker`, verify ID, destination, immutable headers and bytes match saved job; re-read `201`.
+* **Projection:** Quarantine a [first revision](../events/) and park its successor pre-migration; apply redrive migration with both rows present; reopen, authorize one redrive, repair pending revision and verify quantity, receipts, continuation jobs and closed case ([`history_test.go`](history_test.go) also verifies headers, payload and event time).
 
-The separate [River check](river_test.go) uses a fixture review kind to exercise all eight job states. An incomplete registry must refuse leadership. A compatible maintenance leader and a replacement executor must preserve the v1 job identity through recovery. See [retiring a job kind](../jobs/README.md#retiring-a-job-kind) for retry permissions and the cleanup boundary.
-
-A release owner must test the actual preceding executable against the expanded schema and retained data. Keep every reader needed by live jobs, backups, replies, pending events and quarantine. Verify each eligible maintenance leader and executor before enabling a new kind. After the first incompatible write, exclude readers that cannot understand it and repair forward.
+River state retirement (`river_test.go`): see [retiring a job kind](../jobs/README.md#retiring-a-job-kind). Release owners must separately test the actual predecessor binary against expanded schema/data ([rollout decision](../../messaging-release.md)).

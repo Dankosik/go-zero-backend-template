@@ -2,21 +2,18 @@
 
 [Catalog](../README.md) · [Mail delivery](../mail/README.md) · [Payments reconciliation](../../../examples/payments/README.md) · [TLS roots](../tlsroots/README.md)
 
-**Promise.** External HTTPS provider adapters (such as [Resend](../mail/resend/client.go) and [Payments](../../../examples/payments/httpprovider/client.go)) share one standard-library transport setup, strict HTTPS base URL normalization, single-dispatch non-empty request execution and bounded response body reading without coupling domains or hiding `*http.Client`.
+**Promise.** External HTTPS adapters ([Resend](../mail/resend/client.go), [Payments](../../../examples/payments/httpprovider/client.go)) share standard-library transport setup, strict HTTPS base URL normalization, single-dispatch non-empty execution, and bounded reads without coupling domains or hiding `*http.Client`.
 
-## What this package owns
+## API contract
 
-* **`NewClient(ClientConfig) (*http.Client, error)`** takes a positive request `Timeout` and an optional `CAFile`. An empty path selects system roots. A supplied file goes through [tlsroots.LoadFile](../tlsroots/roots.go).
-  * The client caps dialing and the TLS handshake at `min(1s, Timeout)` each. The request budget also covers response headers and body reads.
-  * The transport requires TLS 1.2 or newer, attempts HTTP/2, ignores environment proxies and returns redirects without following them.
-  * The pool holds up to 16 idle connections in total and per host. The idle timeout and TCP keep-alive interval are 30 seconds.
-  * Use `client.Do` for read-only `GET` requests, read with `ReadLimit` and close the response body. Call `client.CloseIdleConnections()` on shutdown to release idle connections without interrupting active calls.
-* **`ParseHTTPSBaseURL(raw string) (string, error)`** validates strict `https://` syntax (rejecting userinfo, queries, fragments, whitespace including Unicode spaces, control characters, trailing colons and malformed/leading-zero/out-of-range ports) and canonicalizes the scheme, lowercase host and trimmed trailing slashes without altering valid `dedupe_scope` strings.
-* **`DoNonEmpty(client *http.Client, req *http.Request, body []byte, maxResponseBytes int64) (Response, error)`** sends a mutating HTTPS request with a non-empty body. It sets `ContentLength` and clears `GetBody` to prevent implicit retries on reused HTTP/1.1 connections when `Idempotency-Key` is set.
-  * `ErrPreSend` means the context was already done before dispatch or the only connection attempt failed during dial, DNS resolution or the TLS handshake before any connection, read or write progress. Other transport failures return `ErrUnconfirmed`. Missing trace events alone cannot prove that a request went unsent.
-  * After receiving response headers, the client closes the body and preserves `Response.StatusCode` and `Response.Header` even if reading the body fails.
-* **`ReadLimit(r io.Reader, maxBytes int64) ([]byte, error)`** returns up to `maxBytes` bytes. It reads one extra byte to detect overflow and returns `ErrResponseTooLarge` for oversized bodies or `ErrReadFailed` for read errors. Both errors discard the partial body.
+| Symbol | Contract and defaults |
+| --- | --- |
+| `NewClient(ClientConfig) (*http.Client, error)` | Positive `Timeout` (headers + body); empty `CAFile` → system roots, else [tlsroots.LoadFile](../tlsroots/roots.go). Dial & TLS handshake each capped at `min(1s, Timeout)`. TLS 1.2+, HTTP/2 enabled, `Proxy: nil` (ignores env), `http.ErrUseLastResponse` (no redirects), max 16 idle conns total & per host, 30s idle timeout & TCP keep-alive. Read-only `GET`: `client.Do` + `ReadLimit` + body close; shutdown: `client.CloseIdleConnections()`. |
+| `ParseHTTPSBaseURL(raw string) (string, error)` | Strict `https://`; rejects userinfo, query, fragment, whitespace (incl. Unicode), control chars, trailing colon, malformed/leading-zero/out-of-range ports. Canonicalizes scheme, lowercase host, trimmed trailing slashes without changing valid `dedupe_scope`. |
+| `DoNonEmpty(client *http.Client, req *http.Request, body []byte, maxResponseBytes int64) (Response, error)` | Non-empty mutating HTTPS request: sets `ContentLength`, `GetBody = nil` (blocks hidden HTTP/1.1 keep-alive retries with `Idempotency-Key`). `ErrPreSend` only if ctx done pre-dispatch or single attempt failed in dial/DNS/TLS before any conn/read/write progress; else `ErrUnconfirmed` (missing trace events never prove unsent). Closes body after headers; preserves `StatusCode`/`Header` on body read error. |
+| `ReadLimit(r io.Reader, maxBytes int64) ([]byte, error)` | Reads up to `maxBytes` (+1 probe byte); `ErrResponseTooLarge` on overflow, `ErrReadFailed` on I/O error (discards partial body). |
 
-## What stays in adapters and workers
+## Boundary
 
-Adapters keep configuration schemas, secret loading (`secretfile`), `dedupe_scope` delimiters and length caps, `RequestSHA256` hashing, provider headers/auth, JSON decoding (duplicate-key rejection), identifier validation, status mapping (including `409` rules) and client log redaction. Workers and recovery commands keep retry policies, idempotency windows, read-only status inquiries and reconciliation rules.
+* **Adapters:** config, `secretfile`, `dedupe_scope` delimiters/caps, `RequestSHA256`, headers/auth, JSON decoding (duplicate-key reject), ID validation, status mapping (`409`), log redaction.
+* **Workers & recovery:** retry policies, idempotency windows, read-only inquiries, reconciliation.

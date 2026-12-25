@@ -1,98 +1,163 @@
 # Relay, JetStream and Transactional Inbox
 
-[Messaging guide](README.md) · [Draft sequence](draft.md) · [Wire format](contracts.md) · [Jobs](jobs.md) · [Recovery](recovery.md)
+[Messaging guide](README.md) · [Contracts](contracts.md) · [Jobs](jobs.md) · [Recovery](recovery.md) · [Operations](operations.md)
+
+Go APIs and shared runners live in [outbox](../../../internal/platform/outbox/README.md), [jetstream](../../../internal/platform/jetstream/README.md), and [inbox](../../../internal/platform/inbox/README.md).
+
+## End-to-end delivery and winning transaction
+
+Orders commits draft, replayable reply, and publication job atomically; fulfillment starts only on placement, and audit completion requires reading Audit directly.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Buyer
+    box Orders API process
+        participant A as API replica
+    end
+    participant C as Catalog gRPC
+    box Orders PostgreSQL
+        participant P as Draft, receipt and River
+    end
+    box Orders worker process
+        participant R as River relay
+    end
+    participant J as JetStream ORDERS
+    box Audit process
+        participant W as Durable pull worker
+    end
+    box Audit PostgreSQL
+        participant D as Inbox and audit entries
+    end
+    U->>A: Save draft under K
+    A->>A: Authorize and validate
+    A->>P: Look up K
+    P-->>A: Miss
+    A->>C: Check product and expected price
+    C-->>A: Authoritative offer snapshot
+    rect rgb(226, 242, 255)
+        A->>P: BEGIN pgx.Tx
+        A->>P: Insert draft under scoped key K
+        A->>P: River InsertTx for E and scheduled expiry
+        A->>P: Save reply and publication binding
+        A->>P: COMMIT
+        P-->>A: Success
+    end
+    A-->>U: 201 with saved draft
+    R->>P: Claim publication job
+    R->>J: Publish E
+    J--xR: Broker offline
+    R->>P: Schedule retry
+    Note over R,J: JetStream recovers
+    R->>P: Claim again
+    R->>J: orders.drafted.v1, E, original bytes
+    J-->>R: PubAck, stream and sequence
+    R->>P: Record job completion
+    W->>J: Pull
+    J-->>W: Deliver E
+    rect rgb(225, 247, 232)
+        W->>D: BEGIN pgx.Tx
+        W->>D: Insert logical consumer and E
+        W->>D: Insert audit entry
+        W->>D: COMMIT
+        D-->>W: Success
+    end
+    Note over W: SIGKILL before ACK
+    Note over W,J: Restart with the same durable
+    W->>J: Pull
+    J-->>W: Redeliver E
+    W->>D: Check Inbox and content
+    D-->>W: Already applied and equal
+    W->>J: DoubleAck
+    J-->>W: ACK confirmed
+    Note over D: One Inbox row and one audit effect
+```
+
+All network calls stay outside both colored transactions; JetStream may dispatch `E` and Audit may commit before River marks the relay job complete.
+
+| Orders table | Owned facts |
+| --- | --- |
+| `app.order_draft` | Draft ID, buyer, accepted snapshot, state, revision, optional expiry deadline |
+| `app.draft_request` | Scoped unique `K`, meaningful input, comparison version, reply, draft ID, event binding, integrity evidence |
+| `app.river_job` & `app.river_*` | Queue, versioned kind, immutable args, attempts, state, schedule, River maintenance/queues/leadership |
+| Recovery decisions | Operation identity, reason, authority, actor, outcome |
+
+Keep event bindings readable post-cleanup (no long-lived FK blocking River job cleanup). [Orders repository](../../../examples/messaging/orders/internal/repository/draft.go) runs one Read Committed native `pgx.Tx`:
+
+```text
+BEGIN Read Committed on native pgx.Tx
+INSERT app.order_draft under scoped K ON CONFLICT DO NOTHING
+if loser:  SELECT committed receipt in next stmt -> compare intent, ROLLBACK, return snapshot or 422
+if winner: allocate E & encode bytes once -> River InsertTx (publish + expiry) -> save app.draft_request -> COMMIT
+```
+
+Check every step (including encoding) and roll back pre-commit errors with a fresh bounded cleanup context—no participant touches the pool directly. [Enqueue client](../../../internal/platform/jobs/enqueue/client.go) passes [`riverpgxv5.New(nil)`](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/river_pgx_v5_driver.go#L48-L65) to disable standalone inserts/worker startup; the business unique constraint elects the winner independently of River uniqueness.
 
 ## Publish a retained fact
 
-A separate Orders worker claims jobs from a bounded `publish` queue. The API has no broker connection or credentials. Every attempt does the following.
+A separate Orders worker fetches bounded queue `publish` (API holds no NATS creds). Each attempt: (1) validates version, binding, route, immutable attrs, SHA-256; (2) starts fresh bounded ctx with saved bytes & approved `traceparent`; (3) sets `Nats-Msg-Id = ce-id` + `WithExpectStream` for [saved destination](contracts.md#stored-publication) (never a stream-wide last-message precondition); (4) runs sync `PublishMsg` outside SQL tx; (5) requires `PubAck` on expected stream with positive seq; (6) records diagnostic stream/seq/duplicate via [River `MetadataSet`](https://github.com/riverqueue/river/blob/v0.51.2/metadata.go) and completes job (completed state + retained evidence govern recovery).
 
-1. Validate job version, event binding, route, immutable attributes and payload digest.
-2. Start a fresh bounded execution context. Recover the exact saved bytes and approved trace context.
-3. Set `Nats-Msg-Id` equal to `ce-id` and request the [saved destination](contracts.md#stored-publication) with `WithExpectStream`. Avoid a stream-wide last-message precondition for independent concurrent jobs. An intervening unrelated publication must not invalidate E.
-4. Call synchronous `PublishMsg` outside a PostgreSQL transaction.
-5. Require a successful PubAck for the expected stream with a positive sequence. A connection write alone cannot earn completion.
-6. Record safe confirmation details and complete the job only after that check. [River MetadataSet](https://github.com/riverqueue/river/blob/v0.51.2/metadata.go) can retain stream, sequence and duplicate flag with the attempt outcome. Mutable metadata aids diagnosis. The completed state and actual retained evidence matter during recovery.
-
-| Interruption | What the next worker knows | Action |
+| Interruption | Next worker state | Action |
 | --- | --- | --- |
-| Broker offline | No confirmed acceptance | Retry the same job |
-| Message accepted and PubAck lost | Sending might have succeeded | Republish the same identity and bytes |
-| Relay killed after PubAck and before River completion | JetStream may already have delivered it | Rescue and repeat the original job, or reconcile if exhausted |
+| Broker offline | Unconfirmed | Retry same job |
+| Accepted, `PubAck` lost | Acceptance unknown | Republish identical `E` and bytes |
+| Killed post-`PubAck`, pre-completion | May already be delivered | Rescue & retry original job, or reconcile if exhausted |
 
-[Server 2.15.4](https://github.com/nats-io/nats-server/blob/v2.15.4/server/stream.go#L7124-L7144) can return the original sequence with `Duplicate=true` for a known message ID. Accept that response for a verified repeat of an immutable publication. It causes no new delivery. The broker compares IDs within the stream and can hide a conflicting body inside the duplicate window. Outside the window, different sequences can carry the same occurrence. Protect the producer binding and always check the receiving ledger.
-
-River owns bounded, jittered publication retries. [nats.go 1.56.0](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/publish.go#L271-L294) also retries no-responder errors, by default twice. Start with [WithRetryAttempts(0)](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/jetstream_options.go#L718-L729), an explicit deadline and bounded reconnect buffering. A reconnect is transport recovery. Account for all outbound attempts when measuring load. Revisit faster retries only with measurements. See [AWS on timeout, backoff and jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/).
+* **Deduplication ([`nats-server v2.15.4` `stream.go#L7124-L7144`](https://github.com/nats-io/nats-server/blob/v2.15.4/server/stream.go#L7124-L7144)):** Returns original seq with `Duplicate=true` for a known `Nats-Msg-Id` without redelivery. Accept for verified repeats; dedup can mask conflicting bodies inside the window, while retries outside get distinct sequences—protect producer bindings and verify in Inbox.
+* **Retry ownership ([`nats.go v1.56.0` `publish.go#L271-L294`](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/publish.go#L271-L294)):** Client defaults to 2 no-responder retries. Use [`WithRetryAttempts(0)`](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/jetstream_options.go#L718-L729), explicit deadline, and bounded reconnect buffer so River owns jittered retries ([AWS backoff/jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/)). Include transport reconnects in load budgets.
 
 ## Deployment-owned stream and access
 
 | Setting | Initial profile |
 | --- | --- |
-| Name and subjects | `ORDERS`, initially `orders.drafted.v1` |
-| Storage and retention | File, LimitsPolicy, DiscardNew |
-| Bounds | Set MaxAge, MaxBytes, MaxMsgs and MaxMsgSize. Align event limits with actual headers, body and server limits |
-| Duplicate window | Set explicitly. Test repeats on both sides |
-| Replicas | One file-backed local node. The deployment owner selects and tests replication across the target failure domains |
-| Administration | Runtime cannot purge, delete or silently replace streams or consumers |
+| Name & subjects | `ORDERS`, initially `orders.drafted.v1` |
+| Storage & retention | File, [`LimitsPolicy`](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/stream_config.go#L624-L644), `DiscardNew` |
+| Bounds | Explicit `MaxAge`, `MaxBytes`, `MaxMsgs`, `MaxMsgSize` aligned with headers/body/server |
+| Duplicate window | Explicit; test repeats inside & outside |
+| Replicas | 1 local file node; deployment owner tests replication across failure domains |
+| Admin | Runtime cannot purge, delete, or silently replace streams/consumers |
 
-[LimitsPolicy](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/stream_config.go#L624-L644) keeps one subscriber's ACK from retiring history another needs. A new subscription can start at an agreed retained boundary. WorkQueuePolicy addresses competing claimants for a single task, which River already handles here. DiscardNew rejects new writes at capacity while age expiry continues. Rejected publications remain in PostgreSQL. Size both layers together using the [capacity model](operations.md).
+`LimitsPolicy` keeps one subscriber's ACK from deleting another's history (`WorkQueuePolicy` targets single-claim work, handled by River). `DiscardNew` rejects writes at capacity while age expiry continues—rejected pubs remain in PG ([operations.md](operations.md)).
 
-A single node exercises restart and limits. It cannot prove failover. [NATS replication and disk sync](https://docs.nats.io/learn/clustering/replication-and-r3) distinguish quorum acceptance from fsync. Set sync policy explicitly. Qualify `sync_interval: always` against write latency and throughput on the target hardware for a strict loss budget. Neither replication nor PubAck protects against every correlated failure, mistaken purge or restore. The database owner must similarly qualify PostgreSQL `synchronous_commit` and [replication](https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION). Losing an asynchronously replicated primary can erase a previously acknowledged decision.
+**Sync vs quorum:** Single nodes cannot prove failover. [NATS replication & disk sync](https://docs.nats.io/learn/clustering/replication-and-r3) separate quorum from fsync: qualify `sync_interval: always` against target hardware latency/throughput for strict loss budgets, and likewise qualify PostgreSQL `synchronous_commit` + [synchronous replication](https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION) (async primary loss erases acknowledged writes). Provision via pinned NATS CLI & reviewed config; runtime checks compatibility and reports drift.
 
-Use the deployment's pinned NATS CLI and reviewed desired configuration. Runtime verifies compatibility and reports drift. Provisioning identities manage stream subjects, durable names, limits, permissions, trust roots and credentials.
-
-| Identity | Permission to qualify |
+| Identity | Permissions to qualify |
 | --- | --- |
 | Producer API | No NATS identity |
-| Relay | Publish only authorized subjects, subscribe to its replies for PubAck |
-| Consumer | Pull from its named durable, receive the replies, send ACKs and required progress signals, minimal metadata reads |
-| Recovery | Read approved retained history and advisories, including exact sequence lookup |
-| Provisioner | Manage the approved resources and policies |
-| Operator | Separate authorized inspection, replay and disposition privileges |
+| Relay | Publish authorized subjects only; subscribe own reply prefix for `PubAck` |
+| Consumer | Pull named durable, receive replies, send ACKs/progress, minimal metadata |
+| Recovery | Read approved retained history & advisories, incl. exact sequence lookup |
+| Provisioner | Manage approved streams, consumers, subjects, limits, credentials |
+| Operator | Separate authorized inspection, replay, disposition rights |
 
-Exercise actual JetStream API, reply and ACK subjects under each identity. Avoid a blanket `$JS.API.>` grant. A stream lookup may expose subjects beyond a delivery filter. Limit recovery credentials to an acceptable stream trust boundary. Follow [NATS authorization](https://docs.nats.io/learn/security/authorization), [SECURITY.md](../../../SECURITY.md) and [ADR 004](../../decisions/004-contracts.md). Outside isolated tests require verified TLS, approved workload identities, service-to-service mutual TLS, scoped secret files and rotation tests.
+Avoid blanket `$JS.API.>`; stream lookups can expose unselected subjects, so bind recovery creds to stream trust boundaries ([NATS auth](https://docs.nats.io/learn/security/authorization), [SECURITY.md](../../../SECURITY.md), [ADR 004](../../decisions/004-contracts.md)). Outside isolated tests require verified TLS, mTLS, workload IDs, scoped secrets, and rotation tests.
 
-### Isolate replies by role
+**Role reply isolation:** Configure [`nats.CustomInboxPrefix`](https://github.com/nats-io/nats.go/blob/v1.56.0/nats.go#L1763-L1774) per role (e.g. `_INBOX.orders_pub` with ACL `_INBOX.orders_pub.>`; separate roots for `audit_sub`, `audit_recovery`, `js_provisioner`; wildcard in ACL only). [`pull.go#L305-L306`](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/pull.go#L305-L306) also uses the connection inbox. Isolates roles, not replicas sharing one cred. Test negative controls (peer prefix, unauthorized publish, consumer mgmt, unselected history, mismatched prefix). Use `GetMsg`; `AllowDirect` needs separate qualification.
 
-Configure a provisioned, distinct prefix with [nats.CustomInboxPrefix](https://github.com/nats-io/nats.go/blob/v1.56.0/nats.go#L1763-L1774). For example pass `_INBOX.orders_pub` to the publisher and permit subscriptions under `_INBOX.orders_pub.>`. Use separate roots for `audit_sub`, `audit_recovery` and `js_provisioner`. The wildcard belongs only in the permission. [Pull subscriptions](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/pull.go#L305-L306) also use the connection's reply inbox. This isolates roles, not replicas sharing one credential.
+## Independent subscriptions and Inbox
 
-Verify PubAck, named pull, DoubleAck, metadata and authorized recovery lookup with each actual client. Deny a different role's reply prefix, unauthorized publication, consumer management and unselected history reads. Test a mismatched client prefix as a negative control. Derive the precise subject permissions from the deployed account and API mode. Use ordinary GetMsg when authorized. Direct reads and AllowDirect require separate qualification.
+Durable `AUDIT_ORDER_DRAFTED` maps to logical consumer `audit.order_drafted` (replicas compete on durable, share Inbox scope; separate projections own distinct names; never derive from host/pod/version; renaming opens a new history requiring fenced rebuild).
 
-## Independent subscriptions
-
-Use `AUDIT_ORDER_DRAFTED` as a durable name and `audit.order_drafted` as the logical subscriber. Both Audit replicas compete on that durable and use the same Inbox scope. A different business projection has its own durable and logical identity. Hostnames, pod names, deployment IDs and binary versions do not define either. Changing the logical identity opens a new history and requires a deliberate rebuild with external effects fenced.
-
-| Consumer field | Rule |
+| Consumer setting | Rule |
 | --- | --- |
-| Durable pull with explicit ACK | Provision once and bind by name. Define the start boundary and allowed subject filters |
-| MaxDeliver | Finite attempts with [last-delivery reconciliation](recovery.md) |
-| MaxAckPending | Bound across the durable by available database and processing capacity |
-| Pull batches and buffering | Bound messages and bytes. Include waiting behind earlier messages in the deadline |
-| AckWait and BackOff | Cover normal processing or signal bounded progress. First BackOff entry overrides AckWait |
-| Replicas and inactivity | Preserve required durable state through target failures and idle periods. Prevent automatic deletion within the contract |
+| Durable pull, explicit ACK | Provision once, bind by name; fix start boundary & subject filters |
+| `MaxDeliver` | Finite attempts paired with [last-delivery reconciliation](recovery.md) |
+| `MaxAckPending` | Bounded across replicas by DB & handler capacity |
+| Pull batches & buffer | Bound msgs/bytes; include buffer wait in processing budget |
+| `AckWait` & `BackOff` | Cover normal work or bounded `InProgress`; `BackOff[0]` overrides `AckWait` |
+| Replicas & inactivity | Survive target failures & idle windows without auto-deletion |
 
-[ConsumerConfig](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/consumer_config.go#L140-L192) and [NATS redelivery rules](https://docs.nats.io/learn/jetstream/acknowledgment) distinguish expiry from negative acknowledgement. A bare NAK can redeliver immediately even with BackOff. Use `NakWithDelay` for known transient failure or leave an uncertain outcome eligible for timeout redelivery. Send `InProgress` only while bounded work is genuinely running.
+Per [`ConsumerConfig`](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/consumer_config.go#L140-L192) and [NATS ack rules](https://docs.nats.io/learn/jetstream/acknowledgment), bare `Nak` can redeliver immediately even with `BackOff`. Use `NakWithDelay` for known transient faults (delivery 1 uses `BackOff[0]`, later use matching/last entry or `AckWait`, subtracting ≤10% jitter without dropping below handler budget), leave uncertain commits to timeout redelivery, and send `InProgress` only during genuinely running bounded work. Validate **effective** server config post-provisioning: for finite `MaxDeliver`, reject `len(BackOff) > MaxDeliver` and confirm `BackOff[0]` covers processing + buffer wait (or qualify `InProgress`).
 
-Validate the **effective** server configuration after provisioning. For finite MaxDeliver reject a longer BackOff list and ensure its first interval covers the admitted processing budget, including buffered wait, or qualify bounded progress signals. Check that the selected pull limits, MaxAckPending and available database slots are compatible across replicas. Use measured bounds from [operations](operations.md). Do not use bare NAK for transient backoff.
-
-The Inbox sets the negative acknowledgement delay explicitly. Delivery one uses the first BackOff entry. Later deliveries use the corresponding entry or repeat the last one. Without BackOff the worker uses AckWait. The worker subtracts up to 10% jitter without going below the handler budget. Include processing time and each delay when sizing the reconciliation window.
-
-## Local commit and duplicate handling
-
-| Subscriber-owned object | Required data |
+| Subscriber object | Required data |
 | --- | --- |
-| `app.inbox` | Primary key `(logical_consumer, event_id)`, subject, immutable attributes including original `ce-time`, payload SHA-256 and application time. Keep physical source coordinates with their generation for diagnosis |
-| `app.audit_entry` | Saved business snapshot and event reference. Protect the domain's own uniqueness where appropriate |
-| `app.inbox_quarantine` | Complete retained delivery, reason and recovery state |
-| `app.inbox_reconcile_gaps` or equivalent owner record | [Unverified history ranges](recovery.md#unverified-history) beyond the available source. Keep separate from missing business revisions |
-| `app.pending_event` | Only for a subscriber that must hold gaps for predecessors |
+| `app.inbox` | PK `(logical_consumer, event_id)`, subject, immutable attrs incl. raw `ce-time`, SHA-256, applied time, physical coords & generation |
+| `app.audit_entry` | Saved snapshot, event ref, domain uniqueness |
+| `app.inbox_quarantine` | Complete retained delivery, reason, recovery state |
+| `app.inbox_reconcile_gaps` | [Unverified ranges](recovery.md#unverified-history), separate from business revision gaps |
+| `app.pending_event` | Only for subscribers parking out-of-order successors |
 
-This key assumes the globally unique UUIDv7 profile. Namespace the event identity explicitly if a product changes that assumption. A global processed flag would suppress independent consumers.
-
-1. Validate the transport identity, envelope, version and typed payload before business processing. Preserve invalid deliveries for [quarantine](recovery.md).
-2. Begin a local pgx transaction. Attempt `INSERT ... ON CONFLICT DO NOTHING` on the Inbox key. A preflight lookup alone cannot prevent races.
-3. On success save the receipt and apply the effect on that handle. Include any mandatory follow-up via InsertTx. Commit before acknowledging. Audit without follow-up needs no River client.
-4. On conflict read the committed receipt in a subsequent statement. Compare subject, all immutable attributes and the original payload digest. Equality allows acknowledgement without repeating the mutation. Preserve conflicting evidence in a durable quarantine before Term. Never overwrite the winner. The first valid-looking winner of a race may still be factually wrong. Ask the producer to reconcile.
-5. On rollback or an uncertain commit leave delivery recoverable. On a confirmed decision use a bounded `DoubleAck(ctx)` to observe server confirmation. A lost response permits redelivery. The effect stays committed. [Term and ordinary ACK](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/message.go#L364-L456) have different confirmation semantics.
+PK `(logical_consumer, event_id)` assumes globally unique UUIDv7 (namespace if changed; never a global processed flag): (1) validate envelope/version/payload pre-work, [quarantine](recovery.md#retain-the-originals) invalid; (2) `BEGIN pgx.Tx`, `INSERT app.inbox ... ON CONFLICT DO NOTHING`; (3) winner commits receipt + effect + mandatory `InsertTx` follow-up pre-ACK (Audit without follow-up needs no River); (4) loser `SELECT`s winner in next stmt, compares subject/attrs/SHA-256 — equal → ACK without repeating, mismatch → commit quarantine pre-`Term` (never overwrite winner; ask producer to reconcile); (5) leave rollback/uncertain unacked, call bounded `DoubleAck(ctx)` on confirmed decision (note [`Term` vs `Ack` semantics (`message.go#L364-L456`)](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/message.go#L364-L456)).
 
 ```mermaid
 sequenceDiagram
@@ -112,16 +177,14 @@ sequenceDiagram
     Note over D: One committed effect
 ```
 
-If A rolls back after the receipt insertion, B can win. Confirm that there is only one mandatory continuation as well as one visible row. See the [Inbox contract](../../../internal/platform/inbox/README.md).
+If A rolls back post-insert, B wins; verify one mandatory continuation alongside one visible row.
 
 ## External effects
 
-A payment can succeed before a local transaction containing a provider call rolls back. The next delivery could charge again. A future payment implementation should separate three decisions.
+Calling a provider inside SQL can charge before DB rollback, causing double charge on redelivery. Split into three decisions:
 
-1. Commit Inbox, payment intent, stable provider key and River job together.
-2. Contact the provider outside the database transaction with that key and retain a reconcilable provider reference.
-3. Persist a confirmed terminal result and its follow-up event atomically.
+1. Commit Inbox, payment intent, stable provider key, and River job atomically.
+2. Call provider outside SQL with that key and retain a reconcilable provider reference.
+3. Commit confirmed terminal outcome and follow-up event atomically.
 
-Lost replies leave an uncertain intent. Inquire under the original reference or use the provider's documented safe repetition protocol. If neither is available, hold for investigation. Release only the [matching reservation](../../patterns/research/saga-choreography.md#what-makes-a-release-safe) after evidence authorizes compensation. A late success and repeated release must be safe.
-
-[Grab's operational account](https://engineering.grab.com/turbocharging-grabunlimited-with-temporal) illustrates why expiring ownership cannot protect an external effect alone. The [Projection fixture](../../../examples/messaging/projection/) demonstrates durable continuation. A product using a provider must qualify reconciliation against its actual provider contract. The full [choreography](../../patterns/research/saga-choreography.md) belongs to Stage 5.
+On lost replies, inquire by original reference or safe-repetition protocol, else hold for investigation. Release only the [matching reservation](../../patterns/research/saga-choreography.md#what-makes-a-release-safe) when authorized; late success and repeated release must be safe. See [Grab's Temporal postmortem](https://engineering.grab.com/turbocharging-grabunlimited-with-temporal), [Projection](../../../examples/messaging/projection/), and Stage 5 [saga choreography](../../patterns/research/saga-choreography.md).

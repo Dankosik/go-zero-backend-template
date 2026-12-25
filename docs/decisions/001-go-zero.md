@@ -2,17 +2,16 @@
 
 ## Decision
 
-Use go-zero as the preferred foundation for Go services. Start with the native APIs of Go, go-zero and the libraries that own each protocol. Select the simplest option that meets the actual behavior a caller needs. Keep one recommended implementation for a given need.
+Prefer [go-zero](https://github.com/zeromicro/go-zero) as the Go service foundation, starting from native Go, framework, and protocol-library APIs. Choose the simplest option meeting caller behavior and keep one default per need:
 
-* For HTTP and RPC, consider the framework’s conventions, configuration and supported extension points first. Use a standard or specialist library when it satisfies the contract more directly.
-* Share a Go package for repeated work such as configuring logs, connection pools or telemetry. Keep the underlying types accessible. A helper can return a pgx pool and let the application pass its transaction directly.
-* Centralize coordination that belongs to a technical pattern, such as durable publication after a database write. Leave the decision to publish and the contents of the event to the product.
-* Use standard generation for contract-derived code. Follow [source ownership](003-distribution.md) for the rest of the application.
+* **HTTP and RPC:** Check go-zero conventions, config, and extension points first; use stdlib or a specialist library when it fits more directly.
+* **Shared packages:** Share repeated setup (logging, pools, telemetry) without hiding native types (e.g., return a pgx pool so callers pass transactions directly).
+* **Coordination:** Centralize technical patterns like post-write publication; leave publish decisions and payloads to the product.
+* **Generation:** Use standard generators for contracts and [source ownership](003-distribution.md) for everything else.
 
 ## Trade-offs
 
-A wrapper that repeats a library’s API makes upgrades and diagnosis harder. A shared implementation earns its place when it removes repeated technical decisions or prevents a concrete failure. A second implementation needs a distinct use case.
+* Wrappers mirroring a library's API hinder upgrades and diagnosis. Shared code earns its place by removing repeated technical decisions or preventing concrete failures; a second implementation needs a distinct use case.
+* Compare alternatives on the same request (failure handling, deployment inputs, operating cost) with the smallest exposing test; revisit the framework when maintaining overrides costs more than the work it saves.
 
-Compare alternatives across the same request, including failure handling, deployment inputs and operating cost. Retain the smallest test that exposes the relevant difference. Review a framework choice when maintaining overrides costs more than the work it saves.
-
-[Framework](https://github.com/zeromicro/go-zero) · [Current runtime decisions](foundation.md) · [Ownership](../architecture/README.md)
+[Current runtime decisions](foundation.md) · [Ownership](../architecture/README.md)

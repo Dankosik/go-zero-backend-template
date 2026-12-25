@@ -6,39 +6,42 @@
 
 ### Start from an explicit base
 
-Check the repository root, `git status -sb` and `git worktree list`. Reuse your assigned task checkout. For a new branch, run `git fetch origin main` and start from `origin/main` or the explicit integration commit assigned by the coordinator. If the session started in another checkout, read `AGENTS.md` in the task tree and check its [product vision](../vision.md) before relying on earlier guidance.
-
-Give each concurrent writer a separate branch and checkout. Prefer independent clones to avoid shared Git locks. After a local clone, point `origin` back to the server and fetch again inside the clone. For a linked worktree, use `git worktree add --no-track -b codex/<task> <sibling-path> <base>`. Isolate ports, Compose projects and test databases. Read-only agents can share a checkout. When sibling worktrees share the exact same `go.mod`, `dev/tools/go.mod`, `dev/tools/go.sum` and `dev/tools.sh`, set `TOOLS_BIN` to an already populated `.tools/bin` directory instead of rebuilding tools in every checkout.
+* Verify repo root, `git status -sb`, and `git worktree list`; reuse your assigned checkout.
+* New branch: `git fetch origin main`, then branch from `origin/main` or coordinator's integration commit. If starting in another checkout, read `AGENTS.md` and [product vision](../vision.md) in the task tree first.
+* Isolate each concurrent writer on its own branch, checkout, ports, Compose project, and test DB (read-only agents may share). Prefer independent clones (re-point `origin` to remote and fetch) to avoid Git locks; for linked worktrees run `git worktree add --no-track -b codex/<task> <sibling-path> <base>`.
+* Share a populated `.tools/bin` via `TOOLS_BIN` across sibling worktrees only when `go.mod`, `dev/tools/go.mod`, `dev/tools/go.sum`, and `dev/tools.sh` match identically.
 
 ### Coordinate changes
 
-* Give each writer the base SHA, branch, checkout path and files they own. Give each shared contract, generated binding, migration or module file one owner. Integrate prerequisites first. Resolve overlapping assignments before editing.
-* Keep parallel feature PRs in a wave out of shared index and status files (`docs/roadmap.md`, `README.md`, `examples/README.md`) so independent branches merge without conflict-driven CI reruns. Update shared summaries in one small Markdown-only follow-up PR after the wave lands.
-* Only the branch owner syncs it. Stage only your changes. Save work in progress in local commits. Never use `git stash` across linked worktrees because they share the stash. Leave other sessions’ changes untouched.
-* Before final validation, PR creation and merge, run `git fetch origin main` and `git rev-list --left-right --count origin/main...HEAD`. Inspect changed paths on both sides for overlap. Rebase an outdated private branch onto its agreed base before first push. On a shared or published branch, merge the base when changes overlap and preserve published history. Leave unrelated drift alone on open PRs.
+* Assign each writer base SHA, branch, checkout path, and owned files; give every shared contract, generated binding, migration, or module file one owner. Integrate prerequisites first; resolve overlap before editing.
+* Keep parallel feature PRs out of `docs/roadmap.md`, `README.md`, and `examples/README.md` to avoid conflict-driven CI reruns; update shared summaries in one small Markdown-only PR after the wave lands.
+* Only the branch owner syncs it. Stage only your files; commit WIP locally — **never** `git stash` across linked worktrees (shared stash). Leave other sessions' work untouched.
+* Before validation, PR creation, and merge: run `git fetch origin main` and `git rev-list --left-right --count origin/main...HEAD`; check both sides for path overlap. Rebase outdated private branches before first push; on shared/published branches, merge the base on overlap (preserve published history); leave unrelated drift alone on open PRs.
 
 ### Integrate and clean up
 
-Writers hand back the commit SHA, changed paths, checks and gaps. The coordinator integrates related commits one at a time and reruns affected checks on the combined tree. Resolve conflicts in source contracts and regenerate affected bindings. [Independent PRs](../../.github/workflows/README.md#merging-several-reviews) may proceed in parallel.
-
-When publication is authorized, use `git push origin HEAD:refs/heads/<branch>` without `-u`. For an authorized merge, prefer `gh pr merge --auto --squash` so GitHub merges as soon as `repository-required` passes, then verify the intended PR revision landed. Run targeted local integration tests for the touched surface and let post-merge `Integration` cover the full sharded suite on `main` unless a change alters shared platform packages or test harnesses. Only the coordinator updates a clean local `main` after fetching, using `git merge --ff-only origin/main`. From outside the task checkout, retire only your own clean, idle workspace and merged branch with the tool that created them.
+* Return commit SHA, changed paths, executed checks, and gaps. Coordinator integrates related commits sequentially, reruns checks, resolves contract conflicts, and regenerates bindings; [independent PRs](../../.github/workflows/README.md#merging-several-reviews) merge in parallel.
+* Authorized push: `git push origin HEAD:refs/heads/<branch>` (no `-u`).
+* Authorized merge: `gh pr merge --auto --squash` (lands on `repository-required`), then verify the revision landed.
+* Run targeted local integration tests for touched surfaces; let post-merge `Integration` run the full sharded suite on `main` unless shared platform packages or test harnesses changed.
+* Only coordinator fast-forwards clean local `main` (`git fetch origin main` + `git merge --ff-only origin/main`). From outside the task checkout, retire only your own clean, idle workspace and merged branch using the tool that created them.
 
 ## Implementation and verification
 
-Before changing a module, review the [project status](../../README.md), [ownership rules](../architecture/README.md) and [roadmap](../roadmap.md). Check available commands and implementation before claiming support. For messaging changes, start with the [Messaging guide](../architecture/messaging/README.md) for transaction boundaries, failure cases and recovery responsibilities.
+Review [status](../../README.md), [ownership](../architecture/README.md), and [roadmap](../roadmap.md) before changing modules; verify code before claiming support. Messaging changes start with [Messaging](../architecture/messaging/README.md).
 
 ### Design and review for reuse
 
-* **Start at the call site.** Trace one user action through the service. Identify the product decision, the technical guarantee and what the caller can do after a failure. Compare the proposed change with direct use of the native API.
-* **Check the next caller.** Trace the same failure through both callers. If one fix belongs in both, look for a native or library solution first. Put any remaining shared mechanism in a cohesive package under `internal/platform`. Create a package when that keeps responsibilities or dependencies separate. Keep different business outcomes and failure policies local.
-* **Check the cost of reuse.** Weigh the work saved across callers against the dependencies, tests and maintenance a package adds. A fixed caller count or package limit cannot settle that trade-off. If a useful extraction changes a [copy recipe](README.md#use-a-pattern-in-a-product), update the recipe and affected adoption checks. Keep process boundaries intact. A recovery command, for example, can share a logging policy without taking on server signal handling.
-* **Make the adoption path visible.** Link from the relevant guide to the implementation, an example of its use and the check that exercises it. Identify what to copy, configure or supply and what belongs only to the test harness. Reuse an existing integration test when it already demonstrates the failure and recovery.
-* **Review the result against the goal.** Show what the next agent can take unchanged and explain any remaining technical work. If the checklist passes but a caller still has to rebuild the mechanism, flag the gap. Challenge outdated requirements with evidence and propose out-of-scope changes separately.
+Apply [product principles](../../AGENTS.md#product-principles) with these checks:
+
+* **Call site & second caller:** Trace one user action (decision, guarantee, recovery) vs the native API, then trace the same failure across two callers before extracting into `internal/platform`; keep distinct business outcomes and failure policies local.
+* **Cost & process seams:** Weigh saved work against added deps, tests, and maintenance (no fixed caller count). Update [copy recipes](README.md#use-a-pattern-in-a-product) and adoption checks when extractions change them; keep process boundaries separate (e.g. recovery commands share logging without server signal handling).
+* **Adoption & goal:** Link guide → code → example → test (reuse integration tests covering failure + recovery); separate product inputs from test harness. Flag remaining rebuild burden, challenge outdated requirements with evidence, and split out-of-scope proposals.
 
 ### Change and verify the implementation
 
-* Prefer go-zero conventions and supported extension points. Document the missing guarantee before duplicating a framework feature. Keep reusable integration policy separate from service-owned business decisions.
-* Use names and tests to express invariants. Keep rationale in documentation. Avoid comments in handwritten Go and tests. Preserve tool directives.
-* Preserve editable service files and migration history. Never edit generated files by hand. Review changes against the contract source and test [clean regeneration](../../dev/README.md#file-ownership).
-* Test changed behavior at the layer that can observe the effect. Use the [verification plan](../../tests/README.md) and [repository checks](README.md#verify-a-change). Report any gaps.
-* Update the owning document and [decision records](../decisions/README.md) when a contract, default or recovery procedure changes. Update roadmap status only with implementation evidence.
+* Prefer go-zero conventions/extension points; document missing guarantees before duplicating framework features; keep integration policy separate from business rules.
+* Express invariants via names and tests, rationale in docs; **no comments in handwritten Go or tests** except tool directives.
+* Never hand-edit generated files; preserve editable service files and migration history; verify source contracts and [clean regeneration](../../dev/README.md#file-ownership).
+* Test at the observable layer ([verification plan](../../tests/README.md), [checks](README.md#verify-a-change)); report gaps.
+* Update owning docs and [ADRs](../decisions/README.md) on contract, default, or recovery changes; update `docs/roadmap.md` only with implementation evidence.

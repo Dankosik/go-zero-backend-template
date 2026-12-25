@@ -1,10 +1,12 @@
-# River jobs, delayed work and leadership
+# River jobs, delayed work and PostgreSQL release
 
-[Messaging guide](README.md) · [Database and roles](postgres.md) · [Recovery](recovery.md) · [Operations](operations.md)
+[Messaging guide](README.md) · [Recovery](recovery.md) · [Operations](operations.md) · [ADR 011](../../decisions/011-postgres.md)
+
+Standalone guide for brokerless PostgreSQL + River adopters. APIs, worker setup, and release checklists live in [jobs](../../../internal/platform/jobs/README.md), [postgres](../../../internal/platform/postgres/README.md), and [backend handoff](../../operations/release.md).
 
 ## Local work with a deadline
 
-Keep a disposable timer loop when a missed read can wait for the next run. Wait after completion to avoid overlapping calls. Each replica may run the loop. For a required action persist an operation identity, entity ID, expected revision, due time and relevant state. Insert the River job with `ScheduledAt` on the same pgx transaction as the decision.
+Use a post-completion timer loop when missed ticks are harmless. For required delayed work, persist operation ID, entity ID, expected revision, due time, and state, calling `InsertTx` with `ScheduledAt` in the same `pgx.Tx`.
 
 ```mermaid
 sequenceDiagram
@@ -30,38 +32,7 @@ sequenceDiagram
     Note over P: Effect and completion saved
 ```
 
-For an entirely local effect use [River JobCompleteTx](https://github.com/riverqueue/river/blob/v0.51.2/job_complete_tx.go) in the business transaction. Check the returned state and errors. Keep the domain's conditional update and stable operation identity even when using transactional completion. Only a confirmed commit permits reporting local success. Read the owner's result on ambiguity. A job completion flag cannot prove the outcome of an external call.
-
-The due time defines eligibility. Actual execution can be late because of database availability, leader turnover, scheduling intervals, occupied workers, network delay and clock uncertainty. If early execution would violate the contract, check the deadline against the authoritative database clock at the mutation. Measure overdue age.
-
-## Draft expiry
-
-The [Orders expiry worker](../../../examples/messaging/orders/internal/expiryworker/) handles `DraftExpiryCheck`. Save `app.order_draft` and insert a scheduled job carrying the owner scope, draft ID and expected revision in the same transaction. The database row holds the deadline. Restart after that deadline with no NATS process, configuration or credentials. A draft can owe both expiry and publication. Count the two job kinds separately, with exactly one publication obligation per accepted fact.
-
-The worker makes the following conditional change on the transaction used for JobCompleteTx. Here the example includes tenant scope. Use the same key shape as the owning table.
-
-```sql
-UPDATE app.order_draft
-SET status = 'expired', revision = revision + 1
-WHERE tenant_id = $1 AND draft_id = $2
-  AND revision = $3 AND status = 'draft'
-  AND expires_at <= now()
-RETURNING revision;
-```
-
-A returned row proves the transition within this transaction. On zero rows inspect the authoritative state before completing. A terminal draft or a superseded revision with its successor scheduled makes this claim obsolete. An early claim must leave a durable wake-up covering the actual deadline. A missing row or unexplained missing successor needs reconciliation. Every change that advances the revision while expiry remains required must maintain that coverage in its own transaction. Do not silently drop expiry on an unrelated edit.
-
-Pause a revision 4 claimant. Extend the deadline and schedule revision 5 atomically. Resume the old worker and prove no transition. After the new deadline the replacement must expire the draft once. Repeat with cancellation and with a lost completion reply. If expired drafts cannot be placed, the placement operation itself checks the authoritative deadline at its decision boundary, including the interval before the worker runs. Agree the relevant clock for that boundary. The short expiry transaction above uses transaction time.
-
-## Cancellation and recurring obligations
-
-Suppose a worker claims revision 4 and the user extends a deadline at revision 5. The old worker can resume after the extension. Apply the mutation only when state, revision and deadline still authorize it. Reconcile a stale claim as a safe no-op or a new schedule according to the service contract. Do not silently refresh the user's precondition.
-
-Persist the cancellation decision first and use `JobCancelTx` in that transaction when appropriate. Cancellation cannot recall work that has already reached its destination. A confirmed effect may need compensation. Prohibit routine cancellation of required publications. Retain cancelled obligations until explicit disposition.
-
-For a required result on every business day, define an identity such as `(daily_report, business_date, tenant)`. Preserve completed periods and compare them to due periods after downtime. Decide time zone, skipped and repeated DST hours, whether periods may be combined and which depend on prior results. A periodic River job can trigger this reconciliation. A latest-success timestamp can hide holes. Replay missing periods within spare capacity.
-
-## States and retention
+For local-only effects, call [`JobCompleteTx`](https://github.com/riverqueue/river/blob/v0.51.2/job_complete_tx.go) inside the business tx, checking returned state/errors while keeping conditional updates and stable operation IDs (job completion cannot prove an external call). Due time defines eligibility only (DB outage, leader turnover, scheduler lag, busy workers, network, clock skew delay execution); enforce early-execution bounds against the DB clock at mutation time and measure overdue age.
 
 ```mermaid
 stateDiagram-v2
@@ -84,43 +55,61 @@ stateDiagram-v2
     Review --> Disposed: Recorded decision
 ```
 
-Uncommitted, Absent, Review and Disposed describe protocol or operator outcomes. Keep the native [River state machine](https://github.com/riverqueue/river/blob/v0.51.2/docs/state_machine.md).
+`Uncommitted`, `Absent`, `Review`, and `Disposed` are protocol/operator states around the native [River v0.51.2 state machine](https://github.com/riverqueue/river/blob/v0.51.2/docs/state_machine.md).
 
-| Configuration | Starting policy |
-| --- | --- |
-| Queues and concurrency | Separate `publish` and ordinary work, for example `default`. Bound MaxWorkers per queue |
-| Time | Finite effective JobTimeout for each kind. Set RescueStuckJobsAfter above the longest legitimate execution with margin |
-| Attempts | Finite MaxAttempts and bounded jittered backoff sized from outage and repair objectives |
-| CompletedJobRetentionPeriod | Cover the agreed broker recovery and delayed replay window |
-| CancelledJobRetentionPeriod and DiscardedJobRetentionPeriod | Set each to the literal duration `-1` on every eligible leader |
-| Cleanup | Keep all unresolved obligations. Record authorization, outcome and dependent repairs before deletion |
+## Draft expiry
 
-Zero selects defaults in [River Config](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L115-L137). Cancelled and completed jobs otherwise expire after a day and discarded jobs after seven days in the selected version. [JobCleaner](https://github.com/riverqueue/river/blob/v0.51.2/internal/maintenance/job_cleaner.go#L210-L233) checks each category independently. These defaults would silently erase unresolved obligations in a long outage. Bound storage through admission and resolution. A separate archive becomes necessary if completed history cannot cover promised repair.
+[Orders expiry worker](../../../examples/messaging/orders/internal/expiryworker/) runs `DraftExpiryCheck` with zero NATS processes, config, or creds. Count expiry and publication kinds separately (1 publication per accepted fact). Inside `JobCompleteTx`:
 
-## Bound postponement
+```sql
+UPDATE app.order_draft
+SET status = 'expired', revision = revision + 1
+WHERE tenant_id = $1 AND draft_id = $2
+  AND revision = $3 AND status = 'draft'
+  AND expires_at <= now()
+RETURNING revision;
+```
 
-For publication use normal bounded retries. Use `ScheduledAt` for the initial known delay. [River 0.51.2's snooze path](https://github.com/riverqueue/river/blob/v0.51.2/internal/jobexecutor/job_executor.go#L425-L456) increments a metadata counter and reduces the attempt by one. Repeated `JobSnooze` calls can outlive MaxAttempts. A kind that genuinely needs postponement must bound both its count and elapsed age from the original obligation across restarts. On either limit stop deferring and expose the unresolved job to its owner. Do not reset the clock on each delivery or implement a generic wrapper before a real caller needs it.
+* **Zero-row reconciliation:** Returning a row proves transition. On zero rows, inspect authoritative state before completing: terminal or superseded with successor scheduled → obsolete no-op; early claim → preserve durable wake-up for real deadline; missing row or unexplained missing successor → reconcile. Every revision-advancing edit while expiry applies must preserve wake-up coverage atomically.
+* **Extension, cancellation, placement:** Pause rev-4 claimant, extend deadline + schedule rev 5 atomically, resume rev 4 → rev 4 makes no transition, rev 5 expires once (repeat with cancellation & lost completion reply). Placement checks authoritative deadline at its decision boundary (agreed clock; expiry tx uses tx time). Cancel by persisting decision first + `JobCancelTx` in same tx; cancellation cannot recall delivered work (compensate instead), forbid routine cancellation of required publications, retain cancelled rows until disposition.
+* **Recurring business-day / DST:** Key periods explicitly—e.g. `(daily_report, business_date, tenant)`—comparing completed vs due periods post-downtime (latest-success timestamps hide holes). Fix TZ, skipped/repeated DST hours, combinability, predecessor dependencies; trigger via periodic River job and replay gaps within spare capacity.
 
-## Three failures to reproduce
+## Pinned River v0.51.2 invariants
 
-**The last claim can precede any execution.** [The fetch SQL](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/internal/dbsqlc/river_job.sql#L203-L241) increments attempts at claim time. With MaxAttempts equal to one, kill the claimant before Work. Rescue can mark the job discarded with no effect at all. Repeat after external success but before completion. The same final state now hides a possible success. Resolve by stable operation identity before a manual retry.
-
-**A disabled timeout can strand a running job.** [The rescuer](https://github.com/riverqueue/river/blob/v0.51.2/internal/maintenance/job_rescuer.go#L338-L376) ignores a known, decodable job whose effective timeout is negative. Use finite timeouts. Split excessive work into restartable steps with durable progress.
-
-**A partial leader can discard another queue's job.** Deploy an old worker knowing A and a new one knowing A and B. Kill the worker during B. Elect the old leader. The same rescuer discards an unknown kind even if attempts remain. [FetchOnlyKnownKinds](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L156-L167) controls fetching and leaves schema-wide maintenance exposed.
+| Behavior | Upstream proof (`river v0.51.2`) | Guard |
+| --- | --- | --- |
+| Zero retention silently deletes | [`client.go#L115-L137`](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L115-L137) defaults 1d completed/cancelled, 7d discarded; [`job_cleaner.go#L210-L233`](https://github.com/riverqueue/river/blob/v0.51.2/internal/maintenance/job_cleaner.go#L210-L233) checks each independently | Set `CancelledJobRetentionPeriod` and `DiscardedJobRetentionPeriod` to literal `-1` on every eligible leader; size `CompletedJobRetentionPeriod` for broker repair; separate `publish`/`default` queues with bounded `MaxWorkers` & finite `MaxAttempts` |
+| `JobSnooze` outlives `MaxAttempts` | [`job_executor.go#L425-L456`](https://github.com/riverqueue/river/blob/v0.51.2/internal/jobexecutor/job_executor.go#L425-L456) increments metadata & decrements attempt | Use retries for publish, `ScheduledAt` for initial delay; snoozing kinds must bound count + elapsed age from original obligation across restarts (no generic wrapper pre-caller) |
+| Claim precedes `Work` | [`river_job.sql#L203-L241`](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/internal/dbsqlc/river_job.sql#L203-L241) increments attempts at claim | With `MaxAttempts=1`, death before `Work` discards identically to post-external-success death—reconcile by stable op ID before manual retry |
+| Negative timeout strands; partial leader discards unknown kind | [`job_rescuer.go#L338-L376`](https://github.com/riverqueue/river/blob/v0.51.2/internal/maintenance/job_rescuer.go#L338-L376) ignores negative-timeout known jobs & discards unknown kinds even with attempts left; [`FetchOnlyKnownKinds` (`client.go#L156-L167`)](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L156-L167) filters fetch only | Finite `JobTimeout`, `RescueStuckJobsAfter` > max legitimate execution + margin; split long work into restartable steps; register every retained kind on every leader |
 
 ## Add a job kind
 
-The [Orders commands](../../../examples/messaging/orders/cmd/) share a database. Both can lead maintenance. Each fetches just one queue.
+[Orders commands](../../../examples/messaging/orders/cmd/) share a DB, can both lead maintenance, and each fetch one queue:
 
-| Command | Executes with `jobs.Register` | Knows through `jobs.RegisterMaintenance` |
+| Command | Executes (`jobs.Register`) | Maintenance-only (`jobs.RegisterMaintenance`) |
 | --- | --- | --- |
 | `orders-jobs` | Draft expiry on `default` | Publication arguments |
 | `orders-worker` | Publication on `publish` | Expiry arguments |
 
-1. Define the argument type and handler in the owning service. Keep decoders for versions and aliases that can still appear in scheduled, retryable, exhausted or restored work.
-2. Update the owner's registry in Go. Register a real handler on every process that fetches that queue. Register the argument type for maintenance on the other leaders. A maintenance registration provides no executor. Keep broker access in the relay.
-3. Use the same [retention, rescue and retry policy](../../../internal/platform/jobs/client.go) on all leader candidates. Replace incompatible leaders and executors before enabling the writer. The startup check refuses a kind already present in PostgreSQL that the registry does not know. It cannot protect a running old leader from future inserts.
-4. Run [TestWorkerRecovery](../../../examples/messaging/integration/worker_recovery_test.go) and [the expiry cases](../../../examples/messaging/orders/integration/expiryworker/recovery_test.go). Check that expiry can proceed while the broker is down, interrupted work survives leader replacement and the original publication reaches its destination after recovery. Artificially aging a claim tests rescue behavior only. Measure actual recovery latency separately.
+Keep decoders for all retained versions/aliases. Register real handlers where fetched and maintenance-only arg types (no executor, no broker access) on other leaders with identical [retention/rescue/retry policy](../../../internal/platform/jobs/client.go). Replace incompatible leaders before enabling writers (startup rejects unknown kinds already in PG, not future inserts while an old leader runs). Test with [TestWorkerRecovery](../../../examples/messaging/integration/worker_recovery_test.go) & [expiry recovery](../../../examples/messaging/orders/integration/expiryworker/recovery_test.go) (artificial aging tests rescue logic only; measure real latency separately). Roll back only while prior binaries know all outstanding kinds, else fence writers.
 
-Roll back only while the previous processes understand all outstanding kinds. Otherwise fence new writers and keep compatible workers running until the obligations are resolved.
+## PostgreSQL ownership and River schema release
+
+One DB per service (`app`, `migrations` schemas), direct logins, verified targets, restricted `search_path`, revoked `PUBLIC` routine defaults, distinct app/worker/migrator creds ([deploy/postgres.sql](../../../deploy/postgres.sql), [postgres README](../../../internal/platform/postgres/README.md), [ADR 011](../../decisions/011-postgres.md)). Never copy app creds to workers or auto-run `Down`; repair forward.
+
+* **Empty-DB bootstrap conflict proof:** Running `rivermigrate` pre-Goose on an empty DB fails: (1) provision empty DB → (2) apply River into `app` → (3) start Goose with neither `migrations.goose_db_version` nor `migrations.release_file` while `app` is populated → (4) [history guard](../../../internal/platform/postgres/migrate/history.go) returns `migration_history` (new schema with `CREATE` also fails [target check](../../../internal/platform/postgres/pool.go)). **Fix:** Commit initial Goose journal + admitted ordered file list atomically first (prefix guard rejects empty ledger), verify prior ledger/collisions on populated DBs, run pinned River versions pre-dependent Goose SQL; on interruption verify prefix & resume missing steps only.
+* **Single-session lock & Goose 3.30.2 guard:** [NewMigrationPool](../../../internal/platform/postgres/pool.go) pins one verified session without replacement (pool max=1 alone allows physical replacement; separate lock conn can drop mid-DDL). [`pgx v5.13.0` `stdlib.OpenDBFromPool`](https://github.com/jackc/pgx/blob/v5.13.0/stdlib/sql.go#L246-L255) shares that session sequentially between Goose and `riverpgxv5` (reentrant [PG session locks](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS) need matching unlocks; close `*sql.DB` before pool). Keep [`GetDBVersion`](../../../internal/platform/postgres/migrate/) pre-`UpByOne`: **Goose 3.30.2** otherwise silently recreates a missing journal and runs all migrations (proved by renaming journal during River setup → `migration_history`). Verified in [migration_test.go](../../../tests/messaging/database/migration_test.go) across PID/lock, bootstrap/004–006/pre-Goose kills, and populated upgrades.
+* **Per-version commits & SQL export:** Never use deprecated [`MigrateTx` (`river_migrate.go#L326-L358`)](https://github.com/riverqueue/river/blob/v0.51.2/rivermigrate/river_migrate.go#L326-L358): [004](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/migration/main/004_pending_and_more.up.sql) adds enum `pending` and [006](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/migration/main/006_bulk_unique.up.sql) uses it, requiring a commit under [PG `ALTER TYPE`](https://www.postgresql.org/docs/18/sql-altertype.html). Use [native `Migrate` (`river_migrate.go#L613-L639`)](https://github.com/riverqueue/river/blob/v0.51.2/rivermigrate/river_migrate.go#L613-L639). Escape hatch: [River SQL export](https://riverqueue.com/docs/migrations#exporting-sql-for-use-in-other-frameworks) (omit tracking version, pin/diff SQL, let Goose own history; never mix with `rivermigrate`).
+* **Enqueue & worker grant proofs:** [`riverpgxv5` insert SQL (`river_job.sql#L278-L337`)](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/internal/dbsqlc/river_job.sql#L278-L337) runs `nextval` + `ON CONFLICT DO UPDATE SET kind = river_job.kind` even without uniqueness ([PG `INSERT`](https://www.postgresql.org/docs/18/sql-insert.html)). [00002_river.sql](../../../examples/messaging/orders/migrations/00002_river.sql) grants `river_job_id_seq` `USAGE`, column `INSERT`, `SELECT`, `UPDATE(kind)`, and `EXECUTE` on `river_job_state_in_bitmask` (revoking breaks conflict index inference on **PostgreSQL 18.7**, proved in [database_test.go](../../../tests/messaging/database/database_test.go); evaluate `UPDATE(kind)` trust). [004 (`#L23-L24`)](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/migration/main/004_pending_and_more.up.sql#L23-L24) drops `river_job_notify()`—never grant it. Set non-nil `ReindexerIndexNames: []string{}` ([`client.go#L367-L370`](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L367-L370), [Reindexer](https://github.com/riverqueue/river/blob/v0.51.2/internal/maintenance/reindexer.go), [PG `REINDEX`](https://www.postgresql.org/docs/18/sql-reindex.html)) so workers need no `REINDEX` rights (nil enables defaults; DB owner reindexes).
+
+[`privateHistory`](../../../internal/platform/postgres/migrate/history.go) verifies declared roles (allowing worker-only `audit_worker`), missing logins, isolation, ownership, memberships, and `PUBLIC` defaults:
+
+| Identity | Positive | Negative |
+| --- | --- | --- |
+| Operator | Provision roles, DB, schemas, `CONNECT`, rotation | No runtime admin login |
+| `orders_migrator` | DDL, ledger, River/Goose upgrades, grants | Never serve buyer traffic |
+| `orders_app` | Drafts, receipts, real `InsertTx` | No DDL, `DELETE`, payload/state edits, queue maintenance, journal |
+| `orders_worker` | DML on `river_job`, `river_queue`, `river_leader` (claim, finish, retry, schedule, rescue, leader, retention) + required projections | No DDL, ownership, unrelated tables, other DBs |
+| `audit_worker` | Inbox, audit, gaps, quarantine, optional follow-up | No Orders access |
+| Recovery operator | Scoped inspection/repair with audit trail | No unrestricted buyer-API recovery endpoint |

@@ -2,191 +2,71 @@
 
 Architectural study · 16 December 2026 · [Pattern catalog](../README.md) · [Operations](../../operations/README.md#lifecycle) · [Verification plan](../../../tests/README.md#minimum-failure-matrix)
 
-**How can a retiring replica transfer responsibility for unfinished work safely?** Close admission, finish what fits in the remaining time and leave each outstanding promise with an owner that can recover it. The hardest part is making the *old* attempt safe even after the replacement has taken over.
-
-Consider a stock service. Replica **A** is handling a reservation when the controller retires it. A caller could lose the reply to a successful write. A queue could give the same reservation to **B** while A's write is still travelling to the ledger. Waiting for A to go idle can take forever if it keeps admitting work. Killing it cannot recall messages it already sent.
-
-The service, sequence diagram and worked examples below are hypothetical. The linked operational accounts, experiments and protocol rules identify what their authors established. The handoff rules and calculations are deductions for this model.
+**How does a retiring replica transfer unfinished work safely?** Close admission, finish what fits in budget, and leave remaining obligations with a recoverable owner—keeping the *old* attempt safe after a successor takes over. Model: stock service retiring replica **A** while **B** starts (waiting for idle stalls under traffic; killing A cannot recall in-flight writes; lost replies/acks duplicate or drop reservations). Citations cover their own systems.
 
 ## Who accepts, finishes and reclaims work
 
-| Owner | Decision or state it controls | What it cannot establish alone |
+| Owner | Controls | Unproven alone |
 | --- | --- | --- |
-| Deployment controller | Which replicas should serve, when retirement starts and when it will force exit | Whether every router has switched or a write committed |
-| Routing control plane | Desired membership and readiness | Which route a particular caller still uses |
-| Forwarding nodes and clients | Cached destinations, open connections and streams | Whether a request with a missing reply took effect |
-| Queue | Durable jobs, temporary delivery claims and acknowledgement status | Whether an expired worker can still write |
-| A and B | Local admission, active tasks, prefetched deliveries and use of dependencies | Exclusive authority over a shared resource |
-| Stock ledger | Committed stock, operation outcomes and any enforced ownership generation | Whether the caller got the reply or the queue recorded completion |
+| Deployment controller | Replicas, retire start, force-exit | Router convergence, commit |
+| Routing control plane | Membership, readiness | Caller-cached route |
+| Forwarders & clients | Cached routes, conns, streams | Whether unanswered call acted |
+| Queue | Durable jobs, claims, acks | Whether expired worker writes |
+| Replicas A & B | Admission, tasks, prefetched jobs, deps | Shared-state exclusivity |
+| Stock ledger | Stock, op outcomes, owner gen | Caller receipt, settlement |
 
-### A coordinated retirement
-
-Here **R** is a caller's request, **J** a separate leased job and **K** an earlier job already committed. The router lane combines membership propagation and forwarding. “Settled” means the queue durably accepted the acknowledgement. This example assumes the queue can confirm settlement and redelivers unfinished work after release or lease expiry.
-
-```mermaid
-sequenceDiagram
-    participant C as Controller
-    participant R as Router
-    participant A as Replica A
-    participant S as Stock ledger
-    participant Q as Queue
-    participant B as Replica B
-    R->>A: Forward request R
-    Q->>A: Lease job J
-    A->>S: Reserve stock for R
-    A->>Q: Acknowledge K
-    B-->>C: Ready for work
-    C->>R: Begin withdrawing A
-    C->>A: Retire by deadline
-    A->>A: Close both admission paths
-    A->>Q: Stop new assignments
-    par While withdrawal propagates
-        R->>A: Late request
-        A-->>R: Decline before admission
-        R->>B: Route new work
-        Q->>A: Delivery already in flight
-        A-->>Q: Release unstarted delivery
-        Q->>B: Reassign it
-    and While A drains
-        S-->>A: R committed
-        A-->>R: Return result of R
-        Q-->>A: K settled
-        A->>S: Reserve stock for J
-        S-->>A: J committed
-        A->>Q: Acknowledge J
-        Q-->>A: J settled
-    end
-    A->>A: Wait for tasks, then release resources
-    A-->>C: Drained
-```
-
-1. **Serve.** A admits R and J and tracks them until their last dependent action finishes. A delivery can be buffered before a worker starts it. An open connection can carry more than one operation.
-2. **Withdraw.** The controller checks that B can serve. It initiates routing withdrawal and signals A on independent paths. A stops requesting jobs and stops local schedulers that originate work. It returns unstarted deliveries where possible. If a release is lost, the queue still owns the job.
-3. **Close admission.** Each new operation either enters A's tracked set before closure or is refused. A separate check followed by unprotected registration lets shutdown see an empty set in between. Enforce the boundary on new requests over existing connections too. The diagram chooses immediate closure. A bounded period of accepting stragglers is another option.
-4. **Drain.** A can still receive replies, renew active claims, finish transactions, return results and settle jobs. An admitted request may start a necessary child task during drain. Its parent must remain accountable until that task finishes or durably transfers responsibility. The number of active tasks can temporarily grow even with admission closed.
-5. **Release dependencies.** Keep each resource until its last user stops. A checkpoint writer still needs storage, a renewal loop still needs the queue, and an accepted connection still needs its reply path after the listener closes. Stop producers of telemetry before a bounded final flush. Cancellation requests alone prove none of these users have stopped.
-
-If time runs out, the controller can force exit. The recovery path must tolerate a missing final notification, an uncertain commit and lost telemetry. The controller can establish process death without knowing the outcome of any of them.
+**Coordinated retirement** (request **R**, leased job **J**, committed job **K**; “settled” = durable ack; queue redelivers on release/expiry): (1) **Serve:** track R, J (prefetched jobs, multi-op conns) through last dependent action. (2) **Withdraw:** confirm B ready; withdraw routes & signal A independently; stop polling/schedulers; release unstarted jobs (lost release recovers on expiry). (3) **Close admission:** atomic registration vs. closure on new & open conns (never expose false empty set); refuse immediately or admit bounded stragglers. (4) **Drain:** finish replies, renewals, commits, settlement; track child tasks spawned during drain under parent until done or transferred (active count may briefly rise). (5) **Release deps:** keep storage (checkpoints), queue (renewals), accepted sockets (replies post-listener close) until last user exits; stop telemetry producers before bounded flush (cancel ≠ stop). Force-exit recovery must tolerate missing notices, uncertain commits, lost telemetry.
 
 ## How much time is enough?
 
-The caller's timeout, the queue's lease, routing propagation and the controller's deadline run independently. Extending the grace period can *increase* the time A and B overlap.
+Caller timeout, queue lease, route lag, and grace run independently; longer grace can *increase* A/B overlap. Budget (`1 s` notice, immediate job stop, `3 s` request stragglers, `≤6 s` request work+reply post-admit, `≤8 s` job finish/checkpoint post-notice, `2 s` cleanup): Requests `1+3+6=10 s` (immediate cutoff → `11 s` exit, refusing stragglers); Jobs `1+8=9 s`; Exit `10+2=12 s`—holds only **under concurrent load** (ledger contention, callbacks, cancel). Local cutoffs bound route lag, never unbounded work; transport handoff ≠ caller receipt.
 
-**Worked example.** Suppose A gets notice one second after the controller starts the grace period and stops taking jobs immediately. It admits late requests for another three seconds. From the last admission, all requests together need at most six seconds to finish, including replies. Existing jobs can finish or reach durable checkpoints in eight seconds from notice. Final cleanup needs two seconds.
+* **Routing & HTTP/2:** Outer routers can hit nodes whose inner proxy dropped endpoints; [KEP-1669 terminating endpoints](https://github.com/kubernetes/enhancements/blob/master/keps/sig-network/1669-proxy-terminating-endpoints/README.md#motivation) retains a local path during termination. HTTP/2 [RFC 9113 §6.8 (`GOAWAY`)](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8) signals shutdown, waits ≥1 RTT for racing streams, narrows last processed stream ID: higher streams move safely, unanswered streams at/below may have acted (no router convergence bound).
 
-| Path | Latest finish since the controller's decision |
-| --- | --- |
-| Requests | 1 + 3 + 6 = 10 seconds |
-| Jobs | 1 + 8 = 9 seconds |
-| Exit after both paths | 10 + 2 = 12 seconds |
+## Dual-writer overlap and crash survival
 
-The longer path governs only if the two bounds hold **under concurrent load**, including contention, callbacks and cancellation. Serial work on a saturated ledger must be counted. Closing request admission immediately would move the exit bound to 11 seconds, at the cost of refusing late arrivals. With unbounded route propagation, a local cutoff still bounds intake. With unbounded execution, no finite wait guarantees completion. Even a timely response handoff to the transport cannot prove receipt by the caller.
+**Trace** (J reserves 1/10 units; `12 s` grace, `5 s` lease left, no shared tx): `0 s` A closes admission with J running → `3 s` A sends write (delayed; ledger still 10) → `5 s` lease expires, B claims J → `6 s` B reserves 1, acks J (**9** left; queue may forget J) → `8 s` delayed write hits ledger (unconditional → **8**; idempotent ledger → **9**). Killing A at `4 s`, or A committing pre-ack, splits: (1) **Idempotency**—stable business ID J (not delivery ID) bound to caller+intent, atomic commit+outcome at ledger, retained across replay window ([request idempotency](request-idempotency.md): Helland, RIFL, Featonby, Saltzer/Reed/Clark E2E); (2) **Fencing distinct commands**—monotonic owner generations checked atomically at ledger, [installed before B relies on exclusivity](distributed-lock.md#can-two-correctly-fenced-writes-lose-a-change) ([distributed lock](distributed-lock.md): Kleppmann fencing, Gray & Cheriton leases, Chubby).
 
-### Which late requests can move?
-
-Readiness withdrawal asks others to change their behavior. A's gate decides what actually enters. An outer router can still select a node after its inner proxy has lost its last destination. The [Kubernetes networking proposal on terminating endpoints, motivation and local routing examples](https://github.com/kubernetes/enhancements/blob/master/keps/sig-network/1669-proxy-terminating-endpoints/README.md#motivation) describes keeping a still-serving local path for that interval. Closing the inner path first can lose the request before A can even refuse it.
-
-For multiplexed connections, [HTTP/2, RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8) gives the peer more information. A server can announce shutdown, allow at least one round trip for racing streams and then narrow the highest stream it might have processed. Streams above that boundary can move to another connection. An unanswered request at or below it may already have changed state. This is a protocol rule, with no bound on when every router converges.
-
-## When both replicas can still write
-
-**Failure trace.** Consider J in isolation, reserving one of ten units. A has twelve seconds to retire. Five seconds remain on J's lease. Queue and ledger share no transaction.
-
-| Elapsed | Event | What survives |
+| Interruption | Advance notice | Abrupt-loss recovery |
 | --- | --- | --- |
-| 0 s | A closes admission with J running. | The queue records A's claim. There is no result for J. |
-| 3 s | A sends a write. The network delays it. | A lookup still finds no reservation. |
-| 5 s | The lease expires and B acquires J. | B may try J. A's message is still in flight. |
-| 6 s | B reserves one unit and acknowledges J. | Nine remain. The queue may already have forgotten J. |
-| 8 s | A's earlier write reaches the ledger. | An unconditional decrement leaves eight. A ledger that recognizes J returns its saved result and leaves nine. |
+| Pre-exec / rolled back | Release job or decline R. | Queue reassigns J; caller retries R unless accepted. |
+| Write sent, unknown | Check J at ledger. | B submits to atomic decision; empty lookup misses in-flight write. |
+| Committed, reply/ack lost | Send saved reply or settle J. | Caller gets saved R; redelivered J settles without double-reserve. |
+| Long job interrupted | Checkpoint at step boundary. | Successor resumes (ahead skips; behind repeats). |
 
-Killing A at second four permits the same history. Now reverse the order. Let A commit first, then die before acknowledging J. B can be the only running worker and still repeat the effect. These histories separate two obligations.
+Keep obligations durable until settled/transferred; bind renewals/releases to delivery attempt; commit checkpoints with effects or make steps replay-safe; external effects (carrier booking) need external keys or reconciliation; renew only while progressing and assign exhausted-record owners.
 
-**Idempotency for one reservation.** J must identify the same business operation even when B gets a new delivery identifier. Bind J to the caller and intended change. The ledger must serialize competing attempts and commit the outcome alongside the stock change. Two independent absence checks can both pass. Return the saved outcome on replay and reject conflicting input. Keep that evidence reachable through upgrades, repartitioning and allowed replay, or reject attempts too old to recognize. [Pat Helland, *Life beyond Distributed Transactions*, CIDR 2007, §5](https://www.cidrdb.org/cidr2007/papers/cidr07p15.pdf#page=7) explains why duplicate history must follow the entity. [Collin Lee et al., *Implementing Linearizability at Large Scale and Low Latency*, SOSP 2015, §§2–3](https://web.stanford.edu/~ouster/cgi-bin/papers/rifl.pdf#page=3) show how retries find a durable completion record.
+**Drain vs. crash-only:** [Kramer & Magee (1990 §§II–III props. 1–3)](https://spiral.imperial.ac.uk/server/api/core/bitstreams/bfc13db8-4d0e-46aa-9ffc-d42e66a8506f/content#page=3) separate *passive* vs. *quiescent* (bounded quiescence needs cooperating initiators & independent tx—excludes downstream waits). [Candea & Fox (*Crash-Only*, HotOS 2003 §§1–5)](https://www.usenix.org/legacy/events/hotos03/tech/full_papers/candea/candea_html/) drop clean stops to test recovery every restart (fast recovery, durable state, short idempotent work; still allows traffic holdback). [Sridharan (2019)](https://copyconstruct.medium.com/testing-in-production-the-hard-parts-3f06cefaf592) stages control-plane drains; [Forero Cuervo (SRE 2016 ch. 20)](https://sre.google/sre-book/load-balancing-datacenter/#robust_approach_lame_duck) serves racing calls. Cheap reads / durable deterministic jobs with headroom use retry/redelivery; drain when interruption wastes heavy work, breaks sessions, or triggers retry surges—keeping one recovery path for unfinished work.
 
-**Reject stale authority.** Suppose A and B can also issue *different* commands as successive owners of a stock partition. A late stock count with a fresh identity could overwrite B's correction. Give each successive owner a higher generation. The ledger checks the generation atomically with the write. [Install B's generation there before B relies on exclusive control](distributed-lock.md#can-two-correctly-fenced-writes-lose-a-change). A ledger that only remembers the highest generation seen can still accept A between reassignment and the first write from B. A version precondition can protect a particular revision. Neither technique alone prevents B from repeating a reservation A already committed.
+## Production evidence
 
-**Why elapsed time is insufficient.** [Cary Gray and David Cheriton, *Leases*, SOSP 1989, §5](https://web.eecs.umich.edu/~mosharaf/Readings/Leases.pdf#page=6) reason about cache rights under bounded clock drift. [Martin Kleppmann's 2016 argument for fencing](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html) permits a pause after the last local check or a delayed packet. [Mike Burrows, *The Chubby Lock Service*, OSDI 2006, §2.4](https://storage.googleapis.com/gweb-research2023-media/pubtools/4444.pdf#page=5) describes validation by the recipient and the weaker protection of delaying reacquisition. In our model the queue's timer restores progress. Its expiry conveys no revocation to the ledger.
-
-## What survives a crash
-
-[Jerome Saltzer, David Reed and David Clark, *End-to-End Arguments in System Design*, 1984, “Delivery guarantees” and “Duplicate message suppression”](https://web.mit.edu/saltzer/www/publications/endtoend/endtoend.pdf#page=5) distinguish message delivery from completing the requested action. In this example a successful reply promises a committed reservation. Acknowledging a job permits the queue to forget it. Either signal can be lost.
-
-| Interruption | What advance notice buys | Who recovers after abrupt loss |
+| System & source | Observed mechanism / metric | Boundary / limit |
 | --- | --- | --- |
-| Before execution or after confirmed rollback | A can release a buffered job promptly or explicitly decline a request. | The queue can reassign J after expiry. For R the caller must retry unless the service already recorded an obligation to finish. |
-| Write sent, result unknown | A can check the original identity while the ledger is available. | B must submit any retry to the same atomic decision. An empty lookup cannot exclude a delayed write. |
-| Commit succeeded, reply or acknowledgement lost | A has time to send the result or settle the job. | The caller recovers R's saved result. On redelivery B recognizes J and acknowledges it without reserving more stock. |
-| Long operation interrupted | A can save progress and yield at a step boundary. | The next worker resumes from a durable checkpoint. If the checkpoint moves ahead of the effect it skips work. If it lags, it may repeat work. |
+| **Google lame duck & Borg** ([SRE ch. 20](https://sre.google/sre-book/load-balancing-datacenter/#robust_approach_lame_duck), [ch. 19](https://sre.google/sre-book/load-balancing-frontend/), [Borg 2015 §2.3](https://storage.googleapis.com/gweb-research2023-media/pubtools/pdf/43438.pdf#page=3)) | Active clients notified directly, idle via probes (1–2 RTT); **10–150 s** guidance serving racing calls; Borg preemption notice **~80%**. | Ch. 19: cached routes lag; 10–150 s service-dependent; Borg 80% = preemption, not rollout/convergence. |
+| **GitHub vs. Slack** ([multibinder 2016](https://github.blog/news-insights/the-library/glb-part-2-haproxy-zero-downtime-zero-delay-reloads-with-multibinder/#haproxy-almost-safe-reloads); [Envoy 2021](https://slack.engineering/migrating-millions-of-concurrent-websockets-to-envoy/)) | Shared socket queue fixed microsecond HAProxy accept drops. Slack kept old Envoys **hours** draining WebSockets; reloads left divergent route snapshots. | Shared listener fixes accept drops only, not long session drains or route drift. |
+| **AWS ALB/EKS** ([Biran et al. 2023](https://aws.amazon.com/blogs/containers/how-to-rapidly-scale-your-application-with-alb-on-eks-without-losing-traffic/)) | Scale-down sim peaking **623 replicas**: health tweak + **120 s** wait cut avg 504s **340 → 0**, leaving **30** node-probe 502s. | Multiple changes moved together; 120 s ≠ propagation bound or portable grace. |
+| **FOQS** ([Facebook 2021](https://engineering.fb.com/2021/02/22/production-engineering/foqs-scaling-a-distributed-priority-queue/)) | Acks buffer pre-delete; lost update redelivers on expiry (at-least-once) or expires (at-most-once). | Sending ack ≠ durable settlement. |
+| **Shopify** ([Puschke 2021](https://shopify.engineering/high-availability-background-jobs)) | **~40 deploys/day** starved restarted long jobs → per-iteration checkpoint + requeue. | Checkpoint vs. external-effect atomicity open. |
+| **Confluent** ([Karantasis 2019 figs. 2–6](https://www.confluent.io/blog/incremental-cooperative-rebalancing-in-kafka/)) | Cooperative rebalance pauses only departing tasks; 3-worker bench (90 connectors/900 tasks): **14 min** start / **12 min** stop eager vs. **<1 min** cooperative. | Aggregate benchmark; single-worker latency includes rejoin wait. |
+| **MapReduce** ([OSDI 2004 §§3.3,5.1,5.5](https://www.usenix.org/legacy/event/osdi04/tech/full_papers/dean/dean_html/#SECTION00055000000000000000)) | Killed **200 / 1,746** sort workers; re-ran local outputs; **933 s** (**+5%**). | Idle cluster + atomic publish; not saturated external-effect services. |
 
-**Safety.** Keep the obligation durable until completion or an agreed transfer. A queue can relinquish it once another durable owner has accepted responsibility and can discover the continuation. Tie renewals and releases to the delivery attempt so a late message from A cannot alter B's claim. Commit a checkpoint with its effects or make replay of each step safe.
+## Fleet exhaustion during rollouts
 
-An external effect has its own authority. If a carrier may have booked a shipment, the local ledger cannot settle that question. Use an operation identity the carrier honors across retries or retain the unresolved obligation for reconciliation. Without either duplicate suppression or a definitive outcome, retrying risks a second shipment and giving up risks leaving the order unshipped. [Amazon's account of idempotent requests](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/) discusses caller intent, late arrivals and the lifetime of that protection.
-
-**Progress.** Abandoned claims must eventually expire or be released. Renew only while A can still make useful progress. A compatible successor must get time to run, read the old job and reach the next checkpoint. Dependencies must recover. If retries end, a durable unresolved record needs an owner responsible for deciding its fate.
-
-## When is it worth waiting?
-
-* **A stable point for change.** In [*The Evolving Philosophers Problem*, 1990, §§II–III, propositions 1–3](https://spiral.imperial.ac.uk/server/api/core/bitstreams/bfc13db8-4d0e-46aa-9ffc-d42e66a8506f/content#page=3), Jeff Kramer and Jeff Magee distinguish a passive node, which can still serve incoming transactions, from a quiescent one, which has no outstanding interactions and cannot acquire new ones. Their bounded-time result for independent transactions requires bounded exchanges and cooperating initiators. Our gate guarantees only that late arrivals cannot begin work. A request waiting for a downstream commit also falls outside the independent case.
-* **One recovery path.** In [*Crash-Only Software*, HotOS 2003, §§1–5](https://www.usenix.org/legacy/events/hotos03/tech/full_papers/candea/candea_html/), George Candea and Armando Fox argue that eliminating a separate clean stop exercises recovery on every restart. They assume fast recovery, separate durable state and predominantly short, idempotent work. Even their proposal allows holding back traffic during recovery.
-* **Reduce disruption.** [Cindy Sridharan, *Testing in Production, the hard parts*, 2019](https://copyconstruct.medium.com/testing-in-production-the-hard-parts-3f06cefaf592) treats entry into drain mode as a control-plane decision independent of individual requests. She advocates staging changes and watching callers and dependencies. [Alejandro Forero Cuervo, *Site Reliability Engineering*, first edition, O’Reilly, 2016, ch. 20](https://sre.google/sre-book/load-balancing-datacenter/#robust_approach_lame_duck) describes keeping the backend available for racing requests to avoid interrupting callers.
-
-**Judgment.** Candea and Fox would eliminate a stop path that Forero Cuervo deliberately maintains. Their costs differ. For cheap reads or deterministic jobs with durable inputs, safe publication and spare capacity, bounded retry or redelivery can suffice. A drain earns its cost when interruption wastes substantial work, breaks sessions or triggers a surge of retries. Use resumable steps or paced reconnection when work regularly outlasts the window. Keep the same recovery rule for everything left unfinished.
-
-## What operators and experiments show
-
-### Routing and connection lifetime
-
-**Google, operating practice.** In the [“lame duck” sequence in chapter 20](https://sre.google/sre-book/load-balancing-datacenter/#robust_approach_lame_duck), the scheduler initiates retirement. Connected clients receive a notice and idle clients learn through probes. The author reports typical propagation in one or two round trips. His 10–150 seconds for shutdown is service-dependent guidance. Clients perform the router's job and the backend still honors racing requests. In [chapter 19 of the same edition](https://sre.google/sre-book/load-balancing-frontend/), Piotr Lewandowski explains why independently cached routes can take longer. Separately, [Verma et al., *Borg*, EuroSys 2015, §2.3](https://storage.googleapis.com/gweb-research2023-media/pubtools/pdf/43438.pdf#page=3) report notice delivery about 80% of the time for preemption. This measures a different event from planned rollout or client convergence.
-
-**GitHub and Slack, opposite sides of a listener handoff.** [Joe Williams and Theo Julienne, 2016](https://github.blog/news-insights/the-library/glb-part-2-haproxy-zero-downtime-zero-delay-reloads-with-multibinder/#haproxy-almost-safe-reloads) report customer impact on every reload. Despite an accepting successor, the old listener could accumulate connections in the few microseconds between its last acceptance and closure, then discard them. Sharing the queue preserved pending arrivals. [Ariane van der Steldt and Radha Kumari, 2021](https://slack.engineering/migrating-millions-of-concurrent-websockets-to-envoy/) report keeping old processes for hours to drain established sessions. Successive reloads left processes with different routing snapshots. A shared listener solves only the first problem.
-
-**AWS, controlled scale-down.** [Yahav Biran, Sheetal Joshi and Yuval Dovrat, 2023](https://aws.amazon.com/blogs/containers/how-to-rapidly-scale-your-application-with-alb-on-eks-without-losing-traffic/) report a simulation peaking at 623 replicas. After changing health signaling and adding a 120-second wait, the reported average count of gateway timeouts fell from 340 to zero. The remaining 30 bad-gateway errors were observed by node probes. Multiple changes moved together. The wait establishes neither a measured propagation bound nor a portable grace period.
-
-### Workers and reassignment
-
-**Facebook, published queue design.** In [*FOQS*, 2021, “Dequeue” and “Ack/Nack”](https://engineering.fb.com/2021/02/22/production-engineering/foqs-scaling-a-distributed-priority-queue/), acknowledgements reach a buffer before a worker deletes the durable item. Losing that update can lead to redelivery after expiry under at-least-once delivery. Under the at-most-once policy the item expires instead. The reference model relies on the former. Sending K's acknowledgement alone cannot establish settlement.
-
-**Shopify, reported deployment pressure.** [Kerstin Puschke, 2021, “Long Running Jobs”](https://shopify.engineering/high-availability-background-jobs) describes about 40 core deployments a day. Restarting a long job from the beginning could prevent it ever finishing. Checkpointing after each iteration and requeuing transfers progress. The account leaves atomicity between a checkpoint and an external effect open.
-
-**Confluent, controlled comparison.** [Konstantine Karantasis, 2019, figures 2–6](https://www.confluent.io/blog/incremental-cooperative-rebalancing-in-kafka/) describes a group that can leave a departing worker's tasks unassigned briefly while unaffected workers continue. In a separate three-worker benchmark, starting and stopping 90 connectors with 900 tasks took about 14 and 12 minutes respectively to stabilize under eager reassignment. Cooperative balancing took under a minute. These are aggregate experiment times. A single worker's retirement latency also depends on how long the group waits for it to return.
-
-**Google, controlled worker loss.** In [Jeffrey Dean and Sanjay Ghemawat's *MapReduce*, OSDI 2004, §§3.3, 5.1 and 5.5](https://www.usenix.org/legacy/event/osdi04/tech/full_papers/dean/dean_html/#SECTION00055000000000000000), researchers killed 200 of 1,746 workers during a sort. Replacements started immediately on healthy machines. Some completed work had to be repeated because its output was local. The sort took 933 seconds, about 5% longer than normal. The cluster was mostly idle and the computation could publish outputs atomically. The result says little about a saturated service replaying external effects.
-
-## How a correct drain can exhaust a fleet
-
-**Hypothetical rollout.** Ten warm replicas can each finish 100 equal-cost jobs per second. New work arrives at 850 per second. Consider two ways to replace a pair.
-
-| Order | What runs out | Consequence |
-| --- | --- | --- |
-| Withdraw first | Nine warm replicas have 50 jobs per second to spare. Eight fall short by 50. | One minute at eight adds 3,000 jobs. Even with all ten warm again, 150 spare completions per second need at least 20 seconds to clear the backlog. |
-| Start replacements first | Suppose each live replica holds 20 ledger connections and the fleet can use 220. Ten old plus two warming need 240. | Even with ten still serving, the second newcomer cannot obtain its full share. Declaring it ready too early can reduce useful capacity. |
-
-These are separate constraints. Count warm capacity available to accept work, then count **all** processes competing for scarce resources, including old generations still draining. The arithmetic assumes uniform work, even distribution and no retries. [Forero Cuervo, *Site Reliability Engineering*, first edition, 2016, ch. 21](https://sre.google/sre-book/handling-overload/) explains why request cost matters. [Mike Ulrich, ch. 22](https://sre.google/sre-book/addressing-cascading-failures/#process-updates) describes concurrent updates and retry amplification.
-
-**Slack, production incident on 22 February 2022.** [Laura Nolan's account](https://slack.engineering/slacks-incident-on-2-22-22/) describes two uneventful 25% rollout steps followed by a third at peak traffic. Discovery agents restarted sequentially. Deregistration caused empty cache nodes to replace warm ones. Returning nodes were flushed for consistency. Some cache misses forced reads across every shard. Database pressure impeded cache refill and retries added load. Pausing the rollout was insufficient. Throttling client startup and changing the expensive query let caches refill.
-
-The retiring process here was a discovery agent. Its departure changed the capacity of a different service. [Nathan Bronson et al., *Metastable Failures in Distributed Systems*, HotOS 2021](https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf) distinguish the trigger from the feedback that sustains a failure. The operational question after stopping a rollout is which work can be reduced so recovery itself can run.
-
-**AWS, recovery after adding capacity.** In the [25 November 2020 Kinesis incident](https://aws.amazon.com/message/11201/), fleet growth exceeded a per-server thread limit. Building routing state during restart competed with serving requests. AWS brought back only a few hundred servers per hour. The first group served at 10:07 a.m. PST and normal operation returned at 10:23 p.m. This was a fleet restart. It illustrates how a replacement can consume resources well before contributing capacity.
-
-**Facebook, production test and separate incident.** [Kaushik Veeraraghavan et al., *Maelstrom*, OSDI 2018, §5.2.1, figures 8–9](https://www.usenix.org/system/files/osdi18-veeraraghavan.pdf#page=12) redirected new messaging sessions at minute 42 of a datacenter drain trace. Session count took about 25 minutes to halve. At minute 75 they began forcing remaining sessions to reconnect, pacing restarts because establishment was expensive. Separately, after a network partition, restoring replication at over ten times its normal rate saturated shared links. Budget for reconnects and catch-up as well as steady traffic.
+10 warm replicas × 100 jobs/s vs. 850 jobs/s (uniform, no retries; see [retry with backoff](retry-with-backoff.md) & [SRE ch. 22 updates](https://sre.google/sre-book/addressing-cascading-failures/#process-updates)): **Withdraw-first**—9 warm keep `+50/s`, 8 lack `50/s` (1 min adds **3,000** backlog → **≥20 s** at `150/s` spare once 10 warm). **Start-first**—20 ledger conns/replica vs. 220 cap: 10 old + 2 warming need **240** (2nd newcomer starved; premature readiness cuts capacity). Count **warm serving capacity** AND **all live processes** (incl. draining): **Slack (22 Feb 2022)** sequential discovery-agent restarts swapped warm caches for cold/flushed ones at peak → all-shard queries & retries ([retry with backoff](retry-with-backoff.md)); **AWS Kinesis (25 Nov 2020, [AWS](https://aws.amazon.com/message/11201/))** hit per-server thread caps where state rebuilds competed with serving → a few hundred servers/hr (**10:07 a.m. → 10:23 p.m. PST**); **Facebook Maelstrom ([OSDI 2018 §5.2.1 figs. 8–9](https://www.usenix.org/system/files/osdi18-veeraraghavan.pdf#page=12))** redirected messaging sessions at **min 42**, **~25 min** to halve, paced forced reconnects at **min 75**, and saw **>10×** post-partition replication saturating links.
 
 ### Deciding whether to retire another replica
 
-[Clare Liguori's account of Amazon rolling deployments](https://aws.amazon.com/builders-library/automating-safe-hands-off-deployments/) describes an initial batch of up to 33% while retaining at least 66% serving. The stated premise is capacity to withstand losing an availability zone. In the example above even a 20% reduction creates a backlog.
-
-Check useful completions, caller errors, age of the oldest waiting job and pressure on shared dependencies in the affected location. Compare versions and watch the whole fleet. Both versions can slow down equally when the ledger saturates. [*The Site Reliability Workbook*, first edition, O’Reilly, 2018, ch. 11, “Managing Load”](https://sre.google/workbook/managing-load/#handling-unhealthy-machines) explains how warming machines can hide a shortage. [Chapter 16, “Canarying Releases”](https://sre.google/workbook/canarying-releases/#selecting-and-evaluating-metrics) discusses representative outcomes and attribution. Pause on deterioration, reduce avoidable load and verify that backlog age falls before continuing.
+[Liguori (Amazon)](https://aws.amazon.com/builders-library/automating-safe-hands-off-deployments/) batches up to **33%** retaining **≥66%** serving (premised on AZ headroom—yet 20% queues above). Track completions, errors, oldest job age, and shared dep pressure across versions & fleet ([SRE Workbook 2018 ch. 11](https://sre.google/workbook/managing-load/#handling-unhealthy-machines): warming nodes hide shortages; [ch. 16](https://sre.google/workbook/canarying-releases/#selecting-and-evaluating-metrics): attribution). Pause on degradation, shed avoidable load, confirm backlog age falls before resuming.
 
 ## How to challenge the handoff
 
-These are proposed observations for the reference model. The [verification plan](../../../tests/README.md#minimum-failure-matrix) distinguishes local checks from future durable services.
+Checks ([verification plan](../../../tests/README.md#minimum-failure-matrix)):
 
 | Intervention | Decisive observation |
 | --- | --- |
-| Race registration with closure, including a request on an old connection and a prefetched delivery. | Every operation either joins the drain or remains unstarted and recoverable by its sender. No task touches a released dependency. |
-| Delay A's write until B finishes. Then reverse the order and lose the acknowledgement. | Both runs leave nine units, one recoverable reservation and a settled job. A genuinely different reservation still succeeds. |
-| Delay a different command from A until B has installed a newer generation. | The ledger rejects A even though its command identity is new. B can still update the partition. |
-| Retire without notice, then repeat with a slow successor and a blocked telemetry destination. | Recovery finds the last committed step. Diagnostics have a bounded wait. The controller counts only the capacity actually serving. |
+| Race registration vs. closure (open conns + prefetched jobs). | Every op joins drain or stays unstarted/recoverable; no released dep touched. |
+| Delay A’s write until B finishes; repeat reversed with lost ack. | Both leave **9** units, one recoverable reservation, settled job; distinct reservations succeed. |
+| Delay *different* A command until B installs newer gen. | Ledger rejects A despite fresh ID; B updates normally. |
+| Retire unannounced; repeat with slow successor & blocked telemetry. | Recovery finds last commit; diagnostics wait bounded; controller counts only serving capacity. |
 
-**Evidence limits.** None of the cited accounts measures this entire request, queue and ledger sequence together. A local decision still needs the tail of late arrivals, time to the last dependency use, the recovery delay after an unacknowledged commit and available capacity under replay. A clean process exit alone answers none of those questions.
+**Limit:** No citation measures this full request+queue+ledger chain together; size locally from late-arrival tails, last dep use, unacked-commit recovery delay, and replay headroom (clean exit proves none).
