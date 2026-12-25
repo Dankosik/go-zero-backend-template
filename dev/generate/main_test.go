@@ -372,16 +372,6 @@ func TestRejectsInvalidProtoOutputsAndConfigs(t *testing.T) {
 		}
 	})
 
-	t.Run("openapi_wrong_output_target", func(t *testing.T) {
-		installFakeTools(t, "")
-		root, _ := stageHTTPWorkspace(t)
-		writeWorkspaceFile(t, root, "examples/svc/api/oapi-codegen.yaml", "package: api\noutput: ../other.go\n")
-		err := run(t.Context(), root, []string{"check", "http"})
-		if err == nil || !strings.Contains(err.Error(), "unexpected output target") {
-			t.Fatalf("check http error = %v, want unexpected output target", err)
-		}
-	})
-
 	t.Run("invalid_cli_args", func(t *testing.T) {
 		root := t.TempDir()
 		for _, argv := range [][]string{nil, {"unknown"}, {"check", "graphql"}, {"check", "http", "extra"}} {
@@ -390,4 +380,39 @@ func TestRejectsInvalidProtoOutputsAndConfigs(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRejectsInvalidOpenAPIConfig(t *testing.T) {
+	const configPath = "examples/svc/api/oapi-codegen.yaml"
+	const valid = "package: api\noutput: ../internal/api/api.gen.go\n"
+	const privateValue = "private-config-value"
+	installFakeTools(t, "")
+
+	for _, tc := range []struct {
+		name   string
+		config string
+		want   string
+	}{
+		{"empty", "", "expected one YAML document, found none"},
+		{"invalid_yaml", "output: @" + privateValue + "\n", "invalid YAML"},
+		{"invalid_trailing_yaml", valid + "---\noutput: @" + privateValue + "\n", "invalid YAML"},
+		{"multiple_documents", valid + "---\n" + valid, "expected one YAML document, found multiple"},
+		{"non_mapping", "- " + privateValue + "\n", "expected a top-level YAML mapping"},
+		{"missing_output", "package: api\n", "expected exactly one output field"},
+		{"duplicate_output", valid + "output: ../internal/api/api.gen.go\n", "expected exactly one output field"},
+		{"non_scalar_output", "output: [" + privateValue + "]\n", "expected a scalar output field"},
+		{"wrong_output_target", "output: ../" + privateValue + ".go\n", "unexpected output target, want ../internal/api/api.gen.go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, _ := stageHTTPWorkspace(t)
+			writeWorkspaceFile(t, root, configPath, tc.config)
+			err := run(t.Context(), root, []string{"check", "http"})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), configPath) {
+				t.Fatalf("check http error = %v, want %q and config path %q", err, tc.want, configPath)
+			}
+			if strings.Contains(err.Error(), privateValue) {
+				t.Fatalf("check http error disclosed config value: %v", err)
+			}
+		})
+	}
 }

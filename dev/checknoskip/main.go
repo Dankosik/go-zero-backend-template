@@ -268,17 +268,21 @@ type indexedShard struct {
 }
 
 func resolveShard(shard, module string, integPkgs []string, listTests func(pkg string) ([]string, error)) (shardPlan, error) {
-	if s, ok, err := parseIndexedShard(shard, "adoption-"); ok || err != nil {
+	for _, spec := range []struct {
+		prefix   string
+		pkg      string
+		parallel int
+	}{
+		{"adoption-", "tests/adoption", 1},
+		{"examples-invitations-", "examples/invitations/integration", 2},
+	} {
+		s, ok, err := parseIndexedShard(shard, spec.prefix)
 		if err != nil {
 			return shardPlan{}, err
 		}
-		return selectTestShard(shard, module, "tests/adoption", s, 1, listTests)
-	}
-	if s, ok, err := parseIndexedShard(shard, "examples-invitations-"); ok || err != nil {
-		if err != nil {
-			return shardPlan{}, err
+		if ok {
+			return selectTestShard(shard, module, spec.pkg, s, spec.parallel, listTests)
 		}
-		return selectTestShard(shard, module, "examples/invitations/integration", s, 2, listTests)
 	}
 
 	pred, flags, ok := packageShardSpec(shard)

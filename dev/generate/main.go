@@ -159,8 +159,8 @@ func generateOpenAPIService(
 	if err != nil {
 		return err
 	}
-	if !hasExpectedOpenAPIOutput(cfgBytes) {
-		return fmt.Errorf("unexpected output target in %s", cfgRel)
+	if err := validateOpenAPIOutput(cfgBytes); err != nil {
+		return fmt.Errorf("%s: %w", cfgRel, err)
 	}
 
 	serviceRel := path.Dir(apiDir)
@@ -198,29 +198,42 @@ func generateOpenAPIService(
 	return nil
 }
 
-func hasExpectedOpenAPIOutput(cfgBytes []byte) bool {
+func validateOpenAPIOutput(cfgBytes []byte) error {
 	dec := yaml.NewDecoder(bytes.NewReader(cfgBytes))
 	var doc yaml.Node
-	if err := dec.Decode(&doc); err != nil {
-		return false
+	switch err := dec.Decode(&doc); {
+	case errors.Is(err, io.EOF):
+		return errors.New("expected one YAML document, found none")
+	case err != nil:
+		return errors.New("invalid YAML")
 	}
-	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
-		return false
+	switch err := dec.Decode(new(yaml.Node)); {
+	case err == nil:
+		return errors.New("expected one YAML document, found multiple")
+	case !errors.Is(err, io.EOF):
+		return errors.New("invalid YAML")
 	}
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
-		return false
+		return errors.New("expected a top-level YAML mapping")
 	}
 	var outputs []string
 	mapping := doc.Content[0].Content
 	for i := 0; i+1 < len(mapping); i += 2 {
 		if mapping[i].Kind == yaml.ScalarNode && mapping[i].Value == "output" {
 			if mapping[i+1].Kind != yaml.ScalarNode {
-				return false
+				return errors.New("expected a scalar output field")
 			}
 			outputs = append(outputs, mapping[i+1].Value)
 		}
 	}
-	return slices.Equal(outputs, []string{"../" + openapiOutput})
+	if len(outputs) != 1 {
+		return errors.New("expected exactly one output field")
+	}
+	const expected = "../" + openapiOutput
+	if outputs[0] != expected {
+		return fmt.Errorf("unexpected output target, want %s", expected)
+	}
+	return nil
 }
 
 func generateProto(ctx context.Context, rootDir, stage string, out map[string][]byte) error {

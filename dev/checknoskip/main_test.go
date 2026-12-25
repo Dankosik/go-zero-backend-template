@@ -230,6 +230,9 @@ func TestResolveShard(t *testing.T) {
 		if !slices.Equal(plan.requiredPackages, []string{"tests/adoption"}) {
 			t.Fatalf("shard %q requiredPackages = %v", name, plan.requiredPackages)
 		}
+		if len(plan.extraArgs) == 0 || plan.extraArgs[0] != "-parallel=1" {
+			t.Fatalf("shard %q extraArgs = %v, want -parallel=1", name, plan.extraArgs)
+		}
 		for _, req := range plan.requiredTests {
 			covered = append(covered, req.Test)
 		}
@@ -242,6 +245,11 @@ func TestResolveShard(t *testing.T) {
 	inv0, err := resolveShard("examples-invitations-0/2", mod, integPkgs, listTests)
 	if err != nil || !slices.Equal(inv0.extraArgs, []string{"-parallel=2", "-run", "^(TestInv1)$", "./examples/invitations/integration"}) {
 		t.Fatalf("examples-invitations-0/2 = (%+v, %v)", inv0, err)
+	}
+
+	invitations, err := resolveShard("examples-invitations", mod, integPkgs, listTests)
+	if err != nil || !slices.Equal(invitations.extraArgs, []string{"-parallel=2", "./examples/invitations/integration"}) {
+		t.Fatalf("examples-invitations = (%+v, %v)", invitations, err)
 	}
 
 	other, err := resolveShard("examples-other", mod, integPkgs, listTests)
