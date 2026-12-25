@@ -11,6 +11,7 @@ import (
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
@@ -65,7 +66,6 @@ func (h *Handler) GetInvitationMailData(ctx context.Context, req *invitationsmai
 		return nil, status.Error(codes.Unavailable, "unavailable")
 	}
 	if _, ok := peer.Identity(ctx); !ok {
-		peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 		return nil, status.Error(codes.PermissionDenied, "forbidden")
 	}
 	id := req.GetInvitationId()
@@ -94,10 +94,14 @@ func mapError(ctx context.Context, err error) error {
 	case errors.Is(err, svc.ErrNotFound):
 		return status.Error(codes.NotFound, "not_found")
 	case errors.Is(err, svc.ErrSourceTimeout), errors.Is(err, svc.ErrDependencyTimeout):
-		peer.ObserveAccess(ctx, local.CallerService, local.AccessSourceTimeout)
+		if errors.Is(err, svc.ErrSourceTimeout) {
+			identity.RecordAuthSourceError(ctx, "source_timeout")
+		}
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case errors.Is(err, svc.ErrSourceUnavailable), errors.Is(err, svc.ErrDependencyUnavailable):
-		peer.ObserveAccess(ctx, local.CallerService, local.AccessSourceUnavailable)
+		if errors.Is(err, svc.ErrSourceUnavailable) {
+			identity.RecordAuthSourceError(ctx, "source_unavailable")
+		}
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, "canceled")

@@ -32,7 +32,7 @@ import (
 	"example.com/backend/internal/platform/mail/resendworker"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -364,7 +364,7 @@ func TestInvitationDispatch(t *testing.T) {
 	assert("SELECT NOT EXISTS(SELECT FROM app.invitations WHERE id=$1) AND NOT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1) AND NOT EXISTS(TABLE app.river_job)", rollbackID)
 	exec("GRANT INSERT (send_by) ON app.mail_deliveries TO invitations_app")
 
-	activeDelivery := createInvitationWithCtx(local.WithOperationRef(ctx, opRef), active, "active@example.test")
+	activeDelivery := createInvitationWithCtx(correlation.WithOperationRef(ctx, opRef), active, "active@example.test")
 	assert(`SELECT metadata->>'op_ref'=$1 FROM app.river_job WHERE args->>'delivery_id'=$2`, opRef, activeDelivery)
 	inserter, err := jobenqueue.NewInserter()
 	check(t, err)

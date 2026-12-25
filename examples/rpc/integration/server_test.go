@@ -40,15 +40,10 @@ import (
 
 const marker = "private-invitation-probe"
 
-type outcome struct {
-	code   codes.Code
-	reason string
-}
-
 type scenario struct {
 	name                 string
 	profile              rpc.Profile
-	check, claim, lookup outcome
+	check, claim, lookup codes.Code
 	calls                int32
 }
 
@@ -145,37 +140,35 @@ func checkLogs(t *testing.T, tc scenario, logs []byte) {
 			Code   string `json:"code"`
 			Trace  string `json:"trace_id"`
 			Span   string `json:"span_id"`
-			Kind   string `json:"caller_kind"`
-			Reason string `json:"access_reason"`
 		}
 		if json.Unmarshal(line, &event) == nil && event.Msg == "rpc" {
-			if (event.Kind != "service" && event.Kind != "delegated") || len(event.Trace) != 32 || len(event.Span) != 16 {
-				t.Fatal("missing verified caller kind or RPC correlation")
+			if len(event.Trace) != 32 || len(event.Span) != 16 {
+				t.Fatal("missing RPC trace correlation")
 			}
-			got = append(got, event.Method+" "+event.Kind+" "+event.Code+" "+event.Reason)
+			got = append(got, event.Method+" "+event.Code)
 		}
 	}
-	healthClaim := "service Unauthenticated delegation_denied"
+	healthClaim := codes.Unauthenticated.String()
 	if !tc.profile.CheckHealth {
-		healthClaim = "service PermissionDenied peer_denied"
+		healthClaim = codes.PermissionDenied.String()
 	}
 	want := []string{
-		health.Health_Check_FullMethodName + " service " + tc.check.code.String() + " " + tc.check.reason,
+		health.Health_Check_FullMethodName + " " + tc.check.String(),
 		health.Health_Check_FullMethodName + " " + healthClaim,
-		health.Health_List_FullMethodName + " service PermissionDenied peer_denied",
+		health.Health_List_FullMethodName + " " + codes.PermissionDenied.String(),
 	}
 	const lookup = ratesv1.RatesService_GetRate_FullMethodName + " "
 	for range unverifiedClaims() {
-		want = append(want, lookup+"service "+tc.claim.code.String()+" "+tc.claim.reason)
+		want = append(want, lookup+tc.claim.String())
 	}
-	want = append(want, lookup+"service "+tc.lookup.code.String()+" "+tc.lookup.reason)
+	want = append(want, lookup+tc.lookup.String())
 	if tc.profile.GetRate == rpc.RequiresUser {
 		want = append(want,
-			health.Health_Check_FullMethodName+" service Unauthenticated delegation_denied",
-			lookup+"service Unauthenticated delegation_denied",
-			lookup+"service Unauthenticated delegation_denied",
-			lookup+"service Unauthenticated delegation_denied",
-			lookup+"delegated OK allowed",
+			health.Health_Check_FullMethodName+" "+codes.Unauthenticated.String(),
+			lookup+codes.Unauthenticated.String(),
+			lookup+codes.Unauthenticated.String(),
+			lookup+codes.Unauthenticated.String(),
+			lookup+codes.OK.String(),
 		)
 	}
 	if !slices.Equal(got, want) {
@@ -278,15 +271,11 @@ func TestServiceAccess(t *testing.T) {
 	if err := mtls.Write(dir, "probe.test", "gateway.test", "worker.test", "wrong.test"); err != nil {
 		t.Fatal(err)
 	}
-	allowed := outcome{codes.OK, "allowed"}
-	denied := outcome{codes.PermissionDenied, "peer_denied"}
-	missingUser := outcome{codes.PermissionDenied, "caller_kind_denied"}
-	unverified := outcome{codes.Unauthenticated, "delegation_denied"}
 	for _, tc := range []scenario{
 		{
 			name:    "probe",
 			profile: rpc.Profile{ClientDNS: "probe.test", CheckHealth: true},
-			check:   allowed, claim: denied, lookup: denied,
+			check:   codes.OK, claim: codes.PermissionDenied, lookup: codes.PermissionDenied,
 		},
 		{
 			name: "gateway",
@@ -294,12 +283,12 @@ func TestServiceAccess(t *testing.T) {
 				ClientDNS: "gateway.test", CheckHealth: true, GetRate: rpc.RequiresUser,
 				Audience: "rates-rpc", DelegatorClientID: "gateway-api",
 			},
-			check: allowed, claim: unverified, lookup: missingUser, calls: 1,
+			check: codes.OK, claim: codes.Unauthenticated, lookup: codes.PermissionDenied, calls: 1,
 		},
 		{
 			name:    "worker",
 			profile: rpc.Profile{ClientDNS: "worker.test", GetRate: rpc.ServiceOnly},
-			check:   denied, claim: unverified, lookup: allowed, calls: 1,
+			check:   codes.PermissionDenied, claim: codes.Unauthenticated, lookup: codes.OK, calls: 1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -315,7 +304,7 @@ func TestServiceAccess(t *testing.T) {
 			conn := connect(t, addr, dir, profile.ClientDNS)
 			healthClient := health.NewHealthClient(conn)
 			reply, err := healthClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.WaitForReady(true))
-			if tc.check.code == codes.PermissionDenied {
+			if tc.check == codes.PermissionDenied {
 				if reply != nil || status.Code(err) != codes.PermissionDenied {
 					t.Fatalf("worker unexpectedly passed Check: %v %v", reply, err)
 				}
@@ -340,7 +329,7 @@ func TestServiceAccess(t *testing.T) {
 			}
 			lookup := ratesv1.NewRatesServiceClient(conn)
 			for _, md := range unverifiedClaims() {
-				want := tc.claim.code
+				want := tc.claim
 				ctx := metadata.NewOutgoingContext(t.Context(), md)
 				var header, trailer metadata.MD
 				got, err := lookup.GetRate(ctx, &ratesv1.GetRateRequest{Tier: new(marker)}, grpc.Header(&header), grpc.Trailer(&trailer))
@@ -356,7 +345,7 @@ func TestServiceAccess(t *testing.T) {
 				"traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
 				"tracestate", "test=1"))
 			rate, err := lookup.GetRate(traced, req)
-			if tc.lookup.code == codes.OK {
+			if tc.lookup == codes.OK {
 				if err != nil || rate.GetTier() != "priority" || rate.GetRateBps() != 250 {
 					t.Fatalf("want service lookup, got %v %v", rate, err)
 				}
@@ -403,7 +392,7 @@ func TestServiceAccess(t *testing.T) {
 					serverSpans++
 				}
 				text := fmt.Sprint(span.Name(), span.Attributes(), span.Status(), span.Events())
-				if strings.Contains(text, marker) || strings.Contains(text, "127.0.0.1") || strings.Contains(text, "net.peer.") {
+				if strings.Contains(text, marker) || strings.Contains(text, "127.0.0.1") || strings.Contains(text, "net.peer.") || strings.Contains(text, "server.address") {
 					t.Fatalf("unsafe RPC span: %s", text)
 				}
 			}

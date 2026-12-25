@@ -3,6 +3,7 @@ package delegation
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"slices"
 
@@ -14,7 +15,6 @@ import (
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/runtime"
 )
 
 type Grant uint8
@@ -132,25 +132,20 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 		}
 		grant := policy.methods[info.FullMethod]
 		if grant != ServiceOnly && grant != RequiresUser {
-			peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		md, _ := metadata.FromIncomingContext(ctx)
 		if !peer.AllowedMetadata(md, grant == RequiresUser) {
-			peer.ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
 		if grant == ServiceOnly {
-			peer.ObserveAccess(ctx, local.CallerService, local.AccessAllowed)
 			return handle(ctx, req)
 		}
 		raw, bearerStatus := identity.ParseBearer(md.Get("authorization"))
 		if bearerStatus == identity.BearerMissing {
-			peer.ObserveAccess(ctx, local.CallerService, local.AccessCallerKindDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		if bearerStatus != identity.BearerValid || s.trust == nil || policy.clientID == "" {
-			peer.ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
 		access, err := s.trust.DelegatedAccess(ctx, raw, identity.DelegatedProfile{
@@ -162,21 +157,21 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 			case ctx.Err() != nil && errors.Is(err, context.Canceled):
 				return nil, status.Error(codes.Canceled, "canceled")
 			case errors.Is(err, context.DeadlineExceeded):
-				peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceTimeout)
+				identity.RecordAuthSourceError(ctx, "source_timeout")
+				slog.WarnContext(ctx, "delegated authentication", slog.String("outcome", "source_timeout"))
 				peer.MarkUncommitted(ctx)
 				return nil, status.Error(codes.DeadlineExceeded, "deadline exceeded")
 			case errors.Is(err, identity.ErrUnavailable):
-				peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceUnavailable)
+				identity.RecordAuthSourceError(ctx, "source_unavailable")
+				slog.WarnContext(ctx, "delegated authentication", slog.String("outcome", "source_unavailable"))
 				peer.MarkUncommitted(ctx)
 				return nil, status.Error(codes.Unavailable, "unavailable")
 			default:
-				peer.ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 				return nil, status.Error(codes.Unauthenticated, "unauthorized")
 			}
 		}
 		delegatorPeer, ok := s.clientToPeer[access.ClientID]
 		if !ok || delegatorPeer != peerDNS {
-			peer.ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
 		verified := VerifiedCaller{
@@ -185,7 +180,6 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 			ClientID:  access.ClientID,
 			Access:    access,
 		}
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 		return handle(context.WithValue(ctx, callerKey{}, verified), req)
 	}
 }

@@ -42,6 +42,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
 )
@@ -240,7 +241,7 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	counter.Add(spanCtx, 1)
-	logCtx := local.WithOperationRef(spanCtx, opRef)
+	logCtx := correlation.WithOperationRef(spanCtx, opRef)
 	slog.InfoContext(logCtx, "telemetry_check",
 		slog.String("phase", "write"),
 		slog.String("authorization", "Bearer "+emailMarker),

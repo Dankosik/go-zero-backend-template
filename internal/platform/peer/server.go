@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -31,7 +31,6 @@ import (
 	"example.com/backend/internal/platform/peer/internal/rpcmeta"
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const (
@@ -51,8 +50,10 @@ var (
 )
 
 type serverOptions struct {
-	ready []func(context.Context) bool
-	unary []grpc.UnaryServerInterceptor
+	ready          []func(context.Context) bool
+	unary          []grpc.UnaryServerInterceptor
+	meterProvider  metric.MeterProvider
+	tracerProvider trace.TracerProvider
 }
 
 type ServerOption func(*serverOptions) error
@@ -79,13 +80,29 @@ func WithUnaryInterceptors(interceptors ...grpc.UnaryServerInterceptor) ServerOp
 	}
 }
 
+func WithMeterProvider(mp metric.MeterProvider) ServerOption {
+	return func(o *serverOptions) error {
+		o.meterProvider = mp
+		return nil
+	}
+}
+
+func WithTracerProvider(tp trace.TracerProvider) ServerOption {
+	return func(o *serverOptions) error {
+		o.tracerProvider = tp
+		return nil
+	}
+}
+
 type Server struct {
-	cfg      local.Server
-	register func(*grpc.Server)
-	ready    []func(context.Context) bool
-	options  []grpc.ServerOption
-	unary    []grpc.UnaryServerInterceptor
-	wrapUp   time.Duration
+	cfg            local.Server
+	register       func(*grpc.Server)
+	ready          []func(context.Context) bool
+	options        []grpc.ServerOption
+	unary          []grpc.UnaryServerInterceptor
+	meterProvider  metric.MeterProvider
+	tracerProvider trace.TracerProvider
+	wrapUp         time.Duration
 
 	mu           sync.Mutex
 	started      bool
@@ -139,7 +156,7 @@ func newServer(c local.Server, name string, allowedPeers []string, register func
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	peers := slices.Clone(allowedPeers)
 
-	opts := make([]grpc.ServerOption, 0, len(grpcOpts)+7)
+	opts := make([]grpc.ServerOption, 0, len(grpcOpts)+6)
 	opts = append(opts, grpcOpts...)
 	opts = append(opts,
 		grpc.InTapHandle(func(ctx context.Context, _ *tap.Info) (context.Context, error) {
@@ -149,7 +166,6 @@ func newServer(c local.Server, name string, allowedPeers []string, register func
 			bounded, cancel := context.WithTimeout(ctx, timeout)
 			return context.WithValue(bounded, tapCancelKey{}, cancel), nil
 		}),
-		grpc.StatsHandler(tapCancelStats{}),
 		grpc.ConnectionTimeout(min(timeout, 2*time.Second)),
 		grpc.MaxHeaderListSize(maxHeaderBytes),
 		grpc.MaxRecvMsgSize(int(c.MaxBytes)),
@@ -158,14 +174,16 @@ func newServer(c local.Server, name string, allowedPeers []string, register func
 	)
 
 	s := &Server{
-		cfg:        c,
-		register:   register,
-		ready:      parsed.ready,
-		options:    opts,
-		wrapUp:     wrapUpWait,
-		draining:   make(chan struct{}),
-		stopSignal: make(chan struct{}),
-		stopDone:   make(chan struct{}),
+		cfg:            c,
+		register:       register,
+		ready:          parsed.ready,
+		options:        opts,
+		meterProvider:  parsed.meterProvider,
+		tracerProvider: parsed.tracerProvider,
+		wrapUp:         wrapUpWait,
+		draining:       make(chan struct{}),
+		stopSignal:     make(chan struct{}),
+		stopDone:       make(chan struct{}),
 	}
 	s.unary = make([]grpc.UnaryServerInterceptor, 0, 1+len(parsed.unary))
 	s.unary = append(s.unary, unaryServer(c.MaxConcurrent, timeout, s.isDraining, peers))
@@ -271,12 +289,23 @@ func (s *Server) abortLocked() {
 func (s *Server) serveBound(ctx context.Context, lis net.Listener) error {
 	h := health.NewServer()
 
-	opts := make([]grpc.ServerOption, 0, len(s.options)+3)
+	otelOpts := []otelgrpc.Option{
+		otelgrpc.WithPropagators(propagation.TraceContext{}),
+	}
+	if s.meterProvider != nil {
+		otelOpts = append(otelOpts, otelgrpc.WithMeterProvider(s.meterProvider))
+	}
+	if s.tracerProvider != nil {
+		otelOpts = append(otelOpts, otelgrpc.WithTracerProvider(s.tracerProvider))
+	}
+
+	opts := make([]grpc.ServerOption, 0, len(s.options)+4)
 	opts = append(opts, grpc.KeepaliveParams(keepalive.ServerParameters{
 		MaxConnectionIdle: maxConnectionIdle,
 	}))
 	opts = append(opts, s.options...)
 	opts = append(opts,
+		grpc.StatsHandler(serverStatsHandler{inner: otelgrpc.NewServerHandler(otelOpts...)}),
 		grpc.ChainUnaryInterceptor(s.unary...),
 		grpc.ChainStreamInterceptor(disableStream),
 	)
@@ -403,25 +432,58 @@ func (s *Server) forceStopBudget(drainAt time.Time) time.Duration {
 
 type tapCancelKey struct{}
 
-type tapCancelStats struct{}
+type serverStatsHandler struct {
+	inner stats.Handler
+}
 
-func (tapCancelStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+func (h serverStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	origMD, hasMD := metadata.FromIncomingContext(ctx)
+	extractCtx := ctx
+	if hasMD {
+		var tpMD metadata.MD
+		if vals := origMD.Get("traceparent"); len(vals) > 0 {
+			tpMD = metadata.Pairs("traceparent", vals[0])
+		}
+		extractCtx = metadata.NewIncomingContext(ctx, tpMD)
+	}
+	ctx = h.inner.TagRPC(extractCtx, info)
+	if hasMD {
+		ctx = metadata.NewIncomingContext(ctx, origMD)
+	}
 	return ctx
 }
 
-func (tapCancelStats) HandleRPC(ctx context.Context, st stats.RPCStats) {
-	if _, ok := st.(*stats.End); ok {
+func (h serverStatsHandler) HandleRPC(ctx context.Context, st stats.RPCStats) {
+	switch s := st.(type) {
+	case *stats.InHeader:
+		if s.LocalAddr != nil || s.RemoteAddr != nil {
+			stripped := *s
+			stripped.LocalAddr = nil
+			stripped.RemoteAddr = nil
+			h.inner.HandleRPC(ctx, &stripped)
+			return
+		}
+	case *stats.End:
 		if cancel, ok := ctx.Value(tapCancelKey{}).(context.CancelFunc); ok {
-			cancel()
+			defer cancel()
+		}
+		if s.Error != nil {
+			sanitized := *s
+			sanitized.Error = rpcmeta.PublicStatus(s.Error)
+			h.inner.HandleRPC(ctx, &sanitized)
+			return
 		}
 	}
+	h.inner.HandleRPC(ctx, st)
 }
 
-func (tapCancelStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
-	return ctx
+func (h serverStatsHandler) TagConn(ctx context.Context, info *stats.ConnTagInfo) context.Context {
+	return h.inner.TagConn(ctx, info)
 }
 
-func (tapCancelStats) HandleConn(context.Context, stats.ConnStats) {}
+func (h serverStatsHandler) HandleConn(ctx context.Context, st stats.ConnStats) {
+	h.inner.HandleConn(ctx, st)
+}
 
 func disableStream(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {
 	return status.Error(codes.Unimplemented, "streaming is disabled")
@@ -491,69 +553,11 @@ func ValidFullMethod(method string) bool {
 	return methodSegmentPattern.MatchString(op)
 }
 
-type accessKey struct{}
-
-type (
-	identityKey  struct{}
-	operationKey struct{}
-)
-
-type accessReport struct {
-	kind   string
-	reason string
-}
-
-type operationReport struct {
-	mu      sync.Mutex
-	ref     string
-	outcome string
-}
-
-func (o *operationReport) update(ref string, outcome local.OperationOutcome) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if ref != "" {
-		if correlation.ValidOperationRef(ref) {
-			o.ref = ref
-		} else {
-			o.ref = ""
-		}
-	}
-	if outcome != "" {
-		if local.ValidOperationOutcome(outcome) {
-			o.outcome = string(outcome)
-		} else {
-			o.outcome = ""
-		}
-	}
-}
-
-func (o *operationReport) snapshot() (ref, outcome string) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.ref, o.outcome
-}
+type identityKey struct{}
 
 func Identity(ctx context.Context) (string, bool) {
 	id, ok := ctx.Value(identityKey{}).(string)
 	return id, ok && id != ""
-}
-
-func ObserveAccess(ctx context.Context, callerKind local.CallerKind, reason local.AccessReason) {
-	if report, ok := ctx.Value(accessKey{}).(*atomic.Pointer[accessReport]); ok {
-		kind, normalized, valid := local.NormalizeAccess(callerKind, reason)
-		if !valid {
-			report.Store(&accessReport{})
-			return
-		}
-		report.Store(&accessReport{kind: string(kind), reason: string(normalized)})
-	}
-}
-
-func ObserveOperation(ctx context.Context, ref string, outcome local.OperationOutcome) {
-	if report, ok := ctx.Value(operationKey{}).(*operationReport); ok {
-		report.update(ref, outcome)
-	}
 }
 
 func AllowedMetadata(md metadata.MD, allowAuthorization bool) bool {
@@ -592,19 +596,15 @@ func ServiceOnlyInterceptor(allowedPeers, allowedMethods []string) (grpc.UnarySe
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 		peerDNS, ok := Identity(ctx)
 		if !ok || !slices.Contains(peers, peerDNS) {
-			ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		if _, ok := methods[info.FullMethod]; !ok {
-			ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		md, _ := metadata.FromIncomingContext(ctx)
 		if !AllowedMetadata(md, false) {
-			ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
-		ObserveAccess(ctx, local.CallerService, local.AccessAllowed)
 		return handle(ctx, req)
 	}, nil
 }
@@ -613,37 +613,15 @@ func unaryServer(limit int, timeout time.Duration, isDraining func() bool, allow
 	slots := make(chan struct{}, max(limit, 1))
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
 		start := time.Now()
-		method := rpcmeta.ParseFullMethod(info.FullMethod)
-		spanCtx, span := otel.Tracer(rpcmeta.ScopeName).Start(extractTraceContext(ctx), method.Full,
-			trace.WithSpanKind(trace.SpanKindServer),
-			trace.WithAttributes(
-				attribute.String("rpc.system", "grpc"),
-				attribute.String("rpc.service", method.Service),
-				attribute.String("rpc.method", method.Name),
-			),
-		)
-		ctx = spanCtx
-		defer span.End()
-		var access atomic.Pointer[accessReport]
-		var operation operationReport
 		defer func() {
 			if recover() != nil {
 				reply, err = nil, status.Error(codes.Internal, "internal error")
 			}
-			code := status.Code(err)
-			if code != codes.OK {
-				span.SetStatus(otelcodes.Error, code.String())
-			}
-			obs := serverObservation{
-				method:  method,
-				code:    code,
-				elapsed: time.Since(start),
-			}
-			if report := access.Load(); report != nil && report.reason != "" {
-				obs.callerKind, obs.accessReason = report.kind, report.reason
-			}
-			obs.opRef, obs.opOutcome = operation.snapshot()
-			finishUnary(spanCtx, span, obs)
+			slog.LogAttrs(ctx, slog.LevelInfo, "rpc",
+				slog.String("method", info.FullMethod),
+				slog.String("code", status.Code(err).String()),
+				slog.Duration("duration", time.Since(start)),
+			)
 		}()
 
 		if isDraining != nil && isDraining() {
@@ -666,12 +644,10 @@ func unaryServer(limit int, timeout time.Duration, isDraining func() bool, allow
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
-		ctx = context.WithValue(ctx, accessKey{}, &access)
 		ctx, err = authenticatePeer(ctx, allowedPeers)
 		if err != nil {
 			return nil, err
 		}
-		ctx = context.WithValue(ctx, operationKey{}, &operation)
 		reply, err = handle(ctx, req)
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
@@ -683,46 +659,12 @@ func unaryServer(limit int, timeout time.Duration, isDraining func() bool, allow
 	}
 }
 
-func finishUnary(ctx context.Context, span trace.Span, obs serverObservation) {
-	attrs := make([]slog.Attr, 0, 8)
-	attrs = append(attrs,
-		slog.String("method", obs.method.Full),
-		slog.String("code", obs.code.String()),
-		slog.Duration("duration", obs.elapsed),
-	)
-	var extra []attribute.KeyValue
-	if obs.accessReason != "" {
-		attrs = append(attrs,
-			slog.String("caller_kind", obs.callerKind),
-			slog.String("access_reason", obs.accessReason),
-		)
-		extra = append(extra,
-			attribute.String("access.caller_kind", obs.callerKind),
-			attribute.String("access.reason", obs.accessReason),
-		)
-	}
-	if obs.opRef != "" {
-		if correlation.OperationRef(ctx) == "" {
-			attrs = append(attrs, slog.String("op_ref", obs.opRef))
-		}
-		extra = append(extra, attribute.String("operation.ref", obs.opRef))
-	}
-	if obs.opOutcome != "" {
-		attrs = append(attrs, slog.String("op_outcome", obs.opOutcome))
-		extra = append(extra, attribute.String("operation.outcome", obs.opOutcome))
-	}
-	span.SetAttributes(append(extra, attribute.Int("rpc.grpc.status_code", int(obs.code)))...)
-	recordServerMetrics(ctx, obs)
-	slog.LogAttrs(ctx, slog.LevelInfo, "rpc", attrs...)
-}
-
 func authenticatePeer(ctx context.Context, allowedPeers []string) (context.Context, error) {
 	if len(allowedPeers) == 0 {
 		return ctx, nil
 	}
 	id, ok := peerIdentity(ctx, allowedPeers)
 	if !ok {
-		ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 		return ctx, rpcmeta.PublicStatus(status.Error(codes.PermissionDenied, "forbidden"))
 	}
 	return context.WithValue(ctx, identityKey{}, id), nil

@@ -12,7 +12,7 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
@@ -90,7 +90,7 @@ func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.
 		TenantID: actor.TenantID, PrincipalID: actor.PrincipalID,
 		Operation: string(svc.CreateInvitation), Key: key,
 	}.Ref()
-	ctx := local.WithOperationRef(r.Context(), opRef)
+	ctx := correlation.WithOperationRef(r.Context(), opRef)
 	var req api.CreateInvitationRequest
 	if !web.Decode(w, r, s.limit, &req) {
 		return
@@ -100,14 +100,14 @@ func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.
 		return
 	}
 	if !svc.CanInviteEmail(*req.Email) {
-		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(local.OutcomeDenied)))
+		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(idempotency.OutcomeDenied)))
 		web.Problem(w, http.StatusForbidden)
 		return
 	}
 
 	created, outcome, err := s.svc.Create(ctx, actor, key, *req.Email)
 	if err != nil {
-		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(svc.OperationOutcome(err))))
+		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", svc.OperationOutcome(err)))
 		problem(ctx, w, err)
 		return
 	}

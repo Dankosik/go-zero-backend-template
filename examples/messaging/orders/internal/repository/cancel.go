@@ -15,7 +15,6 @@ import (
 
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 )
@@ -118,7 +117,7 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	}
 	scope := req.Scope()
 	if correlation.OperationRef(parent) == "" {
-		parent = local.WithOperationRef(parent, scope.Ref())
+		parent = correlation.WithOperationRef(parent, scope.Ref())
 	}
 	candResp := CancelResponse{
 		DraftID:  req.Intent.DraftID,
@@ -147,8 +146,10 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 		resp, replayErr := replayCancel(work, conn, req, saved)
 		conn.Release()
 		if replayErr := db.Observe(work, "replay", lookupStart, replayErr); replayErr != nil {
+			recordCancelOutcome(parent, replayErr)
 			return CancelResponse{}, "", replayErr
 		}
+		idempotency.RecordOutcome(parent, CancelOperation, idempotency.OutcomeReplayed)
 		return resp, idempotency.OutcomeReplayed, nil
 	}
 	if !errors.Is(lookupErr, pgx.ErrNoRows) {
@@ -160,9 +161,24 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 		return cancelTx(ctx, tx, scope, req, candResp, candReceipt)
 	})
 	if err != nil {
+		recordCancelOutcome(parent, err)
 		return CancelResponse{}, "", err
 	}
+	idempotency.RecordOutcome(parent, CancelOperation, got.outcome)
 	return got.resp, got.outcome, nil
+}
+
+func recordCancelOutcome(ctx context.Context, err error) {
+	switch {
+	case errors.Is(err, ErrUnknown), errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+		idempotency.RecordOutcome(ctx, CancelOperation, idempotency.OutcomeUnknown)
+	case errors.Is(err, idempotency.ErrMismatch):
+		idempotency.RecordOutcome(ctx, CancelOperation, idempotency.OutcomeMismatch)
+	case errors.Is(err, ErrForbidden):
+		idempotency.RecordOutcome(ctx, CancelOperation, idempotency.OutcomeDenied)
+	case errors.Is(err, postgres.ErrCommitAborted):
+		idempotency.RecordOutcome(ctx, CancelOperation, idempotency.OutcomeAborted)
+	}
 }
 
 func cancelTx(ctx context.Context, tx pgx.Tx, scope idempotency.Scope, req CancelRequest, candResp CancelResponse, candReceipt idempotency.Receipt) (cancelWriteOutcome, bool, error) {
@@ -317,23 +333,23 @@ func mapCancelError(ctx context.Context, err error) postgres.Result {
 	}
 }
 
-func CancelOperationOutcome(err error) local.OperationOutcome {
+func CancelOperationOutcome(err error) string {
 	switch {
 	case errors.Is(err, ErrUnknown), errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return local.OutcomeUnknown
+		return string(idempotency.OutcomeUnknown)
 	case errors.Is(err, idempotency.ErrMismatch):
-		return local.OutcomeMismatch
+		return string(idempotency.OutcomeMismatch)
 	case errors.Is(err, ErrForbidden):
-		return local.OutcomeDenied
+		return string(idempotency.OutcomeDenied)
 	case errors.Is(err, postgres.ErrCommitAborted):
-		return local.OutcomeAborted
+		return string(idempotency.OutcomeAborted)
 	case errors.Is(err, context.DeadlineExceeded):
-		return local.OutcomeTimeout
+		return "timeout"
 	case errors.Is(err, context.Canceled):
-		return local.OutcomeCanceled
+		return "canceled"
 	case errors.Is(err, ErrUnavailable):
-		return local.OutcomeUnavailable
+		return "unavailable"
 	default:
-		return local.OutcomeFailed
+		return "failed"
 	}
 }

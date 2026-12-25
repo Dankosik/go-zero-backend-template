@@ -6,10 +6,9 @@ import (
 	"time"
 
 	"github.com/riverqueue/river/rivertype"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-
-	"example.com/backend/internal/platform/runtime/otelcache"
 )
 
 const ScopeName = "example.com/backend/internal/platform/jobs"
@@ -19,14 +18,12 @@ type jobMetrics struct {
 	duration metric.Float64Histogram
 }
 
-var cachedJobMetrics otelcache.Cache[jobMetrics]
-
 func jobInstruments() jobMetrics {
-	return cachedJobMetrics.Get(ScopeName, func(meter metric.Meter) jobMetrics {
-		attempts, _ := meter.Int64Counter("jobs_attempts_total")
-		duration, _ := meter.Float64Histogram("jobs_attempt_duration_seconds", otelcache.DurationBucketBoundaries())
-		return jobMetrics{attempts: attempts, duration: duration}
-	})
+	meter := otel.GetMeterProvider().Meter(ScopeName)
+	attempts, _ := meter.Int64Counter("jobs_attempts_total")
+	duration, _ := meter.Float64Histogram("jobs_attempt_duration_seconds",
+		metric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10))
+	return jobMetrics{attempts: attempts, duration: duration}
 }
 
 func RecordAttempt(ctx context.Context, job *rivertype.JobRow, start time.Time, elapsed time.Duration, outcome, reason string, exhausted bool) {

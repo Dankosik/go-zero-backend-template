@@ -14,6 +14,7 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
@@ -99,7 +100,7 @@ func Mount(c local.Config, service *svc.Service, actor svc.Actor) (*web.Server, 
 			Operation:   svc.OperationStartPayment,
 			Key:         key,
 		}.Ref()
-		ctx := local.WithOperationRef(r.Context(), opRef)
+		ctx := correlation.WithOperationRef(r.Context(), opRef)
 		var req svc.StartRequest
 		if !web.Decode(w, r, c.MaxBytes, &req) {
 			return

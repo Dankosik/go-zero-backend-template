@@ -696,6 +696,32 @@ func TestOtelHTTPMetricsCardinalityAndErrorType(t *testing.T) {
 	}
 }
 
+func TestOtelHTTPConsecutiveRecordMetricsIsolation(t *testing.T) {
+	discardLogs(t)
+	for _, name := range []string{"first_run", "second_run"} {
+		t.Run(name, func(t *testing.T) {
+			reader := oteltest.RecordMetrics(t)
+			serve := mountConfig(t, config(), nil, func(mux *http.ServeMux) {
+				mux.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) {
+					web.JSON(w, http.StatusOK, map[string]string{"status": "ok"}, "")
+				})
+			})
+			w := httptest.NewRecorder()
+			serve.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ping", http.NoBody))
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s status = %d, want 200", name, w.Code)
+			}
+			var count uint64
+			for _, dp := range oteltest.HistogramPoints(t, oteltest.CollectMetrics(t, reader), "http.server.request.duration") {
+				count += dp.Count
+			}
+			if count != 1 {
+				t.Fatalf("%s recorded %d HTTP requests, want 1", name, count)
+			}
+		})
+	}
+}
+
 type writeProbe struct {
 	http.ResponseWriter
 	calls int

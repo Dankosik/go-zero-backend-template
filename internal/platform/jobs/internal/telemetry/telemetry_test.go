@@ -145,3 +145,32 @@ func TestRecordAttemptMetricsAndLogs(t *testing.T) {
 		t.Fatalf("unexpected second log entry: %v", second)
 	}
 }
+
+func TestRecordAttemptIsolatesConsecutiveMeterProviders(t *testing.T) {
+	prev := slog.Default()
+	slog.SetDefault(correlation.NewLogger(nil))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	scheduled := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+	for _, outcome := range []string{"success", "retryable"} {
+		t.Run(outcome, func(t *testing.T) {
+			reader := oteltest.RecordMetrics(t)
+			jobtelemetry.RecordAttempt(t.Context(), &rivertype.JobRow{
+				ID:          1,
+				Queue:       "mail",
+				Kind:        "send_v1",
+				Attempt:     1,
+				MaxAttempts: 3,
+				ScheduledAt: scheduled,
+			}, scheduled, 15*time.Millisecond, outcome, "none", false)
+			points := oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "jobs_attempts_total")
+			if len(points) != 1 || points[0].Value != 1 {
+				t.Fatalf("jobs_attempts_total = %+v, want single point", points)
+			}
+			got, _ := points[0].Attributes.Value("job.outcome")
+			if got.AsString() != outcome {
+				t.Fatalf("job.outcome = %q, want %q", got.AsString(), outcome)
+			}
+		})
+	}
+}

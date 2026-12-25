@@ -110,7 +110,6 @@ func TestRPCErrorSourceAccessObservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := oteltest.RecordSpans(t)
 	prevLog := slog.Default()
 	slog.SetDefault(local.NewLogger(io.Discard))
 	t.Cleanup(func() { slog.SetDefault(prevLog) })
@@ -137,47 +136,43 @@ func TestRPCErrorSourceAccessObservation(t *testing.T) {
 	}
 	client := invitationsv1.NewInvitationsServiceClient(conn)
 
-	spanAttr := func(key string) string {
-		t.Helper()
-		spans := recorder.Ended()
-		if len(spans) != 1 {
-			t.Fatalf("ended spans = %d, want 1", len(spans))
-		}
-		for _, a := range spans[0].Attributes() {
-			if a.Key == attribute.Key(key) {
-				return a.Value.AsString()
-			}
-		}
-		return ""
-	}
-
 	for _, tc := range []struct {
 		name        string
 		err         error
 		wantCode    codes.Code
-		wantKind    string
 		wantReason  string
 		uncommitted bool
 	}{
-		{"source_timeout", svc.ErrSourceTimeout, codes.DeadlineExceeded, "delegated", "source_timeout", true},
-		{"source_unavailable", svc.ErrSourceUnavailable, codes.Unavailable, "delegated", "source_unavailable", true},
-		{"dependency_timeout", svc.ErrDependencyTimeout, codes.DeadlineExceeded, "", "", true},
-		{"dependency_unavailable", svc.ErrDependencyUnavailable, codes.Unavailable, "", "", true},
-		{"commit_aborted", postgres.ErrCommitAborted, codes.Unavailable, "", "", true},
-		{"commit_aborted_deadline", errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), codes.DeadlineExceeded, "", "", true},
+		{"source_timeout", svc.ErrSourceTimeout, codes.DeadlineExceeded, "source_timeout", true},
+		{"source_unavailable", svc.ErrSourceUnavailable, codes.Unavailable, "source_unavailable", true},
+		{"dependency_timeout", svc.ErrDependencyTimeout, codes.DeadlineExceeded, "", true},
+		{"dependency_unavailable", svc.ErrDependencyUnavailable, codes.Unavailable, "", true},
+		{"commit_aborted", postgres.ErrCommitAborted, codes.Unavailable, "", true},
+		{"commit_aborted_deadline", errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), codes.DeadlineExceeded, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			recorder.Reset()
+			reader := oteltest.RecordMetrics(t)
 			stub.setErr(tc.err)
 			var trailer metadata.MD
 			_, err := client.CreateInvitation(t.Context(), &invitationsv1.CreateInvitationRequest{}, grpc.Trailer(&trailer))
 			if status.Code(err) != tc.wantCode || peer.Uncommitted(trailer) != tc.uncommitted {
 				t.Fatalf("CreateInvitation = (%v, trailer=%v), want code=%s uncommitted=%t", err, trailer, tc.wantCode, tc.uncommitted)
 			}
-			gotKind := spanAttr("access.caller_kind")
-			gotReason := spanAttr("access.reason")
-			if gotKind != tc.wantKind || gotReason != tc.wantReason {
-				t.Fatalf("access span attrs = (%q, %q), want (%q, %q)", gotKind, gotReason, tc.wantKind, tc.wantReason)
+			byName := oteltest.CollectMetrics(t, reader)
+			if tc.wantReason == "" {
+				if _, ok := byName["auth_source_errors_total"]; ok {
+					t.Fatalf("unexpected auth_source_errors_total recorded for %s", tc.name)
+				}
+				return
+			}
+			var count int64
+			for _, dp := range oteltest.IntSumPoints(t, byName, "auth_source_errors_total") {
+				if reason, ok := dp.Attributes.Value(attribute.Key("access.reason")); ok && reason.AsString() == tc.wantReason {
+					count += dp.Value
+				}
+			}
+			if count != 1 {
+				t.Fatalf("auth_source_errors_total{access.reason=%s} = %d, want 1", tc.wantReason, count)
 			}
 		})
 	}

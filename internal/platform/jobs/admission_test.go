@@ -16,7 +16,6 @@ import (
 	"go.opentelemetry.io/otel"
 
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/oteltest"
 )
@@ -895,7 +894,7 @@ func TestConfigIncludesTraceMetadataPlugin(t *testing.T) {
 	if insertMW == nil {
 		t.Fatalf("jobs config() plugins %T do not include a JobInsertMiddleware", cfg.Plugins)
 	}
-	ctx, span := otel.Tracer("test").Start(local.WithOperationRef(t.Context(), "0123456789abcdef"), "worker-reschedule")
+	ctx, span := otel.Tracer("test").Start(correlation.WithOperationRef(t.Context(), "0123456789abcdef"), "worker-reschedule")
 	defer span.End()
 	params := &rivertype.JobInsertParams{}
 	if _, err := insertMW.InsertMany(ctx, []*rivertype.JobInsertParams{params}, func(context.Context) ([]*rivertype.JobInsertResult, error) {

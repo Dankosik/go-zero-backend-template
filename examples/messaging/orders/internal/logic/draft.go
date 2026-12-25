@@ -13,6 +13,7 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/pressure"
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/rpc/gen/catalogv1"
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/peer/rpcclient"
 )
 
@@ -31,9 +32,11 @@ type Drafts struct {
 
 func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository.Response, error) {
 	if saved, err := d.Store.Lookup(ctx, req); !errors.Is(err, pgx.ErrNoRows) {
+		recordLookupOutcome(ctx, err)
 		return saved, err
 	}
 	if _, present := d.active.LoadOrStore(req, struct{}{}); present {
+		idempotency.RecordOutcome(ctx, repository.CreateOperation, idempotency.OutcomeInProgress)
 		return repository.Response{}, ErrInProgress
 	}
 	defer d.active.Delete(req)
@@ -46,11 +49,25 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 			return repository.Response{}, ctx.Err()
 		}
 		if saved, lookupErr := d.Store.Lookup(ctx, req); !errors.Is(lookupErr, pgx.ErrNoRows) {
+			recordLookupOutcome(ctx, lookupErr)
 			return saved, lookupErr
 		}
 		return repository.Response{}, err
 	}
 	return d.Store.Save(ctx, req, d.Gate.PermitCommit)
+}
+
+func recordLookupOutcome(ctx context.Context, err error) {
+	switch {
+	case err == nil:
+		idempotency.RecordOutcome(ctx, repository.CreateOperation, idempotency.OutcomeReplayed)
+	case errors.Is(err, repository.ErrUnknown):
+		idempotency.RecordOutcome(ctx, repository.CreateOperation, idempotency.OutcomeUnknown)
+	default:
+		if _, ok := errors.AsType[*repository.MismatchError](err); ok {
+			idempotency.RecordOutcome(ctx, repository.CreateOperation, idempotency.OutcomeMismatch)
+		}
+	}
 }
 
 func (d *Drafts) offer(ctx context.Context, intent repository.Intent) error {

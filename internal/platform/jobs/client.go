@@ -23,7 +23,6 @@ import (
 	"example.com/backend/internal/platform/jobs/enqueue"
 	jobtelemetry "example.com/backend/internal/platform/jobs/internal/telemetry"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
@@ -396,7 +395,7 @@ func (a admission) work(
 		_ = json.Unmarshal(job.Metadata, &meta)
 	}
 	if correlation.ValidOperationRef(meta.OpRef) {
-		ctx = local.WithOperationRef(ctx, meta.OpRef)
+		ctx = correlation.WithOperationRef(ctx, meta.OpRef)
 	}
 	spanCtx, span := startJobSpan(ctx, job, meta.Traceparent, correlation.OperationRef(ctx))
 	state := &attemptState{}
