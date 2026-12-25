@@ -20,12 +20,19 @@ func mapError(ctx context.Context, err error) postgres.Result {
 		return postgres.Result{Outcome: outcome, Cause: cause, Err: context.Canceled}
 	case postgres.Timeout:
 		mapped := ErrDependencyTimeout
+		if errors.Is(err, ErrSourceTimeout) || errors.Is(err, ErrSourceUnavailable) {
+			mapped = ErrSourceTimeout
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			mapped = errors.Join(ErrDependencyTimeout, context.DeadlineExceeded)
+			mapped = errors.Join(mapped, context.DeadlineExceeded)
 		}
 		return postgres.Result{Outcome: outcome, Cause: cause, Err: mapped}
 	case postgres.Unavailable:
-		return postgres.Result{Outcome: outcome, Cause: cause, Err: ErrDependencyUnavailable}
+		mapped := ErrDependencyUnavailable
+		if errors.Is(err, ErrSourceUnavailable) {
+			mapped = ErrSourceUnavailable
+		}
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: mapped}
 	case postgres.Target:
 		return postgres.Result{Outcome: outcome, Cause: cause, Err: postgres.ErrTarget}
 	default:

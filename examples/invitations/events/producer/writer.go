@@ -8,7 +8,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/invitations/events/contract"
-	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox/record"
 )
@@ -22,10 +21,6 @@ func Routes() outbox.Routes {
 	return outbox.Routes{contract.Created: contract.Stream}
 }
 
-func Created(id, invitation string, at time.Time) (event.Message, error) {
-	return contract.EncodeCreated(id, invitation, at)
-}
-
 func New() (func(context.Context, pgx.Tx, string) error, error) {
 	client, err := enqueue.NewInserter()
 	if err != nil {
@@ -33,7 +28,7 @@ func New() (func(context.Context, pgx.Tx, string) error, error) {
 	}
 	routes := Routes()
 	return func(ctx context.Context, tx pgx.Tx, invitation string) error {
-		msg, err := Created(uuid.NewV7().String(), invitation, time.Now())
+		msg, err := contract.EncodeCreated(uuid.NewV7().String(), invitation, time.Now())
 		if err != nil {
 			return err
 		}

@@ -52,9 +52,11 @@ func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Acce
 	if !action.permittedBy(caller.CreateScope, caller.ReadScope) {
 		return Actor{}, ErrForbidden
 	}
-	if err := inv.resolveAccount(ctx, access, &caller); err != nil {
+	accountID, err := inv.resolveAccount(ctx, access)
+	if err != nil {
 		return Actor{}, err
 	}
+	caller.AccountID = accountID
 	actor, err := caller.Candidate(action)
 	if err != nil {
 		return Actor{}, err
@@ -69,23 +71,24 @@ func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Acce
 	return actor, nil
 }
 
-func (inv Invitations) resolveAccount(parent context.Context, access identity.Access, caller *Caller) error {
+func (inv Invitations) resolveAccount(parent context.Context, access identity.Access) (string, error) {
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
 	db := inv.db()
 	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
-		return sourceError(err)
+		return "", sourceError(ctx, err)
 	}
 	defer conn.Release()
 	start := time.Now()
-	err = conn.QueryRow(ctx, accountSQL, access.Issuer, access.Subject).Scan(&caller.AccountID)
+	var accountID string
+	err = conn.QueryRow(ctx, accountSQL, access.Issuer, access.Subject).Scan(&accountID)
 	conn.Release()
-	if err = db.Observe(ctx, "account", start, err); errors.Is(err, ErrNotFound) {
-		return ErrForbidden
+	if err = db.Observe(ctx, "account", start, err); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "", ErrForbidden
+		}
+		return "", sourceError(ctx, err)
 	}
-	if err != nil {
-		return sourceError(err)
-	}
-	return nil
+	return accountID, nil
 }

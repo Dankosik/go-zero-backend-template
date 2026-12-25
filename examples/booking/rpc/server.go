@@ -52,6 +52,9 @@ func NewHandler(pool *pgxpool.Pool, delivery *Delivery) (*Handler, error) {
 }
 
 func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool) (*peer.Server, error) {
+	if err := cfg.Server.Validate(); err != nil {
+		return nil, err
+	}
 	if err := svc.ValidateWriteTimeout(cfg.Server.TimeoutMillis); err != nil {
 		return nil, err
 	}
@@ -90,28 +93,28 @@ func (h *Handler) authorizeStaff(ctx context.Context, required string, extra ...
 		peer.ObserveAccess(ctx, local.CallerUnknown, local.AccessMissingCaller)
 		return svc.Staff{}, status.Error(codes.Internal, "internal")
 	}
-	if !d.Access.HasScope(required) {
+	deny := func() (svc.Staff, error) {
 		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessActionDenied)
 		return svc.Staff{}, status.Error(codes.PermissionDenied, "forbidden")
 	}
+	if !d.Access.HasScope(required) {
+		return deny()
+	}
 	for _, scope := range extra {
 		if !d.Access.HasScope(scope) {
-			peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessActionDenied)
-			return svc.Staff{}, status.Error(codes.PermissionDenied, "forbidden")
+			return deny()
 		}
 	}
 	customerID, err := svc.CustomerID(ctx, h.pool, d.Access.Issuer, d.Access.Subject)
 	if errors.Is(err, pgx.ErrNoRows) {
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessActionDenied)
-		return svc.Staff{}, status.Error(codes.PermissionDenied, "forbidden")
+		return deny()
 	}
 	if err != nil {
 		return svc.Staff{}, rpcError(ctx, err)
 	}
 	member, err := svc.OfficeStaff(ctx, h.pool, customerID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessActionDenied)
-		return svc.Staff{}, status.Error(codes.PermissionDenied, "forbidden")
+		return deny()
 	}
 	if err != nil {
 		return svc.Staff{}, rpcError(ctx, err)

@@ -55,7 +55,7 @@ func TestAppRoleCanConfirmButCannotRegisterEmployees(t *testing.T) {
 		defer cancel()
 		_, _ = pool.Exec(cleanup, "DROP OWNED BY "+role+"; DROP ROLE "+role)
 	})
-	roleCfg := pool.Config().Copy()
+	roleCfg := pool.Config()
 	roleCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 		_, err := conn.Exec(ctx, "SET ROLE "+role)
 		return err
@@ -174,7 +174,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			server, err = web.New("browser-confirm", c, func(ctx context.Context) bool {
+			server, err = web.NewNoStore("browser-confirm", c, func(ctx context.Context) bool {
 				return svc.Ready(ctx, pool)
 			})
 			if err != nil {
@@ -183,7 +183,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			authSrv.Register(server.Routes)
 			handlerPool := pool
 			if handlerTracer != nil {
-				hCfg := pool.Config().Copy()
+				hCfg := pool.Config()
 				hCfg.ConnConfig.Tracer = handlerTracer
 				handlerPool, err = pgxpool.NewWithConfig(t.Context(), hCfg)
 				if err != nil {
@@ -354,8 +354,8 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		}
 		if w.Code != http.StatusInternalServerError ||
 			json.Unmarshal(w.Body.Bytes(), &problem) != nil ||
-			problem.Status != http.StatusInternalServerError || problem.Code == "dependency_unavailable" {
-			t.Fatalf("canceled confirm returned %d (%s), want 500 without dependency_unavailable", w.Code, w.Body.String())
+			problem.Status != http.StatusInternalServerError || problem.Code != "internal" {
+			t.Fatalf("canceled confirm returned %d (%s), want 500 internal", w.Code, w.Body.String())
 		}
 	})
 }

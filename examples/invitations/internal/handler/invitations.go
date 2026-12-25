@@ -51,7 +51,7 @@ func CreateInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
 
 		created, outcome, err := s.Create(ctx, actor, key, *req.Email)
 		if err != nil {
-			observeCreateError(w, opRef, err)
+			web.ObserveOperation(w, opRef, svc.OperationOutcome(err))
 			problem(w, err)
 			return
 		}
@@ -89,10 +89,6 @@ func GetInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
 		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.JSON(w, http.StatusOK, invitation, "")
 	}
-}
-
-func observeCreateError(w http.ResponseWriter, opRef string, err error) {
-	web.ObserveOperation(w, opRef, svc.OperationOutcome(err))
 }
 
 func problem(w http.ResponseWriter, err error) {

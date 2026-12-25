@@ -32,10 +32,10 @@ type MailSource struct {
 
 func CheckInvitations(ctx context.Context, db *pgxpool.Pool) error {
 	if _, err := db.Exec(ctx, accountSQL+" LIMIT 0", nil, nil); err != nil {
-		return sourceError(err)
+		return sourceError(ctx, err)
 	}
 	if _, err := db.Exec(ctx, invitationSQL+" LIMIT 0", nil, nil, nil); err != nil {
-		return sourceError(err)
+		return sourceError(ctx, err)
 	}
 	return nil
 }
@@ -59,7 +59,7 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (type
 		if errors.Is(err, ErrNotFound) {
 			return types.Invitation{}, ErrNotFound
 		}
-		return types.Invitation{}, sourceError(err)
+		return types.Invitation{}, sourceError(ctx, err)
 	}
 	if !rec.member.CanReadInvitation(actor, rec.target) {
 		return types.Invitation{}, ErrForbidden
@@ -83,12 +83,11 @@ func (inv Invitations) MailSource(parent context.Context, id string) (MailSource
 	var src MailSource
 	err = conn.QueryRow(ctx, mailSourceSQL, id).Scan(&src.ID, &src.Email, &src.AccessRevoked)
 	conn.Release()
-	if errors.Is(err, pgx.ErrNoRows) {
-		_ = db.Observe(ctx, "read", start, ErrNotFound)
-		return MailSource{}, ErrNotFound
-	}
 	if err = db.Observe(ctx, "read", start, err); err != nil {
-		return MailSource{}, sourceError(err)
+		if errors.Is(err, ErrNotFound) {
+			return MailSource{}, ErrNotFound
+		}
+		return MailSource{}, sourceError(ctx, err)
 	}
 	return src, nil
 }

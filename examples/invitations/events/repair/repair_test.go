@@ -122,6 +122,8 @@ func TestRepairConfigAndApproval(t *testing.T) {
 			{"recreated_stream_nonempty_after_attempt", outboxrepair.Evidence{Created: t2, First: 1, Last: 2}, 2, true, &t1, false},
 			{"attempt_gt_0_missing_timestamp", outboxrepair.Evidence{Created: t0, First: 1, Last: 2}, 1, true, nil, false},
 			{"cancelled_attempt0_truncated_history", outboxrepair.Evidence{Created: t0, First: 2, Last: 5}, 0, false, nil, false},
+			{"zero_stream_created_with_attempt", outboxrepair.Evidence{First: 1, Last: 2}, 1, true, &t1, false},
+			{"zero_stream_created_never_attempted", outboxrepair.Evidence{First: 1, Last: 2}, 0, false, &t1, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if got := eventsrepair.HistoryComplete(tc.evidence, tc.attempt, tc.hadAttempt, tc.earliest); got != tc.want {

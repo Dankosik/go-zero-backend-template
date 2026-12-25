@@ -3,13 +3,12 @@ package app
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/proc"
 
 	"example.com/backend/examples/invitations/internal/handler"
@@ -36,11 +35,12 @@ type Config struct {
 var ErrConfig = errors.New("configuration_invalid")
 
 func LoadConfig(args []string) (Config, error) {
-	flags := flag.NewFlagSet("invitations", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := flags.String("f", "", "service configuration")
+	file, err := local.ParseConfigFlag("invitations", "", args)
+	if err != nil {
+		return Config{}, ErrConfig
+	}
 	var c Config
-	if flags.Parse(args) != nil || flags.NArg() != 0 || local.LoadWithOptional(*file, &c) != nil {
+	if local.LoadWithOptional(file, &c) != nil {
 		return Config{}, ErrConfig
 	}
 	return c, nil
@@ -110,19 +110,20 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 	if err != nil {
 		return err
 	}
-	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
-	pool, err := postgres.NewPool(startup, "invitations", c.Postgres)
-	if err != nil {
-		_ = tel.Shutdown(500 * time.Millisecond) //nolint:contextcheck // detached telemetry flush during shutdown
-		return err
-	}
-	stopPoolMetrics := postgres.ObservePool(pool, "app")
-	var server *web.Server
-	var trust *identity.Trust
+	var (
+		pool            *pgxpool.Pool
+		stopPoolMetrics func()
+		trust           *identity.Trust
+		server          *web.Server
+	)
 	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
-		stopPoolMetrics()
-		pool.Close()
-		fmt.Fprintln(os.Stderr, "invitations phase=postgres_closed")
+		if stopPoolMetrics != nil {
+			stopPoolMetrics()
+		}
+		if pool != nil {
+			pool.Close()
+			fmt.Fprintln(os.Stderr, "invitations phase=postgres_closed")
+		}
 		if trust != nil {
 			trust.Close()
 			fmt.Fprintln(os.Stderr, "invitations phase=trust_closed")
@@ -133,6 +134,11 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 			server.Routes.Stop()
 		}
 	}()
+	pool, err = postgres.NewPool(startup, "invitations", c.Postgres)
+	if err != nil {
+		return err
+	}
+	stopPoolMetrics = postgres.ObservePool(pool, "app")
 	trust, err = identity.OpenTrust(c.Identity.TrustSource)
 	if err != nil {
 		return err
@@ -146,6 +152,7 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 	if err != nil {
 		return err
 	}
+	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
 	if err := server.Serve(startup); err != nil {
 		return err
 	}
