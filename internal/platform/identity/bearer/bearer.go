@@ -22,8 +22,6 @@ const (
 	bearerScopeName = "example.com/backend/internal/platform/identity/bearer"
 )
 
-type callerKey struct{}
-
 type subjectKey struct{}
 
 // SubjectToken carries a verified Bearer access token and its raw compact JWS
@@ -52,12 +50,12 @@ func (t SubjectToken) Raw() string { return t.raw }
 
 // Caller returns the verified Access claims attached by Bearer middleware.
 func Caller(ctx context.Context) (Access, bool) {
-	caller, ok := ctx.Value(callerKey{}).(Access)
-	return caller, ok
+	subj, ok := ctx.Value(subjectKey{}).(SubjectToken)
+	return subj.Access, ok
 }
 
-// Subject returns the verified SubjectToken attached by Bearer middleware for token exchange.
-func Subject(ctx context.Context) (SubjectToken, bool) {
+// SubjectTokenFromContext returns the verified SubjectToken attached by Bearer middleware for token exchange.
+func SubjectTokenFromContext(ctx context.Context) (SubjectToken, bool) {
 	subj, ok := ctx.Value(subjectKey{}).(SubjectToken)
 	return subj, ok && subj.raw != ""
 }
@@ -106,7 +104,6 @@ func Bearer(trust *Trust, profile Profile, scope string) (func(http.Handler) htt
 			w.Header().Set("Cache-Control", "no-store")
 			switch auth.status {
 			case http.StatusOK:
-				ctx = context.WithValue(ctx, callerKey{}, auth.caller)
 				ctx = context.WithValue(ctx, subjectKey{}, SubjectToken{raw: auth.raw, Access: auth.caller})
 				req := r.WithContext(ctx)
 				defer func() {

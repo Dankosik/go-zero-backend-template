@@ -175,10 +175,7 @@ func (s *Server) sealState(w http.ResponseWriter, st authState) error {
 	}
 	ct := s.aeads[0].Seal(nil, nil, raw, s.aad) //nolint:gosec // G407: NewGCMWithRandomNonce requires nil nonce and generates a random nonce per Seal
 	maxAge := max(1, int(math.Ceil(s.cfg.AttemptTTL.Seconds())))
-	http.SetCookie(w, &http.Cookie{
-		Name: authCookie, Value: base64.RawURLEncoding.EncodeToString(ct),
-		Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: maxAge,
-	})
+	http.SetCookie(w, hostCookie(authCookie, base64.RawURLEncoding.EncodeToString(ct), maxAge))
 	return nil
 }
 

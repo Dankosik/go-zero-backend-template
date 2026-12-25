@@ -324,23 +324,26 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 		})
 	}
 
+	recorder := oteltest.RecordSpans(t)
 	statusCases := []struct {
-		name   string
-		status int
-		body   string
-		want   error
+		name    string
+		status  int
+		body    string
+		want    error
+		outcome string
 	}{
-		{"invalid_grant", 400, `{"error":"invalid_grant"}`, identity.ErrInvalid},
-		{"provider_invalid_token", 400, `{"error":"invalid_request","error_description":"Invalid token"}`, identity.ErrInvalid},
-		{"access_denied", 403, `{"error":"access_denied","error_description":"Client is not within the token audience"}`, delegation.ErrExchangeDenied},
-		{"unauthorized_client_401", 401, `{"error":"unauthorized_client"}`, identity.ErrUnavailable},
-		{"audience_not_found", 400, `{"error":"invalid_client","error_description":"Audience not found"}`, identity.ErrUnavailable},
-		{"provider_503", 503, `{"error":"temporarily_unavailable"}`, identity.ErrUnavailable},
-		{"oversize_503", 503, strings.Repeat("x", 5000), identity.ErrUnavailable},
-		{"redirect", 302, ``, identity.ErrUnavailable},
+		{"invalid_grant", 400, `{"error":"invalid_grant"}`, identity.ErrInvalid, "invalid_grant"},
+		{"provider_invalid_token", 400, `{"error":"invalid_request","error_description":"Invalid token"}`, identity.ErrInvalid, "invalid_grant"},
+		{"access_denied", 403, `{"error":"access_denied","error_description":"Client is not within the token audience"}`, delegation.ErrExchangeDenied, "rejected"},
+		{"unauthorized_client_401", 401, `{"error":"unauthorized_client"}`, identity.ErrUnavailable, "unavailable"},
+		{"audience_not_found", 400, `{"error":"invalid_client","error_description":"Audience not found"}`, identity.ErrUnavailable, "unavailable"},
+		{"provider_503", 503, `{"error":"temporarily_unavailable"}`, identity.ErrUnavailable, "unavailable"},
+		{"oversize_503", 503, strings.Repeat("x", 5000), identity.ErrUnavailable, "unavailable"},
+		{"redirect", 302, ``, identity.ErrUnavailable, "unavailable"},
 	}
 	for _, tc := range statusCases {
 		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
 			p.SetTokenHandler(func(w http.ResponseWriter, _ *http.Request) {
 				if tc.status == 302 {
 					w.Header().Set("Location", p.URL+"/elsewhere")
@@ -348,8 +351,26 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.body))
 			})
-			if _, err := ex.Exchange(ctx, "invitations", "invitations.get"); !errors.Is(err, tc.want) {
+			spanCtx, span := otel.Tracer("test").Start(ctx, tc.name)
+			_, err := ex.Exchange(spanCtx, "invitations", "invitations.get")
+			span.End()
+			if !errors.Is(err, tc.want) {
 				t.Fatalf("%s = %v, want %v", tc.name, err, tc.want)
+			}
+			logged := logs.String()
+			if strings.Count(logged, `"msg":"delegation exchange"`) != 1 ||
+				!strings.Contains(logged, `"outcome":"`+tc.outcome+`"`) {
+				t.Fatalf("want exactly one exchange log with outcome %q, got %s", tc.outcome, logged)
+			}
+			spans := recorder.Ended()
+			if len(spans) == 0 || spans[len(spans)-1].Name() != tc.name {
+				t.Fatal("missing exchange span")
+			}
+			events := spans[len(spans)-1].Events()
+			if len(events) != 1 || events[0].Name != "delegation exchange" ||
+				len(events[0].Attributes) != 1 || events[0].Attributes[0].Key != "outcome" ||
+				events[0].Attributes[0].Value.AsString() != tc.outcome {
+				t.Fatalf("want exactly one exchange span event with outcome %q, got %+v", tc.outcome, events)
 			}
 		})
 	}

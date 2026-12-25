@@ -384,19 +384,21 @@ func (s *Server) resolveAccount(ctx context.Context, q AccountQuery) (uuid.UUID,
 }
 
 func setSessionCookie(w http.ResponseWriter, value string) {
-	http.SetCookie(w, &http.Cookie{
-		Name: identity.SessionCookie, Value: value, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
-	})
+	http.SetCookie(w, hostCookie(identity.SessionCookie, value, 0))
 }
 
 func clearCookie(w http.ResponseWriter, name string) {
+	http.SetCookie(w, hostCookie(name, "", -1))
+}
+
+func hostCookie(name, value string, maxAge int) *http.Cookie {
 	sameSite := http.SameSiteStrictMode
 	if name == authCookie {
 		sameSite = http.SameSiteLaxMode
 	}
-	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: Secure, HttpOnly cookie deletion
-		Name: name, Value: "", Path: "/", HttpOnly: true, Secure: true, SameSite: sameSite, MaxAge: -1,
-	})
+	return &http.Cookie{ //nolint:gosec // G124: sets Secure, HttpOnly, and SameSite Strict (or Lax for OIDC redirect binding)
+		Name: name, Value: value, Path: "/", HttpOnly: true, Secure: true, SameSite: sameSite, MaxAge: maxAge,
+	}
 }
 
 func sessionCookie(r *http.Request) (string, error) {

@@ -177,8 +177,8 @@ func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...s
 		recordExchange(ctx, "rejected")
 		return Credentials{}, ErrExchangeDenied
 	}
-	subj, ok := identity.Subject(ctx)
-	if !ok || subj.Raw() == "" || subj.Access.Issuer != e.trust.Issuer() {
+	subj, ok := identity.SubjectTokenFromContext(ctx)
+	if !ok || subj.Access.Issuer != e.trust.Issuer() {
 		recordExchange(ctx, "missing_caller")
 		return Credentials{}, ErrMissingSubject
 	}
@@ -280,7 +280,9 @@ func (e *Exchanger) requestExchange(ctx, callCtx context.Context, tokenURL, subj
 		if readErr != nil || ctx.Err() != nil || callCtx.Err() != nil {
 			return "", classifyExchangeTransportError(ctx, callCtx)
 		}
-		return "", classifyExchangeStatus(ctx, resp.StatusCode, body)
+		outcome, err := classifyExchangeStatus(resp.StatusCode, body)
+		recordExchange(ctx, outcome)
+		return "", err
 	}
 	if resp.ContentLength > e.maxBytes {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
@@ -365,24 +367,20 @@ func classifyExchangeTransportError(parent, call context.Context) error {
 	return identity.ErrUnavailable
 }
 
-func classifyExchangeStatus(ctx context.Context, status int, body []byte) error {
+func classifyExchangeStatus(status int, body []byte) (string, error) {
 	if status != http.StatusBadRequest && status != http.StatusForbidden {
-		recordExchange(ctx, "unavailable")
-		return identity.ErrUnavailable
+		return "unavailable", identity.ErrUnavailable
 	}
 	var parsed exchangeError
 	_ = jsonv2.Unmarshal(body, &parsed)
 	if parsed.Error == "invalid_client" || parsed.Error == "unauthorized_client" {
-		recordExchange(ctx, "unavailable")
-		return identity.ErrUnavailable
+		return "unavailable", identity.ErrUnavailable
 	}
 	if status == http.StatusBadRequest && (parsed.Error == "invalid_grant" ||
 		(parsed.Error == "invalid_request" && strings.EqualFold(parsed.ErrorDescription, "Invalid token"))) {
-		recordExchange(ctx, "invalid_grant")
-		return identity.ErrInvalid
+		return "invalid_grant", identity.ErrInvalid
 	}
-	recordExchange(ctx, "rejected")
-	return ErrExchangeDenied
+	return "rejected", ErrExchangeDenied
 }
 
 func recordExchange(ctx context.Context, outcome string) {
