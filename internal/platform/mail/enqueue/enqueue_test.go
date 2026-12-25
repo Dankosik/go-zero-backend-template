@@ -22,21 +22,28 @@ func TestSpecValidation(t *testing.T) {
 	if (Args{}).Kind() != Kind {
 		t.Fatalf("unexpected kind %q", (Args{}).Kind())
 	}
-	bad := []Spec{
-		func() Spec { s := valid; s.DeliveryKey = ""; return s }(),
-		func() Spec { s := valid; s.DeliveryKey = strings.Repeat("a", 257); return s }(),
-		func() Spec { s := valid; s.DeliveryKey = "bad\nkey"; return s }(),
-		func() Spec { s := valid; s.SourceKind = ""; return s }(),
-		func() Spec { s := valid; s.SourceID = "00000000-0000-0000-0000-000000000000"; return s }(),
-		func() Spec { s := valid; s.SourceID = strings.ToUpper(valid.SourceID); return s }(),
-		func() Spec { s := valid; s.TemplateName = "Bad Name"; return s }(),
-		func() Spec { s := valid; s.TemplateVersion = 0; return s }(),
-		func() Spec { s := valid; s.SendBy = time.Time{}; return s }(),
+	bad := []struct {
+		name   string
+		mutate func(*Spec)
+	}{
+		{name: "empty_delivery_key", mutate: func(s *Spec) { s.DeliveryKey = "" }},
+		{name: "delivery_key_too_long", mutate: func(s *Spec) { s.DeliveryKey = strings.Repeat("a", 257) }},
+		{name: "delivery_key_control_char", mutate: func(s *Spec) { s.DeliveryKey = "bad\nkey" }},
+		{name: "empty_source_kind", mutate: func(s *Spec) { s.SourceKind = "" }},
+		{name: "nil_source_id", mutate: func(s *Spec) { s.SourceID = "00000000-0000-0000-0000-000000000000" }},
+		{name: "uppercase_source_id", mutate: func(s *Spec) { s.SourceID = strings.ToUpper(valid.SourceID) }},
+		{name: "invalid_template_name", mutate: func(s *Spec) { s.TemplateName = "Bad Name" }},
+		{name: "zero_template_version", mutate: func(s *Spec) { s.TemplateVersion = 0 }},
+		{name: "zero_send_by", mutate: func(s *Spec) { s.SendBy = time.Time{} }},
 	}
-	for i, s := range bad {
-		if err := s.Validate(); !errors.Is(err, ErrInvalid) {
-			t.Errorf("case %d: got %v, want ErrInvalid", i, err)
-		}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			s := valid
+			tc.mutate(&s)
+			if err := s.Validate(); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("got %v, want ErrInvalid", err)
+			}
+		})
 	}
 	if _, _, err := RecordTx(t.Context(), nil, nil, valid); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("nil handles returned %v, want ErrInvalid", err)

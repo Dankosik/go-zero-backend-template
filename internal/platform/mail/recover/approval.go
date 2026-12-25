@@ -34,6 +34,47 @@ const (
 	JobStateMissing = "missing"
 )
 
+type deliveryStatus string
+
+const (
+	statusPending             deliveryStatus = "pending"
+	statusDispatching         deliveryStatus = "dispatching"
+	statusRetryable           deliveryStatus = "retryable"
+	statusUncertain           deliveryStatus = "uncertain"
+	statusAccepted            deliveryStatus = "accepted"
+	statusCancelled           deliveryStatus = "cancelled"
+	statusFailedPermanent     deliveryStatus = "failed_permanent"
+	statusNeedsReconciliation deliveryStatus = "needs_reconciliation"
+)
+
+func (s deliveryStatus) isPreDispatch() bool {
+	return s == statusPending || s == statusRetryable
+}
+
+func (s deliveryStatus) isInFlightUncertain() bool {
+	return s == statusUncertain || s == statusDispatching
+}
+
+func (s deliveryStatus) isUncertain() bool {
+	return s.isInFlightUncertain() || s == statusNeedsReconciliation
+}
+
+func (s deliveryStatus) isConfirmable() bool {
+	return s.isUncertain() || s == statusAccepted
+}
+
+func (s deliveryStatus) isDisposable() bool {
+	return s.isPreDispatch() || s.isUncertain() || s == statusFailedPermanent
+}
+
+func (s deliveryStatus) isReissuable() bool {
+	return s.isDisposable() || s == statusCancelled
+}
+
+func (s deliveryStatus) isTerminalClosed() bool {
+	return s == statusAccepted || s == statusCancelled
+}
+
 type Approval struct {
 	ID                   string    `json:"decision_id"`
 	DeliveryID           string    `json:"delivery_id"`
@@ -105,7 +146,7 @@ func (a Approval) validateInspect() error {
 }
 
 func (a Approval) validateRetry() error {
-	if !isPreDispatchStatus(a.ExpectedStatus) || !retryableJobState(rivertype.JobState(a.ExpectedJobState)) || a.Budget <= 0 {
+	if !deliveryStatus(a.ExpectedStatus).isPreDispatch() || !retryableJobState(rivertype.JobState(a.ExpectedJobState)) || a.Budget <= 0 {
 		return ErrDenied
 	}
 	if a.RiskAcknowledged || a.hasProviderFields() || a.hasReissueFields() {
@@ -115,7 +156,7 @@ func (a Approval) validateRetry() error {
 }
 
 func (a Approval) validateRetryIdempotent() error {
-	if (a.ExpectedStatus != "uncertain" && a.ExpectedStatus != "dispatching") ||
+	if !deliveryStatus(a.ExpectedStatus).isInFlightUncertain() ||
 		a.ExpectedAttempt < 1 || a.ExpectedJobAttempt < 1 ||
 		!retryableJobState(rivertype.JobState(a.ExpectedJobState)) || a.Budget <= 0 {
 		return ErrDenied
@@ -127,7 +168,7 @@ func (a Approval) validateRetryIdempotent() error {
 }
 
 func (a Approval) validateConfirmAccepted() error {
-	if !isConfirmableStatus(a.ExpectedStatus) || a.ExpectedAttempt < 1 || !nonRunningJobState(a.ExpectedJobState) {
+	if !deliveryStatus(a.ExpectedStatus).isConfirmable() || a.ExpectedAttempt < 1 || !nonRunningJobState(a.ExpectedJobState) {
 		return ErrDenied
 	}
 	if !strict.CleanBounded(a.ProviderName, 64) || !strict.CleanBounded(a.ProviderMessageID, 256) {
@@ -143,7 +184,7 @@ func (a Approval) validateConfirmAccepted() error {
 }
 
 func (a Approval) validateDispose() error {
-	if !isDisposableStatus(a.ExpectedStatus) || !disposableJobState(a.ExpectedJobState) || strings.TrimSpace(a.DependentOutcome) == "" {
+	if !deliveryStatus(a.ExpectedStatus).isDisposable() || !disposableJobState(a.ExpectedJobState) || strings.TrimSpace(a.DependentOutcome) == "" {
 		return ErrDenied
 	}
 	if a.RiskAcknowledged || a.Budget != 0 || a.hasProviderFields() || a.hasReissueFields() {
@@ -153,14 +194,14 @@ func (a Approval) validateDispose() error {
 }
 
 func (a Approval) validateReissue() error {
-	if !isReissuableStatus(a.ExpectedStatus) || !nonRunningJobState(a.ExpectedJobState) ||
+	if !deliveryStatus(a.ExpectedStatus).isReissuable() || !nonRunningJobState(a.ExpectedJobState) ||
 		strings.TrimSpace(a.DependentOutcome) == "" || a.ReissueSendBy.IsZero() {
 		return ErrDenied
 	}
 	if a.Budget != 0 || a.hasProviderFields() {
 		return ErrDenied
 	}
-	if isUncertainMailStatus(a.ExpectedStatus) && !a.RiskAcknowledged {
+	if deliveryStatus(a.ExpectedStatus).isUncertain() && !a.RiskAcknowledged {
 		return ErrDenied
 	}
 	return nil
@@ -172,31 +213,6 @@ func (a Approval) hasProviderFields() bool {
 
 func (a Approval) hasReissueFields() bool {
 	return a.ReissueTemplateVer != 0 || !a.ReissueSendBy.IsZero()
-}
-
-func isPreDispatchStatus(s string) bool {
-	return s == "pending" || s == "retryable"
-}
-
-func isUncertainMailStatus(s string) bool {
-	switch s {
-	case "uncertain", "dispatching", "needs_reconciliation":
-		return true
-	default:
-		return false
-	}
-}
-
-func isConfirmableStatus(s string) bool {
-	return isUncertainMailStatus(s) || s == "accepted"
-}
-
-func isDisposableStatus(s string) bool {
-	return isPreDispatchStatus(s) || isUncertainMailStatus(s) || s == "failed_permanent"
-}
-
-func isReissuableStatus(s string) bool {
-	return isDisposableStatus(s) || s == "cancelled"
 }
 
 func retryableJobState(s rivertype.JobState) bool {

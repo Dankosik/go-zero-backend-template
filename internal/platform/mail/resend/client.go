@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 
 	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
@@ -170,7 +169,7 @@ type apiError struct {
 
 func (c *Client) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, error) {
 	if c == nil || c.http == nil || req.IdempotencyKey == "" || len(req.IdempotencyKey) > 256 ||
-		strings.ContainsFunc(req.IdempotencyKey, unicode.IsControl) {
+		!strict.CleanText(req.IdempotencyKey) {
 		return mailworker.Outbound{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
 	}
 	replyTo := cmp.Or(req.ReplyTo, c.replyTo)
@@ -271,6 +270,19 @@ func classifyHTTPFailure(status int, raw []byte) error {
 	}
 }
 
+func classifyRetrieveFailure(status int) error {
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
+		return mailworker.ErrRejected
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return mailworker.ErrAuthOrDomain
+	case http.StatusTooManyRequests:
+		return mailworker.ErrRateLimited
+	default:
+		return mailworker.ErrUnavailable
+	}
+}
+
 type EmailStatus struct {
 	ID        string `json:"id"`
 	MessageID string `json:"message_id"`
@@ -316,14 +328,8 @@ func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, err
 	if err != nil {
 		return EmailStatus{}, mailworker.ErrUnavailable
 	}
-	if resp.StatusCode == http.StatusNotFound {
-		return EmailStatus{}, mailworker.ErrRejected
-	}
-	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
-		return EmailStatus{}, mailworker.ErrUnavailable
-	}
 	if resp.StatusCode != http.StatusOK {
-		return EmailStatus{}, classifyHTTPFailure(resp.StatusCode, raw)
+		return EmailStatus{}, classifyRetrieveFailure(resp.StatusCode)
 	}
 	var status EmailStatus
 	if err := json.Unmarshal(raw, &status); err != nil || status.ID != emailID {
@@ -361,7 +367,7 @@ func validMessageID(id string) bool {
 }
 
 func validSender(raw string) bool {
-	if raw == "" || strings.ContainsAny(raw, "\r\n\x00") {
+	if raw == "" || !strict.CleanText(raw) {
 		return false
 	}
 	addr, err := mail.ParseAddress(raw)
