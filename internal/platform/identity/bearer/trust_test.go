@@ -160,6 +160,29 @@ func TestDiscoveryArbitraryIssuerPathsAndJWKSOverride(t *testing.T) {
 	})
 }
 
+func TestDiscoveryStillValidatesRevocationMetadata(t *testing.T) {
+	t.Parallel()
+	iss := bearertest.NewIssuer(t)
+	trust := iss.Trust(t)
+	iss.SetDiscoveryHandler(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.MarshalWrite(w, map[string]string{
+			"issuer":              iss.URL,
+			"jwks_uri":            iss.JWKSURL,
+			"revocation_endpoint": "http://issuer.example/revoke",
+		}); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	if ep, err := trust.Endpoints(t.Context()); !errors.Is(err, identity.ErrUnavailable) || ep != (identity.Endpoints{}) {
+		t.Fatalf("Endpoints with invalid revocation metadata = (%+v, %v), want no endpoints and ErrUnavailable", ep, err)
+	}
+	iss.SetDiscoveryHandler(nil)
+	if ep, err := trust.Endpoints(t.Context()); err != nil || ep.JWKSURL != iss.JWKSURL {
+		t.Fatalf("Endpoints after corrected discovery = (%+v, %v), want working JWKS URL", ep, err)
+	}
+}
+
 func TestKeyRotationReplacesWarmSnapshots(t *testing.T) {
 	iss := bearertest.NewIssuer(t)
 	trust := iss.Trust(t)

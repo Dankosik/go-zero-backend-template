@@ -5,8 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"strings"
-	"unicode"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	jose "github.com/go-jose/go-jose/v4"
@@ -28,6 +26,8 @@ type IDBinding struct {
 	AccessToken string
 }
 
+// verifiedPayloadKeySet is for one verifier call. It holds the payload from
+// signature verification of the same raw token passed immediately to Verify.
 type verifiedPayloadKeySet []byte
 
 func (p verifiedPayloadKeySet) VerifySignature(context.Context, string) ([]byte, error) {
@@ -40,20 +40,20 @@ func (t *Trust) VerifyLoginID(ctx context.Context, raw string, want IDBinding) (
 	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
 		return Principal{}, ErrUnavailable
 	}
-	if !strictOIDCName(want.ClientID) || want.Nonce == "" {
+	if !ValidStrictName(want.ClientID) || want.Nonce == "" {
 		return Principal{}, ErrInvalid
 	}
-	jws, hdr, err := parseJWS(raw, t.allowedAlgs)
+	jws, err := parseJWS(raw, t.allowedAlgs)
 	if err != nil {
 		return Principal{}, ErrInvalid
 	}
-	if rawTyp, present := hdr.ExtraHeaders[jose.HeaderType]; present {
+	if rawTyp, present := jws.header.ExtraHeaders[jose.HeaderType]; present {
 		typ, ok := rawTyp.(string)
 		if !ok || (typ != "" && typ != "JWT") {
 			return Principal{}, ErrInvalid
 		}
 	}
-	payload, err := t.verifySignedPayload(ctx, jws, hdr)
+	payload, err := t.verifySignedPayload(ctx, jws)
 	if err != nil {
 		return Principal{}, err
 	}
@@ -74,7 +74,7 @@ func (t *Trust) VerifyLoginID(ctx context.Context, raw string, want IDBinding) (
 	sub, okSub := stringClaim(claims, "sub")
 	sid, okSID := stringClaim(claims, "sid")
 	nonce, okNonce := stringClaim(claims, "nonce")
-	if !okSub || !okSID || !okNonce || !strictOIDCName(sub) || !strictOIDCName(sid) ||
+	if !okSub || !okSID || !okNonce || !ValidStrictName(sub) || !ValidStrictName(sid) ||
 		subtle.ConstantTimeCompare([]byte(nonce), []byte(want.Nonce)) != 1 {
 		return Principal{}, ErrInvalid
 	}
@@ -92,18 +92,18 @@ func (t *Trust) VerifyLogout(ctx context.Context, raw, clientID string) (Princip
 	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
 		return Principal{}, ErrUnavailable
 	}
-	if !strictOIDCName(clientID) {
+	if !ValidStrictName(clientID) {
 		return Principal{}, ErrInvalid
 	}
-	jws, hdr, err := parseJWS(raw, t.allowedAlgs)
+	jws, err := parseJWS(raw, t.allowedAlgs)
 	if err != nil {
 		return Principal{}, ErrInvalid
 	}
-	typ, _ := hdr.ExtraHeaders[jose.HeaderType].(string)
+	typ, _ := jws.header.ExtraHeaders[jose.HeaderType].(string)
 	if typ != "logout+jwt" {
 		return Principal{}, ErrInvalid
 	}
-	payload, err := t.verifySignedPayload(ctx, jws, hdr)
+	payload, err := t.verifySignedPayload(ctx, jws)
 	if err != nil {
 		return Principal{}, err
 	}
@@ -116,12 +116,12 @@ func (t *Trust) VerifyLogout(ctx context.Context, raw, clientID string) (Princip
 	}
 	jti, okJTI := stringClaim(claims, "jti")
 	sid, okSID := stringClaim(claims, "sid")
-	if !okJTI || !okSID || !strictOIDCName(jti) || !strictOIDCName(sid) {
+	if !okJTI || !okSID || !ValidStrictName(jti) || !ValidStrictName(sid) {
 		return Principal{}, ErrInvalid
 	}
 	var sub string
 	if _, hasSub := claims["sub"]; hasSub {
-		if sub, ok = stringClaim(claims, "sub"); !ok || !strictOIDCName(sub) {
+		if sub, ok = stringClaim(claims, "sub"); !ok || !ValidStrictName(sub) {
 			return Principal{}, ErrInvalid
 		}
 	}
@@ -154,21 +154,8 @@ func (t *Trust) parseOIDCClaims(payload []byte, clientID string) (map[string]jso
 		}
 	}
 	now, skew := t.cfg.Now(), t.cfg.ClockSkew
-	exp, okExp := timeClaim(claims, "exp")
-	iat, okIAT := timeClaim(claims, "iat")
-	if !okExp || !okIAT || iat.Unix() <= 0 || now.Add(skew).Before(iat) || !now.Before(exp.Add(skew)) {
+	if _, status := evaluateClaimTimes(claims, now, skew); status != claimTimesValid {
 		return nil, false
 	}
-	if _, hasNBF := claims["nbf"]; hasNBF {
-		if nbf, ok := timeClaim(claims, "nbf"); !ok || now.Add(skew).Before(nbf) {
-			return nil, false
-		}
-	}
 	return claims, true
-}
-
-func strictOIDCName(s string) bool {
-	return s != "" && !strings.ContainsFunc(s, func(r rune) bool {
-		return unicode.IsControl(r) || unicode.IsSpace(r)
-	})
 }

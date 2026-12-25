@@ -104,18 +104,25 @@ func TestVerifyLoginIDAndLogoutRejectMisdirectedOrUnverifiedTokens(t *testing.T)
 	for _, typ := range []string{"JWT", "logout+jwt"} {
 		t.Run(typ, func(t *testing.T) {
 			t.Parallel()
+			verify := func(raw string) (identity.Principal, error) {
+				if typ == "JWT" {
+					return trust.VerifyLoginID(t.Context(), raw, identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"})
+				}
+				return trust.VerifyLogout(t.Context(), raw, "web")
+			}
 			reject := func(raw string) {
 				t.Helper()
-				var id identity.Principal
-				var err error
-				if typ == "JWT" {
-					id, err = trust.VerifyLoginID(t.Context(), raw, identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"})
-				} else {
-					id, err = trust.VerifyLogout(t.Context(), raw, "web")
+				id, err := verify(raw)
+				if !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) || id != (identity.Principal{}) {
+					t.Fatalf("expected plain ErrInvalid, got (%+v, %v)", id, err)
 				}
-				if !errors.Is(err, identity.ErrInvalid) || id != (identity.Principal{}) {
-					t.Fatalf("expected ErrInvalid, got (%+v, %v)", id, err)
-				}
+			}
+			withinSkew := iss.Claims(typ)
+			withinSkew["exp"] = iss.Clock.Load() - 4
+			withinSkew["iat"] = iss.Clock.Load() + 5
+			withinSkew["nbf"] = iss.Clock.Load() + 5
+			if id, err := verify(key.Sign(t, typ, withinSkew)); err != nil || id.SID != "session" {
+				t.Fatalf("expected token within clock skew to pass, got (%+v, %v)", id, err)
 			}
 			reject(other.Sign(t, typ, iss.Claims(typ)))
 			reject(key.Sign(t, "at+jwt", iss.Claims(typ)))
@@ -144,7 +151,7 @@ func TestVerifyLoginIDAndLogoutRejectMisdirectedOrUnverifiedTokens(t *testing.T)
 			}
 			for name, value := range map[string]any{
 				"iss": iss.URL + "/another", "aud": []string{"web", "other"}, "azp": "other",
-				"iat": iss.Clock.Load() + 10, "exp": iss.Clock.Load() - 5, "nbf": iss.Clock.Load() + 10, "sid": " ", "sub": "",
+				"iat": iss.Clock.Load() + 10, "exp": iss.Clock.Load() - 5, "nbf": iss.Clock.Load() + 10, "sid": "session\u2003id", "sub": "",
 			} {
 				c := iss.Claims(typ)
 				c[name] = value

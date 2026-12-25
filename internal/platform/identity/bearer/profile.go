@@ -40,6 +40,14 @@ func validName(s string) bool {
 	return s != "" && strings.TrimSpace(s) == s && strings.IndexFunc(s, unicode.IsControl) == -1
 }
 
+// ValidStrictName reports whether s is non-empty and contains no Unicode
+// whitespace or control characters.
+func ValidStrictName(s string) bool {
+	return s != "" && !strings.ContainsFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r)
+	})
+}
+
 // Access holds the verified identity and scopes extracted from a Bearer access token.
 type Access struct {
 	Issuer    string

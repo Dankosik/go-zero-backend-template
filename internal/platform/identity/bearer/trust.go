@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,7 +112,6 @@ type Endpoints struct {
 	TokenURL        string
 	JWKSURL         string
 	EndSessionURL   string
-	RevocationURL   string
 	AuthResponseISS bool
 }
 
@@ -150,8 +148,7 @@ type Trust struct {
 
 	mu              sync.Mutex
 	discoverPending chan struct{}
-	discovered      bool
-	endpoints       Endpoints
+	endpoints       *Endpoints
 	discoverErr     error
 
 	pending     chan struct{}
@@ -212,7 +209,7 @@ func NewTrust(cfg Config) (*Trust, error) {
 		algSet[s] = true
 		algStrings[i] = s
 	}
-	cfg.AllowedAlgs = slices.Clone(algStrings)
+	cfg.AllowedAlgs = nil
 
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: cfg.Roots.Clone(), MinVersion: tls.VersionTLS13},
@@ -236,8 +233,7 @@ func NewTrust(cfg Config) (*Trust, error) {
 		cancel:         cancel,
 	}
 	if cfg.JWKSURL != "" {
-		t.discovered = true
-		t.endpoints = Endpoints{JWKSURL: cfg.JWKSURL}
+		t.endpoints = &Endpoints{JWKSURL: cfg.JWKSURL}
 	}
 	return t, nil
 }
@@ -378,9 +374,10 @@ func (t *Trust) Now() time.Time {
 	return t.cfg.Now()
 }
 
-// Client returns a hardened *http.Client using the frozen TLS roots, disabled redirects,
-// and Trust lifecycle cancellation. Its Transport cannot be mutated by callers.
-// Pass timeout <= 0 to defer deadlines to per-request contexts.
+// Client returns a caller-owned HTTP client with redirects disabled and a wrapper
+// around Trust's private transport. The wrapper uses frozen TLS roots and cancels
+// requests when Trust closes. Pass timeout <= 0 to use per-request deadlines.
+// MaxBytes applies to discovery and JWKS only. Callers set their own response limits.
 func (t *Trust) Client(timeout time.Duration) *http.Client {
 	if t == nil || t.ctx == nil || t.ctx.Err() != nil {
 		return &http.Client{
@@ -416,10 +413,6 @@ func (t *Trust) Close() {
 
 // Endpoints returns the discovered OIDC/OAuth2 endpoints, running OIDC discovery lazily on first call.
 func (t *Trust) Endpoints(ctx context.Context) (Endpoints, error) {
-	return t.ensureDiscovered(ctx)
-}
-
-func (t *Trust) ensureDiscovered(ctx context.Context) (Endpoints, error) {
 	if t == nil || t.ctx == nil {
 		return Endpoints{}, ErrUnavailable
 	}
@@ -428,8 +421,8 @@ func (t *Trust) ensureDiscovered(ctx context.Context) (Endpoints, error) {
 	if t.ctx.Err() != nil {
 		return Endpoints{}, ErrUnavailable
 	}
-	if t.discovered {
-		return t.endpoints, nil
+	if t.endpoints != nil {
+		return *t.endpoints, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return Endpoints{}, err
@@ -451,8 +444,8 @@ func (t *Trust) ensureDiscovered(ctx context.Context) (Endpoints, error) {
 	if err := ctx.Err(); err != nil {
 		return Endpoints{}, err
 	}
-	if t.discovered {
-		return t.endpoints, nil
+	if t.endpoints != nil {
+		return *t.endpoints, nil
 	}
 	return Endpoints{}, t.discoverErr
 }
@@ -462,8 +455,7 @@ func (t *Trust) runDiscovery(ctx context.Context) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err == nil {
-		t.endpoints = ep
-		t.discovered = true
+		t.endpoints = &ep
 		t.discoverErr = nil
 	} else {
 		t.discoverErr = ErrUnavailable
@@ -492,13 +484,12 @@ func (t *Trust) fetchDiscovery(ctx context.Context) (Endpoints, error) {
 		TokenURL:        ep.TokenURL,
 		JWKSURL:         meta.JWKSURL,
 		EndSessionURL:   meta.EndSessionURL,
-		RevocationURL:   meta.RevocationURL,
 		AuthResponseISS: meta.AuthResponseISS,
 	}
 	if !validHTTPSURL(endpoints.JWKSURL) {
 		return Endpoints{}, ErrUnavailable
 	}
-	for _, optional := range []string{endpoints.AuthURL, endpoints.TokenURL, endpoints.EndSessionURL, endpoints.RevocationURL} {
+	for _, optional := range []string{endpoints.AuthURL, endpoints.TokenURL, endpoints.EndSessionURL, meta.RevocationURL} {
 		if optional != "" && !validHTTPSURL(optional) {
 			return Endpoints{}, ErrUnavailable
 		}

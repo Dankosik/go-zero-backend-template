@@ -43,7 +43,7 @@ func parseAllowedAlgs(in []string) ([]jose.SignatureAlgorithm, error) {
 }
 
 func (t *Trust) fetchKeys(ctx context.Context) (map[string]jose.JSONWebKey, error) {
-	ep, err := t.ensureDiscovered(ctx)
+	ep, err := t.Endpoints(ctx)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
@@ -161,53 +161,58 @@ func (t *Trust) VerifySignature(ctx context.Context, raw string) ([]byte, error)
 	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
 		return nil, ErrUnavailable
 	}
-	jws, hdr, err := parseJWS(raw, t.allowedAlgs)
+	jws, err := parseJWS(raw, t.allowedAlgs)
 	if err != nil {
 		return nil, err
 	}
-	return t.verifySignedPayload(ctx, jws, hdr)
+	return t.verifySignedPayload(ctx, jws)
 }
 
-func (t *Trust) verifySignedPayload(ctx context.Context, jws *jose.JSONWebSignature, hdr jose.Header) ([]byte, error) {
+func (t *Trust) verifySignedPayload(ctx context.Context, jws parsedJWS) ([]byte, error) {
 	snap := t.snapshot(ctx)
 	if len(snap.keys) == 0 {
 		return nil, snap.refreshErr
 	}
-	key, ok := snap.keys[hdr.KeyID]
+	key, ok := snap.keys[jws.header.KeyID]
 	if !ok {
 		if snap.refreshErr != nil {
 			return nil, snap.refreshErr
 		}
 		return nil, ErrInvalid
 	}
-	if key.Algorithm != "" && key.Algorithm != hdr.Algorithm {
+	if key.Algorithm != "" && key.Algorithm != jws.header.Algorithm {
 		return nil, ErrInvalid
 	}
-	payload, err := jws.Verify(&key)
+	payload, err := jws.signature.Verify(&key)
 	if err != nil {
 		return nil, ErrInvalid
 	}
 	return payload, nil
 }
 
-func parseJWS(raw string, allowed []jose.SignatureAlgorithm) (*jose.JSONWebSignature, jose.Header, error) {
+type parsedJWS struct {
+	signature *jose.JSONWebSignature
+	header    jose.Header
+}
+
+func parseJWS(raw string, allowed []jose.SignatureAlgorithm) (parsedJWS, error) {
 	if !uniqueJWTFields(raw) {
-		return nil, jose.Header{}, ErrInvalid
+		return parsedJWS{}, ErrInvalid
 	}
 	jws, err := jose.ParseSignedCompact(raw, allowed)
 	if err != nil || len(jws.Signatures) != 1 || len(jws.Signatures[0].Signature) == 0 {
-		return nil, jose.Header{}, ErrInvalid
+		return parsedJWS{}, ErrInvalid
 	}
 	hdr := jws.Signatures[0].Header
 	if !validName(hdr.KeyID) || hdr.JSONWebKey != nil {
-		return nil, jose.Header{}, ErrInvalid
+		return parsedJWS{}, ErrInvalid
 	}
 	for _, forbidden := range []jose.HeaderKey{"jku", "x5u", "crit", "b64"} {
 		if _, present := hdr.ExtraHeaders[forbidden]; present {
-			return nil, jose.Header{}, ErrInvalid
+			return parsedJWS{}, ErrInvalid
 		}
 	}
-	return jws, hdr, nil
+	return parsedJWS{signature: jws, header: hdr}, nil
 }
 
 func uniqueJWTFields(raw string) bool {
