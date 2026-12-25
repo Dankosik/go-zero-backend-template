@@ -10,16 +10,15 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/tests/fixtures/oidc"
+	identitytest "example.com/backend/tests/fixtures/oidc"
 )
 
-func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t *testing.T) {
+func (s authSuite) testBrowserTelemetryDistinguishesDenialOutageAndRecovery(t *testing.T) {
 	spans := oteltest.RecordSpans(t)
 	metricReader := oteltest.RecordMetrics(t)
-	f := setup(t)
+	f := s.setup(t)
 	logs := captureLogs(t)
 
 	var observed strings.Builder
@@ -34,21 +33,21 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	fmt.Fprint(&observed, w.Header().Get("Location"), w.Body.String())
 	c := cookie(t, w, http.SameSiteStrictMode)
 	pair := f.idp.Latest()
-	token := csrf(t, f.api, c)
+	checkSession(t, f.api, c)
 	r := get(session, c)
 	r.Header.Set("Authorization", "Bearer "+pair.Access)
 	checkError(r, 401)
-	checkError(post(confirm, c, "csrf-canary", `{"value":"body-canary"}`), 403)
+	badCSRF := post(confirm, c, `{"value":"body-canary"}`)
+	badCSRF.Header.Del("Origin")
+	badCSRF.Header.Del("Sec-Fetch-Site")
+	checkError(badCSRF, 403)
 	logoutToken := f.idp.SignLogout(t, map[string]any{"nonce": "nonce-canary", "jti": "jti-canary"})
 	checkError(notice(logoutToken), 400)
-	f.idp.Down(true)
-	f.idp.Advance(2 * time.Minute)
+	f.exec(t, "ALTER TABLE identity_sessions RENAME TO sessions_offline")
 	checkError(get(session, c), 503)
-	f.idp.Down(false)
-	f.idp.Advance(time.Second)
-	csrf(t, f.api, c)
-	f.idp.Down(true)
-	expect(t, f.api, post(logout, c, "", ""), 204)
+	f.exec(t, "ALTER TABLE sessions_offline RENAME TO identity_sessions")
+	checkSession(t, f.api, c)
+	expect(t, f.api, post(logout, c, ""), 204)
 	observed.WriteString(logs.String())
 	var logged, traced []authEvent
 	for line := range strings.Lines(logs.String()) {
@@ -64,9 +63,9 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 			logged = append(logged, authEvent{Action: entry.Action, Outcome: entry.Outcome})
 		}
 	}
-	for _, s := range spans.Ended() {
-		fmt.Fprint(&observed, s.Name(), s.Attributes(), s.Status(), s.Events(), s.Links())
-		for _, e := range s.Events() {
+	for _, sp := range spans.Ended() {
+		fmt.Fprint(&observed, sp.Name(), sp.Attributes(), sp.Status(), sp.Events(), sp.Links())
+		for _, e := range sp.Events() {
 			if e.Name != "browser authentication" {
 				continue
 			}
@@ -108,8 +107,8 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	}
 	q := parse(t, callback).Query()
 	for _, private := range []string{
-		identitytest.Secret, "-canary", account, "employee", binding.Value, c.Value, token,
-		pair.Access, pair.Refresh, pair.ID, logoutToken, parse(t, location).Query().Get("nonce"),
+		identitytest.Secret, "-canary", account, "employee", binding.Value, c.Value,
+		pair.Access, pair.ID, logoutToken, parse(t, location).Query().Get("nonce"),
 		q.Get("state"), q.Get("code"),
 	} {
 		if private == "" || strings.Contains(observed.String(), private) {
@@ -126,9 +125,8 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 		{Action: "session", Outcome: "unavailable"},
 		{Action: "session", Outcome: "accepted"},
 		{Action: "logout", Outcome: "accepted"},
-		{Action: "revocation", Outcome: "unavailable"},
 	}
 	if !slices.Equal(logged, want) || !slices.Equal(traced, want) {
-		t.Fatalf("missing authentication outcomes in logs or traces (got %d and %d, want %d)", len(logged), len(traced), len(want))
+		t.Fatalf("missing authentication outcomes in logs or traces (got %v and %v, want %v)", logged, traced, want)
 	}
 }

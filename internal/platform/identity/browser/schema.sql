@@ -7,12 +7,8 @@ CREATE TABLE identity_sessions (
     client_id text NOT NULL,
     subject text NOT NULL,
     sid text NOT NULL,
-    key_id text NOT NULL,
-    sealed bytea NOT NULL,
     idle_until timestamptz NOT NULL,
-    absolute_until timestamptz NOT NULL,
-    version bigint NOT NULL DEFAULT 1,
-    refreshing_until timestamptz
+    absolute_until timestamptz NOT NULL
 );
 
 REVOKE ALL ON identity_sessions FROM PUBLIC;

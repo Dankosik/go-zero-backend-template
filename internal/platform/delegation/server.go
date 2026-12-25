@@ -53,20 +53,21 @@ type frozenPeer struct {
 	methods  map[string]Grant
 }
 
+// Server enforces per-peer mTLS authorization and delegated user token binding on gRPC methods.
 type Server struct {
 	trust        *identity.Trust
 	audience     string
 	allowedPeers []string
 	peers        map[string]frozenPeer
-	clientToPeer map[string]string
 }
 
+// NewServer validates cfg and constructs a gRPC delegation Server.
 func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 	if len(cfg.Peers) == 0 {
 		return nil, errors.New("delegation server requires at least one peer policy")
 	}
 	peers := make(map[string]frozenPeer, len(cfg.Peers))
-	clientToPeer := make(map[string]string)
+	seenClients := make(map[string]struct{})
 	needsTrust := false
 	for peerDNS, policy := range cfg.Peers {
 		if !endpoint.DNSName(peerDNS) {
@@ -94,10 +95,10 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 			if err := (identity.DelegatedProfile{DelegatorClientID: policy.ClientID, Audience: cfg.Audience}).Validate(); err != nil {
 				return nil, err
 			}
-			if _, exists := clientToPeer[policy.ClientID]; exists {
+			if _, exists := seenClients[policy.ClientID]; exists {
 				return nil, errors.New("delegation client IDs must map uniquely to peer DNS names")
 			}
-			clientToPeer[policy.ClientID] = peerDNS
+			seenClients[policy.ClientID] = struct{}{}
 		} else if policy.ClientID != "" {
 			return nil, errors.New("service-only peer policy must not configure a delegation client ID")
 		}
@@ -112,7 +113,6 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 		audience:     cfg.Audience,
 		allowedPeers: allowedPeers,
 		peers:        peers,
-		clientToPeer: clientToPeer,
 	}, nil
 }
 
@@ -170,13 +170,9 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 				return nil, status.Error(codes.Unauthenticated, "unauthorized")
 			}
 		}
-		delegatorPeer, ok := s.clientToPeer[access.ClientID]
-		if !ok || delegatorPeer != peerDNS {
-			return nil, status.Error(codes.Unauthenticated, "unauthorized")
-		}
 		verified := VerifiedCaller{
 			Peer:      peerDNS,
-			Delegator: delegatorPeer,
+			Delegator: peerDNS,
 			ClientID:  access.ClientID,
 			Access:    access,
 		}

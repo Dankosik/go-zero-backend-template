@@ -3,6 +3,7 @@
 package keycloak_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -42,7 +43,7 @@ import (
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
-	"example.com/backend/tests/fixtures/oidc"
+	identitytest "example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/probe"
 )
 
@@ -492,11 +493,12 @@ func TestKeycloakDelegation(t *testing.T) {
 		return
 	}
 
-	if os.Getenv("P15_DATABASE_URL") == "" {
-		t.Fatal("set P15_DATABASE_URL for a disposable database")
+	dsn := cmp.Or(os.Getenv("KEYCLOAK_DATABASE_URL"), os.Getenv("DATABASE_URL"))
+	if dsn == "" {
+		t.Fatal("set KEYCLOAK_DATABASE_URL or DATABASE_URL for a disposable database")
 	}
 	ctx := t.Context()
-	pool := identitytest.Pool(t)
+	pool := identitytest.Pool(t, dsn)
 	identitytest.Apply(t, pool, "examples/booking/migrations/00001_booking.sql")
 	schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
 
@@ -526,7 +528,7 @@ func TestKeycloakDelegation(t *testing.T) {
 		"TEST_KC_ROLE=booking",
 		"TEST_KC_LISTEN="+rpcAddr,
 		"TEST_KC_DIR="+dir,
-		"TEST_KC_DSN="+os.Getenv("P15_DATABASE_URL"),
+		"TEST_KC_DSN="+dsn,
 		"TEST_KC_SCHEMA="+schema,
 		"TEST_KC_ISSUER="+dr.issuer,
 	)

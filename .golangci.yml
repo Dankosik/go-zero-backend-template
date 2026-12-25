@@ -82,7 +82,7 @@ linters:
             - pkg: math/rand$
               desc: "use math/rand/v2 or crypto/rand"
             - pkg: github.com/golang-jwt/jwt/v4
-              desc: "use github.com/golang-jwt/jwt/v5"
+              desc: "use github.com/coreos/go-oidc/v3 and github.com/go-jose/go-jose/v4"
             - pkg: github.com/gogo/protobuf
               desc: "use google.golang.org/protobuf"
             - pkg: github.com/golang/protobuf

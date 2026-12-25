@@ -48,7 +48,6 @@ type fetchResponse struct {
 
 type sessionView struct {
 	AccountID string `json:"accountId"`
-	CSRFToken string `json:"csrfToken"`
 }
 
 type confirmResult struct {
@@ -224,13 +223,8 @@ func (d *browserDriver) confirmWrite(t *testing.T, device int) {
 		if data.AccountID != d.account {
 			t.Fatal("Chrome write: wrong accountId")
 		}
-		if data.CSRFToken == "" {
-			t.Fatal("Chrome write: missing csrfToken")
-		}
 		headers := map[string]string{"Content-Type": "application/json"}
 		body := `{"value":5}`
-		fetchStatus(t, ctx, "/v1/confirm", http.StatusForbidden, fetchOptions{Method: http.MethodPost, Headers: headers, Body: body})
-		headers["X-CSRF-Token"] = data.CSRFToken
 		result := fetchJSON[confirmResult](t, ctx, "/v1/confirm", http.StatusOK, fetchOptions{Method: http.MethodPost, Headers: headers, Body: body})
 		if result.AccountID != d.account || result.Value != 5 {
 			t.Fatal("Chrome write: unexpected confirm result")

@@ -12,15 +12,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func Pool(t testing.TB) *pgxpool.Pool {
+func Pool(t testing.TB, dsn string) *pgxpool.Pool {
 	t.Helper()
-	dsn := os.Getenv("P15_DATABASE_URL")
-	if dsn == "" {
-		t.Fatal("set P15_DATABASE_URL to run PostgreSQL authentication tests")
+	if strings.TrimSpace(dsn) == "" {
+		t.Fatal("Pool requires a non-empty PostgreSQL DSN")
 	}
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		t.Fatal("invalid P15_DATABASE_URL")
+		t.Fatal("invalid PostgreSQL DSN")
 	}
 	schema := "auth_" + strings.ToLower(rand.Text())
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema

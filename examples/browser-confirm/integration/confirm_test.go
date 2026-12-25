@@ -36,9 +36,8 @@ const (
 )
 
 func TestAppRoleCanConfirmButCannotRegisterEmployees(t *testing.T) {
-	t.Setenv("P15_DATABASE_URL", pgtest.Start(t).AdminDSN("postgres"))
-	pool := identitytest.Pool(t)
-	identitytest.Apply(t, pool, auth+"attempts.sql", auth+"schema.sql", schemaSQL)
+	pool := identitytest.Pool(t, pgtest.Start(t).AdminDSN("postgres"))
+	identitytest.Apply(t, pool, auth+"schema.sql", schemaSQL)
 	grants := identitytest.ReadSQL(t, "examples/browser-confirm/grants.sql")
 	ctx := t.Context()
 	schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
@@ -82,7 +81,6 @@ func TestAppRoleCanConfirmButCannotRegisterEmployees(t *testing.T) {
 		{"SELECT", "employees"},
 		{"INSERT", "confirmations"},
 		{"DELETE", "identity_sessions"},
-		{"UPDATE", "identity_attempts"},
 	} {
 		if _, err := pool.Exec(ctx, "REVOKE "+revoke.priv+" ON "+revoke.table+" FROM "+role); err != nil {
 			t.Fatal(err)
@@ -100,8 +98,7 @@ func TestAppRoleCanConfirmButCannotRegisterEmployees(t *testing.T) {
 }
 
 func TestEmployeeMatchRequiresExactPair(t *testing.T) {
-	t.Setenv("P15_DATABASE_URL", pgtest.Start(t).AdminDSN("postgres"))
-	pool := identitytest.Pool(t)
+	pool := identitytest.Pool(t, pgtest.Start(t).AdminDSN("postgres"))
 	identitytest.Apply(t, pool, schemaSQL)
 	ctx := t.Context()
 	const issuer = "https://id.example/realms/invitations"
@@ -133,15 +130,15 @@ func TestEmployeeMatchRequiresExactPair(t *testing.T) {
 }
 
 func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
-	t.Setenv("P15_DATABASE_URL", pgtest.Start(t).AdminDSN("postgres"))
+	dsn := pgtest.Start(t).AdminDSN("postgres")
 	const (
 		origin = "https://app.example.com"
 		scope  = "invitations.write"
 	)
 	setupServer := func(t *testing.T, accounts browser.Accounts, handlerTracer pgx.QueryTracer) (http.Handler, *identitytest.Provider, *pgxpool.Pool) {
 		t.Helper()
-		pool := identitytest.Pool(t)
-		identitytest.Apply(t, pool, auth+"attempts.sql", auth+"schema.sql", schemaSQL)
+		pool := identitytest.Pool(t, dsn)
+		identitytest.Apply(t, pool, auth+"schema.sql", schemaSQL)
 		idp := identitytest.New(t, "invitations-web", "invitations-api", scope)
 		trust, err := identity.NewTrust(identity.Config{
 			Issuer: idp.Issuer, Roots: idp.Roots, MaxAge: time.Minute,
@@ -154,9 +151,9 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		cfg := browser.Config{
 			Origin: origin, ClientID: "invitations-web", Audience: "invitations-api",
 			Scope: scope, ClientSecret: identitytest.Secret, Now: idp.Now,
-			Keys: map[string][]byte{"v1": bytes.Repeat([]byte{1}, 32)}, ActiveKey: "v1",
+			CookieKey:  bytes.Repeat([]byte{1}, 32),
 			AttemptTTL: time.Minute, IdleTTL: 15 * time.Minute, AbsoluteTTL: time.Hour,
-			RefreshTimeout: time.Second, RefreshBefore: 10 * time.Second,
+			TokenTimeout: time.Second,
 		}
 		c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 65536, MaxConcurrent: 8}
 		var server *web.Server
@@ -197,7 +194,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		}
 		return server, idp, pool
 	}
-	login := func(t *testing.T, api http.Handler, idp *identitytest.Provider) (*http.Cookie, string) {
+	login := func(t *testing.T, api http.Handler, idp *identitytest.Provider) *http.Cookie {
 		t.Helper()
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/auth/login", http.NoBody))
@@ -231,12 +228,12 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			t.Fatalf("session returned %d", w.Code)
 		}
 		var view struct {
-			CSRF string `json:"csrfToken"`
+			AccountID uuid.UUID `json:"accountId"`
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil || view.CSRF == "" {
+		if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil || view.AccountID == uuid.Nil() {
 			t.Fatalf("invalid session body %q (%v)", w.Body.String(), err)
 		}
-		return sess, view.CSRF
+		return sess
 	}
 
 	t.Run("readiness", func(t *testing.T) {
@@ -276,7 +273,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		if _, err := pool.Exec(t.Context(), "INSERT INTO employees(account_id, issuer, subject) VALUES ($1, $2, 'employee')", uuid.New(), idp.Issuer); err != nil {
 			t.Fatal(err)
 		}
-		sess, csrf := login(t, api, idp)
+		sess := login(t, api, idp)
 		if _, err := pool.Exec(t.Context(), "ALTER TABLE confirmations RENAME TO confirmations_offline"); err != nil {
 			t.Fatal(err)
 		}
@@ -284,7 +281,6 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		r.Header.Set("Origin", origin)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Csrf-Token", csrf)
 		r.AddCookie(sess)
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, r)
@@ -305,12 +301,11 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		api, idp, _ := setupServer(t, func(context.Context, browser.AccountQuery) (uuid.UUID, error) {
 			return ghostID, nil
 		}, nil)
-		sess, csrf := login(t, api, idp)
+		sess := login(t, api, idp)
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
 		r.Header.Set("Origin", origin)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Csrf-Token", csrf)
 		r.AddCookie(sess)
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, r)
@@ -331,7 +326,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		if _, err := pool.Exec(t.Context(), "INSERT INTO employees(account_id, issuer, subject) VALUES ($1, $2, 'employee')", uuid.New(), idp.Issuer); err != nil {
 			t.Fatal(err)
 		}
-		sess, csrf := login(t, api, idp)
+		sess := login(t, api, idp)
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()
 		tracer.cancel = stop
@@ -339,7 +334,6 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		r.Header.Set("Origin", origin)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Csrf-Token", csrf)
 		r.AddCookie(sess)
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, r)

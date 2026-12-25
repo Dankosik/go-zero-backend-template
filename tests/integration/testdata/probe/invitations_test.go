@@ -40,6 +40,13 @@ func TestInvitationIssuer(t *testing.T) {
 	}
 	defer listener.Close()
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /realms/test/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.MarshalWrite(w, map[string]any{
+			"issuer":   "https://127.0.0.1:9443/realms/test",
+			"jwks_uri": "https://127.0.0.1:9443/realms/test/protocol/openid-connect/certs",
+		})
+	})
 	mux.HandleFunc("GET /realms/test/protocol/openid-connect/certs", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "/issuer/keys")
 	})

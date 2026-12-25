@@ -46,10 +46,10 @@ type office struct {
 	role     string
 }
 
-func newOffice(t *testing.T) office {
+func newOffice(t *testing.T, dsn string) office {
 	t.Helper()
 	ctx := t.Context()
-	owner := identitytest.Pool(t)
+	owner := identitytest.Pool(t, dsn)
 	identitytest.Apply(t, owner, "examples/booking/migrations/00001_booking.sql")
 	p, trust := issuer(t)
 	_, err := owner.Exec(ctx, `WITH people AS (
@@ -199,9 +199,9 @@ func (o office) oneReservation(t *testing.T, location string) {
 }
 
 func TestBookingAuthorization(t *testing.T) {
-	setupDatabase(t)
+	dsn := setupDatabase(t)
 	t.Run("RoomLists", func(t *testing.T) {
-		o := newOffice(t)
+		o := newOffice(t, dsn)
 		location := o.reserve(t)
 		for _, column := range []string{"rooms", "manages"} {
 			_, err := o.owner.Exec(t.Context(), "UPDATE office_staff SET "+column+" = ARRAY['R1', NULL]")
@@ -216,7 +216,7 @@ func TestBookingAuthorization(t *testing.T) {
 		o.oneReservation(t, location)
 	})
 	t.Run("Employee", func(t *testing.T) {
-		o := newOffice(t)
+		o := newOffice(t, dsn)
 		for _, token := range []string{
 			o.provider.Access(t, "employee", "device", "booking-api"),
 			o.provider.SignAccess(t, map[string]any{"sub": "inactive", "scope": "booking.read booking.write"}),
@@ -237,7 +237,7 @@ func TestBookingAuthorization(t *testing.T) {
 		o.oneReservation(t, location)
 	})
 	t.Run("Scope", func(t *testing.T) {
-		o := newOffice(t)
+		o := newOffice(t, dsn)
 		_, err := o.owner.Exec(t.Context(), "UPDATE office_staff SET rooms = '{R1}' WHERE office = 'east'")
 		check(t, err)
 		first := o.reserve(t)
@@ -255,7 +255,7 @@ func TestBookingAuthorization(t *testing.T) {
 		}
 	})
 	t.Run("Manager", func(t *testing.T) {
-		o := newOffice(t)
+		o := newOffice(t, dsn)
 		location := o.reserve(t)
 		o.read(t, "manager", location, 200)
 		if w := o.read(t, "manager", operation, 200); w.Body.String() != `{"count":0}` {
@@ -269,7 +269,7 @@ func TestBookingAuthorization(t *testing.T) {
 		o.oneReservation(t, location)
 	})
 	t.Run("Replay", func(t *testing.T) {
-		o := newOffice(t)
+		o := newOffice(t, dsn)
 		location := o.reserve(t)
 		refusal(t, o.book(t, "employee", "R3", requestKey, 403), location)
 		const change = `UPDATE office_staff SET rooms = $1
@@ -297,7 +297,7 @@ func TestBookingAuthorization(t *testing.T) {
 }
 
 func TestBookingContention(t *testing.T) {
-	setupDatabase(t)
+	dsn := setupDatabase(t)
 	for _, tc := range []struct {
 		name, room string
 		status     int
@@ -306,7 +306,7 @@ func TestBookingContention(t *testing.T) {
 		{"Mismatch", "R2", 422},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			o := newOffice(t)
+			o := newOffice(t, dsn)
 			ctx := t.Context()
 			tx, err := o.owner.Begin(ctx)
 			check(t, err)
@@ -330,7 +330,7 @@ func TestBookingContention(t *testing.T) {
 		})
 	}
 	t.Run("Revocation", func(t *testing.T) {
-		o := newOffice(t)
+		o := newOffice(t, dsn)
 		ctx := t.Context()
 		tx, err := o.owner.Begin(ctx)
 		check(t, err)
@@ -351,7 +351,7 @@ func TestBookingContention(t *testing.T) {
 		{"CommitCancellation", true, "outcome_unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			o := newOffice(t)
+			o := newOffice(t, dsn)
 			ctx := t.Context()
 			lock := `SELECT FROM office_staff
 				WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee') FOR SHARE`
@@ -382,7 +382,7 @@ func TestBookingContention(t *testing.T) {
 		})
 	}
 	t.Run("BusyPool", func(t *testing.T) {
-		o := newOffice(t)
+		o := newOffice(t, dsn)
 		ctx := t.Context()
 		var custID uuid.UUID
 		check(t, o.owner.QueryRow(ctx, `SELECT account_id FROM customers WHERE subject = 'employee'`).Scan(&custID))
@@ -441,7 +441,7 @@ func TestBookingContention(t *testing.T) {
 		o.oneReservation(t, reservations+"/"+id)
 	})
 	t.Run("QueryTimeout", func(t *testing.T) {
-		o := newOffice(t)
+		o := newOffice(t, dsn)
 		ctx := t.Context()
 		_, err := o.owner.Exec(ctx, `CREATE FUNCTION fail_http_57014() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN

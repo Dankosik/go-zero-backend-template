@@ -15,18 +15,19 @@ import (
 	"example.com/backend/internal/platform/web"
 )
 
+// WriteExchangeProblem translates an Exchanger.Exchange error into an HTTP problem response.
 func WriteExchangeProblem(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
 		return
-	case errors.Is(err, identity.ErrMissingSubject):
+	case errors.Is(err, ErrMissingSubject):
 		web.Problem(w, http.StatusInternalServerError)
 	case errors.Is(err, identity.ErrExpired), errors.Is(err, identity.ErrInvalid):
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		web.Problem(w, http.StatusUnauthorized)
-	case errors.Is(err, identity.ErrScopeDenied), errors.Is(err, identity.ErrExchangeDenied):
+	case errors.Is(err, ErrScopeDenied), errors.Is(err, ErrExchangeDenied):
 		web.Problem(w, http.StatusForbidden)
-	case errors.Is(err, identity.ErrInvalidReply):
+	case errors.Is(err, ErrInvalidReply):
 		web.Problem(w, http.StatusBadGateway)
 	case errors.Is(err, context.DeadlineExceeded):
 		web.Problem(w, http.StatusGatewayTimeout)

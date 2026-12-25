@@ -40,17 +40,22 @@ func TestConfigValidation(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	sys := validConfig()
+	sys.Identity.CAFile = "system"
+	if err := sys.Validate(); err != nil {
+		t.Fatalf("system CA config rejected: %v", err)
+	}
 	c.ShutdownWaitMillis = 4000
 	if c.Validate() == nil {
 		t.Fatal("drain cannot cover HTTPS setup and cleanup")
 	}
 	for name, mutate := range map[string]func(*app.Config){
-		"empty_client_id": func(c *app.Config) { c.Identity.ClientID = "" },
-		"empty_audience":  func(c *app.Config) { c.Identity.Audience = "" },
-		"empty_issuer":    func(c *app.Config) { c.Identity.Issuer = "" },
-		"http_issuer":     func(c *app.Config) { c.Identity.Issuer = "http://127.0.0.1:9443/realms/test" },
-		"empty_ca":        func(c *app.Config) { c.Identity.CAFile = "" },
-		"system_ca":       func(c *app.Config) { c.Identity.CAFile = "system" },
+		"empty_client_id":  func(c *app.Config) { c.Identity.ClientID = "" },
+		"empty_audience":   func(c *app.Config) { c.Identity.Audience = "" },
+		"empty_issuer":     func(c *app.Config) { c.Identity.Issuer = "" },
+		"http_issuer":      func(c *app.Config) { c.Identity.Issuer = "http://127.0.0.1:9443/realms/test" },
+		"empty_ca":         func(c *app.Config) { c.Identity.CAFile = "" },
+		"padded_system_ca": func(c *app.Config) { c.Identity.CAFile = " system " },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := validConfig()

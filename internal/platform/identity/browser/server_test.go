@@ -18,11 +18,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/backend/internal/platform/identity/bearer"
+	identity "example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/bearer/bearertest"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/postgres/postgrestest"
-	"example.com/backend/internal/platform/runtime"
+	local "example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -39,16 +39,18 @@ func TestClosedByDefault(t *testing.T) {
 		t.Fatal("account lookup before authentication")
 		return uuid.Nil(), nil
 	}
+	cookieKey := bytes.Repeat([]byte{0x42}, 32)
 	cfg := browser.Config{
 		Origin: "https://accounts.example", ClientID: "accounts", Audience: "api",
 		ClientSecret: "test-secret", Scope: "read",
-		ActiveKey: "k", Keys: map[string][]byte{"k": make([]byte, 32)},
-		AttemptTTL: time.Minute, IdleTTL: time.Hour, AbsoluteTTL: time.Hour, RefreshTimeout: time.Second,
+		CookieKey:  cookieKey,
+		AttemptTTL: time.Minute, IdleTTL: time.Hour, AbsoluteTTL: time.Hour, TokenTimeout: time.Second,
 	}
 	for _, invalid := range []func(*browser.Config){
 		func(c *browser.Config) { c.ClientSecret = "" },
 		func(c *browser.Config) { c.ClientID = "" },
 		func(c *browser.Config) { c.Audience = "" },
+		func(c *browser.Config) { c.Scope = "" },
 		func(c *browser.Config) { c.Scope = "offline_access" },
 		func(c *browser.Config) { c.Scope = "openid" },
 		func(c *browser.Config) { c.Origin = "https://accounts.example/callback" },
@@ -64,14 +66,13 @@ func TestClosedByDefault(t *testing.T) {
 		func(c *browser.Config) { c.Origin = "https://0.0.0.0" },
 		func(c *browser.Config) { c.Origin = "https://bad_host" },
 		func(c *browser.Config) { c.Origin = "https://app.example.test." },
-		func(c *browser.Config) { c.ActiveKey = "retired" },
-		func(c *browser.Config) { c.Keys = map[string][]byte{"k": {1}} },
-		func(c *browser.Config) { c.Keys = map[string][]byte{"": make([]byte, 32)}; c.ActiveKey = "" },
+		func(c *browser.Config) { c.CookieKey = nil; c.CookieKeys = nil },
+		func(c *browser.Config) { c.CookieKey = []byte{1} },
+		func(c *browser.Config) { c.CookieKeys = [][]byte{{1}} },
 		func(c *browser.Config) { c.IdleTTL = 0 },
 		func(c *browser.Config) { c.AbsoluteTTL = time.Second },
 		func(c *browser.Config) { c.AttemptTTL = 0 },
-		func(c *browser.Config) { c.RefreshTimeout = 0 },
-		func(c *browser.Config) { c.RefreshBefore = -time.Second },
+		func(c *browser.Config) { c.TokenTimeout = -time.Second },
 	} {
 		bad := cfg
 		invalid(&bad)
@@ -105,6 +106,13 @@ func TestClosedByDefault(t *testing.T) {
 			t.Errorf("rejected valid origin %q: %v", validOrigin, err)
 		}
 	}
+	oidcOnly := cfg
+	oidcOnly.Audience, oidcOnly.Scope, oidcOnly.TokenTimeout = "", "", 0
+	oidcOnly.CookieKey, oidcOnly.CookieKeys = nil, [][]byte{cookieKey}
+	if _, err := browser.New(oidcOnly, trust, pool, accounts); err != nil {
+		t.Errorf("rejected OIDC-only config with CookieKeys and default TokenTimeout: %v", err)
+	}
+
 	auth, err := browser.New(cfg, trust, pool, accounts)
 	if err != nil {
 		t.Fatal(err)
@@ -205,12 +213,31 @@ func TestClosedByDefault(t *testing.T) {
 			want: http.StatusUnauthorized,
 		},
 		{
+			name:   "post_missing_origin_and_fetch_site",
+			method: http.MethodPost,
+			target: "https://accounts.example/mutate",
+			edit: func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-1"})
+			},
+			want: http.StatusForbidden,
+		},
+		{
 			name:   "post_cross_origin",
 			method: http.MethodPost,
 			target: "https://accounts.example/mutate",
 			edit: func(r *http.Request) {
 				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-1"})
 				r.Header.Set("Origin", "https://evil.example")
+			},
+			want: http.StatusForbidden,
+		},
+		{
+			name:   "post_http_origin_downgrade",
+			method: http.MethodPost,
+			target: "https://accounts.example/mutate",
+			edit: func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-1"})
+				r.Header.Set("Origin", "http://accounts.example")
 			},
 			want: http.StatusForbidden,
 		},
@@ -226,13 +253,39 @@ func TestClosedByDefault(t *testing.T) {
 			want: http.StatusForbidden,
 		},
 		{
-			name:   "post_missing_csrf_token",
+			name:   "post_same_site_subdomain",
 			method: http.MethodPost,
 			target: "https://accounts.example/mutate",
 			edit: func(r *http.Request) {
 				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-1"})
+				r.Header.Set("Sec-Fetch-Site", "same-site")
+			},
+			want: http.StatusForbidden,
+		},
+		{
+			name:   "post_duplicate_origin",
+			method: http.MethodPost,
+			target: "https://accounts.example/mutate",
+			edit: func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-1"})
+				r.Header.Add("Origin", "https://accounts.example")
+				r.Header.Add("Origin", "https://accounts.example")
+			},
+			want: http.StatusForbidden,
+		},
+		{
+			name:   "logout_missing_origin_and_fetch_site",
+			method: http.MethodPost,
+			target: "https://accounts.example/auth/logout",
+			want:   http.StatusForbidden,
+		},
+		{
+			name:   "logout_sso_cross_site",
+			method: http.MethodPost,
+			target: "https://accounts.example/auth/logout/sso",
+			edit: func(r *http.Request) {
 				r.Header.Set("Origin", "https://accounts.example")
-				r.Header.Set("Sec-Fetch-Site", "same-origin")
+				r.Header.Set("Sec-Fetch-Site", "cross-site")
 			},
 			want: http.StatusForbidden,
 		},
@@ -261,17 +314,11 @@ func TestZeroBrowserServerFailsClosed(t *testing.T) {
 	if err := browser.PruneSessions(t.Context(), nil); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("PruneSessions(nil) = %v, want ErrUnavailable", err)
 	}
-	if err := browser.PruneAttempts(t.Context(), nil); !errors.Is(err, identity.ErrUnavailable) {
-		t.Fatalf("PruneAttempts(nil) = %v, want ErrUnavailable", err)
-	}
 	pool := postgrestest.UnreachablePool(t)
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := browser.PruneSessions(canceled, pool); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled PruneSessions = %v, want context.Canceled", err)
-	}
-	if err := browser.PruneAttempts(canceled, pool); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled PruneAttempts = %v, want context.Canceled", err)
 	}
 	depCfg, err := pgxpool.ParseConfig("postgres://localhost:1/test?sslmode=disable")
 	if err != nil {
@@ -285,9 +332,6 @@ func TestZeroBrowserServerFailsClosed(t *testing.T) {
 	defer depPool.Close()
 	if err := browser.PruneSessions(t.Context(), depPool); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("internal timeout PruneSessions = %v, want ErrUnavailable", err)
-	}
-	if err := browser.PruneAttempts(t.Context(), depPool); !errors.Is(err, identity.ErrUnavailable) {
-		t.Fatalf("internal timeout PruneAttempts = %v, want ErrUnavailable", err)
 	}
 	if browser.Ready(t.Context(), nil) || browser.Ready(t.Context(), depPool) {
 		t.Fatal("Ready must return false for nil or failing pool")

@@ -1,6 +1,9 @@
 package identitytest
 
 import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -12,47 +15,47 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/MicahParks/jwkset"
-	"github.com/golang-jwt/jwt/v5"
+	jose "github.com/go-jose/go-jose/v4"
 	"golang.org/x/oauth2"
 )
 
 const Secret = "client-secret-canary"
 
-const endpoint = "/realms/test/protocol/openid-connect"
-
 type signingKey struct {
-	private *rsa.PrivateKey
-	public  jwkset.JWKMarshal
+	private any
+	public  jose.JSONWebKey
+	alg     jose.SignatureAlgorithm
 }
 
 type Provider struct {
 	Issuer string
 	Roots  *x509.CertPool
 
-	client, audience, scope           string
-	key                               atomic.Pointer[signingKey]
-	clock                             atomic.Int64
-	down                              atomic.Bool
-	exchanges, refreshes, revocations atomic.Int32
+	basePath, endpointPrefix string
+	client, audience, scope  string
+	key                      atomic.Pointer[signingKey]
+	clock                    atomic.Int64
+	down                     atomic.Bool
+	disableEndSession        atomic.Bool
+	exchanges                atomic.Int32
+	tokenExchanges           atomic.Int32
 
-	mu                   sync.Mutex
-	server               *httptest.Server
-	failNextHandshake    bool
-	failHandshake        func()
-	codes, refreshTokens map[string]grant
-	refresh, revoke      http.HandlerFunc
-	exchangeHandler      http.HandlerFunc
-	exchangeClients      map[string]exchangeClient
-	revokedSIDs          map[string]bool
-	disabledSubjects     map[string]bool
-	tokenExchanges       atomic.Int32
-	latest               Tokens
+	mu                sync.Mutex
+	server            *httptest.Server
+	failNextHandshake bool
+	failHandshake     func()
+	codes             map[string]grant
+	exchangeHandler   http.HandlerFunc
+	exchangeClients   map[string]exchangeClient
+	revokedSIDs       map[string]bool
+	disabledSubjects  map[string]bool
+	latest            Tokens
 }
 
 type exchangeClient struct {
@@ -69,17 +72,32 @@ type grant struct {
 type Tokens struct {
 	Access  string `json:"access_token"`
 	ID      string `json:"id_token,omitempty"`
-	Refresh string `json:"refresh_token"`
 	Type    string `json:"token_type"`
 	Expires int    `json:"expires_in"`
 }
 
 func New(t testing.TB, clientID, audience, scope string) *Provider {
 	t.Helper()
+	return newProvider(t, "/realms/test", "/realms/test/protocol/openid-connect", clientID, audience, scope)
+}
+
+func NewAt(t testing.TB, basePath, clientID, audience, scope string) *Provider {
+	t.Helper()
+	trimmed := strings.TrimSuffix(basePath, "/")
+	return newProvider(t, basePath, trimmed+"/oauth2", clientID, audience, scope)
+}
+
+func newProvider(t testing.TB, basePath, endpointPrefix, clientID, audience, scope string) *Provider {
+	t.Helper()
 	p := &Provider{
-		client: clientID, audience: audience, scope: scope,
-		codes: make(map[string]grant), refreshTokens: make(map[string]grant),
-		exchangeClients: make(map[string]exchangeClient), revokedSIDs: make(map[string]bool),
+		basePath:         basePath,
+		endpointPrefix:   endpointPrefix,
+		client:           clientID,
+		audience:         audience,
+		scope:            scope,
+		codes:            make(map[string]grant),
+		exchangeClients:  make(map[string]exchangeClient),
+		revokedSIDs:      make(map[string]bool),
 		disabledSubjects: make(map[string]bool),
 		Roots:            x509.NewCertPool(),
 	}
@@ -104,9 +122,18 @@ func New(t testing.TB, clientID, audience, scope string) *Provider {
 	}}
 	server.StartTLS()
 	p.Roots.AddCert(server.Certificate())
-	p.Issuer = server.URL + "/realms/test"
+	p.Issuer = server.URL + basePath
 	return p
 }
+
+func (p *Provider) origin() string {
+	return strings.TrimSuffix(p.Issuer, p.basePath)
+}
+
+func (p *Provider) AuthURL() string       { return p.origin() + p.endpointPrefix + "/auth" }
+func (p *Provider) TokenURL() string      { return p.origin() + p.endpointPrefix + "/token" }
+func (p *Provider) JWKSURL() string       { return p.origin() + p.endpointPrefix + "/certs" }
+func (p *Provider) EndSessionURL() string { return p.origin() + p.endpointPrefix + "/logout" }
 
 func (p *Provider) FailNextHandshake(beforeFailure func()) {
 	p.mu.Lock()
@@ -116,32 +143,61 @@ func (p *Provider) FailNextHandshake(beforeFailure func()) {
 	p.server.CloseClientConnections()
 }
 
+func (p *Provider) nextKID() string {
+	if p.key.Load() == nil {
+		return "test"
+	}
+	return rand.Text()
+}
+
 func (p *Provider) RetireSigningKey(t testing.TB) {
 	t.Helper()
 	private, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	kid := "test"
-	if p.key.Load() != nil {
-		kid = rand.Text()
-	}
-	jwk, err := jwkset.NewJWKFromKey(&private.PublicKey, jwkset.JWKOptions{
-		Metadata: jwkset.JWKMetadataOptions{KID: kid, USE: "sig", ALG: "RS256"},
+	kid := p.nextKID()
+	p.key.Store(&signingKey{
+		private: private,
+		alg:     jose.RS256,
+		public:  jose.JSONWebKey{Key: &private.PublicKey, KeyID: kid, Algorithm: string(jose.RS256), Use: "sig"},
 	})
+}
+
+func (p *Provider) UseECDSAKey(t testing.TB) {
+	t.Helper()
+	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.key.Store(&signingKey{private: private, public: jwk.Marshal()})
+	kid := p.nextKID()
+	p.key.Store(&signingKey{
+		private: private,
+		alg:     jose.ES256,
+		public:  jose.JSONWebKey{Key: &private.PublicKey, KeyID: kid, Algorithm: string(jose.ES256), Use: "sig"},
+	})
+}
+
+func (p *Provider) UseEdDSAKey(t testing.TB) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := p.nextKID()
+	p.key.Store(&signingKey{
+		private: priv,
+		alg:     jose.EdDSA,
+		public:  jose.JSONWebKey{Key: pub, KeyID: kid, Algorithm: string(jose.EdDSA), Use: "sig"},
+	})
 }
 
 func (p *Provider) Certificate() *x509.Certificate { return p.server.Certificate() }
 func (p *Provider) Now() time.Time                 { return time.Unix(0, p.clock.Load()) }
 func (p *Provider) Advance(d time.Duration)        { p.clock.Add(int64(d)) }
 func (p *Provider) Down(down bool)                 { p.down.Store(down) }
+func (p *Provider) DisableEndSession(v bool)       { p.disableEndSession.Store(v) }
 func (p *Provider) Exchanges() int                 { return int(p.exchanges.Load()) }
-func (p *Provider) Refreshes() int                 { return int(p.refreshes.Load()) }
-func (p *Provider) Revocations() int               { return int(p.revocations.Load()) }
 func (p *Provider) TokenExchanges() int            { return int(p.tokenExchanges.Load()) }
 
 func (p *Provider) EnableTokenExchange(clientID, secret string, ttl time.Duration, audiences ...string) {
@@ -179,18 +235,6 @@ func (p *Provider) DisableSubject(subject string, disabled bool) {
 	}
 }
 
-func (p *Provider) Refresh(handler http.HandlerFunc) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.refresh = handler
-}
-
-func (p *Provider) Revoke(handler http.HandlerFunc) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.revoke = handler
-}
-
 func (p *Provider) Latest() Tokens {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -205,11 +249,11 @@ func (p *Provider) Authorize(t testing.TB, location, subject, sid string) string
 	}
 	q := u.Query()
 	u.RawQuery = ""
-	if u.String() != p.Issuer+"/protocol/openid-connect/auth" ||
+	if u.String() != p.AuthURL() ||
 		q.Get("client_id") != p.client || q.Get("response_type") != "code" ||
 		q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" ||
 		q.Get("nonce") == "" || q.Get("state") == "" || q.Get("redirect_uri") == "" {
-		t.Fatal("invalid authorization request")
+		t.Fatalf("invalid authorization request: %s", location)
 	}
 	code := rand.Text()
 	p.mu.Lock()
@@ -249,29 +293,39 @@ func (p *Provider) ChangeAccessScope(code, scope string) {
 
 func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	if r.URL.Path == endpoint+"/revoke" {
-		p.revocations.Add(1)
-		p.mu.Lock()
-		handler := p.revoke
-		p.mu.Unlock()
-		if handler != nil {
-			handler(w, r)
-			return
-		}
-	}
 	if p.down.Load() {
 		http.Error(w, "provider-error-canary", http.StatusServiceUnavailable)
 		return
 	}
-	if r.URL.Path == endpoint+"/certs" && r.Method == http.MethodGet {
-		_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{p.key.Load().public}})
+	discoveryPath := strings.TrimSuffix(p.basePath, "/") + "/.well-known/openid-configuration"
+	if r.URL.Path == discoveryPath && r.Method == http.MethodGet {
+		origin := p.server.URL
+		if r.Host != "" {
+			origin = "https://" + r.Host
+		}
+		meta := map[string]any{
+			"issuer":                 origin + p.basePath,
+			"authorization_endpoint": origin + p.endpointPrefix + "/auth",
+			"token_endpoint":         origin + p.endpointPrefix + "/token",
+			"jwks_uri":               origin + p.endpointPrefix + "/certs",
+			"authorization_response_iss_parameter_supported": true,
+			"id_token_signing_alg_values_supported":          []string{"RS256", "ES256", "EdDSA"},
+		}
+		if !p.disableEndSession.Load() {
+			meta["end_session_endpoint"] = origin + p.endpointPrefix + "/logout"
+		}
+		_ = json.MarshalWrite(w, meta)
+		return
+	}
+	if r.URL.Path == p.endpointPrefix+"/certs" && r.Method == http.MethodGet {
+		_ = json.MarshalWrite(w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{p.key.Load().public}})
 		return
 	}
 	if r.Method != http.MethodPost || r.ParseForm() != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if r.URL.Path == endpoint+"/token" && r.PostForm.Get("grant_type") == "urn:ietf:params:oauth:grant-type:token-exchange" {
+	if r.URL.Path == p.endpointPrefix+"/token" && r.PostForm.Get("grant_type") == "urn:ietf:params:oauth:grant-type:token-exchange" {
 		p.tokenExchanges.Add(1)
 		p.mu.Lock()
 		handler := p.exchangeHandler
@@ -283,52 +337,26 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.serveTokenExchange(w, r)
 		return
 	}
-	refresh := r.URL.Path == endpoint+"/token" && r.PostForm.Get("grant_type") == "refresh_token"
-	if refresh {
-		p.refreshes.Add(1)
-		p.mu.Lock()
-		handler := p.refresh
-		p.mu.Unlock()
-		if handler != nil {
-			handler(w, r)
-			return
-		}
-	}
 	if user, pass, ok := r.BasicAuth(); !ok || user != p.client || pass != Secret {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	if r.URL.Path == endpoint+"/revoke" {
-		token := r.PostForm.Get("token")
-		p.mu.Lock()
-		delete(p.refreshTokens, token)
-		p.mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if r.URL.Path != endpoint+"/token" {
+	if r.URL.Path != p.endpointPrefix+"/token" {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	var (
-		g     grant
-		valid bool
-	)
-	if refresh {
-		token := r.PostForm.Get("refresh_token")
-		p.mu.Lock()
-		g, valid = p.refreshTokens[token]
-		delete(p.refreshTokens, token)
-		p.mu.Unlock()
-	} else if r.PostForm.Get("grant_type") == "authorization_code" {
-		p.exchanges.Add(1)
-		code := r.PostForm.Get("code")
-		p.mu.Lock()
-		g, valid = p.codes[code]
-		delete(p.codes, code)
-		p.mu.Unlock()
-		valid = valid && g.challenge == oauth2.S256ChallengeFromVerifier(r.PostForm.Get("code_verifier")) && g.redirect == r.PostForm.Get("redirect_uri")
+	if r.PostForm.Get("grant_type") != "authorization_code" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"unsupported_grant_type"}`))
+		return
 	}
+	p.exchanges.Add(1)
+	code := r.PostForm.Get("code")
+	p.mu.Lock()
+	g, valid := p.codes[code]
+	delete(p.codes, code)
+	p.mu.Unlock()
+	valid = valid && g.challenge == oauth2.S256ChallengeFromVerifier(r.PostForm.Get("code_verifier")) && g.redirect == r.PostForm.Get("redirect_uri")
 	if !valid {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
@@ -343,23 +371,19 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+	idToken, err := p.sign("JWT", map[string]any{"sub": g.subject, "sid": g.sid, "nonce": g.nonce})
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	tokens := Tokens{
 		Access:  accessToken,
-		Refresh: rand.Text(),
+		ID:      idToken,
 		Type:    "Bearer",
 		Expires: 300,
 	}
-	if !refresh {
-		idToken, err := p.sign("JWT", map[string]any{"sub": g.subject, "sid": g.sid, "nonce": g.nonce})
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		tokens.ID = idToken
-	}
 	p.mu.Lock()
 	p.latest = tokens
-	p.refreshTokens[tokens.Refresh] = g
 	p.mu.Unlock()
 	_ = json.MarshalWrite(w, tokens)
 }
@@ -416,10 +440,22 @@ func (p *Provider) sign(typ string, overrides map[string]any) (string, error) {
 	if key == nil {
 		return "", errors.New("signing key unavailable")
 	}
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims(claims))
-	token.Header["typ"] = typ
-	token.Header["kid"] = key.public.KID
-	return token.SignedString(key.private)
+	signer, err := jose.NewSigner(
+		jose.SigningKey{Algorithm: key.alg, Key: &jose.JSONWebKey{Key: key.private, KeyID: key.public.KeyID, Algorithm: string(key.alg)}},
+		(&jose.SignerOptions{}).WithType(jose.ContentType(typ)),
+	)
+	if err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	jws, err := signer.Sign(payload)
+	if err != nil {
+		return "", err
+	}
+	return jws.CompactSerialize()
 }
 
 func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
@@ -457,42 +493,54 @@ func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
 	raw := r.PostForm.Get("subject_token")
 	key := p.key.Load()
 	now := p.Now()
-	claims := jwt.MapClaims{}
-	parser := jwt.NewParser(
-		jwt.WithValidMethods([]string{"RS256"}),
-		jwt.WithTimeFunc(func() time.Time { return now }),
-		jwt.WithIssuer(p.Issuer),
-		jwt.WithExpirationRequired(),
-	)
-	tok, err := parser.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
-		if token.Header["typ"] != "at+jwt" {
-			return nil, errors.New("wrong typ")
-		}
-		return &key.private.PublicKey, nil
-	})
-	exp, expErr := claims.GetExpirationTime()
-	if err != nil || !tok.Valid || expErr != nil || exp == nil {
+	jws, err := jose.ParseSignedCompact(raw, []jose.SignatureAlgorithm{key.alg})
+	if err != nil || len(jws.Signatures) != 1 || jws.Signatures[0].Header.ExtraHeaders[jose.HeaderType] != "at+jwt" {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
 		return
 	}
-	sub, _ := claims["sub"].(string)
-	sid, _ := claims["sid"].(string)
+	payload, err := jws.Verify(&key.public)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
+		return
+	}
+	var claims struct {
+		Iss string   `json:"iss"`
+		Sub string   `json:"sub"`
+		SID string   `json:"sid"`
+		AZP string   `json:"azp"`
+		Aud any      `json:"aud"`
+		Exp *float64 `json:"exp"`
+		NBF *float64 `json:"nbf"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.Iss != p.Issuer || claims.Exp == nil ||
+		!now.Before(time.Unix(int64(*claims.Exp), 0)) ||
+		(claims.NBF != nil && now.Before(time.Unix(int64(*claims.NBF), 0))) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
+		return
+	}
 	p.mu.Lock()
-	blocked := p.disabledSubjects[sub] || (sid != "" && p.revokedSIDs[sid])
+	blocked := p.disabledSubjects[claims.Sub] || (claims.SID != "" && p.revokedSIDs[claims.SID])
 	p.mu.Unlock()
-	if sub == "" || blocked {
+	if claims.Sub == "" || blocked {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
 		return
 	}
-	auds, _ := claims.GetAudience()
-	azp, _ := claims["azp"].(string)
-	inAudience := azp == user
-	if slices.Contains(auds, user) {
-		inAudience = true
+	var auds []string
+	switch v := claims.Aud.(type) {
+	case string:
+		auds = []string{v}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				auds = append(auds, s)
+			}
+		}
 	}
-	if !inAudience {
+	if claims.AZP != user && !slices.Contains(auds, user) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"access_denied","error_description":"Client is not within the token audience"}`))
 		return
@@ -502,23 +550,24 @@ func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Requested audience not available"}`))
 		return
 	}
+	expTime := time.Unix(int64(*claims.Exp), 0)
 	exExp := now.Add(ttl)
-	if exExp.After(exp.Time) {
-		exExp = exp.Time
+	if exExp.After(expTime) {
+		exExp = expTime
 	}
 	outClaims := map[string]any{
 		"aud":       targetAud,
 		"client_id": user,
 		"azp":       user,
-		"sub":       sub,
+		"sub":       claims.Sub,
 		"scope":     r.PostForm.Get("scope"),
 		"iat":       now.Unix(),
 		"exp":       exExp.Unix(),
 	}
-	if sid == "" {
+	if claims.SID == "" {
 		outClaims["sid"] = nil
 	} else {
-		outClaims["sid"] = sid
+		outClaims["sid"] = claims.SID
 	}
 	signed, err := p.sign("at+jwt", outClaims)
 	if err != nil {
