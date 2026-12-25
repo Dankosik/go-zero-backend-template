@@ -87,8 +87,12 @@ linters:
               desc: "use google.golang.org/protobuf"
             - pkg: github.com/golang/protobuf
               desc: "use google.golang.org/protobuf"
+            - pkg: encoding/json$
+              desc: "use encoding/json/v2 or encoding/json/jsontext"
             - pkg: github.com/json-iterator/go
-              desc: "use encoding/json or encoding/json/v2"
+              desc: "use encoding/json/v2 or encoding/json/jsontext"
+            - pkg: github.com/prometheus/client_golang
+              desc: "use OpenTelemetry metrics; importing client_golang/api also pulls banned json-iterator/go via !go1.27 build tags"
             - pkg: go.uber.org/zap
               desc: "use structured logx"
             - pkg: go.uber.org/multierr
@@ -150,6 +154,24 @@ linters:
         - pattern: '^uuid\.MustParse$'
           pkg: '^uuid$'
           msg: "use uuid.Parse or strict.ParseUUID and return an error instead of panicking"
+        - pattern: '^errors\.As$'
+          pkg: '^errors$'
+          msg: "use errors.AsType[T](err) instead of errors.As"
+        - pattern: '^flag\.(Parse|Parsed|PrintDefaults|Set|Lookup|Visit|VisitAll|String|StringVar|Bool|BoolVar|BoolFunc|Int|IntVar|Int64|Int64Var|Uint|UintVar|Uint64|Uint64Var|Float64|Float64Var|Duration|DurationVar|TextVar|Var|Func|Args|Arg|NArg|NFlag|CommandLine|Usage)$'
+          pkg: '^flag$'
+          msg: "use flag.NewFlagSet(..., flag.ContinueOnError) with SetOutput(io.Discard) instead of global flag.CommandLine"
+        - pattern: '^(pgx\.(ParseConfig(WithOptions)?|Connect(Config|WithOptions)?)|pgxpool\.(ParseConfig|New(WithConfig)?)|pgconn\.(ParseConfig(WithOptions)?|Connect(Config|WithOptions)?))$'
+          pkg: '^github\.com/jackc/pgx/v5(/pgxpool|/pgconn)?$'
+          msg: "use internal/platform/postgres.NewPool instead of calling pgx*, pgxpool.*, or pgconn.* constructors directly"
+        - pattern: 'AppendCertsFromPEM$'
+          pkg: '^crypto/x509$'
+          msg: "use internal/platform/tlsroots.LoadFile instead of calling AppendCertsFromPEM directly"
+        - pattern: '^x509\.SystemCertPool$'
+          pkg: '^crypto/x509$'
+          msg: "use internal/platform/tlsroots.LoadFile or providerhttp instead of calling x509.SystemCertPool directly"
+        - pattern: '^river\.NewClient$'
+          pkg: '^github\.com/riverqueue/river$'
+          msg: "use internal/platform/jobs or internal/platform/jobs/enqueue instead of calling river.NewClient directly"
     gocognit:
       min-complexity: 32
     gocritic:
@@ -311,6 +333,22 @@ linters:
           - forbidigo
         path: ^internal/platform/runtime/safelog/
         text: logx\.(NewWriter|SetWriter|Reset)
+      - linters:
+          - forbidigo
+        path: (_test\.go$|^tests/|/integration/|^internal/platform/postgres/pool\.go$)
+        text: (pgx\.(ParseConfig|Connect)|pgxpool\.(ParseConfig|New)|pgconn\.(ParseConfig|Connect))
+      - linters:
+          - forbidigo
+        path: (_test\.go$|^tests/|/integration/|^internal/platform/tlsroots/roots\.go$)
+        text: AppendCertsFromPEM
+      - linters:
+          - forbidigo
+        path: (_test\.go$|^tests/|/integration/|^internal/platform/providerhttp/client\.go$)
+        text: x509\.SystemCertPool
+      - linters:
+          - forbidigo
+        path: (_test\.go$|^tests/|/integration/|^internal/platform/jobs/(client|enqueue/client)\.go$)
+        text: river\.NewClient
       - linters:
           - revive
         path: (_test\.go$|^tests/)

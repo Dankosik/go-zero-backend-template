@@ -2,8 +2,9 @@ package outbox_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"path/filepath"
@@ -138,5 +139,63 @@ func TestRetainedPublication(t *testing.T) {
 				t.Fatalf("invalid job returned %v", err)
 			}
 		})
+	}
+}
+
+func TestBindingEdgeCases(t *testing.T) {
+	invalidA := outbox.PublishEventV1{
+		EnvelopeVersion: 1,
+		Destination:     "PROJECTIONS",
+		EventID:         "id-1",
+		Subject:         "projection.applied.v1",
+		PayloadBase64:   "\xff",
+		PayloadSHA256:   "sha-a",
+	}
+	invalidB := invalidA
+	invalidB.PayloadSHA256 = "sha-b"
+	hashA, hashB := invalidA.Binding(), invalidB.Binding()
+	wantInvalidA := sha256.Sum256([]byte("{\"envelope_version\":1,\"destination\":\"PROJECTIONS\",\"event_id\":\"id-1\",\"subject\":\"projection.applied.v1\",\"immutable_attributes\":null,\"payload_base64\":\"\ufffd\",\"payload_sha256\":\"sha-a\"}"))
+	if hashA != wantInvalidA || hashA == hashB {
+		t.Fatalf("invalid UTF-8 binding truncated or collided: a=%x want=%x b=%x", hashA, wantInvalidA, hashB)
+	}
+
+	mangledA := outbox.PublishEventV1{
+		EnvelopeVersion: 1,
+		Destination:     "PROJECTIONS",
+		EventID:         "id-2",
+		Subject:         "projection.applied.v1",
+		ImmutableAttributes: map[string][]string{
+			"\x80": {"1"},
+			"\x81": {"2"},
+		},
+		PayloadSHA256: "sha-a",
+	}
+	mangledB := mangledA
+	mangledB.PayloadSHA256 = "sha-b"
+	mangledHashA, mangledHashB := mangledA.Binding(), mangledB.Binding()
+	if mangledHashA == mangledHashB || mangledHashA != mangledA.Binding() {
+		t.Fatalf("mangled UTF-8 map keys truncated or nondeterministic: a=%x b=%x", mangledHashA, mangledHashB)
+	}
+
+	nilMap := outbox.PublishEventV1{Destination: "D", ImmutableAttributes: nil}
+	emptyMap := outbox.PublishEventV1{Destination: "D", ImmutableAttributes: map[string][]string{}}
+	if nilMap.Binding() == emptyMap.Binding() {
+		t.Fatal("nil map and empty map produced identical bindings")
+	}
+
+	nilSlice := outbox.PublishEventV1{Destination: "D", ImmutableAttributes: map[string][]string{"k": nil}}
+	emptySlice := outbox.PublishEventV1{Destination: "D", ImmutableAttributes: map[string][]string{"k": {}}}
+	if nilSlice.Binding() == emptySlice.Binding() {
+		t.Fatal("nil slice and empty slice produced identical bindings")
+	}
+
+	escaped := outbox.PublishEventV1{
+		Destination:   "D",
+		Subject:       "a<b>c&d\u2028\u2029",
+		PayloadBase64: "YQ==",
+	}
+	wantEscaped := sha256.Sum256([]byte(`{"envelope_version":0,"destination":"D","event_id":"","subject":"a\u003cb\u003ec\u0026d\u2028\u2029","immutable_attributes":null,"payload_base64":"YQ==","payload_sha256":""}`))
+	if got := escaped.Binding(); got != wantEscaped {
+		t.Fatalf("HTML/JS escaped binding = %x, want %x", got, wantEscaped)
 	}
 }

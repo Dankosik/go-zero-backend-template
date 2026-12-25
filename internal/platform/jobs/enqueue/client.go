@@ -2,7 +2,8 @@ package enqueue
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5"
@@ -48,9 +49,9 @@ func (*traceMetadata) InsertMany(ctx context.Context, manyParams []*rivertype.Jo
 }
 
 func mergeMetadata(raw []byte, traceparent, opRef string) []byte {
-	var data map[string]json.RawMessage
+	var data map[string]jsontext.Value
 	if len(raw) == 0 {
-		data = make(map[string]json.RawMessage, 2)
+		data = make(map[string]jsontext.Value, 2)
 	} else if err := json.Unmarshal(raw, &data); err != nil || data == nil {
 		return raw
 	}

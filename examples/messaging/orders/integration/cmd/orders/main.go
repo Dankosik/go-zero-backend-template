@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -30,8 +31,13 @@ func (c config) Validate() error {
 }
 
 func main() {
-	file := flag.String("f", "examples/messaging/orders/etc/orders.yaml", "service configuration")
-	flag.Parse()
+	flags := flag.NewFlagSet("orders", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	file := flags.String("f", "examples/messaging/orders/etc/orders.yaml", "service configuration")
+	if err := flags.Parse(os.Args[1:]); err != nil || flags.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "orders startup or shutdown failed")
+		os.Exit(1)
+	}
 	if err := run(*file); err != nil {
 		if errors.Is(err, web.ErrListen) {
 			fmt.Fprintln(os.Stderr, "orders listen_failed")

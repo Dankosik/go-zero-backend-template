@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"net"
@@ -102,7 +102,10 @@ func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 		if err == nil && reply != private {
 			t.Errorf("successful reply changed: %v", reply)
 		}
-		var event struct{ Method, Code string }
+		var event struct {
+			Method string `json:"method"`
+			Code   string `json:"code"`
+		}
 		if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
 			t.Fatalf("want one event: %v", err)
 		}
