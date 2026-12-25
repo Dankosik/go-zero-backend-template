@@ -37,8 +37,8 @@ require (
 		},
 		{
 			name: "banned_subpath_module",
-			body: "module example.com/backend\n\ngo 1.27.5\n\nrequire github.com/alicebob/miniredis/v2 v2.37.0 // indirect\n",
-			want: "forbidden module github.com/alicebob/miniredis/v2",
+			body: "module example.com/backend\n\ngo 1.27.5\n\nrequire github.com/gogo/protobuf/proto v1.3.2 // indirect\n",
+			want: "forbidden module github.com/gogo/protobuf/proto",
 		},
 		{
 			name: "banned_direct_google_uuid",
@@ -153,9 +153,9 @@ func TestCheckPackageEnforcesPlatformTestHelperBoundary(t *testing.T) {
 			name: "platform_helper_cannot_link_banned_module",
 			pkg: listedPackage{
 				ImportPath: module + "internal/platform/peer/peertest",
-				Deps:       []string{"testing", "github.com/alicebob/miniredis/v2"},
+				Deps:       []string{"testing", "github.com/gogo/protobuf/proto"},
 			},
-			wantErr: "miniredis",
+			wantErr: "gogo/protobuf",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -14,7 +14,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,7 +60,7 @@ func testConfig(t *testing.T) (redis.Config, *x509.Certificate) {
 	}
 	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	return redis.Config{
-		Address: "127.0.0.1:16379", User: "service2_display", MaxConns: 4,
+		Address: "127.0.0.1:16379", User: "service2_cache", MaxConns: 4,
 		CAFile:       testFile(t, "cache CA.pem", string(data)),
 		PasswordFile: testFile(t, "password", filePassword+"\r\n"),
 	}, ca
@@ -66,7 +68,7 @@ func testConfig(t *testing.T) (redis.Config, *x509.Certificate) {
 
 func newClient(t *testing.T, cfg redis.Config) *goredis.Client {
 	t.Helper()
-	client, err := redis.NewClient("service2", cfg)
+	client, err := redis.NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +91,7 @@ func TestNewClientPinsAddressCredentialsAndTrust(t *testing.T) {
 			client := newClient(t, cfg)
 			opts := client.Options()
 			if opts.Network != "tcp" || opts.Addr != cfg.Address || opts.Username != cfg.User || opts.Password != filePassword {
-				t.Fatal("expected the selected address, display role and literal file password")
+				t.Fatal("expected the selected address, role, and literal file password")
 			}
 			if strings.Contains(client.String(), "literal") || strings.Contains(client.String(), cfg.PasswordFile) {
 				t.Fatal("client description disclosed the password or its source")
@@ -101,6 +103,38 @@ func TestNewClientPinsAddressCredentialsAndTrust(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("arbitrary_acl_roles", func(t *testing.T) {
+		for _, user := range []string{"a", "notes_display", "orders-cache", "worker_01", "a" + strings.Repeat("b", 62)} {
+			cfg := base
+			cfg.User = user
+			client := newClient(t, cfg)
+			if client.Options().Username != user {
+				t.Fatalf("username = %q, want %q", client.Options().Username, user)
+			}
+		}
+	})
+
+	t.Run("system_roots", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Symlink(base.CAFile, filepath.Join(dir, "system")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		cfg := base
+		cfg.Address = "valkey.test:16379"
+		cfg.CAFile = "system"
+		client := newClient(t, cfg)
+		wantSystem, err := x509.SystemCertPool()
+		if err != nil {
+			t.Fatal(err)
+		}
+		secure := client.Options().TLSConfig
+		if secure == nil || secure.InsecureSkipVerify || secure.MinVersion < tls.VersionTLS12 ||
+			secure.ServerName != "valkey.test" || !wantSystem.Equal(secure.RootCAs) || roots.Equal(secure.RootCAs) {
+			t.Fatal("CAFile=system did not load host system roots independently of local files")
+		}
+	})
 }
 
 type failedDial struct {
@@ -119,6 +153,64 @@ func (*failedDial) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
 }
 
 func (*failedDial) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+
+type commandHook struct {
+	mu       sync.Mutex
+	commands []string
+	values   map[string]string
+}
+
+func (*commandHook) DialHook(goredis.DialHook) goredis.DialHook {
+	return func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("unexpected dial")
+	}
+}
+
+func (h *commandHook) ProcessHook(goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		if err := ctx.Err(); err != nil {
+			cmd.SetErr(err)
+			return err
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.commands = append(h.commands, cmd.Name())
+		switch c := cmd.(type) {
+		case *goredis.StringCmd:
+			key, _ := c.Args()[1].(string)
+			val, ok := h.values[key]
+			if !ok {
+				c.SetErr(goredis.Nil)
+				return goredis.Nil
+			}
+			c.SetVal(val)
+			return nil
+		case *goredis.StatusCmd:
+			key, _ := c.Args()[1].(string)
+			val, _ := c.Args()[2].(string)
+			h.values[key] = val
+			c.SetVal("OK")
+			return nil
+		case *goredis.IntCmd:
+			key, _ := c.Args()[1].(string)
+			var removed int64
+			if _, ok := h.values[key]; ok {
+				delete(h.values, key)
+				removed = 1
+			}
+			c.SetVal(removed)
+			return nil
+		default:
+			err := errors.New("unexpected command")
+			cmd.SetErr(err)
+			return err
+		}
+	}
+}
+
+func (*commandHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
 	return next
 }
 
@@ -164,58 +256,136 @@ func TestNewClientUsesOneBoundedAttempt(t *testing.T) {
 	if err := large.Get(ctx, "missing").Err(); !errors.Is(err, io.EOF) || dial.calls.Load() != 1 {
 		t.Fatalf("GET returned %v after %d dial attempts", err, dial.calls.Load())
 	}
+
+	t.Run("hook_roundtrip_and_canceled_context", func(t *testing.T) {
+		hooked := newClient(t, cfg)
+		hook := &commandHook{values: map[string]string{}}
+		hooked.AddHook(hook)
+		if err := hooked.Get(ctx, "k").Err(); !errors.Is(err, goredis.Nil) {
+			t.Fatalf("cold GET = %v, want redis.Nil", err)
+		}
+		if err := hooked.Set(ctx, "k", "v", time.Second).Err(); err != nil {
+			t.Fatalf("SET = %v", err)
+		}
+		if got, err := hooked.Get(ctx, "k").Result(); err != nil || got != "v" {
+			t.Fatalf("warm GET = (%q, %v), want (\"v\", nil)", got, err)
+		}
+		if removed, err := hooked.Del(ctx, "k").Result(); err != nil || removed != 1 {
+			t.Fatalf("DEL = (%d, %v), want (1, nil)", removed, err)
+		}
+		canceled, stop := context.WithCancel(t.Context())
+		stop()
+		if err := hooked.Get(canceled, "k").Err(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled GET = %v, want context.Canceled", err)
+		}
+		if !slices.Equal(hook.commands, []string{"get", "set", "get", "del"}) {
+			t.Fatalf("commands = %v, want [get set get del]", hook.commands)
+		}
+	})
+}
+
+func TestNewClientAppliesCustomTimeouts(t *testing.T) {
+	base, _ := testConfig(t)
+
+	t.Run("all_overridden", func(t *testing.T) {
+		cfg := base
+		cfg.PoolTimeoutMillis = 25
+		cfg.DialTimeoutMillis = 250
+		cfg.ReadTimeoutMillis = 300
+		cfg.WriteTimeoutMillis = 180
+		opts := newClient(t, cfg).Options()
+		if opts.PoolTimeout != 25*time.Millisecond || opts.DialTimeout != 250*time.Millisecond ||
+			opts.ReadTimeout != 300*time.Millisecond || opts.WriteTimeout != 180*time.Millisecond {
+			t.Fatalf("unexpected custom timeouts: pool=%v dial=%v read=%v write=%v",
+				opts.PoolTimeout, opts.DialTimeout, opts.ReadTimeout, opts.WriteTimeout)
+		}
+	})
+
+	t.Run("partial_override_preserves_defaults", func(t *testing.T) {
+		cfg := base
+		cfg.ReadTimeoutMillis = 500
+		opts := newClient(t, cfg).Options()
+		if opts.PoolTimeout != 15*time.Millisecond || opts.DialTimeout != 100*time.Millisecond ||
+			opts.ReadTimeout != 500*time.Millisecond || opts.WriteTimeout != 90*time.Millisecond {
+			t.Fatalf("unexpected mixed timeouts: pool=%v dial=%v read=%v write=%v",
+				opts.PoolTimeout, opts.DialTimeout, opts.ReadTimeout, opts.WriteTimeout)
+		}
+	})
+
+	t.Run("max_duration_boundary_accepted", func(t *testing.T) {
+		const maxMillis = math.MaxInt64 / int64(time.Millisecond)
+		cfg := base
+		cfg.PoolTimeoutMillis = maxMillis
+		cfg.DialTimeoutMillis = maxMillis
+		cfg.ReadTimeoutMillis = maxMillis
+		cfg.WriteTimeoutMillis = maxMillis
+		want := time.Duration(maxMillis) * time.Millisecond
+		opts := newClient(t, cfg).Options()
+		if opts.PoolTimeout != want || opts.DialTimeout != want || opts.ReadTimeout != want || opts.WriteTimeout != want {
+			t.Fatalf("max boundary timeouts = (%v, %v, %v, %v), want all %v",
+				opts.PoolTimeout, opts.DialTimeout, opts.ReadTimeout, opts.WriteTimeout, want)
+		}
+	})
 }
 
 func TestNewClientRejectsInvalidConfig(t *testing.T) {
 	base, _ := testConfig(t)
 	dir := t.TempDir()
-	t.Chdir(dir)
-	if err := os.Symlink(base.CAFile, "system"); err != nil {
-		t.Fatal(err)
-	}
-	requireRefusal := func(t *testing.T, owner string, cfg redis.Config) {
+	const canary = "redisConfigSecretCanary91"
+	requireRefusal := func(t *testing.T, cfg redis.Config) {
 		t.Helper()
-		client, err := redis.NewClient(owner, cfg)
+		client, err := redis.NewClient(cfg)
 		if client != nil {
-			client.Close()
+			_ = client.Close()
 		}
 		if client != nil || !errors.Is(err, redis.ErrConfig) {
 			t.Fatalf("NewClient returned handle=%t, err=%v, want only ErrConfig", client != nil, err)
 		}
+		if strings.Contains(err.Error(), canary) {
+			t.Fatalf("error disclosed sensitive input: %q", err.Error())
+		}
 	}
-	for _, owner := range []string{"", "2service", "Upper", strings.Repeat("x", 32)} {
-		cfg := base
-		cfg.User = owner + "_display"
-		requireRefusal(t, owner, cfg)
-	}
-	for _, user := range []string{"", "default", "other_display", "service2_admin"} {
+	for _, user := range []string{"", "2service", "-role", "_role", "Upper", "bad role", "role\n", "a" + strings.Repeat("x", 63)} {
 		cfg := base
 		cfg.User = user
-		requireRefusal(t, "service2", cfg)
+		requireRefusal(t, cfg)
 	}
 	for _, addr := range []string{"", "redis://127.0.0.1:6379"} {
 		cfg := base
 		cfg.Address = addr
-		requireRefusal(t, "service2", cfg)
+		requireRefusal(t, cfg)
 	}
 	for _, limit := range []int{-1, 0} {
 		cfg := base
 		cfg.MaxConns = limit
-		requireRefusal(t, "service2", cfg)
+		requireRefusal(t, cfg)
 	}
 	if math.MaxInt > math.MaxInt32 {
 		cfg := base
 		cfg.MaxConns = math.MaxInt
-		requireRefusal(t, "service2", cfg)
+		requireRefusal(t, cfg)
 	}
-	for _, caPath := range []string{"", "system", testFile(t, "ca.pem", "invalid certificate")} {
+	const overflowMillis = math.MaxInt64/int64(time.Millisecond) + 1
+	for _, bad := range []int64{-1, overflowMillis} {
+		for _, mutate := range []func(*redis.Config){
+			func(c *redis.Config) { c.PoolTimeoutMillis = bad },
+			func(c *redis.Config) { c.DialTimeoutMillis = bad },
+			func(c *redis.Config) { c.ReadTimeoutMillis = bad },
+			func(c *redis.Config) { c.WriteTimeoutMillis = bad },
+		} {
+			cfg := base
+			mutate(&cfg)
+			requireRefusal(t, cfg)
+		}
+	}
+	for _, caPath := range []string{"", filepath.Join(dir, "missing-"+canary), testFile(t, "ca.pem", "invalid "+canary)} {
 		cfg := base
 		cfg.CAFile = caPath
-		requireRefusal(t, "service2", cfg)
+		requireRefusal(t, cfg)
 	}
-	for _, passPath := range []string{"", filepath.Join(dir, "missing"), testFile(t, "empty", "")} {
+	for _, passPath := range []string{"", filepath.Join(dir, "missing-"+canary), testFile(t, "empty-"+canary, "")} {
 		cfg := base
 		cfg.PasswordFile = passPath
-		requireRefusal(t, "service2", cfg)
+		requireRefusal(t, cfg)
 	}
 }

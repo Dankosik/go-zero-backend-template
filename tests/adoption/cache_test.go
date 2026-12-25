@@ -56,16 +56,12 @@ func TestCache(t *testing.T) {
 	t.Run("noCache", func(t *testing.T) {
 		cfg := readNotesConfig(t, l.configPath)
 		cfg.Cache = nil
-		cfg.TrustedClock = false
 		noCacheConfig := l.scratch + "/nocache.yaml"
 		writeNotesConfig(t, noCacheConfig, cfg)
 		app := l.prepareService(t, noCacheConfig)
 		docker(t, "start", app)
 		l.probe(t, "TestNoCache")
-		out := stop(t, app)
-		if !strings.Contains(out, `"outcome":"cache_bypass"`) {
-			t.Fatal("missing cache_bypass outcome in cache-less mode")
-		}
+		stop(t, app)
 	})
 	cache := l.startCache(t)
 	write(t, l.scratch+"/hosts", []byte("127.0.0.1 valkey.test other.test\n"))
@@ -91,7 +87,7 @@ func TestCache(t *testing.T) {
 	t.Run("pause", func(t *testing.T) { l.probe(t, "TestPause") })
 	t.Run("deniedWrites", func(t *testing.T) { l.probe(t, "TestCacheWriteFailure") })
 	t.Run("preview", func(t *testing.T) {
-		l.probe(t, "TestPreview", withRepoBinary(), withSubtests("late_set", "oversized_repair", "contention", "contention/valkey_unavailable", "contention/no_cache", "pools"))
+		l.probe(t, "TestPreview", withRepoBinary(), withSubtests("late_set", "contention", "contention/valkey_unavailable", "contention/no_cache", "pools"))
 	})
 	stop(t, cache)
 	t.Run("outage", func(t *testing.T) {
@@ -150,7 +146,6 @@ func TestCache(t *testing.T) {
 	})
 	stop(t, cache)
 	check(t, probe.StopPostgres(l.pg))
-	counts := map[string]int{}
 	for line := range strings.Lines(logs) {
 		var event struct {
 			Outcome string `json:"outcome"`
@@ -164,17 +159,11 @@ func TestCache(t *testing.T) {
 			if (event.Phase == "commit" || event.Phase == "write") && (event.Outcome == "outcome_unknown" || event.Outcome == "aborted" || event.Outcome == "failed" || event.Outcome == "timeout") {
 				t.Errorf("unexpected write outcome: %s %s", event.Phase, event.Outcome)
 			}
-			counts[event.Outcome]++
-		}
-	}
-	for _, name := range []string{"cache_hit", "cache_empty", "cache_miss", "cache_invalid", "cache_stale", "cache_set", "cache_del", "cache_set_failed", "cache_del_failed", "cache_timeout", "cache_error", "source_start", "source_rejected", "display_capacity"} {
-		if counts[name] == 0 {
-			t.Errorf("missing observed display outcome %s", name)
 		}
 	}
 }
 
-func TestCacheAdoptionExcludesTestServer(t *testing.T) {
+func TestCacheAdoption(t *testing.T) {
 	t.Parallel()
 	root, err := filepath.Abs("../..")
 	check(t, err)
@@ -184,10 +173,10 @@ func TestCacheAdoptionExcludesTestServer(t *testing.T) {
 	for _, file := range []string{"LICENSE", "go.mod", "go.sum", "deploy/valkey.conf"} {
 		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
 	}
-	for _, pkg := range []string{"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "web", "postgres", "redis"} {
+	for _, pkg := range []string{"endpoint", "regfile", "runtime", "secretfile", "strictyaml", "tlsroots", "web", "postgres", "redis"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
-	for _, sub := range [][]string{{"cmd", "notes"}, {"internal", "notes"}} {
+	for _, sub := range [][]string{{"cmd", "notes"}, {"internal", "notes"}, {"etc"}} {
 		dst := append([]string{dir, "services", "notes"}, sub...)
 		src := append([]string{root, "examples", "notes"}, sub...)
 		check(t, os.CopyFS(filepath.Join(dst...), os.DirFS(filepath.Join(src...))))
@@ -195,17 +184,18 @@ func TestCacheAdoptionExcludesTestServer(t *testing.T) {
 	rewriteProduct(t, dir, pathRewrite{old: "example.com/backend/examples/notes", new: "example.org/acme/services/notes"})
 
 	run(t, dir, "go", "mod", "tidy")
-	adoptiontest.Product(t, dir, "github.com/alicebob/miniredis/")
+	adoptiontest.Product(t, dir)
 	run(t, dir, "go", "mod", "verify")
 	verifyAdoptedCommands(t, dir, binDir, []adoptedCommandSpec{
 		{
-			name:       "notes-with-tests",
-			pkg:        "./services/notes/cmd/notes",
-			forbidMods: []string{"github.com/alicebob/miniredis/"},
+			name: "notes-with-tests",
+			pkg:  "./services/notes/cmd/notes",
 		},
 	})
-	adoptiontest.RunGoTestResult(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./internal/platform/redis/..."},
+	adoptiontest.RunGoTestResult(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./internal/platform/redis/...", "./services/notes/..."},
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/redis", Test: "TestNewClientRejectsInvalidConfig"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/redis/display", Test: "TestConfigValidationAndZeroValue"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/redis", Test: "TestNewClientAppliesCustomTimeouts"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/notes/internal/notes", Test: "TestPreviewCacheAside"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/notes/internal/notes", Test: "TestPreviewSingleflightCoalescingAndCancellation"},
 	)
 }

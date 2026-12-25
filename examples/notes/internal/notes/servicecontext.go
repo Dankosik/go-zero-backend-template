@@ -10,15 +10,13 @@ import (
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/redis"
-	"example.com/backend/internal/platform/redis/display"
-	"example.com/backend/internal/platform/runtime"
+	local "example.com/backend/internal/platform/runtime"
 )
 
 type Config struct {
 	local.Config    `yaml:",inline"`
 	Postgres        *postgres.Config `yaml:"Postgres"`
 	Cache           *redis.Config    `yaml:"Cache"`
-	TrustedClock    bool             `yaml:"TrustedClock"`
 	ImmutableSource bool             `yaml:"ImmutableSource"`
 }
 
@@ -42,9 +40,6 @@ func newServiceContext(parent context.Context, c Config, spaceID, actor int64, a
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	if c.Cache == nil && c.TrustedClock {
-		return nil, display.ErrConfig
-	}
 	if c.ImmutableSource {
 		if c.Postgres != nil || c.Cache == nil {
 			return nil, errors.New("immutable source requires cache only")
@@ -66,17 +61,13 @@ func newServiceContext(parent context.Context, c Config, spaceID, actor int64, a
 		}
 	}
 	if c.Cache != nil {
-		cache, err := redis.NewClient("notes", *c.Cache)
+		cache, err := redis.NewClient(*c.Cache)
 		if err != nil {
 			return nil, errors.Join(err, s.Close())
 		}
 		s.cache = cache
 	}
-	preview, err := newPreviewWithDraining(s.Notes, s.cache, c.TrustedClock, draining)
-	if err != nil {
-		return nil, errors.Join(err, s.Close())
-	}
-	s.Preview = preview
+	s.Preview = newPreview(s.Notes, s.cache, draining)
 	return s, nil
 }
 
@@ -93,6 +84,10 @@ func (s *ServiceContext) Ready(parent context.Context) bool {
 }
 
 func (s *ServiceContext) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.Preview.Wait()
 	var err error
 	if s.cache != nil {
 		if err = s.cache.Close(); err != nil {

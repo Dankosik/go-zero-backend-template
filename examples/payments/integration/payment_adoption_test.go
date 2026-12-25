@@ -90,7 +90,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 	check(t, err)
 
 	runInDir(t, dir, "go", "mod", "tidy")
-	adoptiontest.Product(t, dir, "github.com/nats-io/", "golang.org/x/oauth2", "github.com/alicebob/miniredis/")
+	adoptiontest.Product(t, dir, "github.com/nats-io/", "golang.org/x/oauth2")
 	runInDir(t, dir, "go", "mod", "verify")
 
 	testResult := adoptiontest.RunGoTestResult(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./..."},
@@ -167,12 +167,12 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		outBin := filepath.Join(binDir, b.name)
 		runInDir(t, dir, "go", "build", "-mod=readonly", "-o", outBin, b.pkg)
 		modules := adoptiontest.Binary(t, outBin)
-		modules.Reject(t, "github.com/nats-io/", "github.com/alicebob/miniredis/")
+		modules.Reject(t, "github.com/nats-io/")
 		if modules.Has("github.com/pressly/goose/v3") != (b.name == "payments-migrate") {
 			t.Fatalf("unexpected Goose dependency in %s", b.name)
 		}
 		deps := adoptiontest.Paths(strings.Fields(runInDir(t, dir, "go", "list", "-mod=readonly", "-deps", b.pkg)))
-		deps.Reject(t, "example.com/backend", "example.com/backend/", "github.com/nats-io/", "github.com/alicebob/miniredis/")
+		deps.Reject(t, "example.com/backend", "example.com/backend/", "github.com/nats-io/")
 		if b.name != "payments-migrate" {
 			deps.Reject(t, "github.com/pressly/goose/v3", "github.com/pressly/goose/v3/")
 		}

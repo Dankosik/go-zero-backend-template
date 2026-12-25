@@ -36,10 +36,7 @@ func assertProblem(t *testing.T, w *httptest.ResponseRecorder, wantStatus int, w
 }
 
 func TestReadHTTP(t *testing.T) {
-	view, err := NewPreview(Notes{SpaceID: 1}, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	view := NewPreview(Notes{SpaceID: 1}, nil)
 	allow := true
 	s := &ServiceContext{
 		Notes:   Notes{SpaceID: 1},

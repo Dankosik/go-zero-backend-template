@@ -1,3 +1,5 @@
+// Package redis builds fail-closed Valkey/Redis clients with verified TLS,
+// explicit ACL credentials, bounded connection pools, and per-operation timeouts.
 package redis
 
 import (
@@ -16,28 +18,70 @@ import (
 	"example.com/backend/internal/platform/tlsroots"
 )
 
+const (
+	defaultPoolTimeout  = 15 * time.Millisecond
+	defaultDialTimeout  = 100 * time.Millisecond
+	defaultReadTimeout  = 120 * time.Millisecond
+	defaultWriteTimeout = 90 * time.Millisecond
+	maxTimeoutMillis    = math.MaxInt64 / int64(time.Millisecond)
+)
+
+// Config defines connection, ACL credential, TLS trust, pool, and timeout
+// settings for a Valkey/Redis client.
+//
+// CAFile accepts either "system" for host root certificates or a regular PEM
+// file path. User must be a valid ACL role name (^[a-z][a-z0-9_-]{0,62}$) and
+// MaxConns must be between 1 and math.MaxInt32. Zero timeout fields use safe
+// defaults (15ms pool, 100ms dial, 120ms read, 90ms write); negative or
+// overflowing values fail closed with ErrConfig.
 type Config struct {
-	Address      string `yaml:"Address"`
-	User         string `yaml:"User"`
-	PasswordFile string `yaml:"PasswordFile"`
-	CAFile       string `yaml:"CAFile"`
-	MaxConns     int    `yaml:"MaxConns"`
+	Address            string `yaml:"Address"`
+	User               string `yaml:"User"`
+	PasswordFile       string `yaml:"PasswordFile"`
+	CAFile             string `yaml:"CAFile"`
+	MaxConns           int    `yaml:"MaxConns"`
+	PoolTimeoutMillis  int64  `yaml:"PoolTimeoutMillis"`
+	DialTimeoutMillis  int64  `yaml:"DialTimeoutMillis"`
+	ReadTimeoutMillis  int64  `yaml:"ReadTimeoutMillis"`
+	WriteTimeoutMillis int64  `yaml:"WriteTimeoutMillis"`
 }
 
 var (
+	// ErrConfig reports invalid client settings, trust roots, or secret files.
 	ErrConfig = errors.New("redis_config")
-	ownerName = regexp.MustCompile("^[a-z][a-z0-9]{0,30}$")
+	roleName  = regexp.MustCompile("^[a-z][a-z0-9_-]{0,62}$")
 )
 
-func NewClient(owner string, cfg Config) (*goredis.Client, error) {
-	if !ownerName.MatchString(owner) || cfg.User != owner+"_display" || cfg.MaxConns < 1 || cfg.MaxConns > math.MaxInt32 {
+func timeoutOrDefault(ms int64, fallback time.Duration) (time.Duration, bool) {
+	if ms == 0 {
+		return fallback, true
+	}
+	if ms < 0 || ms > maxTimeoutMillis {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
+
+// NewClient validates cfg and returns a lazy RESP3 go-redis client configured
+// with verified TLS 1.2+, explicit ACL credentials, single-attempt execution,
+// bounded pools, and context-aware deadlines. Callers must Close the returned
+// client when finished.
+func NewClient(cfg Config) (*goredis.Client, error) {
+	if !roleName.MatchString(cfg.User) || cfg.MaxConns < 1 || cfg.MaxConns > math.MaxInt32 {
+		return nil, ErrConfig
+	}
+	poolTimeout, okPool := timeoutOrDefault(cfg.PoolTimeoutMillis, defaultPoolTimeout)
+	dialTimeout, okDial := timeoutOrDefault(cfg.DialTimeoutMillis, defaultDialTimeout)
+	readTimeout, okRead := timeoutOrDefault(cfg.ReadTimeoutMillis, defaultReadTimeout)
+	writeTimeout, okWrite := timeoutOrDefault(cfg.WriteTimeoutMillis, defaultWriteTimeout)
+	if !okPool || !okDial || !okRead || !okWrite {
 		return nil, ErrConfig
 	}
 	host, _, err := endpoint.Target(cfg.Address)
-	if err != nil || cfg.CAFile == "system" {
+	if err != nil {
 		return nil, ErrConfig
 	}
-	roots, err := tlsroots.LoadFile(cfg.CAFile)
+	roots, err := tlsroots.Load(cfg.CAFile)
 	if err != nil {
 		return nil, ErrConfig
 	}
@@ -66,9 +110,9 @@ func NewClient(owner string, cfg Config) (*goredis.Client, error) {
 		MaxActiveConns:           cfg.MaxConns,
 		MaxConcurrentDials:       min(2, cfg.MaxConns),
 		PipelinePoolSize:         -1,
-		PoolTimeout:              15 * time.Millisecond,
-		DialTimeout:              100 * time.Millisecond,
-		ReadTimeout:              120 * time.Millisecond,
-		WriteTimeout:             90 * time.Millisecond,
+		PoolTimeout:              poolTimeout,
+		DialTimeout:              dialTimeout,
+		ReadTimeout:              readTimeout,
+		WriteTimeout:             writeTimeout,
 	}), nil
 }
