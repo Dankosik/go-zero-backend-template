@@ -95,7 +95,11 @@ if shard is not None:
     args = [*args, *shard_args]
 else:
     if "./..." in args:
-        required_packages.update({"tests/contract", "internal/platform/postgres", "examples/invitations/internal/svc"})
+        prefix = module + "/"
+        required_packages.update(
+            path.removeprefix(prefix) for path in list_packages([]) if path.startswith(prefix + "internal/platform/")
+        )
+        required_packages.update({"tests/contract", "examples/invitations/internal/svc"})
         if "-tags=integration" in args or "integration" in args:
             required_packages.update(
                 {"tests/adoption", "tests/authentication", "tests/e2e", "tests/integration/jetstream"}

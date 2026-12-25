@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/build/constraint"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strings"
@@ -16,6 +19,10 @@ const module = "example.com/backend/"
 
 func main() {
 	ctx := context.Background()
+	if err := checkTestBuildTags("."); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	for _, target := range [][]string{nil, {"GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0"}} {
 		if err := check(ctx, target); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -205,4 +212,95 @@ func forbidden(from, to string) bool {
 	return owner != other &&
 		!strings.HasPrefix(to, "examples/rpc/gen/") &&
 		!strings.HasPrefix(to, "examples/payments/events/gen/")
+}
+
+func checkTestBuildTags(root string) error {
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	return fs.WalkDir(dir.FS(), ".", func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			name := entry.Name()
+			if name != "." && (strings.HasPrefix(name, ".") || name == "vendor" || name == "node_modules") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(entry.Name(), "_test.go") {
+			return nil
+		}
+		return checkTestFileBuildTags(dir, path)
+	})
+}
+
+func checkTestFileBuildTags(dir *os.Root, path string) error {
+	file, err := dir.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	for lineNum := 1; scanner.Scan(); lineNum++ {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if constraint.IsPlusBuild(line) {
+			return fmt.Errorf("%s:%d: use //go:build instead of // +build", path, lineNum)
+		}
+		if constraint.IsGoBuild(line) {
+			expr, err := constraint.Parse(line)
+			if err != nil {
+				return fmt.Errorf("%s:%d: invalid build tag: %w", path, lineNum, err)
+			}
+			if err := checkBuildExpr(path, lineNum, expr); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "//") {
+			continue
+		}
+		break
+	}
+	return scanner.Err()
+}
+
+func checkBuildExpr(path string, lineNum int, expr constraint.Expr) error {
+	switch e := expr.(type) {
+	case *constraint.AndExpr:
+		if err := checkBuildExpr(path, lineNum, e.X); err != nil {
+			return err
+		}
+		return checkBuildExpr(path, lineNum, e.Y)
+	case *constraint.OrExpr:
+		if err := checkBuildExpr(path, lineNum, e.X); err != nil {
+			return err
+		}
+		return checkBuildExpr(path, lineNum, e.Y)
+	case *constraint.NotExpr:
+		return checkBuildExpr(path, lineNum, e.X)
+	case *constraint.TagExpr:
+		if !allowedTestBuildTag(e.Tag) {
+			return fmt.Errorf("%s:%d: unregistered test build tag %q", path, lineNum, e.Tag)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s:%d: unexpected build constraint %T", path, lineNum, expr)
+	}
+}
+
+func allowedTestBuildTag(tag string) bool {
+	switch tag {
+	case "integration", "keycloak", "unix", "linux", "darwin":
+		return true
+	default:
+		return false
+	}
 }

@@ -16,6 +16,22 @@ Inspect both caller responses and durable state after every failure, paired with
 * **Layout:** Keep portable tests beside implementation, example-specific DB/issuer/fault checks in `integration/` and [shared fixtures](fixtures/) in harnesses only. Cross-boundary suites: [authentication](authentication/) (Bearer + browser sessions), [contract](contract/), [integration](integration/), [end-to-end](e2e/), [resilience](resilience/), [compatibility](compatibility/).
 * **Disposable boundary:** Local Docker/loopback checks verify single-host behavior on synthetic inputs; they do not qualify target hosts, production capacity/SLOs, HA failover, ingress drain, live observability/alerts or deployment handoff ([messaging qualification](../docs/architecture/messaging/qualification.md), [roadmap](../docs/roadmap.md#current-state)).
 
+## Test design and placement
+
+Give each invariant one owner at the real boundary that makes the promise. Keep a test only if a plausible bug in handwritten production code turns it red and slips past the owning layer (Deletion Test and Mutation Mental Test).
+
+| Layer | Owns | Do not duplicate here |
+| --- | --- | --- |
+| `internal/platform/<pkg>` | Standalone Docker-free contract of the package itself for [ADR 003](../docs/decisions/003-distribution.md) copy-out (every platform package must pass untagged `just test`). | Harness imports (`tests/fixtures/`), cross-service flows. |
+| `examples/<svc>` | Example business rules, SQL schema, role grants and wiring. | Platform matrices (`providerhttp`, `recovery`, `jobs`, `mail/resend`, `outbox/relay`, `delegation`, `tlsroots`, `secretfile`), checked-in YAML echo tests or past-revision upgrade rehearsals (ADR 003). |
+| `tests/{contract,authentication,integration,e2e,messaging/database,resilience}` | Cross-boundary and cross-process contracts (`tests/e2e` runs real processes only). | Direct DB calls in `tests/e2e`; unit validation via spawned binaries when an in-process check covers the same contract. |
+| `tests/adoption` | ADR 003 copy/build/regeneration recipes and container boundaries (`deploy/`, restarts, signals, rollouts). | Example business suites or self-tests of `tests/fixtures/` / `probe/` helpers. |
+
+* **Falsifiable assertions:** Pair every negative or guard test with a positive control so an unconditional refusal fails red. For redaction checks, include alphanumeric, UUID, `Bearer` and JWT canaries rather than markers relying on `@`, `.` or `:`.
+* **Real seams, no theater:** Keep `ctx` live until the code under test runs; exercise TLS/protection through `web.NewProtected` rather than `httptest.NewTLSServer` bypasses; avoid testing stdlib, generated code or harness fixtures without exercising production code (outside unit tests of shared harnesses under `tests/fixtures/`).
+* **Shared containers and deterministic waits:** Share one disposable PostgreSQL/NATS/Valkey cluster per integration file or package with isolated data instead of spinning up a cluster per test. Synchronize async callbacks and background states (such as `nats.ErrorHandler`, `ConsumerInfo` or telemetry export) with explicit barriers or state polling instead of fixed `time.Sleep`.
+* **Registered build tags only:** Use only `integration`, `keycloak` or OS tags (`unix`/`linux`/`darwin`) in `*_test.go` ([`check_boundaries.go`](../dev/check_boundaries.go) rejects unregistered tags so suites cannot go silent outside CI).
+
 ## Minimum failure matrix
 
 Includes implemented checks, future targets and deployment-only evidence.

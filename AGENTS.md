@@ -13,10 +13,10 @@
 
 ## Engineering skills
 
-Before writing or editing Go, all agents and subagents must read and apply `production-go:go-coder` and its applicable references and skills.
+Before writing or editing Go or Go tests, all agents and subagents must read and apply `production-go:go-coder`, `production-go:go-testing`, and their applicable references and skills.
 
 ## Repository rules
 
 * Keep only lasting rules here. Write project materials in English; distinguish results from plans in the user’s language.
 * Keep `main` read-only during development. Isolate each writer, follow the [branch workflow](docs/development/contributing.md#branches-and-parallel-agents) and publish or merge only when authorized.
-* Follow [implementation and verification rules](docs/development/contributing.md#implementation-and-verification) for module changes.
+* Follow [implementation and verification rules](docs/development/contributing.md#implementation-and-verification) for module changes and [test design and placement rules](tests/README.md#test-design-and-placement) before adding or editing tests.
