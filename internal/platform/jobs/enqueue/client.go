@@ -24,12 +24,16 @@ const InsertAccess = `has_sequence_privilege('app.river_job_id_seq', 'USAGE')
 		FROM unnest(ARRAY['id','args','created_at','kind','max_attempts','metadata','priority',
 			'queue','scheduled_at','state','tags','unique_key','unique_states']) AS col)`
 
+func TracePlugin() rivertype.Plugin {
+	return river.JobInsertMiddlewareFunc(injectTraceMetadata)
+}
+
 func NewInserter() (*river.Client[pgx.Tx], error) {
 	return river.NewClient(riverpgxv5.New(nil), &river.Config{
 		Schema:      "app",
 		MaxAttempts: MaxAttempts,
 		Logger:      slog.New(slog.DiscardHandler),
-		Plugins:     []rivertype.Plugin{river.JobInsertMiddlewareFunc(injectTraceMetadata)},
+		Plugins:     []rivertype.Plugin{TracePlugin()},
 	})
 }
 

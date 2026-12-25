@@ -28,7 +28,7 @@ func StartCountingProxy(t *testing.T, target string) *CountingProxy {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pCtx, pCancel := context.WithCancel(context.Background())
+	pCtx, pCancel := context.WithCancel(t.Context())
 	p := &CountingProxy{
 		ln:     ln,
 		cancel: pCancel,

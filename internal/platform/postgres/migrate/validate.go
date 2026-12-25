@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	pg_query "github.com/pganalyze/pg_query_go/v6"
 	pgquery "github.com/wasilibs/go-pgquery"
 )
@@ -163,23 +164,7 @@ func formatAppIndex(name string) (string, bool) {
 	if name == "" {
 		return "", false
 	}
-	if isSimpleSQLIdent(name) {
-		return "app." + name, true
-	}
-	return `app."` + strings.ReplaceAll(name, `"`, `""`) + `"`, true
-}
-
-func isSimpleSQLIdent(name string) bool {
-	if name[0] < 'a' || name[0] > 'z' {
-		return false
-	}
-	for i := 1; i < len(name); i++ {
-		c := name[i]
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
-			return false
-		}
-	}
-	return true
+	return pgx.Identifier{"app", name}.Sanitize(), true
 }
 
 func validateOrdinarySection(sql string, tokens []*pg_query.ScanToken) bool {

@@ -15,6 +15,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -147,23 +148,27 @@ func waitBlocked(t *testing.T, admin *pgxpool.Pool, holderPID uint32, waiterRole
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	for {
+	pending := errors.New("waiting for lock")
+	earlyReturn := errors.New("contender completed without waiting on holder lock")
+	if _, err := backoff.Retry(ctx, func() (struct{}, error) {
 		var waiting bool
-		err := admin.QueryRow(ctx, `SELECT EXISTS (
+		if err := admin.QueryRow(ctx, `SELECT EXISTS (
 			SELECT FROM pg_stat_activity
 			WHERE usename = $2 AND pid <> $1 AND $1 = ANY(pg_blocking_pids(pid))
-		)`, holderPID, waiterRole).Scan(&waiting)
-		if err != nil {
-			t.Fatal(err)
+		)`, holderPID, waiterRole).Scan(&waiting); err != nil {
+			return struct{}{}, backoff.Permanent(err)
 		}
 		if waiting {
-			return
+			return struct{}{}, nil
 		}
 		select {
 		case <-done:
-			t.Fatal("contender completed without waiting on holder lock")
-		case <-time.After(5 * time.Millisecond):
+			return struct{}{}, backoff.Permanent(earlyReturn)
+		default:
+			return struct{}{}, pending
 		}
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatal(err)
 	}
 }
 

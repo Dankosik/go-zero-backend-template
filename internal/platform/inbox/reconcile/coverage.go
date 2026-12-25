@@ -84,8 +84,7 @@ func (p *scan) complete(ctx context.Context, prior coverage, final *js.StreamInf
 	}
 	slices.Sort(pending)
 	if !earliest.IsZero() {
-		deadline := earliest.Add(final.Config.MaxAge)
-		p.report.EarliestDeadline = &deadline
+		p.report.EarliestDeadline = new(earliest.Add(final.Config.MaxAge))
 	}
 	p.report.Pending = len(pending)
 	return inbox.Transact(ctx, p.pool, func(tx pgx.Tx) error {

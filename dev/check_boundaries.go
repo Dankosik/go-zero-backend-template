@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json/jsontext"
@@ -373,10 +372,10 @@ func checkGoTree(dir *os.Root) error {
 }
 
 func checkTestFileBuildTags(path string, data []byte) error {
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	for lineNum := 1; scanner.Scan(); lineNum++ {
-		line := strings.TrimSpace(scanner.Text())
+	lineNum := 0
+	for raw := range bytes.Lines(data) {
+		lineNum++
+		line := strings.TrimSpace(string(raw))
 		if line == "" {
 			continue
 		}
@@ -398,7 +397,7 @@ func checkTestFileBuildTags(path string, data []byte) error {
 		}
 		break
 	}
-	return scanner.Err()
+	return nil
 }
 
 func checkBuildExpr(path string, lineNum int, expr constraint.Expr) error {

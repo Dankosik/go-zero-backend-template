@@ -146,8 +146,8 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 }
 
 func TestNewProtectedAPIFailsClosedOnInvalidInputs(t *testing.T) {
-	oidcSrv := httptest.NewTLSServer(http.NotFoundHandler())
-	defer oidcSrv.Close()
+	oidcSrv := httptest.NewTestServer(t, http.NotFoundHandler())
+	oidcSrv.StartTLS()
 	roots := x509.NewCertPool()
 	roots.AddCert(oidcSrv.Certificate())
 	trust, err := identity.NewTrust(identity.Config{

@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
@@ -75,9 +75,7 @@ func TestObservePool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	var logs bytes.Buffer
-	defer logx.SetWriter(logx.Reset())
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := logtest.NewCollector(t)
 	_, cause := postgres.Classify(ctx, &pgconn.PgError{
 		Code: "42501", Message: "secret@example.test", Detail: "SELECT secret",
 	})
@@ -134,9 +132,7 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 	}
 	defer pool.Close()
 
-	var logs bytes.Buffer
-	defer logx.SetWriter(logx.Reset())
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := logtest.NewCollector(t)
 
 	sentinel := errors.New("mapped_unavailable")
 	commitMapped := errors.New("mapped_commit")
@@ -223,11 +219,8 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 }
 
 func TestObservePoolAndOperationMetrics(t *testing.T) {
+	logtest.Discard(t)
 	reader := oteltest.RecordMetrics(t)
-
-	var logs bytes.Buffer
-	defer logx.SetWriter(logx.Reset())
-	logx.SetWriter(logx.NewWriter(&logs))
 
 	ctx, cfg, _ := testConfig(t)
 	pool, err := postgres.NewPool(ctx, "ledger2", cfg)

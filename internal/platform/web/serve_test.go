@@ -77,17 +77,17 @@ func TestShutdownServerBoundsStuckHandler(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		close(entered)
 		<-release
 	}))
-	defer srv.Close()
 	defer close(release)
+	client := srv.Client()
 
 	reqDone := make(chan struct{})
 	go func() {
 		defer close(reqDone)
-		resp, err := srv.Client().Get(srv.URL)
+		resp, err := client.Get(srv.URL)
 		if err == nil {
 			_ = resp.Body.Close()
 		}

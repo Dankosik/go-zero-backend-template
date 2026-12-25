@@ -166,8 +166,8 @@ func TestLocalRunValidationStartupAccessAndConfig(t *testing.T) {
 	})
 
 	t.Run("run_with_config_validates_mail_before_check_access", func(t *testing.T) {
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		defer srv.Close()
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.StartTLS()
 		dir := t.TempDir()
 		caPath := filepath.Join(dir, "ca.crt")
 		keyPath := filepath.Join(dir, "api_key")
@@ -223,8 +223,8 @@ func TestMainDefaultConfigFlagFAndMissingCallbacks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	defer srv.Close()
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	srv.StartTLS()
 
 	dir := t.TempDir()
 	caPath := filepath.Join(dir, "ca.crt")
@@ -315,11 +315,11 @@ Mail:
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), exe)
-			cmd.Env = append(append([]string(nil), baseEnv...),
-				"RESENDWORKER_TEST_MAIN="+tc.mode,
-				"RESENDWORKER_TEST_DEFAULT_CONFIG="+tc.defaultCfg,
-				"RESENDWORKER_TEST_CONFIG="+tc.flagCfg,
-			)
+			cmd.Env = slices.Concat(baseEnv, []string{
+				"RESENDWORKER_TEST_MAIN=" + tc.mode,
+				"RESENDWORKER_TEST_DEFAULT_CONFIG=" + tc.defaultCfg,
+				"RESENDWORKER_TEST_CONFIG=" + tc.flagCfg,
+			})
 			out, runErr := cmd.CombinedOutput()
 			if runErr == nil || !strings.Contains(string(out), tc.wantStderr) {
 				t.Fatalf("%s: got err=%v out=%q, want stderr containing %q", tc.name, runErr, out, tc.wantStderr)

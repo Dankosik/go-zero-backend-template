@@ -4,10 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,20 +22,20 @@ import (
 	"github.com/yuin/goldmark"
 	mdast "github.com/yuin/goldmark/ast"
 	mdtext "github.com/yuin/goldmark/text"
-	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.yaml.in/yaml/v2"
 	"google.golang.org/grpc"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
+	"example.com/backend/internal/platform/jobs/jobstest"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -293,24 +290,14 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 	return usage
 }
 
-func emitPlatformMetricsSchema(t *testing.T, root string) map[string]map[string]bool {
+func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 	t.Helper()
-	prevMP := otel.GetMeterProvider()
-	prevWriter := logx.Reset()
-	logx.SetWriter(logx.NewWriter(io.Discard))
-	reader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	otel.SetMeterProvider(mp)
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prevMP)
-		if err := mp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Error(err)
-		}
-		logx.SetWriter(prevWriter)
-	})
+	logtest.Discard(t)
+	reader := oteltest.RecordMetrics(t)
 
 	emitWebMetrics(t)
 	emitRPCMetrics(t)
+	jobstest.EmitAttemptMetrics(t.Context())
 	stopPool := emitPostgresMetrics(t)
 	defer stopPool()
 
@@ -383,16 +370,11 @@ func emitPlatformMetricsSchema(t *testing.T, root string) map[string]map[string]
 		"db_pool_connections",
 		"db_pool_acquire_canceled_total",
 		"db_pool_empty_wait_seconds_total",
+		"jobs_attempts_total",
+		"jobs_attempt_duration_seconds_bucket",
 	} {
 		if schema[required] == nil {
 			t.Fatalf("live platform emission did not produce %s", required)
-		}
-	}
-
-	jobsSchema := extractJobsMetricsSchema(t, filepath.Join(root, "internal", "platform", "jobs", "client.go"))
-	for metricName, labels := range jobsSchema {
-		for label := range labels {
-			addLabels(metricName, label)
 		}
 	}
 
@@ -500,132 +482,6 @@ func emitPostgresMetrics(t *testing.T) func() {
 	return stopPool
 }
 
-func extractJobsMetricsSchema(t *testing.T, filePath string) map[string]map[string]bool {
-	t.Helper()
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filePath, nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	type instrumentMeta struct {
-		name        string
-		isHistogram bool
-	}
-	instruments := map[string]instrumentMeta{}
-	schema := map[string]map[string]bool{}
-	addLabel := func(name, label string) {
-		if schema[name] == nil {
-			schema[name] = map[string]bool{"job": true, "instance": true}
-		}
-		if label != "" {
-			schema[name][label] = true
-		}
-	}
-
-	ast.Inspect(file, func(n ast.Node) bool {
-		assign, ok := n.(*ast.AssignStmt)
-		if !ok || len(assign.Lhs) == 0 || len(assign.Rhs) != 1 {
-			return true
-		}
-		call, ok := assign.Rhs[0].(*ast.CallExpr)
-		if !ok || len(call.Args) == 0 {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		var isHist bool
-		switch sel.Sel.Name {
-		case "Int64Counter", "Float64Counter", "Int64ObservableCounter", "Float64ObservableCounter", "Int64ObservableGauge":
-			isHist = false
-		case "Float64Histogram", "Int64Histogram":
-			isHist = true
-		default:
-			return true
-		}
-		lit, ok := call.Args[0].(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
-			return true
-		}
-		metricName, err := strconv.Unquote(lit.Value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lhsIdent, ok := assign.Lhs[0].(*ast.Ident)
-		if !ok {
-			return true
-		}
-		instruments[lhsIdent.Name] = instrumentMeta{name: metricName, isHistogram: isHist}
-		if isHist {
-			addLabel(metricName+"_bucket", "le")
-			addLabel(metricName+"_sum", "")
-			addLabel(metricName+"_count", "")
-		} else {
-			addLabel(metricName, "")
-		}
-		return true
-	})
-
-	ast.Inspect(file, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || (sel.Sel.Name != "Add" && sel.Sel.Name != "Record") {
-			return true
-		}
-		recvSel, ok := sel.X.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		meta, found := instruments[recvSel.Sel.Name]
-		if !found {
-			return true
-		}
-		for _, arg := range call.Args {
-			withAttrs, ok := arg.(*ast.CallExpr)
-			if !ok {
-				continue
-			}
-			fnSel, ok := withAttrs.Fun.(*ast.SelectorExpr)
-			if !ok || fnSel.Sel.Name != "WithAttributes" {
-				continue
-			}
-			for _, attrExpr := range withAttrs.Args {
-				attrCall, ok := attrExpr.(*ast.CallExpr)
-				if !ok || len(attrCall.Args) == 0 {
-					continue
-				}
-				keyLit, ok := attrCall.Args[0].(*ast.BasicLit)
-				if !ok || keyLit.Kind != token.STRING {
-					continue
-				}
-				key, err := strconv.Unquote(keyLit.Value)
-				if err != nil {
-					t.Fatal(err)
-				}
-				promKey := strings.ReplaceAll(key, ".", "_")
-				if meta.isHistogram {
-					addLabel(meta.name+"_bucket", promKey)
-					addLabel(meta.name+"_sum", promKey)
-					addLabel(meta.name+"_count", promKey)
-				} else {
-					addLabel(meta.name, promKey)
-				}
-			}
-		}
-		return true
-	})
-
-	if schema["jobs_attempts_total"] == nil || schema["jobs_attempt_duration_seconds_bucket"] == nil {
-		t.Fatalf("failed extracting jobs metrics from %s: got %v", filePath, schema)
-	}
-	return schema
-}
-
 func validatePromQLAgainstSchema(t *testing.T, origin, expr string, schema map[string]map[string]bool, alertRules map[string]bool) promExprUsage {
 	t.Helper()
 	usage := parsePromQLExpr(t, expr)
@@ -656,9 +512,7 @@ func validatePromQLAgainstSchema(t *testing.T, origin, expr string, schema map[s
 			t.Errorf("%s references unemitted metric %q", origin, metricName)
 			continue
 		}
-		for k := range allowed {
-			unionLabels[k] = true
-		}
+		maps.Copy(unionLabels, allowed)
 		for label := range labels {
 			if !allowed[label] {
 				t.Errorf("%s references unknown label %q on metric %q (emitted labels: %v)", origin, label, metricName, allowed)
@@ -688,7 +542,7 @@ func validatePromQLAgainstSchema(t *testing.T, origin, expr string, schema map[s
 
 func TestOperationsArtifactsContract(t *testing.T) {
 	root := filepath.Join("..", "..")
-	schema := emitPlatformMetricsSchema(t, root)
+	schema := emitPlatformMetricsSchema(t)
 	rulesDoc := readPrometheusRules(t, root)
 	if len(rulesDoc.Groups) != 1 || len(rulesDoc.Groups[0].Rules) == 0 {
 		t.Fatalf("missing application diagnostics rules: %+v", rulesDoc.Groups)
@@ -830,9 +684,7 @@ func TestOperationsArtifactsContract(t *testing.T) {
 				usage := validatePromQLAgainstSchema(t, p.Title+"/"+tgt.RefID, tgt.Expr, schema, alertRules)
 				allowedLegend := map[string]bool{}
 				if len(usage.groupByLabels) > 0 {
-					for lbl := range usage.groupByLabels {
-						allowedLegend[lbl] = true
-					}
+					maps.Copy(allowedLegend, usage.groupByLabels)
 				} else {
 					for metricName := range usage.metrics {
 						if metricName == "ALERTS" {
@@ -840,15 +692,11 @@ func TestOperationsArtifactsContract(t *testing.T) {
 								allowedLegend[lbl] = true
 							}
 							for alertName := range usage.alertNames {
-								for lbl := range alertRuleLabels[alertName] {
-									allowedLegend[lbl] = true
-								}
+								maps.Copy(allowedLegend, alertRuleLabels[alertName])
 							}
 							continue
 						}
-						for lbl := range schema[metricName] {
-							allowedLegend[lbl] = true
-						}
+						maps.Copy(allowedLegend, schema[metricName])
 					}
 				}
 				for _, match := range legendVarPattern.FindAllStringSubmatch(tgt.LegendFormat, -1) {

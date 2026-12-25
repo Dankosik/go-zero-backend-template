@@ -45,6 +45,10 @@ type PublishEventV1 struct {
 
 func (PublishEventV1) Kind() string { return Kind }
 
+func (PublishEventV1) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: Queue}
+}
+
 func New(destination string, msg event.Message) (PublishEventV1, error) {
 	id, err := event.Parse(msg)
 	if err != nil {
@@ -170,7 +174,7 @@ func recordWithIdentity(ctx context.Context, tx pgx.Tx, client *river.Client[pgx
 }
 
 func insert(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], pub PublishEventV1) (int64, error) {
-	result, err := client.InsertTx(ctx, tx, pub, &river.InsertOpts{Queue: Queue})
+	result, err := client.InsertTx(ctx, tx, pub, nil)
 	if err != nil {
 		return 0, err
 	}

@@ -679,8 +679,7 @@ func TestServerDrainPreservesInFlightAndRefusesNew(t *testing.T) {
 	addr := freeTestAddr(t)
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	unblock := sync.OnceFunc(func() { close(release) })
 	var probeCalls atomic.Int32
 
 	srv, err := NewServer("drain", local.Config{
@@ -1095,8 +1094,7 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 func TestServerMaxConcurrentStreamsAndOverload(t *testing.T) {
 	logtest.Discard(t)
 	entered, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
 	var calls atomic.Int32
 	conn, _ := startLocalWorkServer(t, "overload", 1, func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {

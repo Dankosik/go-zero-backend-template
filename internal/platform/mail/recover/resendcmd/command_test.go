@@ -49,7 +49,7 @@ func TestConfigHandlerVerifyClosesIdleConnectionAndPreservesErrors(t *testing.T)
 	t.Run("verify_closes_idle_connection_after_lookup", func(t *testing.T) {
 		closedCh := make(chan struct{}, 4)
 		var getHits, postHits atomic.Int32
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet {
 				postHits.Add(1)
 				w.WriteHeader(http.StatusMethodNotAllowed)
@@ -71,7 +71,6 @@ func TestConfigHandlerVerifyClosesIdleConnectionAndPreservesErrors(t *testing.T)
 			}
 		}
 		srv.StartTLS()
-		t.Cleanup(srv.Close)
 
 		ca := writeCA(t, srv)
 		cfg := resendcmd.Config{
@@ -115,14 +114,14 @@ func TestConfigHandlerVerifyClosesIdleConnectionAndPreservesErrors(t *testing.T)
 
 	t.Run("aborted_get_verify_returns_unavailable_with_zero_posts", func(t *testing.T) {
 		var getHits, postHits atomic.Int32
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet {
 				getHits.Add(1)
 				panic(http.ErrAbortHandler)
 			}
 			postHits.Add(1)
 		}))
-		t.Cleanup(srv.Close)
+		srv.StartTLS()
 
 		cfg := resendcmd.Config{
 			OperatorMail: &resend.Config{
@@ -149,14 +148,14 @@ func TestConfigHandlerVerifyClosesIdleConnectionAndPreservesErrors(t *testing.T)
 		if resendcmd.NewVerifier(nil) != nil {
 			t.Fatal("NewVerifier(nil) must return nil")
 		}
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer "+opSecret {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
 			_, _ = w.Write([]byte(`{"id":"email-nv-1","last_event":"delivered","created_at":"2026-12-22T00:00:00Z","tags":[{"name":"delivery_id","value":"` + deliveryID + `"}]}`))
 		}))
-		t.Cleanup(srv.Close)
+		srv.StartTLS()
 
 		opClient, err := resend.New(resend.Config{
 			BaseURL:    srv.URL,

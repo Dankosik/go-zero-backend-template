@@ -109,7 +109,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .tools/bin
-          key: tools-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'dev/tools/go.mod', 'dev/tools/go.sum', 'dev/tools.sh') }}
+          key: tools-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'dev/tools/go.mod', 'dev/tools/go.sum') }}
       - name: Scan changes for secrets
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
@@ -119,7 +119,7 @@ jobs:
           --log-opts="${BASE:?}..HEAD --full-history -m" .
       - name: Install check tools on cache miss
         if: steps.tools-cache.outputs.cache-hit != 'true'
-        run: just tools check
+        run: just tools
       - run: just lint-static
       - run: just check-gen
       - run: just build-linux
@@ -198,15 +198,6 @@ jobs:
           restore-keys: |
             go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
             go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-
-      - name: Restore pinned project tool binaries
-        id: tools-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .tools/bin
-          key: tools-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'dev/tools/go.mod', 'dev/tools/go.sum', 'dev/tools.sh') }}
-      - name: Install project tools on cache miss
-        if: steps.tools-cache.outputs.cache-hit != 'true'
-        run: just tools
       - run: just audit
 
   test:
