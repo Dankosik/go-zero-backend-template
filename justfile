@@ -8,6 +8,7 @@ export GOTOOLCHAIN := "local"
 export GOWORK := "off"
 export GOENV := "off"
 export GOFLAGS := ""
+export GORACE := env("GORACE", "atexit_sleep_ms=0")
 
 tools:
     mkdir -p "{{ tools_bin }}"
