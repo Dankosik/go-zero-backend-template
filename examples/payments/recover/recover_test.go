@@ -21,97 +21,81 @@ func TestApprovalValidation(t *testing.T) {
 		decisionID = "10000000-0000-7000-8000-0000000000aa"
 		paymentID  = "20000000-0000-7000-8000-0000000000bb"
 	)
+
+	inspectBase := payrecover.Approval{
+		ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionInspect,
+		Actor: "ops-pay", Reason: "triage unresolved payment",
+	}
+	requeueInquiryBase := payrecover.Approval{
+		ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
+		Actor: "ops-pay", Reason: "provider recovered from outage",
+		ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 3,
+		ExpectedJobState: "cancelled", ExpectedJobAttempt: 4, Budget: 1,
+	}
+	retryPendingBase := payrecover.Approval{
+		ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRetryPreDispatch,
+		Actor: "ops-pay", Reason: "worker config restored before dispatch",
+		ExpectedStatus: "pending", ExpectedDispatchCount: 0, ExpectedInquiryCount: 0,
+		ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
+	}
+	retryRetryableBase := payrecover.Approval{
+		ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRetryPreDispatch,
+		Actor: "ops-pay", Reason: "rate limit cleared before dispatch",
+		ExpectedStatus: "retryable", ExpectedDispatchCount: 1, ExpectedInquiryCount: 0,
+		ExpectedJobState: "retryable", ExpectedJobAttempt: 2, Budget: 2,
+	}
+	confirmSucceededVerifiedBase := payrecover.Approval{
+		ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
+		Actor: "ops-pay", Reason: "matched in provider ledger",
+		ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
+		ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
+		ProviderName: strings.Repeat("x", 64), ProviderChargeID: "chg_0001", RequireProviderCheck: true,
+	}
+	confirmSucceededAssertedBase := payrecover.Approval{
+		ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
+		Actor: "ops-pay", Reason: "settled in external ledger report",
+		EvidenceRef:    "settlement-2026-12-22",
+		ExpectedStatus: "succeeded", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
+		ExpectedJobState: payrecover.JobStateMissing, ExpectedJobAttempt: 0,
+		ProviderName: "simpay", ProviderChargeID: "chg_0001",
+	}
+	confirmDeclinedAssertedBase := payrecover.Approval{
+		ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
+		Actor: "ops-pay", Reason: "settlement report proved no charge",
+		EvidenceRef:    "settlement-2026-12-22",
+		ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 2,
+		ExpectedJobState: "cancelled", ExpectedJobAttempt: 3,
+		DeclineCode: "provider_settled_absent",
+	}
+	confirmDeclinedPreSendBase := payrecover.Approval{
+		ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
+		Actor: "ops-pay", Reason: "pre-send job discarded past pay_by",
+		EvidenceRef:    "inc-pre-send-01",
+		ExpectedStatus: "retryable", ExpectedDispatchCount: 0, ExpectedInquiryCount: 0,
+		ExpectedJobState: "discarded", ExpectedJobAttempt: 10,
+		DeclineCode: "expired_before_dispatch",
+	}
+	confirmDeclinedVerifiedBase := payrecover.Approval{
+		ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
+		Actor: "ops-pay", Reason: "provider returned long decline code",
+		ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
+		ExpectedJobState: "cancelled", ProviderName: "simpay", ProviderChargeID: "chg_0001",
+		RequireProviderCheck: true, DeclineCode: strings.Repeat("d", 128),
+	}
+
 	valid := []struct {
 		name string
 		a    payrecover.Approval
 	}{
-		{
-			name: "inspect",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionInspect,
-				Actor: "ops-pay", Reason: "triage unresolved payment",
-			},
-		},
-		{
-			name: "requeue_inquiry",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "provider recovered from outage",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 3,
-				ExpectedJobState: "cancelled", ExpectedJobAttempt: 4, Budget: 1,
-			},
-		},
-		{
-			name: "retry_pre_dispatch_pending",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRetryPreDispatch,
-				Actor: "ops-pay", Reason: "worker config restored before dispatch",
-				ExpectedStatus: "pending", ExpectedDispatchCount: 0, ExpectedInquiryCount: 0,
-				ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
-			},
-		},
-		{
-			name: "retry_pre_dispatch_retryable",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRetryPreDispatch,
-				Actor: "ops-pay", Reason: "rate limit cleared before dispatch",
-				ExpectedStatus: "retryable", ExpectedDispatchCount: 1, ExpectedInquiryCount: 0,
-				ExpectedJobState: "retryable", ExpectedJobAttempt: 2, Budget: 2,
-			},
-		},
-		{
-			name: "confirm_succeeded_verified",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "matched in provider ledger",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
-				ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
-				ProviderName: strings.Repeat("x", 64), ProviderChargeID: "chg_0001", RequireProviderCheck: true,
-			},
-		},
-		{
-			name: "confirm_succeeded_asserted_missing_job",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "settled in external ledger report",
-				EvidenceRef:    "settlement-2026-12-22",
-				ExpectedStatus: "succeeded", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
-				ExpectedJobState: payrecover.JobStateMissing, ExpectedJobAttempt: 0,
-				ProviderName: "simpay", ProviderChargeID: "chg_0001",
-			},
-		},
-		{
-			name: "confirm_declined_asserted",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "settlement report proved no charge",
-				EvidenceRef:    "settlement-2026-12-22",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 2,
-				ExpectedJobState: "cancelled", ExpectedJobAttempt: 3,
-				DeclineCode: "provider_settled_absent",
-			},
-		},
-		{
-			name: "confirm_declined_pre_send_expired_retryable",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "pre-send job discarded past pay_by",
-				EvidenceRef:    "inc-pre-send-01",
-				ExpectedStatus: "retryable", ExpectedDispatchCount: 0, ExpectedInquiryCount: 0,
-				ExpectedJobState: "discarded", ExpectedJobAttempt: 10,
-				DeclineCode: "expired_before_dispatch",
-			},
-		},
-		{
-			name: "confirm_declined_max_decline_code_128",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "provider returned long decline code",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", ProviderName: "simpay", ProviderChargeID: "chg_0001",
-				RequireProviderCheck: true, DeclineCode: strings.Repeat("d", 128),
-			},
-		},
+		{"inspect", inspectBase},
+		{"requeue_inquiry", requeueInquiryBase},
+		{"retry_pre_dispatch_pending", retryPendingBase},
+		{"retry_pre_dispatch_retryable", retryRetryableBase},
+		{"confirm_succeeded_verified", confirmSucceededVerifiedBase},
+		{"confirm_succeeded_asserted_missing_job", confirmSucceededAssertedBase},
+		{"confirm_declined_asserted", confirmDeclinedAssertedBase},
+		{"confirm_declined_pre_send_expired_retryable", confirmDeclinedPreSendBase},
+		{"confirm_declined_max_decline_code_128", confirmDeclinedVerifiedBase},
 	}
 	for _, tc := range valid {
 		t.Run("valid_"+tc.name, func(t *testing.T) {
@@ -121,373 +105,69 @@ func TestApprovalValidation(t *testing.T) {
 		})
 	}
 
-	invalid := []struct {
-		name string
-		a    payrecover.Approval
+	t.Run("invalid_zero", func(t *testing.T) {
+		if err := (payrecover.Approval{}).Validate(); !errors.Is(err, payrecover.ErrDenied) {
+			t.Fatalf("got %v, want ErrDenied", err)
+		}
+	})
+
+	mutations := []struct {
+		name   string
+		base   payrecover.Approval
+		mutate func(*payrecover.Approval)
 	}{
-		{name: "zero", a: payrecover.Approval{}},
-		{
-			name: "uppercase_payment_id",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: strings.ToUpper(paymentID), Action: payrecover.ActionInspect,
-				Actor: "ops-pay", Reason: "triage",
-			},
-		},
-		{
-			name: "unknown_action",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: "force_refund",
-				Actor: "ops-pay", Reason: "unsupported action",
-			},
-		},
-		{
-			name: "actor_control_char",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionInspect,
-				Actor: "ops\npay", Reason: "triage",
-			},
-		},
-		{
-			name: "reason_over_512",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionInspect,
-				Actor: "ops-pay", Reason: strings.Repeat("r", 513),
-			},
-		},
-		{
-			name: "dependent_outcome_control_char",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "requeue", DependentOutcome: "bad\tline",
-				ExpectedStatus: "uncertain", ExpectedDispatchCount: 1, ExpectedJobState: "cancelled", Budget: 1,
-			},
-		},
-		{
-			name: "evidence_ref_over_256",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "declined", EvidenceRef: strings.Repeat("e", 257),
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedJobState: "cancelled",
-				DeclineCode: "declined",
-			},
-		},
-		{
-			name: "negative_expected_dispatch_count",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRetryPreDispatch,
-				Actor: "ops-pay", Reason: "retry",
-				ExpectedStatus: "pending", ExpectedDispatchCount: -1, ExpectedJobState: "discarded", Budget: 1,
-			},
-		},
-		{
-			name: "negative_expected_inquiry_count",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "requeue",
-				ExpectedStatus: "uncertain", ExpectedDispatchCount: 1, ExpectedInquiryCount: -1,
-				ExpectedJobState: "cancelled", Budget: 1,
-			},
-		},
-		{
-			name: "negative_expected_job_attempt",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "requeue",
-				ExpectedStatus: "uncertain", ExpectedDispatchCount: 1, ExpectedJobState: "cancelled",
-				ExpectedJobAttempt: -1, Budget: 1,
-			},
-		},
-		{
-			name: "negative_budget",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "requeue",
-				ExpectedStatus: "uncertain", ExpectedDispatchCount: 1, ExpectedJobState: "cancelled",
-				Budget: -1,
-			},
-		},
-		{
-			name: "inspect_rejects_extra_budget",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionInspect,
-				Actor: "ops-pay", Reason: "triage", Budget: 1,
-			},
-		},
-		{
-			name: "inspect_rejects_extra_evidence_ref",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionInspect,
-				Actor: "ops-pay", Reason: "triage", EvidenceRef: "inc-1",
-			},
-		},
-		{
-			name: "confirm_succeeded_long_provider_name",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "matched in provider ledger",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", ProviderName: strings.Repeat("x", 65),
-				ProviderChargeID: "chg_0001", RequireProviderCheck: true,
-			},
-		},
-		{
-			name: "confirm_succeeded_on_pending",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "never dispatched",
-				ExpectedStatus: "pending", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", ProviderName: "simpay",
-				ProviderChargeID: "chg_0001", RequireProviderCheck: true,
-			},
-		},
-		{
-			name: "confirm_succeeded_zero_dispatch_count",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "zero dispatch",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 0,
-				ExpectedJobState: "cancelled", ProviderName: "simpay",
-				ProviderChargeID: "chg_0001", RequireProviderCheck: true,
-			},
-		},
-		{
-			name: "confirm_succeeded_running_job",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "job still running",
-				ExpectedStatus: "dispatching", ExpectedDispatchCount: 1,
-				ExpectedJobState: "running", ProviderName: "simpay",
-				ProviderChargeID: "chg_0001", RequireProviderCheck: true,
-			},
-		},
-		{
-			name: "confirm_succeeded_empty_charge_id",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "missing charge id",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", ProviderName: "simpay",
-				RequireProviderCheck: true,
-			},
-		},
-		{
-			name: "confirm_succeeded_with_decline_code",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "contradictory decline code",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", ProviderName: "simpay",
-				ProviderChargeID: "chg_0001", DeclineCode: "declined", RequireProviderCheck: true,
-			},
-		},
-		{
-			name: "confirm_succeeded_with_risk_acknowledged",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "risk flag forbidden",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", ProviderName: "simpay",
-				ProviderChargeID: "chg_0001", RequireProviderCheck: true, RiskAcknowledged: true,
-			},
-		},
-		{
-			name: "confirm_succeeded_with_nonzero_budget",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "budget forbidden",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", ProviderName: "simpay",
-				ProviderChargeID: "chg_0001", RequireProviderCheck: true, Budget: 1,
-			},
-		},
-		{
-			name: "confirm_declined_over_128_decline_code",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "too long decline code",
-				EvidenceRef: "inc-01", ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", DeclineCode: strings.Repeat("d", 129),
-			},
-		},
-		{
-			name: "confirm_declined_on_succeeded",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "cannot decline succeeded payment",
-				EvidenceRef: "inc-01", ExpectedStatus: "succeeded", ExpectedDispatchCount: 1,
-				ExpectedJobState: "completed", DeclineCode: "declined",
-			},
-		},
-		{
-			name: "confirm_declined_with_nonzero_budget",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "budget forbidden",
-				EvidenceRef: "inc-01", ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", DeclineCode: "declined", Budget: 1,
-			},
-		},
-		{
-			name: "confirm_declined_asserted_missing_evidence",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "missing evidence ref",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", DeclineCode: "declined",
-			},
-		},
-		{
-			name: "confirm_declined_verified_missing_charge_id",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "missing provider charge id",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", DeclineCode: "declined",
-				ProviderName: "simpay", RequireProviderCheck: true,
-			},
-		},
-		{
-			name: "requeue_inquiry_on_pending",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "never dispatched",
-				ExpectedStatus: "pending", ExpectedDispatchCount: 0,
-				ExpectedJobState: "discarded", Budget: 1,
-			},
-		},
-		{
-			name: "requeue_inquiry_zero_dispatch_count_on_uncertain",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "zero dispatches",
-				ExpectedStatus: "uncertain", ExpectedDispatchCount: 0,
-				ExpectedJobState: "cancelled", Budget: 1,
-			},
-		},
-		{
-			name: "requeue_inquiry_zero_budget",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "zero budget",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", Budget: 0,
-			},
-		},
-		{
-			name: "requeue_inquiry_non_requeueable_job_state",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "completed job",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "completed", Budget: 1,
-			},
-		},
-		{
-			name: "requeue_inquiry_forbids_provider_check",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "forbidden flag",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", Budget: 1, RequireProviderCheck: true,
-			},
-		},
-		{
-			name: "requeue_inquiry_forbids_risk_acknowledged",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "forbidden flag",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", Budget: 1, RiskAcknowledged: true,
-			},
-		},
-		{
-			name: "retry_pre_dispatch_on_uncertain",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRetryPreDispatch,
-				Actor: "ops-pay", Reason: "unsafe retry",
-				ExpectedStatus: "uncertain", ExpectedDispatchCount: 1,
-				ExpectedJobState: "discarded", Budget: 1,
-			},
-		},
-		{
-			name: "retry_pre_dispatch_zero_budget",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRetryPreDispatch,
-				Actor: "ops-pay", Reason: "zero budget",
-				ExpectedStatus: "pending", ExpectedDispatchCount: 0,
-				ExpectedJobState: "discarded", Budget: 0,
-			},
-		},
-		{
-			name: "retry_pre_dispatch_non_requeueable_job_state",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRetryPreDispatch,
-				Actor: "ops-pay", Reason: "running job",
-				ExpectedStatus: "pending", ExpectedDispatchCount: 0,
-				ExpectedJobState: "running", Budget: 1,
-			},
-		},
-		{
-			name: "retry_pre_dispatch_forbids_provider_name",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionRetryPreDispatch,
-				Actor: "ops-pay", Reason: "provider field forbidden",
-				ExpectedStatus: "retryable", ExpectedDispatchCount: 0,
-				ExpectedJobState: "discarded", Budget: 1, ProviderName: "simpay",
-			},
-		},
-		{
-			name: "confirm_succeeded_without_evidence_or_check",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
-				Actor: "ops-pay", Reason: "missing evidence",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", ProviderName: "simpay", ProviderChargeID: "chg_1",
-			},
-		},
-		{
-			name: "confirm_declined_running_job",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "still running",
-				EvidenceRef: "inc-1", ExpectedStatus: "dispatching", ExpectedDispatchCount: 1,
-				ExpectedJobState: "running", DeclineCode: "declined",
-			},
-		},
-		{
-			name: "confirm_declined_pre_send_cannot_require_provider_check",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "never dispatched",
-				ExpectedStatus: "retryable", ExpectedDispatchCount: 0,
-				ExpectedJobState: "discarded", DeclineCode: "expired_before_dispatch",
-				ProviderName: "simpay", ProviderChargeID: "chg_1", RequireProviderCheck: true,
-			},
-		},
-		{
-			name: "confirm_declined_asserted_control_char_provider_name",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "control char provider",
-				EvidenceRef: "inc-1", ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", DeclineCode: "declined",
-				ProviderName: "sim\npay",
-			},
-		},
-		{
-			name: "confirm_declined_asserted_charge_without_provider_name",
-			a: payrecover.Approval{
-				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
-				Actor: "ops-pay", Reason: "orphan charge id",
-				EvidenceRef: "inc-1", ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
-				ExpectedJobState: "cancelled", DeclineCode: "declined",
-				ProviderChargeID: "chg_1",
-			},
-		},
+		{"uppercase_payment_id", inspectBase, func(a *payrecover.Approval) { a.PaymentID = strings.ToUpper(paymentID) }},
+		{"unknown_action", inspectBase, func(a *payrecover.Approval) { a.Action = "force_refund" }},
+		{"actor_control_char", inspectBase, func(a *payrecover.Approval) { a.Actor = "ops\npay" }},
+		{"reason_over_512", inspectBase, func(a *payrecover.Approval) { a.Reason = strings.Repeat("r", 513) }},
+		{"dependent_outcome_control_char", requeueInquiryBase, func(a *payrecover.Approval) { a.DependentOutcome = "bad\tline" }},
+		{"evidence_ref_over_256", confirmDeclinedAssertedBase, func(a *payrecover.Approval) { a.EvidenceRef = strings.Repeat("e", 257) }},
+		{"negative_expected_dispatch_count", retryPendingBase, func(a *payrecover.Approval) { a.ExpectedDispatchCount = -1 }},
+		{"negative_expected_inquiry_count", requeueInquiryBase, func(a *payrecover.Approval) { a.ExpectedInquiryCount = -1 }},
+		{"negative_expected_job_attempt", requeueInquiryBase, func(a *payrecover.Approval) { a.ExpectedJobAttempt = -1 }},
+		{"negative_budget", requeueInquiryBase, func(a *payrecover.Approval) { a.Budget = -1 }},
+		{"inspect_rejects_extra_budget", inspectBase, func(a *payrecover.Approval) { a.Budget = 1 }},
+		{"inspect_rejects_extra_evidence_ref", inspectBase, func(a *payrecover.Approval) { a.EvidenceRef = "inc-1" }},
+		{"confirm_succeeded_long_provider_name", confirmSucceededVerifiedBase, func(a *payrecover.Approval) { a.ProviderName = strings.Repeat("x", 65) }},
+		{"confirm_succeeded_on_pending", confirmSucceededVerifiedBase, func(a *payrecover.Approval) { a.ExpectedStatus = "pending" }},
+		{"confirm_succeeded_zero_dispatch_count", confirmSucceededVerifiedBase, func(a *payrecover.Approval) { a.ExpectedDispatchCount = 0 }},
+		{"confirm_succeeded_running_job", confirmSucceededVerifiedBase, func(a *payrecover.Approval) { a.ExpectedJobState = "running" }},
+		{"confirm_succeeded_empty_charge_id", confirmSucceededVerifiedBase, func(a *payrecover.Approval) { a.ProviderChargeID = "" }},
+		{"confirm_succeeded_with_decline_code", confirmSucceededVerifiedBase, func(a *payrecover.Approval) { a.DeclineCode = "declined" }},
+		{"confirm_succeeded_with_risk_acknowledged", confirmSucceededVerifiedBase, func(a *payrecover.Approval) { a.RiskAcknowledged = true }},
+		{"confirm_succeeded_with_nonzero_budget", confirmSucceededVerifiedBase, func(a *payrecover.Approval) { a.Budget = 1 }},
+		{"confirm_succeeded_without_evidence_or_check", confirmSucceededVerifiedBase, func(a *payrecover.Approval) { a.RequireProviderCheck = false }},
+		{"confirm_declined_over_128_decline_code", confirmDeclinedAssertedBase, func(a *payrecover.Approval) { a.DeclineCode = strings.Repeat("d", 129) }},
+		{"confirm_declined_on_succeeded", confirmDeclinedAssertedBase, func(a *payrecover.Approval) { a.ExpectedStatus = "succeeded" }},
+		{"confirm_declined_with_nonzero_budget", confirmDeclinedAssertedBase, func(a *payrecover.Approval) { a.Budget = 1 }},
+		{"confirm_declined_asserted_missing_evidence", confirmDeclinedAssertedBase, func(a *payrecover.Approval) { a.EvidenceRef = "" }},
+		{"confirm_declined_verified_missing_charge_id", confirmDeclinedVerifiedBase, func(a *payrecover.Approval) { a.ProviderChargeID = "" }},
+		{"confirm_declined_running_job", confirmDeclinedAssertedBase, func(a *payrecover.Approval) { a.ExpectedJobState = "running" }},
+		{"confirm_declined_pre_send_cannot_require_provider_check", confirmDeclinedVerifiedBase, func(a *payrecover.Approval) { a.ExpectedStatus = "retryable" }},
+		{"confirm_declined_asserted_control_char_provider_name", confirmDeclinedAssertedBase, func(a *payrecover.Approval) { a.ProviderName = "sim\npay" }},
+		{"confirm_declined_asserted_charge_without_provider_name", confirmDeclinedAssertedBase, func(a *payrecover.Approval) { a.ProviderChargeID = "chg_1" }},
+		{"requeue_inquiry_on_pending", requeueInquiryBase, func(a *payrecover.Approval) { a.ExpectedStatus = "pending" }},
+		{"requeue_inquiry_zero_dispatch_count_on_uncertain", requeueInquiryBase, func(a *payrecover.Approval) {
+			a.ExpectedStatus = "uncertain"
+			a.ExpectedDispatchCount = 0
+		}},
+		{"requeue_inquiry_zero_budget", requeueInquiryBase, func(a *payrecover.Approval) { a.Budget = 0 }},
+		{"requeue_inquiry_non_requeueable_job_state", requeueInquiryBase, func(a *payrecover.Approval) { a.ExpectedJobState = "completed" }},
+		{"requeue_inquiry_forbids_provider_check", requeueInquiryBase, func(a *payrecover.Approval) { a.RequireProviderCheck = true }},
+		{"requeue_inquiry_forbids_risk_acknowledged", requeueInquiryBase, func(a *payrecover.Approval) { a.RiskAcknowledged = true }},
+		{"retry_pre_dispatch_on_uncertain", retryPendingBase, func(a *payrecover.Approval) { a.ExpectedStatus = "uncertain" }},
+		{"retry_pre_dispatch_zero_budget", retryPendingBase, func(a *payrecover.Approval) { a.Budget = 0 }},
+		{"retry_pre_dispatch_non_requeueable_job_state", retryPendingBase, func(a *payrecover.Approval) { a.ExpectedJobState = "running" }},
+		{"retry_pre_dispatch_forbids_provider_name", retryRetryableBase, func(a *payrecover.Approval) { a.ProviderName = "simpay" }},
 	}
-	for _, tc := range invalid {
+	for _, tc := range mutations {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
-			if err := tc.a.Validate(); !errors.Is(err, payrecover.ErrDenied) {
+			if err := tc.base.Validate(); err != nil {
+				t.Fatalf("baseline unexpectedly invalid: %v", err)
+			}
+			a := tc.base
+			tc.mutate(&a)
+			if err := a.Validate(); !errors.Is(err, payrecover.ErrDenied) {
 				t.Fatalf("got %v, want ErrDenied", err)
 			}
 		})

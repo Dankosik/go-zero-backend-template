@@ -233,7 +233,7 @@ func errorOutcome(err error) local.OperationOutcome {
 		return local.OutcomeTimeout
 	case errors.Is(err, context.Canceled):
 		return local.OutcomeCanceled
-	case errors.Is(err, svc.ErrDependencyUnavailable):
+	case errors.Is(err, svc.ErrDependencyUnavailable), errors.Is(err, postgres.ErrTarget):
 		return local.OutcomeUnavailable
 	default:
 		return local.OutcomeAborted

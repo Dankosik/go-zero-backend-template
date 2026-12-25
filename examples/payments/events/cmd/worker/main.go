@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,12 +20,21 @@ import (
 	"example.com/backend/internal/platform/telemetry"
 )
 
+const maxDurationMillis = math.MaxInt64 / int64(time.Millisecond)
+
 type Config struct {
 	Postgres                 postgres.Config
 	Provider                 httpprovider.Config
 	Telemetry                *telemetry.Config
 	DispatchSettleWaitMillis int64 `json:",optional" yaml:"DispatchSettleWaitMillis"`
 	MaxDispatchAttempts      int64 `json:",optional" yaml:"MaxDispatchAttempts"`
+}
+
+func (c Config) dispatchSettleWait() (time.Duration, error) {
+	if c.DispatchSettleWaitMillis < 0 || c.DispatchSettleWaitMillis > maxDurationMillis || c.MaxDispatchAttempts < 0 {
+		return 0, jobs.ErrConfig
+	}
+	return time.Duration(c.DispatchSettleWaitMillis) * time.Millisecond, nil
 }
 
 func prepareSagaPayment(_ context.Context, _ pgx.Tx, p payworker.Payment) (payworker.Prepared, error) {
@@ -38,6 +48,10 @@ func prepareSagaPayment(_ context.Context, _ pgx.Tx, p payworker.Payment) (paywo
 }
 
 func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
+	settleWait, err := cfg.dispatchSettleWait()
+	if err != nil {
+		return err
+	}
 	client, err := httpprovider.New(cfg.Provider)
 	if err != nil {
 		return err
@@ -65,7 +79,7 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 		PrepareTx:           prepareSagaPayment,
 		OnSettledTx:         onSettled,
 		CallTimeout:         client.Timeout(),
-		DispatchSettleWait:  time.Duration(cfg.DispatchSettleWaitMillis) * time.Millisecond,
+		DispatchSettleWait:  settleWait,
 		MaxDispatchAttempts: cfg.MaxDispatchAttempts,
 	})
 	return jobs.Run(ctx, pool, r)

@@ -122,6 +122,9 @@ func (s *Service) CheckAccess(ctx context.Context) error {
 		AND has_table_privilege('app.request_receipt', 'INSERT')
 		AND `+payenqueue.AccessSQL).Scan(&ready)
 	if err != nil || !ready {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return postgres.ErrTarget
 	}
 	return idempotency.CheckReplay(ctx, s.Pool)
@@ -263,32 +266,24 @@ func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID stri
 	}
 	defer conn.Release()
 	var (
-		v           PaymentView
-		orderID     *string
-		dbStatus    string
-		declineCode *string
+		v        PaymentView
+		dbStatus string
 	)
 	v.PaymentID = paymentID
 	start := time.Now()
-	err = conn.QueryRow(ctx, `SELECT reservation_id::text, order_id::text, amount_minor, currency, status,
-			decline_code, created_at, finalized_at
+	err = conn.QueryRow(ctx, `SELECT reservation_id::text, COALESCE(order_id::text, ''), amount_minor, currency, status,
+			COALESCE(decline_code, ''), created_at, finalized_at
 		FROM app.payments
 		WHERE payment_id = $1 AND tenant_id = $2 AND principal_id = $3`,
 		paymentID, actor.TenantID, actor.PrincipalID).Scan(
-		&v.ReservationID, &orderID, &v.AmountMinor, &v.Currency, &dbStatus,
-		&declineCode, &v.CreatedAt, &v.FinalizedAt,
+		&v.ReservationID, &v.OrderID, &v.AmountMinor, &v.Currency, &dbStatus,
+		&v.DeclineCode, &v.CreatedAt, &v.FinalizedAt,
 	)
 	conn.Release()
 	if err := db.Observe(ctx, "read", start, err); err != nil {
 		return PaymentView{}, err
 	}
-	if orderID != nil {
-		v.OrderID = *orderID
-	}
 	v.Status = publicStatus(dbStatus)
-	if declineCode != nil {
-		v.DeclineCode = *declineCode
-	}
 	return v, nil
 }
 
