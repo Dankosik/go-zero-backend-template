@@ -7,7 +7,6 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
-	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -18,8 +17,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 	"uuid"
@@ -38,6 +37,7 @@ import (
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 func TestInvitationRelayRunnerLifecycle(t *testing.T) {
@@ -60,16 +60,9 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 	})
 	check(t, err)
 
-	invAdmin, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
-	check(t, err)
-	defer invAdmin.Close(context.Background())
-	auditAdmin, err := pgx.Connect(ctx, cluster.AdminDSN("audit"))
-	check(t, err)
-	defer auditAdmin.Close(context.Background())
-
-	writer, err := pgx.Connect(ctx, cluster.DSN("invitations_app"))
-	check(t, err)
-	defer writer.Close(context.Background())
+	invAdmin := connectConn(t, cluster.AdminDSN("invitations"))
+	auditAdmin := connectConn(t, cluster.AdminDSN("audit"))
+	writer := connectConn(t, cluster.DSN("invitations_app"))
 	recordInv, err := producer.New()
 	check(t, err)
 
@@ -92,14 +85,12 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 
 	deliverAndStop := func(t *testing.T, cfg relay.Config, jobID int64) {
 		t.Helper()
-		runCtx, stopRun := context.WithCancel(ctx)
-		defer stopRun()
-		done := make(chan error, 1)
-		go func() { done <- relayworker.Relay().Run(runCtx, cfg) }()
-		awaitSQL(t, ctx, invAdmin, `SELECT state='completed' AND metadata->'publication'->>'stream'='INVITATIONS'
+		done, errFn, stopRun := startBackground(t, ctx, func(runCtx context.Context) error {
+			return relayworker.Relay().Run(runCtx, cfg)
+		})
+		awaitSQLOrDone(t, ctx, invAdmin, done, errFn, 15*time.Second, 25*time.Millisecond, `SELECT state='completed' AND metadata->'publication'->>'stream'='INVITATIONS'
 			AND (metadata->'publication'->>'sequence')::bigint > 0 FROM app.river_job WHERE id=$1`, jobID)
-		stopRun()
-		check(t, <-done)
+		check(t, stopRun())
 	}
 
 	t.Run("revoked_binding_grant_tampered_binding_and_audit_delivery", func(t *testing.T) {
@@ -110,17 +101,26 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
 		check(t, err)
-		defer ln.Close()
 		var dialed atomic.Bool
-		go func() {
+		var acceptWG sync.WaitGroup
+		acceptWG.Go(func() {
 			if c, err := ln.Accept(); err == nil {
 				dialed.Store(true)
 				_ = c.Close()
 			}
+		})
+		defer func() {
+			_ = ln.Close()
+			acceptWG.Wait()
 		}()
 
 		_, err = invAdmin.Exec(ctx, "REVOKE SELECT (binding) ON app.outbox_publication FROM invitations_worker")
 		check(t, err)
+		defer func() {
+			cleanCtx, cleanCancel := cleanupCtx(t)
+			defer cleanCancel()
+			_, _ = invAdmin.Exec(cleanCtx, "GRANT SELECT (binding) ON app.outbox_publication TO invitations_worker")
+		}()
 		deniedCfg := baseCfg
 		deniedCfg.JetStream.URL = "tls://" + ln.Addr().String()
 		if runErr := relayworker.Relay().Run(ctx, deniedCfg); !errors.Is(runErr, jobs.ErrAccess) {
@@ -137,13 +137,12 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 		_, err = invAdmin.Exec(ctx, "UPDATE app.outbox_publication SET binding=$1 WHERE event_id=$2", make([]byte, 32), eventID)
 		check(t, err)
 
-		vetoCtx, stopVeto := context.WithCancel(ctx)
-		vetoDone := make(chan error, 1)
-		go func() { vetoDone <- relayworker.Relay().Run(vetoCtx, baseCfg) }()
-		awaitSQL(t, ctx, invAdmin, `SELECT state='retryable' AND errors[1]->>'error'='publication_not_authorized'
+		vetoDone, vetoErrFn, stopVeto := startBackground(t, ctx, func(vetoCtx context.Context) error {
+			return relayworker.Relay().Run(vetoCtx, baseCfg)
+		})
+		awaitSQLOrDone(t, ctx, invAdmin, vetoDone, vetoErrFn, 15*time.Second, 25*time.Millisecond, `SELECT state='retryable' AND errors[1]->>'error'='publication_not_authorized'
 			FROM app.river_job WHERE id=$1`, jobID)
-		stopVeto()
-		check(t, <-vetoDone)
+		check(t, stopVeto())
 		info, err := stream.Info(ctx)
 		check(t, err)
 		if info.State.Msgs != 0 {
@@ -157,7 +156,9 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 		_, err = invAdmin.Exec(ctx, "REVOKE UPDATE (kind, max_attempts) ON app.river_job FROM invitations_worker")
 		check(t, err)
 		defer func() {
-			_, err := invAdmin.Exec(ctx, "GRANT UPDATE (kind, max_attempts) ON app.river_job TO invitations_worker")
+			cleanCtx, cleanCancel := cleanupCtx(t)
+			defer cleanCancel()
+			_, err := invAdmin.Exec(cleanCtx, "GRANT UPDATE (kind, max_attempts) ON app.river_job TO invitations_worker")
 			check(t, err)
 		}()
 		deliverAndStop(t, baseCfg, jobID)
@@ -178,30 +179,22 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 			},
 			Apply: func(string) (inbox.Apply, error) { return audit.Apply, nil },
 		}
-		subCtx, stopSub := context.WithCancel(ctx)
-		defer stopSub()
-		subDone := make(chan error, 1)
-		go func() {
-			subDone <- auditSub.Run(subCtx, runner.Config{
+		subDone, subErrFn, stopSub := startBackground(t, ctx, func(subCtx context.Context) error {
+			return auditSub.Run(subCtx, runner.Config{
 				Postgres:        cluster.Config("audit_worker"),
 				JetStream:       brokerSrv.Config(broker.Subscriber),
 				LogicalConsumer: "audit",
 				Durable:         "AUDIT_INVITATION_CREATED",
 				Generation:      "g1",
 			})
-		}()
-		awaitSQL(t, ctx, auditAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
+		})
+		awaitSQLOrDone(t, ctx, auditAdmin, subDone, subErrFn, 15*time.Second, 25*time.Millisecond, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
 			AND (SELECT count(*)=1 FROM app.invitation_created WHERE event_id=$1 AND invitation_id=$2)`, eventID, invID)
-		stopSub()
-		check(t, <-subDone)
+		check(t, stopSub())
 	})
 
 	t.Run("real_binary_telemetry_and_flag_redaction", func(t *testing.T) {
-		bin := filepath.Join(t.TempDir(), "invitations-relay")
-		build := exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", bin, "../events/cmd/worker")
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("build invitations relay: %v\n%s", err, out)
-		}
+		bin := buildBinary(t, t.TempDir(), "invitations-relay", "../events/cmd/worker")
 
 		var sawTraces, sawMetrics, sawRiverSpan, sawPublishSpan, sawPoolMetric, sawAttemptMetric atomic.Bool
 		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -249,7 +242,7 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 		check(t, os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
 
 		_, _, jobID := enqueueInvitation(t)
-		cfgBytes, err := json.Marshal(map[string]any{
+		cfgPath := writeJSONFile(t, t.TempDir(), "worker.yaml", map[string]any{
 			"Postgres":  cluster.Config("invitations_worker"),
 			"JetStream": brokerSrv.Config(broker.Publisher),
 			"Telemetry": map[string]any{
@@ -260,30 +253,15 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 				"ExportIntervalMs": 100,
 			},
 		})
-		check(t, err)
-		cfgPath := filepath.Join(t.TempDir(), "worker.yaml")
-		check(t, os.WriteFile(cfgPath, cfgBytes, 0o600))
 
-		var stdout, stderr bytes.Buffer
-		cmd := exec.CommandContext(ctx, bin, "-f", cfgPath)
-		cmd.Env = []string{}
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		check(t, cmd.Start())
-		t.Cleanup(func() {
-			if cmd.ProcessState == nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
-		})
-		awaitSQL(t, ctx, invAdmin, `SELECT state='completed' FROM app.river_job WHERE id=$1`, jobID)
-		awaitCond(t, ctx, "pool metric exported before stop", sawPoolMetric.Load)
-		check(t, cmd.Process.Signal(syscall.SIGTERM))
-		if err := cmd.Wait(); err != nil {
-			t.Fatalf("invitations relay clean stop failed: %v stderr=%q", err, stderr.String())
+		proc := probe.StartProcess(t, probe.ProcessConfig{Env: []string{}, WaitDelay: 8 * time.Second}, bin, "-f", cfgPath)
+		awaitSQLOrDone(t, ctx, invAdmin, proc.Done(), proc.Wait, 15*time.Second, 25*time.Millisecond, `SELECT state='completed' FROM app.river_job WHERE id=$1`, jobID)
+		awaitCondOrDone(t, ctx, "pool metric exported before stop", proc.Done(), proc.Wait, sawPoolMetric.Load)
+		if err := proc.Stop(); err != nil {
+			t.Fatalf("invitations relay clean stop failed: %v stderr=%q", err, proc.Stderr())
 		}
-		if stderr.Len() != 0 {
-			t.Fatalf("unexpected stderr on clean stop: %q", stderr.String())
+		if proc.Stderr() != "" {
+			t.Fatalf("unexpected stderr on clean stop: %q", proc.Stderr())
 		}
 		if !sawTraces.Load() || !sawMetrics.Load() || !sawRiverSpan.Load() || !sawPublishSpan.Load() ||
 			!sawPoolMetric.Load() || !sawAttemptMetric.Load() {

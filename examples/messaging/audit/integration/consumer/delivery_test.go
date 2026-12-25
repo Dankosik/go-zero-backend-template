@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,17 +35,22 @@ func subscriber(t *testing.T, b *broker.Server) (*jetstream.Client, js.Consumer)
 }
 
 func once(ctx context.Context, sub js.Consumer, runner *inbox.Subscriber) error {
-	ctx, stop := context.WithTimeout(ctx, 7*time.Second)
+	runCtx, stop := context.WithTimeout(ctx, 7*time.Second)
 	defer stop()
-	err := runner.Run(ctx, sub, logical, "g1", func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
+	handled := false
+	err := runner.Run(runCtx, sub, logical, "g1", func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
+		handled = true
 		stop()
 		return consumer.Apply(work, tx, d)
 	})
 	if err != nil {
 		return err
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return ctx.Err()
+	if !handled {
+		if runCtx.Err() != nil {
+			return runCtx.Err()
+		}
+		return errors.New("subscriber returned without delivering a message")
 	}
 	return nil
 }
@@ -71,10 +77,10 @@ func TestPullOne(t *testing.T) {
 	check(t, err)
 	pub, err := jetstream.Open(ctx, b.Config(broker.Publisher))
 	check(t, err)
-	defer pub.Conn.Close()
+	t.Cleanup(pub.Conn.Close)
 	provisioner, err := jetstream.Open(ctx, b.Config(broker.Provisioner))
 	check(t, err)
-	defer provisioner.Conn.Close()
+	t.Cleanup(provisioner.Conn.Close)
 	client, sub := subscriber(t, b)
 	cfg := sub.CachedInfo().Config
 	if cfg.MaxRequestBatch != 1 {
@@ -129,12 +135,17 @@ func TestAuditDelivery(t *testing.T) {
 	defer cancel()
 	pub, err := jetstream.Open(ctx, b.Config(broker.Publisher))
 	check(t, err)
-	defer pub.Conn.Close()
+	t.Cleanup(pub.Conn.Close)
 	client, sub := subscriber(t, b)
 	runner, err := inbox.NewSubscriber(ctx, pool)
 	check(t, err)
 	_, err = admin.Exec(ctx, "REVOKE INSERT ON app.inbox_quarantine FROM audit_worker")
 	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_, _ = admin.Exec(cleanCtx, "GRANT INSERT ON app.inbox_quarantine TO audit_worker")
+	})
 	malformed := &nats.Msg{Subject: drafted.Subject, Header: nats.Header{"X-Audit": {"one", "two"}}, Data: []byte("malformed")}
 	ack, err := pub.JS.PublishMsg(ctx, malformed)
 	check(t, err)
@@ -156,11 +167,28 @@ func TestAuditDelivery(t *testing.T) {
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.hold_capture();
         SELECT pg_advisory_lock(931)`)
 	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_, _ = admin.Exec(cleanCtx, `SELECT pg_advisory_unlock_all();
+			DROP TRIGGER IF EXISTS hold_capture ON app.inbox_quarantine;
+			DROP FUNCTION IF EXISTS app.hold_capture()`)
+	})
 	gate, blocked := throughGate(t, cluster)
 	waiting, err := inbox.NewSubscriber(ctx, blocked)
 	check(t, err)
+	runCtx, stopRun := context.WithCancel(ctx)
 	completed := make(chan error, 1)
-	go func() { completed <- once(ctx, sub, waiting) }()
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		stopRun()
+		gate.Drop()
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_, _ = admin.Exec(cleanCtx, "SELECT pg_advisory_unlock_all()")
+		wg.Wait()
+	})
+	wg.Go(func() { completed <- once(runCtx, sub, waiting) })
 	awaitWaiter(t, admin, "advisory", sub.CachedInfo().Config.AckWait+inbox.HandlerBudget)
 	if elapsed := time.Since(start); elapsed < inbox.HandlerBudget {
 		t.Fatalf("transient failure retried after %s, before the handler budget", elapsed)
@@ -175,6 +203,7 @@ func TestAuditDelivery(t *testing.T) {
 		AND event_id IS NULL AND original_headers=$2 AND original_payload=$3`, ack.Sequence, headers, malformed.Data)
 	gate.Drop()
 	check(t, <-completed)
+	wg.Wait()
 	info, err = sub.Info(ctx)
 	check(t, err)
 	if info.NumAckPending != 1 || info.AckFloor.Stream != 0 || info.Delivered.Consumer != 2 {

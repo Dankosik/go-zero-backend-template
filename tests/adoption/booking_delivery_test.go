@@ -19,8 +19,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
-	"syscall"
 	"testing"
 	"time"
 	"uuid"
@@ -49,8 +47,9 @@ func TestBookingAdoption(t *testing.T) {
 	bin := t.TempDir()
 
 	copyBookingBase(t, root, dir)
-	rewriteProduct(t, dir, "example.com/backend/examples/booking", "example.org/acme/"+bookingProductApp)
-	regenerateBookingBindings(t, dir)
+	bookingMove := pathRewrite{old: "example.com/backend/examples/booking", new: "example.org/acme/" + bookingProductApp}
+	rewriteProduct(t, dir, bookingMove)
+	regenerateAPIBindings(t, dir, bookingProductApp, "booking.api")
 
 	run(t, dir, "go", "mod", "tidy")
 	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2")
@@ -63,16 +62,21 @@ func TestBookingAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
 	)
 
+	verifyAdoptedCommands(t, dir, bin, []adoptedCommandSpec{
+		{
+			name:       "booking-api-base",
+			pkg:        "./" + bookingProductApp + "/cmd/api",
+			forbidMods: []string{"github.com/riverqueue/", "github.com/nats-io/", "github.com/pressly/goose/v3", "golang.org/x/oauth2"},
+		},
+		{
+			name:       "booking-migrate-base",
+			pkg:        "./" + bookingProductApp + "/cmd/migrate",
+			reqMods:    []string{"github.com/pressly/goose/v3"},
+			forbidMods: []string{"github.com/riverqueue/"},
+		},
+	})
 	baseAPI := filepath.Join(bin, "booking-api-base")
 	baseMigrate := filepath.Join(bin, "booking-migrate-base")
-	run(t, dir, "go", "build", "-mod=readonly", "-o", baseAPI, "./"+bookingProductApp+"/cmd/api")
-	run(t, dir, "go", "build", "-mod=readonly", "-o", baseMigrate, "./"+bookingProductApp+"/cmd/migrate")
-	baseAPIInfo := adoptiontest.Binary(t, baseAPI)
-	baseAPIInfo.Reject(t, "github.com/riverqueue/", "github.com/nats-io/", "github.com/pressly/goose/v3", "golang.org/x/oauth2")
-	baseMigrateInfo := adoptiontest.Binary(t, baseMigrate)
-	if !baseMigrateInfo.Has("github.com/pressly/goose/v3") || baseMigrateInfo.Has("github.com/riverqueue/") {
-		t.Fatalf("unexpected base booking migrator dependencies")
-	}
 
 	cluster := pgtest.StartFrom(t, dir)
 	cluster.Prepare(t, "booking", "app")
@@ -87,7 +91,11 @@ func TestBookingAdoption(t *testing.T) {
 	defer baseCancel()
 	admin, err := pgx.Connect(baseCtx, cluster.AdminDSN("booking"))
 	check(t, err)
-	defer admin.Close(context.Background())
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_ = admin.Close(cleanCtx)
+	}()
 
 	provider := identitytest.New(t, "booking-web", "booking-api", "booking.read booking.write")
 	_, err = admin.Exec(baseCtx, `WITH person AS (
@@ -116,23 +124,35 @@ func TestBookingAdoption(t *testing.T) {
 	writeBookingAPIConfig(t, apiCfgFile, apiAddr, filepath.Join(tlsDir, "booking_api"), issuerCAFile, provider.Issuer, appCfg)
 
 	token := provider.SignAccess(t, map[string]any{"sub": "employee", "scope": "booking.read booking.write"})
-	baseProc := startBookingProc(t, baseAPI, apiCfgFile, client, "https://"+apiAddr)
+	baseForbidden := []string{probe.Marker, token}
+	baseProc := startHostProc(t, hostProcConfig{
+		env:       cleanPGEnv(os.Environ()),
+		readyURL:  "https://" + apiAddr,
+		client:    client,
+		forbidden: baseForbidden,
+	}, baseAPI, "-f", apiCfgFile)
 	keyR1 := uuid.New().String()
 	idR1 := createBookingHTTPS(t, baseCtx, client, "https://"+apiAddr, token, keyR1, "R1")
 	if replayR1 := createBookingHTTPS(t, baseCtx, client, "https://"+apiAddr, token, keyR1, "R1"); replayR1 != idR1 {
 		t.Fatalf("base booking replay returned %q, want %q", replayR1, idR1)
 	}
-	stopBookingProc(t, baseProc, "base-api")
+	stopHostProc(t, baseProc, "base-api", probe.Marker, token, keyR1, idR1)
 
-	const productExclusion = "github.com/riverqueue/river@v0.51.1"
+	rootGoMod := filepath.Join(root, "go.mod")
+	riverVer := requiredModuleVersion(t, rootGoMod, "github.com/riverqueue/river")
+	riverDriverVer := requiredModuleVersion(t, rootGoMod, "github.com/riverqueue/river/riverdriver/riverpgxv5")
+	const productExclusion = "github.com/riverqueue/river@v0.0.1"
 	run(t, dir, "go", "mod", "edit", "-exclude="+productExclusion)
 	copyBookingJobs(t, root, dir)
-	rewriteProduct(t, dir, "example.com/backend/examples/booking", "example.org/acme/"+bookingProductApp)
+	rewriteProduct(t, dir, bookingMove)
 	workerMain := filepath.Join(dir, bookingProductApp, "jobs", "cmd", "worker", "main.go")
 	write(t, workerMain, bytes.ReplaceAll(read(t, workerMain),
 		[]byte("examples/booking/jobs/cmd/worker/worker.yaml"),
 		[]byte(bookingProductApp+"/jobs/cmd/worker/worker.yaml")))
-	run(t, dir, "go", "get", "github.com/riverqueue/river@v0.51.2", "github.com/riverqueue/river/riverdriver/riverpgxv5@v0.51.2")
+	run(t, dir, "go", "get",
+		"github.com/riverqueue/river@"+riverVer,
+		"github.com/riverqueue/river/riverdriver/riverpgxv5@"+riverDriverVer,
+	)
 	run(t, dir, "go", "mod", "tidy")
 	run(t, dir, "go", "mod", "verify")
 	jobsMod := adoptiontest.Product(t, dir)
@@ -147,25 +167,34 @@ func TestBookingAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + bookingProductApp + "/jobs/prepare", Test: "TestBookingConfirmationTemplateV1"},
 	)
 
+	verifyAdoptedCommands(t, dir, bin, []adoptedCommandSpec{
+		{
+			name:       "booking-api-jobs",
+			pkg:        "./" + bookingProductApp + "/jobs/cmd/api",
+			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbidPkgs: []string{
+				"example.org/acme/internal/platform/mail/resend",
+				"example.org/acme/internal/platform/mail/worker",
+				"example.org/acme/internal/platform/mail/template",
+				"example.org/acme/internal/platform/providerhttp",
+			},
+		},
+		{
+			name:       "booking-migrate-jobs",
+			pkg:        "./" + bookingProductApp + "/jobs/cmd/migrate",
+			reqMods:    []string{"github.com/pressly/goose/v3", "github.com/riverqueue/river"},
+			forbidMods: []string{"github.com/nats-io/"},
+		},
+		{
+			name:       "booking-worker",
+			pkg:        "./" + bookingProductApp + "/jobs/cmd/worker",
+			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbidPkgs: []string{"github.com/zeromicro/go-zero/rest"},
+		},
+	})
 	jobsAPI := filepath.Join(bin, "booking-api-jobs")
 	jobsMigrate := filepath.Join(bin, "booking-migrate-jobs")
 	jobsWorker := filepath.Join(bin, "booking-worker")
-	run(t, dir, "go", "build", "-mod=readonly", "-o", jobsAPI, "./"+bookingProductApp+"/jobs/cmd/api")
-	run(t, dir, "go", "build", "-mod=readonly", "-o", jobsMigrate, "./"+bookingProductApp+"/jobs/cmd/migrate")
-	run(t, dir, "go", "build", "-mod=readonly", "-o", jobsWorker, "./"+bookingProductApp+"/jobs/cmd/worker")
-
-	jobsAPIDeps := run(t, dir, "go", "list", "-deps", "./"+bookingProductApp+"/jobs/cmd/api")
-	for _, forbidden := range []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "internal/platform/mail/resend", "internal/platform/mail/worker", "internal/platform/mail/template", "internal/platform/providerhttp", "example.com/backend"} {
-		if strings.Contains(jobsAPIDeps, forbidden) {
-			t.Fatalf("booking jobs API pulled forbidden dependency %q", forbidden)
-		}
-	}
-	workerDeps := run(t, dir, "go", "list", "-deps", "./"+bookingProductApp+"/jobs/cmd/worker")
-	for _, forbidden := range []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "github.com/zeromicro/go-zero/rest", "example.com/backend"} {
-		if strings.Contains(workerDeps, forbidden) {
-			t.Fatalf("booking worker pulled forbidden dependency %q", forbidden)
-		}
-	}
 
 	jobsCtx, jobsCancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer jobsCancel()
@@ -186,12 +215,17 @@ func TestBookingAdoption(t *testing.T) {
 		SELECT customer_id, 'employee@example.test' FROM app.office_staff`)
 	check(t, err)
 
-	jobsProc := startBookingProc(t, jobsAPI, apiCfgFile, client, "https://"+apiAddr)
 	keyR2 := uuid.New().String()
+	jobsForbidden := []string{probe.Marker, token, keyR2, "employee@example.test"}
+	jobsProc := startHostProc(t, hostProcConfig{
+		env:       cleanPGEnv(os.Environ()),
+		readyURL:  "https://" + apiAddr,
+		client:    client,
+		forbidden: jobsForbidden,
+	}, jobsAPI, "-f", apiCfgFile)
 	idR2 := createBookingHTTPS(t, jobsCtx, client, "https://"+apiAddr, token, keyR2, "R2")
-	jobsLogs := stopBookingProc(t, jobsProc, "jobs-api")
-	assertBookingShutdownOrder(t, jobsLogs)
-	assertBookingLogsRedacted(t, jobsLogs, probe.Marker, token, keyR2, idR2, "employee@example.test")
+	jobsLogs := stopHostProc(t, jobsProc, "jobs-api", append(jobsForbidden, idR2)...)
+	assertShutdownPhases(t, jobsLogs, "booking", standardShutdownPhases...)
 	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = 'booking_app'")
 
 	workerCtx, workerCancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -216,11 +250,20 @@ func TestBookingAdoption(t *testing.T) {
 	check(t, err)
 	write(t, workerCfgFile, workerCfg)
 
-	workerProc := startBookingProc(t, jobsWorker, workerCfgFile, nil, "")
+	workerForbidden := []string{probe.Marker, workerPass, mailSrv.CurrentAPIKey(), "employee@example.test"}
+	workerProc := startHostProc(t, hostProcConfig{
+		env:       cleanPGEnv(os.Environ()),
+		forbidden: workerForbidden,
+	}, jobsWorker, "-f", workerCfgFile)
 	pollCtx, pollCancel := context.WithTimeout(workerCtx, 20*time.Second)
 	defer pollCancel()
 	pending := errors.New("delivery not yet completed")
 	deliveryID, err := backoff.Retry(pollCtx, func() (string, error) {
+		select {
+		case <-workerProc.Done():
+			return "", backoff.Permanent(errors.New("booking worker exited before completing delivery"))
+		default:
+		}
 		var id string
 		var ok bool
 		err := admin.QueryRow(pollCtx, `SELECT d.delivery_id::text,
@@ -237,10 +280,11 @@ func TestBookingAdoption(t *testing.T) {
 		return "", pending
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
 	if err != nil {
-		t.Fatalf("booking worker did not complete delivery: err=%v out=%s", err, workerProc.logs.String())
+		workerLogs := workerProc.Output()
+		assertLogsRedacted(t, workerLogs, workerForbidden...)
+		t.Fatalf("booking worker did not complete delivery: err=%v out=%s", err, workerLogs)
 	}
-	workerLogs := stopBookingProc(t, workerProc, "jobs-worker")
-	assertBookingLogsRedacted(t, workerLogs, probe.Marker, workerPass, mailSrv.APIKey, "employee@example.test")
+	stopHostProc(t, workerProc, "jobs-worker", workerForbidden...)
 	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = 'booking_worker'")
 
 	stored, found := mailSrv.ByKey(deliveryID)
@@ -274,29 +318,6 @@ func copyBookingJobs(t *testing.T, root, dir string) {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, "jobs"), os.DirFS(filepath.Join(root, "examples", "booking", "jobs"))))
-}
-
-func regenerateBookingBindings(t *testing.T, dir string) {
-	t.Helper()
-	stage, err := filepath.EvalSymlinks(t.TempDir())
-	check(t, err)
-	spec := read(t, filepath.Join(dir, bookingProductApp, "booking.api"))
-	write(t, filepath.Join(stage, bookingProductApp, "booking.api"), spec)
-	parsed, err := modfile.Parse("go.mod", read(t, filepath.Join(dir, "go.mod")), nil)
-	check(t, err)
-	stageMod := &modfile.File{}
-	check(t, stageMod.AddModuleStmt(parsed.Module.Mod.Path))
-	if parsed.Go != nil {
-		check(t, stageMod.AddGoStmt(parsed.Go.Version))
-	}
-	formatted, err := stageMod.Format()
-	check(t, err)
-	write(t, filepath.Join(stage, "go.mod"), formatted)
-	run(t, stage, "go", "work", "init", ".")
-	run(t, stage, "env", "HOME="+stage, "TMPDIR="+stage, "GOWORK="+stage+"/go.work", "goctl", "api", "go", "--api", bookingProductApp+"/booking.api", "--dir", bookingProductApp)
-	for _, name := range []string{"internal/handler/routes.go", "internal/types/types.go"} {
-		write(t, filepath.Join(dir, bookingProductApp, name), read(t, filepath.Join(stage, bookingProductApp, name)))
-	}
 }
 
 func runAdoptedMigrate(t *testing.T, binary, workdir string, cfg postgres.Config, expect string) {
@@ -377,94 +398,6 @@ func writeBookingAPIConfig(t *testing.T, path, listenOn, certDir, issuerCA, issu
 	})
 	check(t, err)
 	write(t, path, raw)
-}
-
-type bookingProc struct {
-	cmd  *exec.Cmd
-	logs *probe.SyncBuffer
-	wait func() error
-}
-
-func startBookingProc(t *testing.T, binary, cfgFile string, client *http.Client, baseURL string) *bookingProc {
-	t.Helper()
-	logs := &probe.SyncBuffer{}
-	cmdCtx, stop := context.WithCancel(t.Context())
-	cmd := exec.CommandContext(cmdCtx, binary, "-f", cfgFile)
-	cmd.Env = cleanPGEnv(os.Environ())
-	cmd.Stdout, cmd.Stderr = logs, logs
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 10 * time.Second
-	check(t, cmd.Start())
-	p := &bookingProc{
-		cmd:  cmd,
-		logs: logs,
-		wait: sync.OnceValue(func() error {
-			stop()
-			return cmd.Wait()
-		}),
-	}
-	t.Cleanup(func() { _ = p.wait() })
-	if client == nil {
-		return p
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	pending := errors.New("booking API not ready")
-	_, err := backoff.Retry(ctx, func() (struct{}, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/readyz", http.NoBody)
-		if err != nil {
-			return struct{}{}, backoff.Permanent(err)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return struct{}{}, err
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			return struct{}{}, nil
-		}
-		return struct{}{}, pending
-	}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
-	if err != nil {
-		t.Fatalf("booking API did not become ready: %s", logs.String())
-	}
-	return p
-}
-
-func stopBookingProc(t *testing.T, p *bookingProc, name string) string {
-	t.Helper()
-	if err := p.wait(); err != nil && (!errors.Is(err, context.Canceled) || p.cmd.ProcessState == nil || !p.cmd.ProcessState.Success()) {
-		t.Fatalf("%s did not drain cleanly: %v\n%s", name, err, p.logs.String())
-	}
-	return p.logs.String()
-}
-
-func assertBookingShutdownOrder(t *testing.T, logs string) {
-	t.Helper()
-	phases := []string{
-		"booking phase=stopping",
-		"booking phase=users_done acquired=0",
-		"booking phase=postgres_closed",
-		"booking phase=trust_closed",
-		"booking phase=logger_closing",
-	}
-	prev := -1
-	for _, phase := range phases {
-		idx := strings.Index(logs, phase)
-		if idx < 0 || idx <= prev {
-			t.Fatalf("missing or out-of-order shutdown phase %q in logs:\n%s", phase, logs)
-		}
-		prev = idx
-	}
-}
-
-func assertBookingLogsRedacted(t *testing.T, logs string, forbidden ...string) {
-	t.Helper()
-	for _, secret := range forbidden {
-		if secret != "" && strings.Contains(logs, secret) {
-			t.Fatalf("sensitive value leaked in booking process logs")
-		}
-	}
 }
 
 func createBookingHTTPS(t *testing.T, ctx context.Context, client *http.Client, baseURL, token, key, room string) string {

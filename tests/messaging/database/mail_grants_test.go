@@ -77,10 +77,17 @@ func assertPostconditionMutations(t *testing.T, ctx context.Context, admin *pgx.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sql(t, admin, tc.apply)
+			restored := false
+			defer func() {
+				if !restored {
+					sqlCleanup(t, admin, tc.restore)
+				}
+			}()
 			if _, err := migrate.Run(ctx, opts); !errors.Is(err, migrate.ErrPostconditions) {
 				t.Fatalf("mutation %s: got err=%v, want ErrPostconditions", tc.name, err)
 			}
 			sql(t, admin, tc.restore)
+			restored = true
 			reapplied, err := migrate.Run(ctx, opts)
 			check(t, err)
 			if reapplied != 0 {
@@ -174,10 +181,18 @@ func TestMailAndReceiptPostconditions(t *testing.T) {
 							AND contype = 'c'
 							AND pg_get_constraintdef(oid) = $1`, pendingConstraintDef).Scan(&conName))
 					sql(t, admin, `ALTER TABLE app.mail_deliveries DROP CONSTRAINT "`+conName+`"`)
+					restoreStmt := `ALTER TABLE app.mail_deliveries ADD CONSTRAINT "` + conName + `" CHECK (status <> 'pending' OR (attempt_count = 0 AND uncertain_since IS NULL))`
+					restored := false
+					defer func() {
+						if !restored {
+							sqlCleanup(t, admin, restoreStmt)
+						}
+					}()
 					if _, err := migrate.Run(ctx, opts); !errors.Is(err, migrate.ErrPostconditions) {
 						t.Fatalf("dropping pending invariant: got err=%v, want ErrPostconditions", err)
 					}
-					sql(t, admin, `ALTER TABLE app.mail_deliveries ADD CONSTRAINT "`+conName+`" CHECK (status <> 'pending' OR (attempt_count = 0 AND uncertain_since IS NULL))`)
+					sql(t, admin, restoreStmt)
+					restored = true
 					reapplied, err := migrate.Run(ctx, opts)
 					check(t, err)
 					if reapplied != 0 {

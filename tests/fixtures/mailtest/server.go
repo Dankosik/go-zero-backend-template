@@ -2,22 +2,21 @@ package mailtest
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/json/v2"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"example.com/backend/internal/platform/mail/resend"
+	"example.com/backend/tests/fixtures/internal/providerstub"
 	"example.com/backend/tests/fixtures/probe"
 )
 
@@ -58,14 +57,13 @@ type Server struct {
 	OperatorAPIKeyFile string
 	OperatorAPIKey     string
 
+	creds   *providerstub.Credentials
 	srv     *httptest.Server
 	handler http.Handler
 
 	abortGET atomic.Bool
 
 	mu            sync.Mutex
-	apiKey        string
-	operatorKey   string
 	nextID        func(seq int) string
 	rawGETReply   []byte
 	calls         int
@@ -82,8 +80,7 @@ func New(apiKey, operatorKey string) *Server {
 		AccountID:      "test-account",
 		APIKey:         apiKey,
 		OperatorAPIKey: operatorKey,
-		apiKey:         apiKey,
-		operatorKey:    operatorKey,
+		creds:          providerstub.NewCredentials(apiKey, operatorKey),
 		callsByKey:     make(map[string]int),
 		byKey:          make(map[string]*StoredEmail),
 		byID:           make(map[string]*StoredEmail),
@@ -98,26 +95,8 @@ func Start(t *testing.T) *Server {
 	key := string(probe.Password())
 	opKey := string(probe.Password())
 	s := New(key, opKey)
-	s.srv = httptest.NewTestServer(t, s)
-	s.srv.StartTLS()
-	dir := t.TempDir()
-	caPath := filepath.Join(dir, "mail_ca.crt")
-	keyPath := filepath.Join(dir, "mail_api_key")
-	opKeyPath := filepath.Join(dir, "mail_operator_api_key")
-	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.srv.Certificate().Raw})
-	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, []byte(key+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(opKeyPath, []byte(opKey+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	s.srv, s.CAFile, s.APIKeyFile, s.OperatorAPIKeyFile = providerstub.StartTLS(t, "mail", s, s.creds)
 	s.URL = s.srv.URL
-	s.CAFile = caPath
-	s.APIKeyFile = keyPath
-	s.OperatorAPIKeyFile = opKeyPath
 	return s
 }
 
@@ -131,15 +110,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
 }
 
+func (s *Server) CurrentAPIKey() string {
+	return s.creds.CurrentAPIKey()
+}
+
+func (s *Server) CurrentAPIKeyFile() string {
+	return s.creds.CurrentAPIKeyFile()
+}
+
 func (s *Server) Config(from string) resend.Config {
-	s.mu.Lock()
-	keyFile := s.APIKeyFile
-	accountID := s.AccountID
-	s.mu.Unlock()
 	return resend.Config{
 		BaseURL:              s.URL,
-		AccountID:            accountID,
-		APIKeyFile:           keyFile,
+		AccountID:            s.AccountID,
+		APIKeyFile:           s.creds.CurrentAPIKeyFile(),
 		CAFile:               s.CAFile,
 		From:                 from,
 		RequestTimeoutMillis: 2000,
@@ -148,14 +131,10 @@ func (s *Server) Config(from string) resend.Config {
 }
 
 func (s *Server) OperatorConfig(from string) resend.Config {
-	s.mu.Lock()
-	keyFile := s.OperatorAPIKeyFile
-	accountID := s.AccountID
-	s.mu.Unlock()
 	return resend.Config{
 		BaseURL:              s.URL,
-		AccountID:            accountID,
-		APIKeyFile:           keyFile,
+		AccountID:            s.AccountID,
+		APIKeyFile:           s.OperatorAPIKeyFile,
 		CAFile:               s.CAFile,
 		From:                 from,
 		RequestTimeoutMillis: 2000,
@@ -165,16 +144,7 @@ func (s *Server) OperatorConfig(from string) resend.Config {
 
 func (s *Server) RotateAPIKey(t *testing.T) string {
 	t.Helper()
-	newKey := string(probe.Password())
-	path := filepath.Join(t.TempDir(), "mail_api_key_rotated")
-	if err := os.WriteFile(path, []byte(newKey+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	s.apiKey = newKey
-	s.APIKeyFile = path
-	s.mu.Unlock()
-	return newKey
+	return s.creds.RotateAPIKey(t)
 }
 
 func (s *Server) QueueFor(key string, actions ...Action) {
@@ -186,13 +156,12 @@ func (s *Server) QueueFor(key string, actions ...Action) {
 func (s *Server) HoldNextAccept(key string) (accepted <-chan struct{}, release func()) {
 	acc := make(chan struct{})
 	rel := make(chan struct{})
-	var once sync.Once
 	s.QueueFor(key, Action{
 		accepted:           acc,
 		releaseAfterAccept: rel,
 		DropAfterAccept:    true,
 	})
-	return acc, func() { once.Do(func() { close(rel) }) }
+	return acc, sync.OnceFunc(func() { close(rel) })
 }
 
 func (s *Server) SetAbortGET(abort bool) {
@@ -258,52 +227,14 @@ func cloneStoredEmail(m *StoredEmail) *StoredEmail {
 	return &cp
 }
 
-func (s *Server) popAction(key string) (Action, bool) {
-	if list := s.actions[key]; len(list) > 0 {
-		act := list[0]
-		s.actions[key] = list[1:]
-		return act, true
-	}
-	return Action{}, false
-}
-
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /emails/{id}", s.handleRetrieve)
 	mux.HandleFunc("POST /emails", s.handleSend)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		expectedKey := s.apiKey
-		operatorKey := s.operatorKey
-		s.mu.Unlock()
-		auth := r.Header.Get("Authorization")
-		isWorkerKey := expectedKey != "" && auth == "Bearer "+expectedKey
-		isOperatorKey := operatorKey != "" && auth == "Bearer "+operatorKey
-		if !isWorkerKey && !isOperatorKey {
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"statusCode":401,"name":"missing_api_key"}`))
-			return
-		}
-		if r.Header.Get("User-Agent") == "" {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"statusCode":403,"name":"validation_error"}`))
-			return
-		}
-		if _, pattern := mux.Handler(r); pattern == "" || r.Method == http.MethodHead {
-			if !isWorkerKey {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"statusCode":403,"name":"restricted_api_key"}`))
-				return
-			}
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		if !isWorkerKey && r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"statusCode":403,"name":"restricted_api_key"}`))
-			return
-		}
-		mux.ServeHTTP(w, r)
+	return s.creds.AuthMiddleware(mux, providerstub.AuthResponses{
+		Unauthorized:     `{"statusCode":401,"name":"missing_api_key"}`,
+		MissingUserAgent: `{"statusCode":403,"name":"validation_error"}`,
+		RestrictedAPIKey: `{"statusCode":403,"name":"restricted_api_key"}`,
 	})
 }
 
@@ -315,7 +246,7 @@ func (s *Server) handleRetrieve(w http.ResponseWriter, r *http.Request) {
 	rawReply := bytes.Clone(s.rawGETReply)
 	s.mu.Unlock()
 	if s.abortGET.Load() {
-		abortConn(w)
+		providerstub.AbortConn(w)
 		return
 	}
 	if !ok {
@@ -369,7 +300,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.calls++
 	s.callsByKey[idemKey]++
-	act, hasAct := s.popAction(idemKey)
+	act, hasAct := providerstub.PopAction(s.actions, idemKey)
 	s.mu.Unlock()
 
 	if hasAct && act.Started != nil {
@@ -384,11 +315,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	if hasAct && act.Status != 0 {
 		w.WriteHeader(act.Status)
-		name := act.ErrorName
-		if name == "" {
-			name = "application_error"
-		}
-		_, _ = fmt.Fprintf(w, `{"statusCode":%d,"name":%q}`, act.Status, name)
+		_, _ = fmt.Fprintf(w, `{"statusCode":%d,"name":%q}`, act.Status, cmp.Or(act.ErrorName, "application_error"))
 		return
 	}
 
@@ -403,13 +330,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"statusCode":409,"name":"invalid_idempotent_request"}`))
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Idempotent-Replayed", "true")
-		if hasAct && len(act.RawReply) > 0 {
-			_, _ = w.Write(act.RawReply)
-			return
-		}
-		_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
+		finishSendReply(w, r, id, true, act, hasAct)
 		return
 	}
 	s.seq++
@@ -436,6 +357,10 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	s.byID[id] = stored
 	s.mu.Unlock()
 
+	finishSendReply(w, r, id, false, act, hasAct)
+}
+
+func finishSendReply(w http.ResponseWriter, r *http.Request, id string, replayed bool, act Action, hasAct bool) {
 	if hasAct && act.accepted != nil {
 		close(act.accepted)
 	}
@@ -446,10 +371,13 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if hasAct && act.DropAfterAccept {
-		abortConn(w)
+		providerstub.AbortConn(w)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if replayed {
+		w.Header().Set("Idempotent-Replayed", "true")
+	}
 	if hasAct && len(act.RawReply) > 0 {
 		_, _ = w.Write(act.RawReply)
 		return
@@ -459,12 +387,4 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
-}
-
-func abortConn(w http.ResponseWriter) {
-	if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
-		_ = conn.Close()
-		return
-	}
-	panic(http.ErrAbortHandler)
 }

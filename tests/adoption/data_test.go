@@ -16,10 +16,13 @@ import (
 	"testing"
 	"time"
 
-	"go.yaml.in/yaml/v2"
-
 	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/probe"
+)
+
+var (
+	distrolessPattern = regexp.MustCompile("(?m)^FROM (gcr.io/distroless/static-[^@ ]+@sha256:[a-f0-9]{64})$")
+	migrationOutcome  = regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed|history|postconditions|bundle|session)|applied=[0-9]+)$")
 )
 
 var probeCache struct {
@@ -48,7 +51,7 @@ func newLab(t *testing.T) *lab {
 	if arch != "amd64" && arch != "arm64" {
 		t.Fatal("expected linux/amd64 or linux/arm64")
 	}
-	base := regexp.MustCompile("(?m)^FROM (gcr.io/distroless/static-[^@ ]+@sha256:[a-f0-9]{64})$").FindSubmatch(read(t, root+"/build/Dockerfile"))
+	base := distrolessPattern.FindSubmatch(read(t, root+"/build/Dockerfile"))
 	if base == nil {
 		t.Fatal("missing pinned static runtime")
 	}
@@ -99,8 +102,6 @@ func (l *lab) compile(t *testing.T, dir, output string, args ...string) {
 	}
 }
 
-var migrationOutcome = regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed|history|postconditions|bundle|session)|applied=[0-9]+)$")
-
 func (l *lab) migrate(t *testing.T, owner, expect string) {
 	t.Helper()
 	service := l.checkout + "/examples/" + owner
@@ -132,15 +133,15 @@ func (l *lab) migrate(t *testing.T, owner, expect string) {
 
 func (l *lab) serve(t *testing.T) string {
 	t.Helper()
-	id := l.prepareService(t, l.config)
+	id := l.prepareService(t, l.configPath)
 	docker(t, "start", id)
 	return id
 }
 
-func (l *lab) prepareService(t *testing.T, config string, options ...string) string {
+func (l *lab) prepareService(t *testing.T, configPath string, options ...string) string {
 	t.Helper()
 	return l.create(t, "65532:65532", "/app", append(options, "--mount", bind(l.scratch+"/notes_app", "/run/notes"),
-		"--mount", bind(l.app, "/app"), "--mount", bind(config, "/config/service.yaml")), l.runtime, "-f", "/config/service.yaml")
+		"--mount", bind(l.app, "/app"), "--mount", bind(configPath, "/config/service.yaml")), l.runtime, "-f", "/config/service.yaml")
 }
 
 func (l *lab) another(t *testing.T, port string, fault bool) string {
@@ -152,21 +153,17 @@ func (l *lab) another(t *testing.T, port string, fault bool) string {
 
 func (l *lab) prepareReplica(t *testing.T, port string, fault bool) string {
 	t.Helper()
-	var cfg map[string]any
-	check(t, yaml.UnmarshalStrict(read(t, l.config), &cfg))
-	cfg["ListenOn"] = "127.0.0.1:" + port
+	cfg := readNotesConfig(t, l.configPath)
+	cfg.ListenOn = "127.0.0.1:" + port
 	if fault {
-		db, ok := cfg["Postgres"].(map[any]any)
-		if !ok {
-			t.Fatalf("unexpected Postgres config type %T", cfg["Postgres"])
+		if cfg.Postgres == nil {
+			t.Fatal("fault replica requires Postgres config")
 		}
-		db["Address"] = "127.0.0.1:55432"
-		db["MaxConns"] = 1
+		cfg.Postgres.Address = "127.0.0.1:55432"
+		cfg.Postgres.MaxConns = 1
 	}
-	data, err := yaml.Marshal(cfg)
-	check(t, err)
 	path := l.scratch + "/" + port + ".yaml"
-	write(t, path, data)
+	writeNotesConfig(t, path, cfg)
 	return l.prepareService(t, path)
 }
 
@@ -176,38 +173,111 @@ func stop(t *testing.T, id string) string {
 	return expectExit(t, id, 0)
 }
 
-func (l *lab) probe(t *testing.T, name string) {
-	t.Helper()
-	result(t, l.startProbe(t, name), name)
+type probeSpec struct {
+	binary       string
+	mounts       []string
+	skipProbeDir bool
+	timeout      time.Duration
+	subtests     []string
 }
 
-func (l *lab) startProbe(t *testing.T, name string) string {
+type probeOption func(*lab, *probeSpec)
+
+func withRepoBinary() probeOption {
+	return func(l *lab, s *probeSpec) {
+		s.binary = l.scratch + "/repository"
+	}
+}
+
+func withHosts() probeOption {
+	return func(l *lab, s *probeSpec) {
+		s.mounts = append(s.mounts, "--mount", bind(l.scratch+"/hosts", "/etc/hosts"))
+	}
+}
+
+func withAccessGrant() probeOption {
+	return func(l *lab, s *probeSpec) {
+		s.mounts = append(s.mounts, "--mount", "type=bind,src="+l.scratch+"/notes_app/access,dst=/grant")
+	}
+}
+
+func withPID() probeOption {
+	return func(l *lab, s *probeSpec) {
+		s.mounts = append(s.mounts, "--pid", "container:"+l.network)
+	}
+}
+
+func withSubtests(names ...string) probeOption {
+	return func(_ *lab, s *probeSpec) {
+		s.subtests = append(s.subtests, names...)
+	}
+}
+
+func withTimeout(d time.Duration) probeOption {
+	return func(_ *lab, s *probeSpec) {
+		s.timeout = d
+	}
+}
+
+func withExtraMounts(mounts ...string) probeOption {
+	return func(_ *lab, s *probeSpec) {
+		s.mounts = append(s.mounts, mounts...)
+	}
+}
+
+func withoutProbeMount() probeOption {
+	return func(_ *lab, s *probeSpec) {
+		s.skipProbeDir = true
+	}
+}
+
+func (l *lab) buildProbeSpec(opts ...probeOption) probeSpec {
+	spec := probeSpec{
+		binary:  l.scratch + "/case",
+		timeout: 45 * time.Second,
+	}
+	for _, opt := range opts {
+		opt(l, &spec)
+	}
+	return spec
+}
+
+func (l *lab) probe(t *testing.T, name string, opts ...probeOption) string {
 	t.Helper()
-	id := l.prepareProbe(t, name)
+	spec := l.buildProbeSpec(opts...)
+	id := l.createProbe(t, name, spec)
+	docker(t, "start", id)
+	return result(t, id, name, spec.subtests...)
+}
+
+func (l *lab) startProbe(t *testing.T, name string, opts ...probeOption) string {
+	t.Helper()
+	id := l.prepareProbe(t, name, opts...)
 	docker(t, "start", id)
 	return id
 }
 
-func (l *lab) prepareProbe(t *testing.T, name string) string {
+func (l *lab) prepareProbe(t *testing.T, name string, opts ...probeOption) string {
 	t.Helper()
-	path := l.scratch + "/case"
-	if name == "TestRollback" || name == "TestPreview" {
-		path = l.scratch + "/repository"
+	spec := l.buildProbeSpec(opts...)
+	if len(spec.subtests) > 0 {
+		t.Fatal("withSubtests is only supported by probe()")
 	}
-	mounts := []string{"--mount", bind(path, "/case"), "--mount", bind(l.scratch+"/probe", "/run/probe")}
-	if name == "TestSessions" || name == "TestValkey" {
-		mounts = append(mounts, "--mount", bind(l.scratch+"/hosts", "/etc/hosts"))
-	}
-	if name == "TestRevoked" {
-		mounts = append(mounts, "--mount", "type=bind,src="+l.scratch+"/notes_app/access,dst=/grant")
-	}
-	if name == "TestTerm" || name == "TestKill" || name == "TestInvitationsTerm" || name == "TestRolloutCommitLossDrain" || name == "TestInvitationsCollectorOutage" {
-		mounts = append(mounts, "--pid", "container:"+l.network)
-	}
-	return l.create(t, "65532:65532", "/case", mounts, l.runtime, "-test.v=test2json", "-test.timeout=45s", "-test.run=^"+name+"$")
+	return l.createProbe(t, name, spec)
 }
 
-func result(t *testing.T, id, name string) {
+func (l *lab) createProbe(t *testing.T, name string, spec probeSpec) string {
+	t.Helper()
+	mounts := []string{"--mount", bind(spec.binary, "/case")}
+	if !spec.skipProbeDir {
+		mounts = append(mounts, "--mount", bind(l.scratch+"/probe", "/run/probe"))
+	}
+	mounts = append(mounts, spec.mounts...)
+	return l.create(t, "65532:65532", "/case", mounts, l.runtime,
+		"-test.v=test2json", "-test.timeout="+spec.timeout.String(), "-test.run=^"+name+"$")
+}
+
+func result(t *testing.T, id, name string, subtests ...string) string {
 	t.Helper()
 	out, logs, err := waitOutput(t.Context(), id)
 	check(t, err)
@@ -224,37 +294,24 @@ func result(t *testing.T, id, name string) {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("convert isolated probe %s output with test2json: %v\nstderr:\n%s\nlogs:\n%s", name, err, stderr.String(), logs)
 	}
-	required := map[string][]string{
-		"TestAdjacent": {"cold", "warm"},
-		"TestRollback": {"panic", "cancel", "cancel_after_acquire", "cancel_after_write", "stale", "update", "timeout", "aborted"},
-		"TestPreview":  {"late_set", "oversized_repair", "contention", "contention/valkey_unavailable", "contention/no_cache", "pools"},
-	}
-	want := make([]adoptiontest.RequiredTest, 0, 1+len(required[name]))
+	want := make([]adoptiontest.RequiredTest, 0, 1+len(subtests))
 	want = append(want, adoptiontest.RequiredTest{Package: "probe", Test: name})
-	for _, sub := range required[name] {
+	for _, sub := range subtests {
 		want = append(want, adoptiontest.RequiredTest{Package: "probe", Test: name + "/" + sub})
 	}
 	if _, err := adoptiontest.VerifyGoTestResult(stdout.Bytes(), stderr.Bytes(), runErr, want...); err != nil {
 		t.Fatalf("required isolated probe %s failed: %v\n%s", name, err, logs)
 	}
-	if name == "TestOffline" {
-		reports := regexp.MustCompile(`display load many=(true|false) sent=\d+ ok=\d+ shed=\d+ sql=\d+ elapsed_ms=\d+ p95_ms=\d+ p99_ms=\d+`).FindAllString(string(logs), -1)
-		if len(reports) != 2 {
-			t.Fatal("missing display load results")
-		}
-		for _, report := range reports {
-			t.Log(report)
-		}
-	}
+	return string(logs)
 }
 
 func (l *lab) disconnect(t *testing.T, name string) {
 	t.Helper()
 	app := l.prepareReplica(t, "8084", true)
-	probe := l.startProbe(t, name)
-	waitLog(t, probe, "database endpoint ready")
+	probeID := l.startProbe(t, name)
+	waitLog(t, probeID, "database endpoint ready")
 	docker(t, "start", app)
-	result(t, probe, name)
+	result(t, probeID, name)
 	stop(t, app)
 }
 
@@ -285,7 +342,7 @@ func TestData(t *testing.T) {
 		l.migrate(t, "notes", "applied=0")
 		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app; INSERT INTO app.note(space_id,id,title) VALUES (1,1,'first'),(1,2,'second'),(2,1,'private');")
 		bad := l.scratch + "/extra.yaml"
-		write(t, bad, append(read(t, l.config), []byte("\n---\nProfile: local\n")...))
+		write(t, bad, append(read(t, l.configPath), []byte("\n---\nProfile: local\n")...))
 		id := l.prepareService(t, bad)
 		docker(t, "start", id)
 		expectExit(t, id, 1)
@@ -296,8 +353,10 @@ func TestData(t *testing.T) {
 		return
 	}
 	write(t, l.scratch+"/hosts", []byte("127.0.0.1 postgres.test other.test\n"))
-	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions") })
-	t.Run("rollback", func(t *testing.T) { l.probe(t, "TestRollback") })
+	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions", withHosts()) })
+	t.Run("rollback", func(t *testing.T) {
+		l.probe(t, "TestRollback", withRepoBinary(), withSubtests("panic", "cancel", "cancel_after_acquire", "cancel_after_write", "stale", "update", "timeout", "aborted"))
+	})
 	api := l.serve(t)
 	t.Run("readiness", func(t *testing.T) { l.probe(t, "TestReadiness") })
 	second := l.another(t, "8083", false)

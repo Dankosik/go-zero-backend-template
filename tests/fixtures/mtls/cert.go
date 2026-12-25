@@ -43,7 +43,7 @@ func WriteServer(dir, serverName string, now time.Time, roles ...string) error {
 		return err
 	}
 	for i, name := range append([]string{"server"}, roles...) {
-		if !filepath.IsLocal(name) || filepath.Base(name) != name || name == "ca" || (name == "server" && i != 0) {
+		if !filepath.IsLocal(name) || filepath.Base(name) != name || name == "." || name == "ca" || (name == "server" && i != 0) {
 			return errors.New("invalid certificate name")
 		}
 		leaf := &x509.Certificate{

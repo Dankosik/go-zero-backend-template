@@ -3,7 +3,9 @@
 package probe_test
 
 import (
+	"context"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/jackc/pgerrcode"
@@ -31,7 +33,11 @@ func TestInvitationRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("application login failed: %s", sqlState(err))
 	}
-	defer app.Close(ctx)
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = app.Close(cleanCtx)
+	}()
 	assertSQL(t, app, `SELECT session_user = 'invitations_app' AND current_user = session_user
 		AND current_database() = 'invitations' AND ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()`)
 

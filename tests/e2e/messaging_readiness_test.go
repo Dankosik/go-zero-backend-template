@@ -3,13 +3,26 @@
 package e2e_test
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/probe"
 )
+
+func restoreSQLOnCleanup(t *testing.T, db *pgx.Conn, sql string) {
+	t.Helper()
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_, _ = db.Exec(cleanCtx, sql)
+	})
+}
 
 func TestMessagingReadiness(t *testing.T) {
 	l := newLab(t)
@@ -34,6 +47,7 @@ func TestMessagingReadiness(t *testing.T) {
 		saved := request(ctx, addr, key, draftBody)
 		saved.expect(t, 201, "draftId")
 		execSQL(t, db, "REVOKE INSERT ON app.draft_request FROM orders_app")
+		restoreSQLOnCleanup(t, db, "GRANT INSERT ON app.draft_request TO orders_app")
 		status(http.StatusOK)
 		request(ctx, addr, key, draftBody).expect(t, 201, saved.body)
 		request(ctx, addr, nextKey, draftBody).expect(t, 503, "dependency_unavailable")
@@ -47,6 +61,7 @@ func TestMessagingReadiness(t *testing.T) {
 		execSQL(t, db, `REVOKE SELECT ON app.draft_request FROM orders_app;
 			GRANT SELECT (comparison_version, intent, response_version, http_status, response,
 				tenant_id, principal_id, idempotency_key) ON app.draft_request TO orders_app`)
+		restoreSQLOnCleanup(t, db, "GRANT SELECT ON app.draft_request TO orders_app")
 		status(http.StatusServiceUnavailable)
 		request(ctx, addr, key, draftBody).expect(t, 503, "dependency_unavailable")
 		if failed := l.start(t, "orders", nil, "-f", l.ordersConfig(t, cfg, freeAddr(t))); failed.wait(t) == nil {
@@ -59,6 +74,7 @@ func TestMessagingReadiness(t *testing.T) {
 	t.Run("orders worker binding", func(t *testing.T) {
 		db := l.admin(t, "orders")
 		execSQL(t, db, "REVOKE SELECT (event_id) ON app.draft_request FROM orders_worker")
+		restoreSQLOnCleanup(t, db, "GRANT SELECT (event_id) ON app.draft_request TO orders_worker")
 		failed := l.startRelay(t, nil)
 		if failed.wait(t) == nil || !strings.Contains(failed.output(t), "job_access_check_failed") {
 			t.Fatal("worker accepted missing publication binding filter permission")
@@ -68,6 +84,7 @@ func TestMessagingReadiness(t *testing.T) {
 		db := l.admin(t, "audit")
 		cfg := l.auditConfig(t, l.pg.Config("audit_worker"), broker.Subscriber)
 		execSQL(t, db, "REVOKE UPDATE (last_seen_at) ON app.inbox_quarantine FROM audit_worker")
+		restoreSQLOnCleanup(t, db, "GRANT UPDATE (last_seen_at) ON app.inbox_quarantine TO audit_worker")
 		failed := l.start(t, "audit", nil, "-f", cfg)
 		if failed.wait(t) == nil || strings.Contains(failed.output(t), "audit_ready") {
 			t.Fatal("subscriber accepted missing quarantine permission")

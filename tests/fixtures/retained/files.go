@@ -2,6 +2,8 @@ package retained
 
 import (
 	"io/fs"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -23,7 +25,8 @@ func (cases Cases) Check(t *testing.T, dir fs.FS, prefix string) {
 	if len(cases) == 0 {
 		t.Fatal("no retained reader expectations")
 	}
-	for name, check := range cases {
+	for _, name := range slices.Sorted(maps.Keys(cases)) {
+		check := cases[name]
 		t.Run(name, func(t *testing.T) {
 			if check == nil {
 				t.Fatal("missing reader expectation")

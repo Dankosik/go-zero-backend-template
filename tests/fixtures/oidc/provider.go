@@ -43,6 +43,7 @@ type Provider struct {
 
 	mu                   sync.Mutex
 	server               *httptest.Server
+	failNextHandshake    bool
 	failHandshake        func()
 	codes, refreshTokens map[string]grant
 	refresh, revoke      http.HandlerFunc
@@ -88,11 +89,15 @@ func New(t testing.TB, clientID, audience, scope string) *Provider {
 	p.server = server
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 		p.mu.Lock()
+		shouldFail := p.failNextHandshake
 		fail := p.failHandshake
+		p.failNextHandshake = false
 		p.failHandshake = nil
 		p.mu.Unlock()
-		if fail != nil {
-			fail()
+		if shouldFail {
+			if fail != nil {
+				fail()
+			}
 			return nil, errors.New("test handshake failure")
 		}
 		return nil, nil
@@ -104,10 +109,11 @@ func New(t testing.TB, clientID, audience, scope string) *Provider {
 }
 
 func (p *Provider) FailNextHandshake(beforeFailure func()) {
-	p.server.CloseClientConnections()
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.failNextHandshake = true
 	p.failHandshake = beforeFailure
+	p.mu.Unlock()
+	p.server.CloseClientConnections()
 }
 
 func (p *Provider) RetireSigningKey(t testing.TB) {
@@ -292,10 +298,11 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if r.URL.Path == endpoint+"/revoke" {
-		delete(p.refreshTokens, r.PostForm.Get("token"))
+		token := r.PostForm.Get("token")
+		p.mu.Lock()
+		delete(p.refreshTokens, token)
+		p.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -303,17 +310,23 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	var g grant
-	var valid bool
+	var (
+		g     grant
+		valid bool
+	)
 	if refresh {
 		token := r.PostForm.Get("refresh_token")
+		p.mu.Lock()
 		g, valid = p.refreshTokens[token]
 		delete(p.refreshTokens, token)
+		p.mu.Unlock()
 	} else if r.PostForm.Get("grant_type") == "authorization_code" {
 		p.exchanges.Add(1)
 		code := r.PostForm.Get("code")
+		p.mu.Lock()
 		g, valid = p.codes[code]
 		delete(p.codes, code)
+		p.mu.Unlock()
 		valid = valid && g.challenge == oauth2.S256ChallengeFromVerifier(r.PostForm.Get("code_verifier")) && g.redirect == r.PostForm.Get("redirect_uri")
 	}
 	if !valid {
@@ -325,15 +338,30 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if g.accessScope != "" {
 		accessClaims["scope"] = g.accessScope
 	}
-	p.latest = Tokens{
-		Access:  p.sign("at+jwt", accessClaims),
-		Refresh: rand.Text(), Type: "Bearer", Expires: 300,
+	accessToken, err := p.sign("at+jwt", accessClaims)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	tokens := Tokens{
+		Access:  accessToken,
+		Refresh: rand.Text(),
+		Type:    "Bearer",
+		Expires: 300,
 	}
 	if !refresh {
-		p.latest.ID = p.sign("JWT", map[string]any{"sub": g.subject, "sid": g.sid, "nonce": g.nonce})
+		idToken, err := p.sign("JWT", map[string]any{"sub": g.subject, "sid": g.sid, "nonce": g.nonce})
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		tokens.ID = idToken
 	}
-	p.refreshTokens[p.latest.Refresh] = g
-	_ = json.MarshalWrite(w, p.latest)
+	p.mu.Lock()
+	p.latest = tokens
+	p.refreshTokens[tokens.Refresh] = g
+	p.mu.Unlock()
+	_ = json.MarshalWrite(w, tokens)
 }
 
 func (p *Provider) Access(t testing.TB, subject, sid, audience string) string {
@@ -343,20 +371,32 @@ func (p *Provider) Access(t testing.TB, subject, sid, audience string) string {
 
 func (p *Provider) SignAccess(t testing.TB, claims map[string]any) string {
 	t.Helper()
-	return p.sign("at+jwt", claims)
+	raw, err := p.sign("at+jwt", claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 func (p *Provider) SignID(t testing.TB, claims map[string]any) string {
 	t.Helper()
-	return p.sign("JWT", claims)
+	raw, err := p.sign("JWT", claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 func (p *Provider) SignLogout(t testing.TB, claims map[string]any) string {
 	t.Helper()
-	return p.sign("logout+jwt", claims)
+	raw, err := p.sign("logout+jwt", claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
-func (p *Provider) sign(typ string, overrides map[string]any) string {
+func (p *Provider) sign(typ string, overrides map[string]any) (string, error) {
 	now := p.Now()
 	claims := map[string]any{
 		"iss": p.Issuer, "aud": p.client, "sub": "employee", "sid": "device-a",
@@ -373,14 +413,13 @@ func (p *Provider) sign(typ string, overrides map[string]any) string {
 	maps.Copy(claims, overrides)
 	maps.DeleteFunc(claims, func(_ string, value any) bool { return value == nil })
 	key := p.key.Load()
+	if key == nil {
+		return "", errors.New("signing key unavailable")
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims(claims))
 	token.Header["typ"] = typ
 	token.Header["kid"] = key.public.KID
-	raw, err := token.SignedString(key.private)
-	if err != nil {
-		panic(err)
-	}
-	return raw
+	return token.SignedString(key.private)
 }
 
 func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
@@ -393,10 +432,14 @@ func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
 			pass = s
 		}
 	}
+	targetAud := r.PostForm.Get("audience")
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	client, registered := p.exchangeClients[user]
-	if !ok || !registered || pass != client.secret {
+	secret := client.secret
+	ttl := client.ttl
+	allowedTarget := registered && client.allowedAudiences[targetAud]
+	p.mu.Unlock()
+	if !ok || !registered || pass != secret {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"error":"unauthorized_client"}`))
 		return
@@ -435,7 +478,10 @@ func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
 	}
 	sub, _ := claims["sub"].(string)
 	sid, _ := claims["sid"].(string)
-	if sub == "" || p.disabledSubjects[sub] || (sid != "" && p.revokedSIDs[sid]) {
+	p.mu.Lock()
+	blocked := p.disabledSubjects[sub] || (sid != "" && p.revokedSIDs[sid])
+	p.mu.Unlock()
+	if sub == "" || blocked {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
 		return
@@ -451,13 +497,12 @@ func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"error":"access_denied","error_description":"Client is not within the token audience"}`))
 		return
 	}
-	targetAud := r.PostForm.Get("audience")
-	if !client.allowedAudiences[targetAud] {
+	if !allowedTarget {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Requested audience not available"}`))
 		return
 	}
-	exExp := now.Add(client.ttl)
+	exExp := now.Add(ttl)
 	if exExp.After(exp.Time) {
 		exExp = exp.Time
 	}
@@ -475,13 +520,18 @@ func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
 	} else {
 		outClaims["sid"] = sid
 	}
+	signed, err := p.sign("at+jwt", outClaims)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	_ = json.MarshalWrite(w, struct {
 		AccessToken     string `json:"access_token"`
 		TokenType       string `json:"token_type"`
 		IssuedTokenType string `json:"issued_token_type"`
 		ExpiresIn       int    `json:"expires_in"`
 	}{
-		AccessToken:     p.sign("at+jwt", outClaims),
+		AccessToken:     signed,
 		TokenType:       "Bearer",
 		IssuedTokenType: "urn:ietf:params:oauth:token-type:access_token",
 		ExpiresIn:       max(1, int(exExp.Sub(now).Seconds())),

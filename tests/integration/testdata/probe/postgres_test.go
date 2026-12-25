@@ -50,7 +50,7 @@ func session(t *testing.T, user string) *pgx.Conn {
 		t.Fatalf("expected authenticated login for %s: %T", user, err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
 		defer cancel()
 		_ = c.Close(ctx)
 	})
@@ -79,6 +79,13 @@ func execSQL(t *testing.T, c *pgx.Conn, sql string, args ...any) {
 	}
 }
 
+func execCleanupSQL(t *testing.T, c *pgx.Conn, sql string, args ...any) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+	defer cancel()
+	_, _ = c.Exec(ctx, sql, args...)
+}
+
 func assertSQL(t *testing.T, c *pgx.Conn, sql string, args ...any) {
 	t.Helper()
 	var ok bool
@@ -101,6 +108,7 @@ func TestRoles(t *testing.T) {
 	assertSQL(t, owner, `SELECT bool_and(n.nspowner <> c.relowner AND c.relowner=current_user::regrole)
  FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid WHERE c.oid IN ('app.note'::regclass,'migrations.goose_db_version'::regclass)`)
 	execSQL(t, owner, "CREATE TABLE app.future (id bigint GENERATED ALWAYS AS IDENTITY); CREATE FUNCTION app.future_value() RETURNS int LANGUAGE sql AS 'SELECT 42';")
+	defer execCleanupSQL(t, owner, "DROP TABLE IF EXISTS app.future; DROP FUNCTION IF EXISTS app.future_value()")
 	assertSQL(t, owner, "SELECT app.future_value()=42")
 	execSQL(t, owner, "INSERT INTO app.future DEFAULT VALUES")
 	assertSQL(t, owner, "SELECT id=1 FROM app.future")
@@ -173,17 +181,26 @@ func TestSessions(t *testing.T) {
 		{"journal", "GRANT USAGE ON SCHEMA migrations TO notes_app", "REVOKE USAGE ON SCHEMA migrations FROM notes_app"},
 		{"membership", "GRANT pg_monitor TO notes_app", "REVOKE pg_monitor FROM notes_app"},
 		{"read_only", "ALTER ROLE notes_app IN DATABASE notes SET default_transaction_read_only=on", "ALTER ROLE notes_app IN DATABASE notes RESET default_transaction_read_only"},
-		{"ownership", "CREATE TABLE app.drift (id int); ALTER TABLE app.drift OWNER TO notes_app", "DROP TABLE app.drift"},
+		{"ownership", "CREATE TABLE app.drift (id int); ALTER TABLE app.drift OWNER TO notes_app", "DROP TABLE IF EXISTS app.drift"},
 	} {
-		execSQL(t, admin, change.apply)
-		err := connect(ctx, cfg)
-		execSQL(t, admin, change.restore)
-		if !errors.Is(err, postgres.ErrTarget) {
-			t.Errorf("expected rejected session for %s, got %T", change.name, err)
-		}
-		if err := connect(ctx, cfg); err != nil {
-			t.Fatalf("repaired login failed: %T", err)
-		}
+		func() {
+			execSQL(t, admin, change.apply)
+			restored := false
+			defer func() {
+				if !restored {
+					execCleanupSQL(t, admin, change.restore)
+				}
+			}()
+			err := connect(ctx, cfg)
+			execSQL(t, admin, change.restore)
+			restored = true
+			if !errors.Is(err, postgres.ErrTarget) {
+				t.Errorf("expected rejected session for %s, got %T", change.name, err)
+			}
+			if err := connect(ctx, cfg); err != nil {
+				t.Fatalf("repaired login failed: %T", err)
+			}
+		}()
 	}
 	db, err := postgres.NewMigrationPool(ctx, "notes", database("notes_migrator"))
 	if err != nil {
@@ -191,12 +208,19 @@ func TestSessions(t *testing.T) {
 	}
 	defer db.Close()
 	execSQL(t, admin, "GRANT TEMP ON DATABASE notes TO notes_migrator")
+	tempRestored := false
+	defer func() {
+		if !tempRestored {
+			execCleanupSQL(t, admin, "REVOKE TEMP ON DATABASE notes FROM notes_migrator")
+		}
+	}()
 	if !errors.Is(db.Ping(ctx), postgres.ErrTarget) {
 		t.Fatal("excessive migration privileges accepted")
 	}
 	pgtest.AwaitSQL(t, admin, time.Second, time.Millisecond,
 		"SELECT count(*) = 0 FROM pg_stat_activity WHERE usename='notes_migrator'")
 	execSQL(t, admin, "REVOKE TEMP ON DATABASE notes FROM notes_migrator")
+	tempRestored = true
 	var pid int
 	if err := db.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
 		t.Fatal("repaired migration login failed")

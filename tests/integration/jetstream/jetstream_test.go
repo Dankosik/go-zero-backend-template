@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -250,7 +251,7 @@ func TestStreamCapacity(t *testing.T) {
 	}
 	info := history.CachedInfo()
 	if info.State.FirstSeq != 1 || info.State.LastSeq != uint64(cfg.MaxMsgs) || info.State.Msgs != uint64(cfg.MaxMsgs) {
-		t.Fatal("history changed", err)
+		t.Fatalf("history changed: %+v", info.State)
 	}
 	first, err := history.GetMsg(ctx, 1)
 	if err != nil || string(first.Data) != "fixture-1" {
@@ -393,73 +394,91 @@ func TestConsumerDrift(t *testing.T) {
 
 func TestDrain(t *testing.T) {
 	s := broker.Start(t)
-	for _, force := range []bool{false, true} {
-		pub := open(t, s, broker.Publisher)
-		gate := make(chan struct{})
-		started := make(chan struct{})
-		callbackDone := make(chan struct{})
-		inbox := pub.Conn.NewInbox()
-		if _, err := pub.Conn.Subscribe(inbox, func(*nats.Msg) {
-			close(started)
-			<-gate
-			close(callbackDone)
-		}); err != nil {
-			t.Fatal(err)
-		}
-		msg := message(strconv.FormatBool(force))
-		msg.Reply = inbox
-		if err := pub.Conn.PublishMsg(msg); err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("publish confirmation callback did not run")
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-		done := make(chan error, 1)
-		go func() { done <- pub.Drain(ctx) }()
-		_, _ = backoff.Retry(ctx, func() (struct{}, error) {
-			if pub.Conn.IsDraining() {
-				return struct{}{}, nil
-			}
-			return struct{}{}, errors.New("connection not draining yet")
-		}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Millisecond)), backoff.WithMaxElapsedTime(0))
-		if !pub.Conn.IsDraining() {
-			cancel()
-			close(gate)
-			t.Fatal("connection never paused in drain for the active callback")
-		}
-		select {
-		case err := <-done:
-			cancel()
-			close(gate)
-			t.Fatal("Drain returned during the active callback", err)
-		default:
-		}
-		if force {
-			cancel()
-			err := <-done
-			close(gate)
-			if !errors.Is(err, context.Canceled) {
-				t.Fatal("forced drain", err)
-			}
-		} else {
-			close(gate)
-			err := <-done
-			cancel()
-			if err != nil {
+	for _, tc := range []struct {
+		name  string
+		force bool
+	}{
+		{name: "graceful", force: false},
+		{name: "forced", force: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pub := open(t, s, broker.Publisher)
+			gate := make(chan struct{})
+			releaseGate := sync.OnceFunc(func() { close(gate) })
+			started := make(chan struct{})
+			callbackDone := make(chan struct{})
+			var drainWG sync.WaitGroup
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer func() {
+				cancel()
+				releaseGate()
+				drainWG.Wait()
+				pub.Conn.Close()
+				select {
+				case <-started:
+					<-callbackDone
+				default:
+				}
+			}()
+
+			inbox := pub.Conn.NewInbox()
+			if _, err := pub.Conn.Subscribe(inbox, func(*nats.Msg) {
+				close(started)
+				<-gate
+				close(callbackDone)
+			}); err != nil {
 				t.Fatal(err)
 			}
-		}
-		select {
-		case <-callbackDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("callback did not exit")
-		}
-		if !pub.Conn.IsClosed() {
-			t.Fatal("Drain returned before close")
-		}
+			msg := message(strconv.FormatBool(tc.force))
+			msg.Reply = inbox
+			if err := pub.Conn.PublishMsg(msg); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("publish confirmation callback did not run")
+			}
+			done := make(chan error, 1)
+			drainWG.Go(func() { done <- pub.Drain(ctx) })
+			_, _ = backoff.Retry(ctx, func() (struct{}, error) {
+				if pub.Conn.IsDraining() {
+					return struct{}{}, nil
+				}
+				return struct{}{}, errors.New("connection not draining yet")
+			}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Millisecond)), backoff.WithMaxElapsedTime(0))
+			if !pub.Conn.IsDraining() {
+				t.Fatal("connection never paused in drain for the active callback")
+			}
+			select {
+			case err := <-done:
+				t.Fatal("Drain returned during the active callback", err)
+			default:
+			}
+			if tc.force {
+				cancel()
+				err := <-done
+				releaseGate()
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal("forced drain", err)
+				}
+			} else {
+				releaseGate()
+				err := <-done
+				cancel()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-callbackDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("callback did not exit")
+			}
+			if !pub.Conn.IsClosed() {
+				t.Fatal("Drain returned before close")
+			}
+		})
 	}
 	pub := open(t, s, broker.Publisher)
 	if err := pub.Conn.Publish("orders.cancelled.v1", nil); err != nil {

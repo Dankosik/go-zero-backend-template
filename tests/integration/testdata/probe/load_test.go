@@ -34,6 +34,7 @@ func TestOffline(t *testing.T) {
 	heldCtx, stopHeld := context.WithCancel(ctx)
 	defer func() {
 		stopHeld()
+		execCleanupSQL(t, blocker, "ROLLBACK")
 		heldWG.Wait()
 	}()
 	done := make(chan reply, 4)

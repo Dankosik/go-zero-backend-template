@@ -10,11 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 
 	"example.com/backend/internal/platform/event"
@@ -26,6 +26,7 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 type subscriber struct {
@@ -46,19 +47,25 @@ func (s subscriber) start(t *testing.T) func() {
 	t.Helper()
 	cfg, err := json.Marshal(s)
 	check(t, err)
-	ctx, cancel := context.WithCancel(t.Context())
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestProjectionRepairAfterRestart$")
-	cmd.Env = []string{"PROJECTION_SUBSCRIBER=" + string(cfg)}
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	check(t, cmd.Start())
-	stop := sync.OnceFunc(func() {
-		cancel()
-		if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != -1 {
+	proc := probe.StartProcess(t, probe.ProcessConfig{
+		Env:    []string{"PROJECTION_SUBSCRIBER=" + string(cfg)},
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	}, os.Args[0], "-test.run=^TestProjectionRepairAfterRestart$")
+	kill := sync.OnceFunc(func() {
+		_ = proc.Kill()
+		err := proc.Wait()
+		exitErr, ok := errors.AsType[*exec.ExitError](err)
+		if !ok {
 			t.Errorf("projection exited before termination: %v", err)
+			return
+		}
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); !ok || status.Signal() != syscall.SIGKILL {
+			t.Errorf("projection did not exit on SIGKILL: %v", err)
 		}
 	})
-	t.Cleanup(stop)
-	return stop
+	t.Cleanup(kill)
+	return kill
 }
 
 func eventually(t *testing.T, condition func() bool) {
@@ -129,9 +136,7 @@ func TestProjectionRepairAfterRestart(t *testing.T) {
 	predecessor := send(one)
 	kill = s.start(t)
 	waitACK(predecessor)
-	observer, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
-	check(t, err)
-	defer observer.Close(ctx)
+	observer := connectAdmin(t, cluster)
 	pgtest.AwaitSQL(t, observer, 10*time.Second, 25*time.Millisecond,
 		`SELECT EXISTS (SELECT FROM app.projection WHERE entity=$1 AND revision=2 AND quantity=7)`, entity)
 	var duplicate uint64
@@ -168,9 +173,7 @@ func verifyPublications(t *testing.T, cluster *pgtest.Cluster, server *broker.Se
 	for _, m := range source {
 		expected[event.ExtractID(m)] = m
 	}
-	admin, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
-	check(t, err)
-	defer admin.Close(ctx)
+	admin := connectAdmin(t, cluster)
 	pgtest.AwaitSQL(t, admin, 10*time.Second, 25*time.Millisecond,
 		`SELECT count(*) = $1 FROM app.river_job WHERE state='completed'`, len(source))
 	stream, err := connect(t, server.Config(broker.ProjectionRecovery)).JS.Stream(ctx, "PROJECTIONS")

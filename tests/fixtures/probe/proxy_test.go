@@ -186,3 +186,59 @@ func TestCountingProxyDialsIPv6Target(t *testing.T) {
 	}
 	awaitProxyStats(t, proxy, 0, 1)
 }
+
+func TestCountingProxyConcurrentClientsAndUnreachableTarget(t *testing.T) {
+	t.Parallel()
+	target := startEchoServer(t, "tcp4", "127.0.0.1:0")
+	proxy := probe.StartCountingProxy(t, target)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for range 8 {
+		wg.Go(func() {
+			c, err := (&net.Dialer{Timeout: time.Second}).DialContext(t.Context(), "tcp4", proxy.Addr())
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer func() { _ = c.Close() }()
+			if _, err := c.Write([]byte("ping")); err != nil {
+				errCh <- err
+				return
+			}
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(c, buf); err != nil {
+				errCh <- err
+				return
+			}
+			if string(buf) != "ping" {
+				errCh <- errors.New("unexpected echo reply")
+			}
+		})
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	awaitProxyStats(t, proxy, 0, 8)
+
+	closedLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	deadProxy := probe.StartCountingProxy(t, deadAddr)
+	c, err := (&net.Dialer{Timeout: time.Second}).DialContext(t.Context(), "tcp4", deadProxy.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	buf := make([]byte, 1)
+	if _, err := c.Read(buf); err == nil {
+		t.Fatal("expected proxy to close client when upstream dial fails")
+	}
+	deadProxy.Close()
+}

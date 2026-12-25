@@ -2,6 +2,7 @@ package mailtest_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json/v2"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,28 +41,31 @@ func newTestClient(t *testing.T, caFile string) *http.Client {
 	}
 }
 
+func sendRequest(ctx context.Context, client *http.Client, baseURL, method, path, key, idemKey, body string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	if body != "" {
+		req.GetBody = nil
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	req.Header.Set("User-Agent", "mailtest-unit/1.0")
+	if idemKey != "" {
+		req.Header.Set("Idempotency-Key", idemKey)
+	}
+	return client.Do(req)
+}
+
 func TestServerAcceptHoldRawReplyAndAbortGET(t *testing.T) {
 	t.Parallel()
 	srv := mailtest.Start(t)
 	srv.SetNextID(func(seq int) string { return fmt.Sprintf("custom-%d", seq) })
 	client := newTestClient(t, srv.CAFile)
-
 	send := func(method, path, key, idemKey, body string) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, strings.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if body != "" {
-			req.GetBody = nil
-		}
-		if key != "" {
-			req.Header.Set("Authorization", "Bearer "+key)
-		}
-		req.Header.Set("User-Agent", "mailtest-unit/1.0")
-		if idemKey != "" {
-			req.Header.Set("Idempotency-Key", idemKey)
-		}
-		return client.Do(req)
+		return sendRequest(t.Context(), client, srv.URL, method, path, key, idemKey, body)
 	}
 
 	const payload = `{"from":"a@example.test","to":["b@example.test"],"subject":"hi","text":"t","html":"<p>t</p>"}`
@@ -84,15 +89,21 @@ func TestServerAcceptHoldRawReplyAndAbortGET(t *testing.T) {
 	}
 
 	accepted, release := srv.HoldNextAccept("k-hold")
-	defer release()
 	postDone := make(chan error, 1)
-	go func() {
-		r, err := send(http.MethodPost, "/emails", srv.APIKey, "k-hold", payload)
+	var wg sync.WaitGroup
+	defer func() {
+		release()
+		wg.Wait()
+	}()
+	ctx := t.Context()
+	apiKey := srv.CurrentAPIKey()
+	wg.Go(func() {
+		r, err := sendRequest(ctx, client, srv.URL, http.MethodPost, "/emails", apiKey, "k-hold", payload)
 		if err == nil {
 			_ = r.Body.Close()
 		}
 		postDone <- err
-	}()
+	})
 	select {
 	case <-accepted:
 	case err := <-postDone:
@@ -117,6 +128,23 @@ func TestServerAcceptHoldRawReplyAndAbortGET(t *testing.T) {
 	}
 	if srv.CallsFor("k-hold") != 1 || len(srv.Accepted()) != 1 {
 		t.Fatalf("counts calls=%d accepted=%d, want 1 and 1", srv.CallsFor("k-hold"), len(srv.Accepted()))
+	}
+
+	srv.QueueFor("k-hold", mailtest.Action{DropAfterAccept: true})
+	if replayDrop, err := send(http.MethodPost, "/emails", srv.CurrentAPIKey(), "k-hold", payload); err == nil {
+		_ = replayDrop.Body.Close()
+		t.Fatal("expected replay DropAfterAccept to abort connection")
+	}
+
+	srv.QueueFor("k-hold", mailtest.Action{InvalidJSON200: true})
+	replayInvalid, err := send(http.MethodPost, "/emails", srv.CurrentAPIKey(), "k-hold", payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayInvalidBody, err := io.ReadAll(replayInvalid.Body)
+	_ = replayInvalid.Body.Close()
+	if err != nil || replayInvalid.StatusCode != http.StatusOK || replayInvalid.Header.Get("Idempotent-Replayed") != "true" || string(replayInvalidBody) != `{"id":""}` {
+		t.Fatalf("replay InvalidJSON200 got status=%d header=%q body=%q err=%v", replayInvalid.StatusCode, replayInvalid.Header.Get("Idempotent-Replayed"), replayInvalidBody, err)
 	}
 
 	srv.QueueFor("k-raw", mailtest.Action{RawReply: []byte(`{"id":"a/b"}`)})
@@ -165,6 +193,98 @@ func TestServerAcceptHoldRawReplyAndAbortGET(t *testing.T) {
 	_ = okResp.Body.Close()
 	if err != nil || okResp.StatusCode != http.StatusOK || status.ID != "custom-1" || status.LastEvent != "delivered" {
 		t.Fatalf("GET after clearing raw reply: status=%d body=%+v err=%v", okResp.StatusCode, status, err)
+	}
+}
+
+func TestServerRotateAPIKeySurvivesSubtestAndConcurrentAccess(t *testing.T) {
+	srv := mailtest.Start(t)
+	initialKey := srv.APIKey
+	initialFile := srv.APIKeyFile
+	if srv.CurrentAPIKey() != initialKey || srv.CurrentAPIKeyFile() != initialFile {
+		t.Fatalf("initial key mismatch: got (%q, %q), want (%q, %q)", srv.CurrentAPIKey(), srv.CurrentAPIKeyFile(), initialKey, initialFile)
+	}
+
+	var rotatedKey, rotatedFile string
+	t.Run("rotate_in_subtest", func(t *testing.T) {
+		rotatedKey = srv.RotateAPIKey(t)
+		rotatedFile = srv.CurrentAPIKeyFile()
+	})
+
+	if srv.APIKey != initialKey || srv.APIKeyFile != initialFile {
+		t.Fatalf("initial exported fields mutated: got (%q, %q), want (%q, %q)", srv.APIKey, srv.APIKeyFile, initialKey, initialFile)
+	}
+	if rotatedKey == initialKey || rotatedFile == initialFile {
+		t.Fatalf("rotation did not produce a distinct key/file: key=%q file=%q", rotatedKey, rotatedFile)
+	}
+	if srv.CurrentAPIKey() != rotatedKey || srv.Config("Sender <no-reply@example.test>").APIKeyFile != rotatedFile {
+		t.Fatalf("rotated getters/Config mismatch: key=%q cfgFile=%q", srv.CurrentAPIKey(), srv.Config("Sender <no-reply@example.test>").APIKeyFile)
+	}
+	raw, err := os.ReadFile(rotatedFile)
+	if err != nil || strings.TrimSpace(string(raw)) != rotatedKey {
+		t.Fatalf("rotated key file did not survive subtest cleanup: err=%v content=%q", err, raw)
+	}
+
+	client := newTestClient(t, srv.CAFile)
+	const payload = `{"from":"a@example.test","to":["b@example.test"],"subject":"hi","text":"t","html":"<p>t</p>"}`
+	oldResp, err := sendRequest(t.Context(), client, srv.URL, http.MethodPost, "/emails", initialKey, "k-old", payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = oldResp.Body.Close()
+	if oldResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old key status = %d, want 401", oldResp.StatusCode)
+	}
+
+	rotatedClient, err := resend.New(srv.Config("Sender <no-reply@example.test>"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rotatedClient.CloseIdleConnections)
+	outbound, err := rotatedClient.Prepare(mailworker.ProviderRequest{
+		IdempotencyKey: "k-rot-ok",
+		ReferenceID:    "k-rot-ok",
+		TemplateTag:    "invite_v1",
+		To:             "user@example.test",
+		Subject:        "Welcome",
+		Text:           "hello",
+		HTML:           "<p>hello</p>",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbound.Send(t.Context()); err != nil {
+		t.Fatalf("send with rotated key failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	ctx := t.Context()
+	for range 4 {
+		wg.Go(func() {
+			for range 5 {
+				cfg := srv.Config("Sender <no-reply@example.test>")
+				key := srv.CurrentAPIKey()
+				file := srv.CurrentAPIKeyFile()
+				if cfg.APIKeyFile == "" || key == "" || file == "" {
+					errCh <- errors.New("empty key or file during concurrent rotation")
+					return
+				}
+				resp, err := sendRequest(ctx, client, srv.URL, http.MethodGet, "/emails/missing", srv.OperatorAPIKey, "", "")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_ = resp.Body.Close()
+			}
+		})
+	}
+	for range 5 {
+		_ = srv.RotateAPIKey(t)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
 

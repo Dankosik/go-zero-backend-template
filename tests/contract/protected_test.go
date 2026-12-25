@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -244,10 +245,11 @@ func TestTermBeforeServing(t *testing.T) {
 	if os.Getenv("TEST_TERM_BEFORE_SERVING") == "" {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTermBeforeServing$")
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$")
 		cmd.Env = append(os.Environ(), "TEST_TERM_BEFORE_SERVING=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("startup stuck or failed: %v %s", err, out)
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()+" (") {
+			t.Fatalf("startup stuck or failed: %v\n%s", err, out)
 		}
 		return
 	}
@@ -305,7 +307,7 @@ func runProtectedDrainChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	srvCfg := local.Server{
-		ListenOn: listenOn, TimeoutMillis: 1500, ShutdownWaitMillis: 5000, MaxConcurrent: 1, MaxBytes: 256,
+		ListenOn: listenOn, TimeoutMillis: 3000, ShutdownWaitMillis: 6000, MaxConcurrent: 1, MaxBytes: 256,
 	}
 	files := web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")}
 	startup, cancel := local.Startup(3 * time.Second)
@@ -316,7 +318,6 @@ func runProtectedDrainChild(t *testing.T) {
 	}
 	defer s.Routes.Stop()
 
-	enteredFile := filepath.Join(dir, "entered")
 	releaseFile := filepath.Join(dir, "release")
 	canceledFile := filepath.Join(dir, "canceled")
 	var writes atomic.Int32
@@ -346,8 +347,15 @@ func runProtectedDrainChild(t *testing.T) {
 				return
 			}
 			switch body.Name {
-			case "hold", "cancel":
-				_ = os.WriteFile(enteredFile, []byte(body.Name), 0o600)
+			case "cancel":
+				_ = os.WriteFile(filepath.Join(dir, "entered-cancel"), []byte("cancel"), 0o600)
+				<-r.Context().Done()
+				if errors.Is(r.Context().Err(), context.Canceled) {
+					_ = os.WriteFile(canceledFile, []byte("1"), 0o600)
+				}
+				return
+			case "hold":
+				_ = os.WriteFile(filepath.Join(dir, "entered-hold"), []byte("hold"), 0o600)
 				waiting := errors.New("waiting for release")
 				if _, err := backoff.Retry(r.Context(), func() (struct{}, error) {
 					if _, err := os.Stat(releaseFile); err == nil {
@@ -355,9 +363,6 @@ func runProtectedDrainChild(t *testing.T) {
 					}
 					return struct{}{}, waiting
 				}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
-					if errors.Is(r.Context().Err(), context.Canceled) {
-						_ = os.WriteFile(canceledFile, []byte("1"), 0o600)
-					}
 					return
 				}
 			case "timeout":
@@ -373,11 +378,18 @@ func runProtectedDrainChild(t *testing.T) {
 	}
 }
 
-func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
-	if os.Getenv("TEST_PROTECTED_DRAIN") == "1" {
-		runProtectedDrainChild(t)
-		return
-	}
+type protectedDrainEnv struct {
+	dir      string
+	listenOn string
+	baseURL  string
+	child    *probe.Process
+	client   *http.Client
+	readTok  string
+	writeTok string
+}
+
+func startProtectedDrainEnv(t *testing.T) *protectedDrainEnv {
+	t.Helper()
 	dir := t.TempDir()
 	if err := mtls.Write(dir); err != nil {
 		t.Fatal(err)
@@ -387,27 +399,15 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	listenOn := address(t)
-	cmdCtx, cmdCancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cmdCancel()
-	cmd := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^TestProtectedRealBearerSlotsTimeoutCancelAndDrain$")
-	cmd.Env = append(os.Environ(),
-		"TEST_PROTECTED_DRAIN=1",
-		"TEST_PROTECTED_DIR="+dir,
-		"TEST_PROTECTED_LISTEN="+listenOn,
-		"TEST_PROTECTED_ISSUER="+provider.Issuer,
-	)
-	var childOut probe.SyncBuffer
-	cmd.Stdout, cmd.Stderr = &childOut, &childOut
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := false
-	defer func() {
-		if !done {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-			_ = cmd.Wait()
-		}
-	}()
+	child := probe.StartProcess(t, probe.ProcessConfig{
+		Env: append(os.Environ(),
+			"TEST_PROTECTED_DRAIN=1",
+			"TEST_PROTECTED_DIR="+dir,
+			"TEST_PROTECTED_LISTEN="+listenOn,
+			"TEST_PROTECTED_ISSUER="+provider.Issuer,
+		),
+		WaitDelay: 5 * time.Second,
+	}, os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$")
 
 	caPEM, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
 	if err != nil {
@@ -418,66 +418,107 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 		t.Fatal("invalid server ca")
 	}
 	client := &http.Client{
-		Timeout:   4 * time.Second,
+		Timeout:   6 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "server.test"}},
 	}
-	defer client.CloseIdleConnections()
+	t.Cleanup(client.CloseIdleConnections)
 
-	baseURL := "https://" + listenOn
-	readyCtx, cancelReady := context.WithTimeout(t.Context(), 5*time.Second)
+	env := &protectedDrainEnv{
+		dir:      dir,
+		listenOn: listenOn,
+		baseURL:  "https://" + listenOn,
+		child:    child,
+		client:   client,
+		readTok:  provider.SignAccess(t, map[string]any{"sub": "reader", "scope": "items.read"}),
+		writeTok: provider.SignAccess(t, map[string]any{"sub": "writer", "scope": "items.read items.write"}),
+	}
+	env.awaitReady(t, 5*time.Second, "protected server did not become ready")
+	return env
+}
+
+func (e *protectedDrainEnv) sendReq(ctx context.Context, method, path, tok, contentType, body string) (int, http.Header, []byte, error) {
+	var rdr io.Reader
+	if body != "" {
+		rdr = strings.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, e.baseURL+path, rdr)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	raw, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	return resp.StatusCode, resp.Header, raw, nil
+}
+
+func (e *protectedDrainEnv) doReq(t *testing.T, ctx context.Context, method, path, tok, contentType, body string) (int, http.Header, []byte) {
+	t.Helper()
+	status, hdr, raw, err := e.sendReq(ctx, method, path, tok, contentType, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return status, hdr, raw
+}
+
+func (e *protectedDrainEnv) awaitReady(t *testing.T, timeout time.Duration, failure string) {
+	t.Helper()
+	readyCtx, cancelReady := context.WithTimeout(t.Context(), timeout)
 	defer cancelReady()
 	notReady := errors.New("protected server not ready")
 	if _, err := backoff.Retry(readyCtx, func() (struct{}, error) {
-		resp, err := client.Get(baseURL + "/readyz")
+		select {
+		case <-e.child.Done():
+			return struct{}{}, backoff.Permanent(errors.New("protected server exited early"))
+		default:
+		}
+		code, _, _, err := e.sendReq(readyCtx, http.MethodGet, "/readyz", "", "", "")
 		if err != nil {
 			return struct{}{}, err
 		}
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
+		if code == http.StatusOK {
 			return struct{}{}, nil
 		}
 		return struct{}{}, notReady
-	}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
-		t.Fatalf("protected server did not become ready: %s", childOut.String())
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatalf("%s: %v\n%s", failure, err, e.child.Output())
 	}
+}
 
-	readTok := provider.SignAccess(t, map[string]any{"sub": "reader", "scope": "items.read"})
-	writeTok := provider.SignAccess(t, map[string]any{"sub": "writer", "scope": "items.read items.write"})
-	sendReq := func(ctx context.Context, method, path, tok, contentType, body string) (int, http.Header, []byte, error) {
-		var rdr io.Reader
-		if body != "" {
-			rdr = strings.NewReader(body)
+func (e *protectedDrainEnv) awaitFile(t *testing.T, name string, timeout time.Duration, failure string) {
+	t.Helper()
+	path := filepath.Join(e.dir, name)
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), timeout)
+	defer cancelWait()
+	missing := errors.New("marker file missing")
+	if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
+		select {
+		case <-e.child.Done():
+			return struct{}{}, backoff.Permanent(errors.New("protected server exited early"))
+		default:
 		}
-		req, err := http.NewRequestWithContext(ctx, method, baseURL+path, rdr)
-		if err != nil {
-			return 0, nil, nil, err
+		if _, err := os.Stat(path); err == nil {
+			return struct{}{}, nil
 		}
-		if tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
-		}
-		if contentType != "" {
-			req.Header.Set("Content-Type", contentType)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return 0, nil, nil, err
-		}
-		raw, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if err != nil {
-			return 0, nil, nil, err
-		}
-		return resp.StatusCode, resp.Header, raw, nil
+		return struct{}{}, missing
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		t.Fatalf("%s: %v\n%s", failure, err, e.child.Output())
 	}
-	doReq := func(ctx context.Context, method, path, tok, contentType, body string) (int, http.Header, []byte) {
-		t.Helper()
-		status, hdr, raw, err := sendReq(ctx, method, path, tok, contentType, body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return status, hdr, raw
-	}
+}
 
+func (e *protectedDrainEnv) verifyAuthAndStatusMatrix(t *testing.T) {
+	t.Helper()
 	for _, tc := range []struct {
 		method, path, tok, ctype, body string
 		want                           int
@@ -486,127 +527,127 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 		{http.MethodGet, "/v1/items/1", "", "", "", 401, "", "Bearer"},
 		{http.MethodGet, "/v1/missing", "", "", "", 401, "", "Bearer"},
 		{http.MethodDelete, "/v1/items/1", "", "", "", 401, "", "Bearer"},
-		{http.MethodPost, "/v1/items", readTok, "application/json", `{"name":"a"}`, 403, "", ""},
-		{http.MethodGet, "/v1/missing", readTok, "", "", 404, "", ""},
-		{http.MethodDelete, "/v1/items/1", readTok, "", "", 405, "GET", ""},
+		{http.MethodPost, "/v1/items", e.readTok, "application/json", `{"name":"a"}`, 403, "", ""},
+		{http.MethodGet, "/v1/missing", e.readTok, "", "", 404, "", ""},
+		{http.MethodDelete, "/v1/items/1", e.readTok, "", "", 405, "GET", ""},
 	} {
-		st, h, raw := doReq(t.Context(), tc.method, tc.path, tc.tok, tc.ctype, tc.body)
+		st, h, raw := e.doReq(t, t.Context(), tc.method, tc.path, tc.tok, tc.ctype, tc.body)
 		if st != tc.want || h.Get("Cache-Control") != "no-store" || h.Get("Allow") != tc.allow || h.Get("WWW-Authenticate") != tc.challenge || h.Get("Location") != "" {
 			t.Fatalf("%s %s: got %d header=%v body=%s, want %d allow=%q challenge=%q", tc.method, tc.path, st, h, raw, tc.want, tc.allow, tc.challenge)
 		}
 	}
 
-	st, h, raw := doReq(t.Context(), http.MethodPost, "/v1/items", writeTok, "application/json", `{"name":"ok"}`)
+	st, h, raw := e.doReq(t, t.Context(), http.MethodPost, "/v1/items", e.writeTok, "application/json", `{"name":"ok"}`)
 	if st != http.StatusCreated || h.Get("Location") != "/v1/items/ok" || h.Get("Cache-Control") != "no-store" {
 		t.Fatalf("POST ok after rejections = %d %v %s", st, h, raw)
 	}
+}
 
-	enteredFile := filepath.Join(dir, "entered")
-	releaseFile := filepath.Join(dir, "release")
-	canceledFile := filepath.Join(dir, "canceled")
-
-	awaitFile := func(path string, timeout time.Duration, failure func() string) {
-		t.Helper()
-		waitCtx, cancelWait := context.WithTimeout(t.Context(), timeout)
-		defer cancelWait()
-		missing := errors.New("marker file missing")
-		if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
-			if _, err := os.Stat(path); err == nil {
-				return struct{}{}, nil
-			}
-			return struct{}{}, missing
-		}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
-			t.Fatal(failure())
-		}
+func (e *protectedDrainEnv) verifyClientCancelReleasesSlot(t *testing.T) {
+	t.Helper()
+	type cancelReply struct {
+		code int
+		raw  []byte
+		err  error
 	}
-	waitEntered := func() {
-		t.Helper()
-		awaitFile(enteredFile, 3*time.Second, func() string { return "handler did not enter: " + childOut.String() })
-	}
-
 	cancelCtx, cancelReq := context.WithCancel(t.Context())
-	cancelDone := make(chan error, 1)
-	go func() {
-		req, err := http.NewRequestWithContext(cancelCtx, http.MethodPost, baseURL+"/v1/items", strings.NewReader(`{"name":"cancel"}`))
-		if err != nil {
-			cancelDone <- err
-			return
-		}
-		req.Header.Set("Authorization", "Bearer "+writeTok)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
-		cancelDone <- err
+	cancelDone := make(chan cancelReply, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		code, _, raw, reqErr := e.sendReq(cancelCtx, http.MethodPost, "/v1/items", e.writeTok, "application/json", `{"name":"cancel"}`)
+		cancelDone <- cancelReply{code: code, raw: raw, err: reqErr}
+	})
+	defer func() {
+		cancelReq()
+		wg.Wait()
 	}()
-	waitEntered()
-	cancelReq()
-	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled request returned %v, want context.Canceled", err)
-	}
-	awaitFile(canceledFile, 2*time.Second, func() string { return "handler did not observe client cancellation" })
-	reopenCtx, cancelReopen := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancelReopen()
-	if _, err := backoff.Retry(reopenCtx, func() (struct{}, error) {
-		if readyCode, _, _, readyErr := sendReq(reopenCtx, http.MethodGet, "/readyz", "", "", ""); readyErr == nil && readyCode == http.StatusOK {
-			return struct{}{}, nil
-		}
-		return struct{}{}, notReady
-	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
-		t.Fatalf("admission slot did not reopen after client cancellation: %s", childOut.String())
-	}
-	_ = os.Remove(enteredFile)
 
-	st, h, _ = doReq(t.Context(), http.MethodPost, "/v1/items", writeTok, "application/json", `{"name":"timeout"}`)
+	e.awaitFile(t, "entered-cancel", 3*time.Second, "cancel handler did not enter")
+	cancelReq()
+	if reply := <-cancelDone; !errors.Is(reply.err, context.Canceled) {
+		t.Fatalf("canceled request returned code=%d body=%s err=%v, want context.Canceled\n%s", reply.code, reply.raw, reply.err, e.child.Output())
+	}
+	e.awaitFile(t, "canceled", 2*time.Second, "handler did not observe client cancellation")
+	e.awaitReady(t, 2*time.Second, "admission slot did not reopen after client cancellation")
+}
+
+func (e *protectedDrainEnv) verifyHandlerTimeoutReleasesSlot(t *testing.T) {
+	t.Helper()
+	st, h, _ := e.doReq(t, t.Context(), http.MethodPost, "/v1/items", e.writeTok, "application/json", `{"name":"timeout"}`)
 	if st != http.StatusInternalServerError || h.Get("Cache-Control") != "no-store" || h.Get("Traceparent") == "" {
 		t.Fatalf("timed out handler returned %d header=%v, want 500 with no-store and Traceparent", st, h)
 	}
 
-	st, _, _ = doReq(t.Context(), http.MethodGet, "/v1/items/42", readTok, "", "")
+	st, _, _ = e.doReq(t, t.Context(), http.MethodGet, "/v1/items/42", e.readTok, "", "")
 	if st != http.StatusOK {
 		t.Fatalf("slot was not released after cancel/timeout: GET returned %d", st)
 	}
+}
 
+func (e *protectedDrainEnv) verifySaturationAndGracefulDrain(t *testing.T) {
+	t.Helper()
 	type holdReply struct {
 		code int
 		err  error
 	}
+	holdCtx, cancelHold := context.WithCancel(t.Context())
 	holdRes := make(chan holdReply, 1)
-	go func() {
-		code, _, _, reqErr := sendReq(t.Context(), http.MethodPost, "/v1/items", writeTok, "application/json", `{"name":"hold"}`)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		code, _, _, reqErr := e.sendReq(holdCtx, http.MethodPost, "/v1/items", e.writeTok, "application/json", `{"name":"hold"}`)
 		holdRes <- holdReply{code: code, err: reqErr}
+	})
+	defer func() {
+		cancelHold()
+		wg.Wait()
 	}()
-	waitEntered()
+
+	e.awaitFile(t, "entered-hold", 3*time.Second, "hold handler did not enter")
 
 	for _, tc := range []struct {
 		method, path, tok string
 		want              int
 	}{
-		{http.MethodGet, "/v1/items/42", readTok, http.StatusServiceUnavailable},
+		{http.MethodGet, "/v1/items/42", e.readTok, http.StatusServiceUnavailable},
 		{http.MethodGet, "/v1/missing", "", http.StatusServiceUnavailable},
-		{http.MethodDelete, "/v1/items/42", readTok, http.StatusServiceUnavailable},
+		{http.MethodDelete, "/v1/items/42", e.readTok, http.StatusServiceUnavailable},
 		{http.MethodGet, "/readyz", "", http.StatusServiceUnavailable},
 		{http.MethodGet, "/livez", "", http.StatusOK},
 	} {
-		st, h, raw := doReq(t.Context(), tc.method, tc.path, tc.tok, "", "")
+		st, h, raw := e.doReq(t, t.Context(), tc.method, tc.path, tc.tok, "", "")
 		if st != tc.want || h.Get("Allow") != "" || h.Get("WWW-Authenticate") != "" || h.Get("Cache-Control") != "no-store" {
 			t.Fatalf("saturated %s %s: got %d header=%v body=%s, want %d", tc.method, tc.path, st, h, raw, tc.want)
 		}
 	}
 
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := e.child.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	probe.WaitClosed(t, listenOn, 1500*time.Millisecond)
-	if err := os.WriteFile(releaseFile, []byte("1"), 0o600); err != nil {
+	probe.WaitClosed(t, e.listenOn, 1500*time.Millisecond)
+	if err := os.WriteFile(filepath.Join(e.dir, "release"), []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if reply := <-holdRes; reply.err != nil || reply.code != http.StatusCreated {
 		t.Fatalf("in-flight request during drain returned code=%d err=%v, want 201", reply.code, reply.err)
 	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("protected server drain failed: %v\n%s", err, childOut.String())
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelWait()
+	if err := e.child.WaitContext(waitCtx); err != nil {
+		t.Fatalf("protected server drain failed: %v\n%s", err, e.child.Output())
 	}
-	done = true
+	if out := e.child.Output(); !strings.Contains(out, "--- PASS: "+t.Name()+" (") {
+		t.Fatalf("protected server child did not report pass:\n%s", out)
+	}
+}
+
+func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
+	if os.Getenv("TEST_PROTECTED_DRAIN") == "1" {
+		runProtectedDrainChild(t)
+		return
+	}
+	env := startProtectedDrainEnv(t)
+	env.verifyAuthAndStatusMatrix(t)
+	env.verifyClientCancelReleasesSlot(t)
+	env.verifyHandlerTimeoutReleasesSlot(t)
+	env.verifySaturationAndGracefulDrain(t)
 }

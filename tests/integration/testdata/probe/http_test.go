@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -112,26 +113,39 @@ func TestReadiness(t *testing.T) {
 	request(ctx, api, path, `{"id":1,"id":2}`).expect(t, 400, "invalid_request")
 	request(ctx, api, path, `{"space_id":2,"id":1}`).expect(t, 400, "invalid_request")
 	assertSQL(t, admin, `SELECT EXISTS (SELECT FROM pg_stat_activity a JOIN pg_stat_ssl s USING(pid) WHERE a.usename='notes_app' AND s.ssl)`)
-	execSQL(t, admin, "REVOKE SELECT (space_id) ON app.note FROM notes_app")
-	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
-	get(ctx, api, "/livez").expect(t, 200, "")
-	request(ctx, api, path, body).expect(t, 503, "unavailable")
-	execSQL(t, admin, "GRANT SELECT (space_id) ON app.note TO notes_app")
+	func() {
+		execSQL(t, admin, "REVOKE SELECT (space_id) ON app.note FROM notes_app")
+		defer execCleanupSQL(t, admin, "GRANT SELECT (space_id) ON app.note TO notes_app")
+		get(ctx, api, "/readyz").expect(t, 503, "unavailable")
+		get(ctx, api, "/livez").expect(t, 200, "")
+		request(ctx, api, path, body).expect(t, 503, "unavailable")
+	}()
 	get(ctx, api, "/readyz").expect(t, 200, "")
-	execSQL(t, admin, "REVOKE INSERT ON app.edit FROM notes_app")
-	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
-	execSQL(t, admin, "GRANT INSERT ON app.edit TO notes_app")
+	func() {
+		execSQL(t, admin, "REVOKE INSERT ON app.edit FROM notes_app")
+		defer execCleanupSQL(t, admin, "GRANT INSERT ON app.edit TO notes_app")
+		get(ctx, api, "/readyz").expect(t, 503, "unavailable")
+	}()
 	get(ctx, api, "/readyz").expect(t, 200, "")
-	execSQL(t, admin, "ALTER TABLE app.edit RENAME COLUMN expected TO hidden")
-	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
-	execSQL(t, admin, "ALTER TABLE app.edit RENAME COLUMN hidden TO expected")
+	func() {
+		execSQL(t, admin, "ALTER TABLE app.edit RENAME COLUMN expected TO hidden")
+		defer execCleanupSQL(t, admin, "ALTER TABLE app.edit RENAME COLUMN hidden TO expected")
+		get(ctx, api, "/readyz").expect(t, 503, "unavailable")
+	}()
 	get(ctx, api, "/readyz").expect(t, 200, "")
 	request(ctx, api, path, body).expect(t, 200, want)
 	blocker := session(t, "postgres")
 	execSQL(t, blocker, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancelReq()
+		execCleanupSQL(t, blocker, "ROLLBACK")
+		wg.Wait()
+	}()
 	done := make(chan reply, 1)
 	start := time.Now()
-	go func() { done <- request(ctx, api, path, body) }()
+	wg.Go(func() { done <- request(reqCtx, api, path, body) })
 	held(t, admin, "notes_app", 1)
 	(<-done).expect(t, 503, "unavailable")
 	if time.Since(start) > time.Second {

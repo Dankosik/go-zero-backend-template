@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -23,9 +24,6 @@ import (
 )
 
 func TestOrdersConnectionOwnership(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
-
 	cluster := pgtest.Start(t)
 	cluster.Provision(t, "../..", "orders", "app,worker")
 	catalog, target := serveCatalog(t)
@@ -35,6 +33,8 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 	service, replica := mountWithConfig(t, singleCfg, target, buyer.Access(""))
 
 	t.Run("releases_connection_before_catalog_and_replays_offline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
 		k1 := `"` + uuid.New().String() + `"`
 		first := post(ctx, replica, body, k1)
 		if first.Code != http.StatusCreated {
@@ -45,7 +45,17 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 
 		entered := make(chan struct{})
 		hold, release := context.WithCancel(ctx)
-		defer release()
+		reqCtx, cancelReq := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		defer func() {
+			cancelReq()
+			release()
+			wg.Wait()
+			select {
+			case <-catalog.next:
+			default:
+			}
+		}()
 		catalog.next <- func(rpcCtx context.Context) error {
 			close(entered)
 			select {
@@ -58,7 +68,7 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 
 		k2 := `"` + uuid.New().String() + `"`
 		resCh := make(chan *httptest.ResponseRecorder, 1)
-		go func() { resCh <- post(ctx, replica, body, k2) }()
+		wg.Go(func() { resCh <- post(reqCtx, replica, body, k2) })
 		select {
 		case <-entered:
 		case early := <-resCh:
@@ -97,6 +107,8 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 	})
 
 	t.Run("busy_pool_create_returns_503_and_cancel_observes_slow_acquire", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
 		seed := post(ctx, replica, body, `"`+uuid.New().String()+`"`)
 		if seed.Code != http.StatusCreated {
 			t.Fatalf("seed draft returned %d %s", seed.Code, seed.Body.String())
@@ -106,10 +118,12 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 
 		held, err := service.Drafts.Store.Pool.Acquire(ctx)
 		check(t, err)
+		releaseHeld := sync.OnceFunc(held.Release)
+		defer releaseHeld()
 		start := time.Now()
 		busyCreate := post(ctx, replica, body, `"`+uuid.New().String()+`"`)
 		elapsed := time.Since(start)
-		held.Release()
+		releaseHeld()
 		if busyCreate.Code != http.StatusServiceUnavailable || elapsed >= 500*time.Millisecond {
 			t.Fatalf("busy pool Create = %d in %v body=%s, want 503 under 500ms", busyCreate.Code, elapsed, busyCreate.Body.String())
 		}
@@ -121,12 +135,20 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 		before := logs.String()
 		heldSlow, err := service.Drafts.Store.Pool.Acquire(ctx)
 		check(t, err)
-		released := make(chan struct{})
-		time.AfterFunc(20*time.Millisecond, func() {
-			heldSlow.Release()
-			close(released)
+		releaseSlow := sync.OnceFunc(heldSlow.Release)
+		var timerWG sync.WaitGroup
+		timerWG.Add(1)
+		timer := time.AfterFunc(20*time.Millisecond, func() {
+			defer timerWG.Done()
+			releaseSlow()
 		})
-		defer func() { <-released }()
+		defer func() {
+			if timer.Stop() {
+				timerWG.Done()
+			}
+			releaseSlow()
+			timerWG.Wait()
+		}()
 		cancelResp := cancelDraft(ctx, replica, draft.DraftID, 1, `"`+uuid.New().String()+`"`)
 		if cancelResp.Code != http.StatusOK {
 			t.Fatalf("slow-acquire Cancel = %d %s, want 200", cancelResp.Code, cancelResp.Body.String())

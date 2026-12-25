@@ -19,7 +19,7 @@ func TestWriteCertsAndRejectEscapes(t *testing.T) {
 			t.Fatalf("missing generated file %s: %v", name, err)
 		}
 	}
-	for _, bad := range []string{"../escape", "sub/role", "ca", "server", ""} {
+	for _, bad := range []string{"../escape", "sub/role", ".", "ca", "server", ""} {
 		if err := mtls.Write(t.TempDir(), bad); err == nil {
 			t.Fatalf("expected invalid role %q to fail", bad)
 		}

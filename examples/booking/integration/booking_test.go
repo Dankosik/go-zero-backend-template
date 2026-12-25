@@ -24,6 +24,7 @@ import (
 	bookingsite "example.com/backend/examples/booking/site"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/oidc"
 )
@@ -34,11 +35,28 @@ const (
 	operation = "/v1/reservations/count"
 )
 
-func TestBooking(t *testing.T) {
-	setupDatabase(t)
+type bookingSiteEnv struct {
+	pool      *pgxpool.Pool
+	provider  *identitytest.Provider
+	trust     *identity.Trust
+	browser   browser.Config
+	serverCfg local.Config
+	site      http.HandlerFunc
+	api       http.HandlerFunc
+}
+
+type seededBookingRows struct {
+	ownID        string
+	managedID    string
+	hiddenWestID string
+	hiddenEastID string
+}
+
+func newBookingSiteEnv(t *testing.T) *bookingSiteEnv {
+	t.Helper()
 	pool := identitytest.Pool(t)
-	const sql = "internal/platform/identity/browser/"
-	identitytest.Apply(t, pool, sql+"schema.sql", sql+"attempts.sql", "examples/booking/migrations/00001_booking.sql")
+	const sqlDir = "internal/platform/identity/browser/"
+	identitytest.Apply(t, pool, sqlDir+"schema.sql", sqlDir+"attempts.sql", "examples/booking/migrations/00001_booking.sql")
 	p, trust := issuer(t)
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
@@ -57,9 +75,10 @@ func TestBooking(t *testing.T) {
 	check(t, err)
 	site, err := rest.NewServerless(app.Routes)
 	check(t, err)
-	c.ListenOn = "127.0.0.1:8081"
+	apiCfg := c
+	apiCfg.ListenOn = "127.0.0.1:8081"
 	resource, err := booking.NewAPI(booking.APIConfig{
-		Config:  c,
+		Config:  apiCfg,
 		Profile: identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience},
 		Scope:   cfg.Scope,
 		Trust:   trust,
@@ -68,47 +87,41 @@ func TestBooking(t *testing.T) {
 	check(t, err)
 	api, err := rest.NewServerless(resource.Routes)
 	check(t, err)
+	return &bookingSiteEnv{
+		pool:      pool,
+		provider:  p,
+		trust:     trust,
+		browser:   cfg,
+		serverCfg: c,
+		site:      site.Serve,
+		api:       api.Serve,
+	}
+}
 
-	bearer := func(audience string) *http.Request {
-		r := httptest.NewRequestWithContext(t.Context(), "GET", operation, nil)
-		r.Header.Set("Authorization", "Bearer "+p.Access(t, subject, "device-a", audience))
-		return r
+func (e *bookingSiteEnv) bearer(t *testing.T, audience string) *http.Request {
+	t.Helper()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, operation, http.NoBody)
+	r.Header.Set("Authorization", "Bearer "+e.provider.Access(t, subject, "device-a", audience))
+	return r
+}
+
+func (*bookingSiteEnv) postSite(t *testing.T, cookie *http.Cookie, csrf string) *http.Request {
+	t.Helper()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reservations, strings.NewReader(`{"room":"R5"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
+	if cookie != nil {
+		r.AddCookie(cookie)
+		r.Header.Set("Origin", origin)
+		r.Header.Set("X-Csrf-Token", csrf)
 	}
-	postSite := func(cookie *http.Cookie, csrf string) *http.Request {
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reservations, strings.NewReader(`{"room":"R5"}`))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
-		if cookie != nil {
-			r.AddCookie(cookie)
-			r.Header.Set("Origin", origin)
-			r.Header.Set("X-Csrf-Token", csrf)
-		}
-		return r
-	}
-	assertProblem(t, serveRec(site.Serve, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, operation, http.NoBody)), http.StatusMethodNotAllowed, "method_not_allowed", http.MethodGet)
-	assertProblem(t, serveRec(site.Serve, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody)), http.StatusNotFound, "not_found", "")
-	assertProblem(t, serveRec(site.Serve, postSite(nil, "")), http.StatusNotFound, "not_found", "")
-	if w := expect(t, api.Serve, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody), http.StatusMethodNotAllowed); w.Result().Header.Get("Cache-Control") != "no-store" {
-		t.Error("method rejection allowed caching")
-	}
-	assertProblem(t, serveRec(site.Serve, get(t, operation, nil)), http.StatusUnauthorized, "unauthorized", "")
-	expect(t, api.Serve, bearer("booking-api"), 403)
-	a := callback(t, site.Serve, p, "device-a")
-	b := callback(t, site.Serve, p, "device-b")
-	first, second := concurrentLogin(t, site.Serve, pool, a, b)
-	id := account(t, site.Serve, first)
-	if account(t, site.Serve, second) != id || first.Value == second.Value {
-		t.Fatal("concurrent first logins must create separate sessions for one customer")
-	}
-	var one bool
-	check(t, pool.QueryRow(t.Context(), `SELECT count(*) = 1 AND bool_and(account_id = $1 AND issuer = $2 AND subject = $3)
-		FROM customers`, id, p.Issuer, subject).Scan(&one))
-	if !one {
-		t.Fatal("expected exactly one customer matching the verified identity")
-	}
-	assertProblem(t, serveRec(site.Serve, get(t, operation, first)), http.StatusForbidden, "forbidden", "")
-	var ownID, managedID, hiddenWestID, hiddenEastID string
-	check(t, pool.QueryRow(t.Context(), `WITH other AS (
+	return r
+}
+
+func (e *bookingSiteEnv) seedStaffAndReservations(t *testing.T, customerID uuid.UUID) seededBookingRows {
+	t.Helper()
+	var rows seededBookingRows
+	check(t, e.pool.QueryRow(t.Context(), `WITH other AS (
 		INSERT INTO customers (issuer, subject) VALUES ($1, 'other') RETURNING account_id
 	), east AS (
 		INSERT INTO customers (issuer, subject) VALUES ($1, 'peer-east') RETURNING account_id
@@ -134,154 +147,209 @@ func TestBooking(t *testing.T) {
 		(SELECT reservation_id::text FROM r_own1),
 		(SELECT reservation_id::text FROM r_managed),
 		(SELECT reservation_id::text FROM r_hidden_west),
-		(SELECT reservation_id::text FROM r_hidden_east)`, p.Issuer, id).
-		Scan(&ownID, &managedID, &hiddenWestID, &hiddenEastID))
-	ownReservation(t, expect(t, site.Serve, get(t, operation, first), 200))
-	ownReservation(t, expect(t, api.Serve, bearer("booking-api"), 200))
-	for _, tc := range []struct {
-		id, room string
-	}{
-		{ownID, "R1"},
-		{managedID, "R3"},
-	} {
-		rec := expect(t, site.Serve, get(t, reservations+"/"+tc.id, first), http.StatusOK)
-		var got struct {
-			ID   string `json:"id"`
-			Room string `json:"room"`
+		(SELECT reservation_id::text FROM r_hidden_east)`, e.provider.Issuer, customerID).
+		Scan(&rows.ownID, &rows.managedID, &rows.hiddenWestID, &rows.hiddenEastID))
+	return rows
+}
+
+func TestBooking(t *testing.T) {
+	setupDatabase(t)
+
+	t.Run("MethodAndAuthBoundaries", func(t *testing.T) {
+		e := newBookingSiteEnv(t)
+		assertProblem(t, serveRec(e.site, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, operation, http.NoBody)), http.StatusMethodNotAllowed, "method_not_allowed", http.MethodGet)
+		assertProblem(t, serveRec(e.site, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody)), http.StatusNotFound, "not_found", "")
+		assertProblem(t, serveRec(e.site, e.postSite(t, nil, "")), http.StatusNotFound, "not_found", "")
+		if w := expect(t, e.api, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody), http.StatusMethodNotAllowed); w.Result().Header.Get("Cache-Control") != "no-store" {
+			t.Error("method rejection allowed caching")
 		}
-		check(t, json.Unmarshal(rec.Body.Bytes(), &got))
-		if got.ID != tc.id || got.Room != tc.room || rec.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("GET %s got %+v headers=%v", tc.id, got, rec.Header())
+		assertProblem(t, serveRec(e.site, get(t, operation, nil)), http.StatusUnauthorized, "unauthorized", "")
+		expect(t, e.api, e.bearer(t, "booking-api"), http.StatusForbidden)
+		wrong := expect(t, e.api, e.bearer(t, "invitations-api"), http.StatusUnauthorized)
+		if wrong.Header().Get("WWW-Authenticate") != "Bearer" || wrong.Header().Get("Content-Type") != "application/problem+json" {
+			t.Fatal("foreign audience did not receive a Bearer challenge and problem response")
 		}
-	}
-	for _, hidden := range []string{hiddenWestID, hiddenEastID, uuid.New().String()} {
-		rec := serveRec(site.Serve, get(t, reservations+"/"+hidden, first))
-		assertProblem(t, rec, http.StatusNotFound, "not_found", "")
-		if strings.Contains(rec.Body.String(), hidden) {
-			t.Fatalf("404 leaked reservation ID %s", hidden)
-		}
-	}
-	assertProblem(t, serveRec(site.Serve, get(t, operation+"?office=east", first)), http.StatusBadRequest, "invalid_request", "")
-	badKey := get(t, operation, first)
-	badKey.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
-	assertProblem(t, serveRec(site.Serve, badKey), http.StatusBadRequest, "invalid_request", "")
-	sessRec := expect(t, site.Serve, get(t, "/auth/session", first), http.StatusOK)
-	var sess struct {
-		CSRF string `json:"csrfToken"`
-	}
-	check(t, json.Unmarshal(sessRec.Body.Bytes(), &sess))
-	if sess.CSRF == "" {
-		t.Fatal("missing csrfToken in browser session")
-	}
-	assertProblem(t, serveRec(site.Serve, postSite(first, sess.CSRF)), http.StatusNotFound, "not_found", "")
-	var totalRows int
-	check(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM reservations").Scan(&totalRows))
-	if totalRows != 5 {
-		t.Fatalf("browser POST mutated reservations: got %d rows, want 5", totalRows)
-	}
-	delByID := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations+"/"+ownID, http.NoBody)
-	delByID.AddCookie(first)
-	assertProblem(t, serveRec(site.Serve, delByID), http.StatusMethodNotAllowed, "method_not_allowed", http.MethodGet)
-	wrong := expect(t, api.Serve, bearer("invitations-api"), 401)
-	if wrong.Header().Get("WWW-Authenticate") != "Bearer" || wrong.Header().Get("Content-Type") != "application/problem+json" {
-		t.Fatal("foreign audience did not receive a Bearer challenge and problem response")
-	}
-
-	p.Advance(5 * time.Minute)
-	ownReservation(t, expect(t, site.Serve, get(t, operation, first), 200))
-	if account(t, site.Serve, first) != id || p.Refreshes() != 1 {
-		t.Fatal("expected one refresh preserving the customer")
-	}
-	logout := httptest.NewRequestWithContext(t.Context(), "POST", "/auth/logout", nil)
-	logout.Header.Set("Origin", origin)
-	logout.AddCookie(first)
-	expect(t, site.Serve, logout, 204)
-	expect(t, site.Serve, get(t, operation, first), 401)
-	again := sessionCookie(t, expect(t, site.Serve, callback(t, site.Serve, p, "device-c"), 303))
-	if account(t, site.Serve, again) != id || again.Value == first.Value {
-		t.Fatal("a new login must rotate the cookie and preserve the customer")
-	}
-	ownReservation(t, expect(t, site.Serve, get(t, operation, again), 200))
-
-	expect(t, site.Serve, get(t, "/readyz", nil), 200)
-	expect(t, api.Serve, get(t, "/readyz", nil), 200)
-	_, err = pool.Exec(t.Context(), "ALTER TABLE reservations RENAME TO reservations_offline")
-	check(t, err)
-	expect(t, site.Serve, get(t, "/readyz", nil), 503)
-	expect(t, api.Serve, get(t, "/readyz", nil), 503)
-	_, err = pool.Exec(t.Context(), "ALTER TABLE reservations_offline RENAME TO reservations")
-	check(t, err)
-	expect(t, site.Serve, get(t, "/readyz", nil), 200)
-	expect(t, api.Serve, get(t, "/readyz", nil), 200)
-
-	_, err = pool.Exec(t.Context(), "UPDATE office_staff SET rooms = '{}', manages = '{}' WHERE customer_id = $1", id)
-	check(t, err)
-	for _, revoked := range []string{ownID, managedID} {
-		assertProblem(t, serveRec(site.Serve, get(t, reservations+"/"+revoked, again)), http.StatusNotFound, "not_found", "")
-	}
-	if rec := expect(t, site.Serve, get(t, operation, again), http.StatusOK); rec.Body.String() != `{"count":0}` {
-		t.Fatalf("count after room revocation = %q, want 0", rec.Body.String())
-	}
-	_, err = pool.Exec(t.Context(), "DELETE FROM office_staff WHERE customer_id = $1", id)
-	check(t, err)
-	assertProblem(t, serveRec(site.Serve, get(t, operation, again)), http.StatusForbidden, "forbidden", "")
-
-	_, err = pool.Exec(t.Context(), "DELETE FROM reservations; DELETE FROM customers")
-	check(t, err)
-	expect(t, site.Serve, get(t, "/auth/session", again), 403)
-	var remaining int
-	check(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM customers").Scan(&remaining))
-	if remaining != 0 {
-		t.Fatalf("session verification recreated deleted customer (%d rows)", remaining)
-	}
-
-	p.Down(true)
-	defer p.Down(false)
-	p.Advance(2 * time.Hour)
-	expect(t, site.Serve, get(t, "/readyz", nil), 200)
-	expect(t, api.Serve, get(t, "/readyz", nil), 503)
-
-	schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
-	role := schema + "_booking_app"
-	_, err = pool.Exec(t.Context(), "CREATE ROLE "+role+
-		"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+
-		"; GRANT SELECT, INSERT, UPDATE, DELETE ON identity_attempts, identity_sessions TO "+role+
-		"; GRANT SELECT, INSERT ON customers TO "+role+
-		"; GRANT SELECT ON reservations, office_staff TO "+role)
-	check(t, err)
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = pool.Exec(cleanup, "DROP OWNED BY "+role+"; DROP ROLE "+role)
 	})
-	roleCfg := pool.Config().Copy()
-	roleCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		_, err := conn.Exec(ctx, "SET ROLE "+role)
-		return err
-	}
-	rolePool, err := pgxpool.NewWithConfig(t.Context(), roleCfg)
-	check(t, err)
-	t.Cleanup(rolePool.Close)
-	roleApp, err := bookingsite.New(c, cfg, trust, rolePool)
-	check(t, err)
-	roleSite, err := rest.NewServerless(roleApp.Routes)
-	check(t, err)
-	expect(t, roleSite.Serve, get(t, "/readyz", nil), 200)
-	for _, revoke := range []struct {
-		priv, table string
-	}{
-		{"INSERT", "customers"},
-		{"SELECT", "office_staff"},
-		{"DELETE", "identity_sessions"},
-		{"UPDATE", "identity_attempts"},
-	} {
-		_, err = pool.Exec(t.Context(), "REVOKE "+revoke.priv+" ON "+revoke.table+" FROM "+role)
+
+	t.Run("ConcurrentLoginAndStaffVisibility", func(t *testing.T) {
+		e := newBookingSiteEnv(t)
+		a := callback(t, e.site, e.provider, "device-a")
+		b := callback(t, e.site, e.provider, "device-b")
+		first, second := concurrentLogin(t, e.site, e.pool, a, b)
+		id := account(t, e.site, first)
+		if account(t, e.site, second) != id || first.Value == second.Value {
+			t.Fatal("concurrent first logins must create separate sessions for one customer")
+		}
+		var one bool
+		check(t, e.pool.QueryRow(t.Context(), `SELECT count(*) = 1 AND bool_and(account_id = $1 AND issuer = $2 AND subject = $3)
+			FROM customers`, id, e.provider.Issuer, subject).Scan(&one))
+		if !one {
+			t.Fatal("expected exactly one customer matching the verified identity")
+		}
+		assertProblem(t, serveRec(e.site, get(t, operation, first)), http.StatusForbidden, "forbidden", "")
+
+		rows := e.seedStaffAndReservations(t, id)
+		ownReservation(t, expect(t, e.site, get(t, operation, first), http.StatusOK))
+		ownReservation(t, expect(t, e.api, e.bearer(t, "booking-api"), http.StatusOK))
+		for _, tc := range []struct {
+			id, room string
+		}{
+			{rows.ownID, "R1"},
+			{rows.managedID, "R3"},
+		} {
+			rec := expect(t, e.site, get(t, reservations+"/"+tc.id, first), http.StatusOK)
+			var got struct {
+				ID   string `json:"id"`
+				Room string `json:"room"`
+			}
+			check(t, json.Unmarshal(rec.Body.Bytes(), &got))
+			if got.ID != tc.id || got.Room != tc.room || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("GET %s got %+v headers=%v", tc.id, got, rec.Header())
+			}
+		}
+		for _, hidden := range []string{rows.hiddenWestID, rows.hiddenEastID, uuid.New().String()} {
+			rec := serveRec(e.site, get(t, reservations+"/"+hidden, first))
+			assertProblem(t, rec, http.StatusNotFound, "not_found", "")
+			if strings.Contains(rec.Body.String(), hidden) {
+				t.Fatalf("404 leaked reservation ID %s", hidden)
+			}
+		}
+		assertProblem(t, serveRec(e.site, get(t, operation+"?office=east", first)), http.StatusBadRequest, "invalid_request", "")
+		badKey := get(t, operation, first)
+		badKey.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
+		assertProblem(t, serveRec(e.site, badKey), http.StatusBadRequest, "invalid_request", "")
+		sessRec := expect(t, e.site, get(t, "/auth/session", first), http.StatusOK)
+		var sess struct {
+			CSRF string `json:"csrfToken"`
+		}
+		check(t, json.Unmarshal(sessRec.Body.Bytes(), &sess))
+		if sess.CSRF == "" {
+			t.Fatal("missing csrfToken in browser session")
+		}
+		assertProblem(t, serveRec(e.site, e.postSite(t, first, sess.CSRF)), http.StatusNotFound, "not_found", "")
+		var totalRows int
+		check(t, e.pool.QueryRow(t.Context(), "SELECT count(*) FROM reservations").Scan(&totalRows))
+		if totalRows != 5 {
+			t.Fatalf("browser POST mutated reservations: got %d rows, want 5", totalRows)
+		}
+		delByID := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations+"/"+rows.ownID, http.NoBody)
+		delByID.AddCookie(first)
+		assertProblem(t, serveRec(e.site, delByID), http.StatusMethodNotAllowed, "method_not_allowed", http.MethodGet)
+
+		_, err := e.pool.Exec(t.Context(), "UPDATE office_staff SET rooms = '{}', manages = '{}' WHERE customer_id = $1", id)
 		check(t, err)
-		expect(t, roleSite.Serve, get(t, "/readyz", nil), 503)
-		_, err = pool.Exec(t.Context(), "GRANT "+revoke.priv+" ON "+revoke.table+" TO "+role)
+		for _, revoked := range []string{rows.ownID, rows.managedID} {
+			assertProblem(t, serveRec(e.site, get(t, reservations+"/"+revoked, first)), http.StatusNotFound, "not_found", "")
+		}
+		if rec := expect(t, e.site, get(t, operation, first), http.StatusOK); rec.Body.String() != `{"count":0}` {
+			t.Fatalf("count after room revocation = %q, want 0", rec.Body.String())
+		}
+		_, err = e.pool.Exec(t.Context(), "DELETE FROM office_staff WHERE customer_id = $1", id)
 		check(t, err)
-		expect(t, roleSite.Serve, get(t, "/readyz", nil), 200)
-	}
+		assertProblem(t, serveRec(e.site, get(t, operation, first)), http.StatusForbidden, "forbidden", "")
+
+		_, err = e.pool.Exec(t.Context(), "DELETE FROM reservations; DELETE FROM customers")
+		check(t, err)
+		expect(t, e.site, get(t, "/auth/session", first), http.StatusForbidden)
+		var remaining int
+		check(t, e.pool.QueryRow(t.Context(), "SELECT count(*) FROM customers").Scan(&remaining))
+		if remaining != 0 {
+			t.Fatalf("session verification recreated deleted customer (%d rows)", remaining)
+		}
+	})
+
+	t.Run("RefreshLogoutAndRelogin", func(t *testing.T) {
+		e := newBookingSiteEnv(t)
+		first := sessionCookie(t, expect(t, e.site, callback(t, e.site, e.provider, "device-a"), http.StatusSeeOther))
+		id := account(t, e.site, first)
+		e.seedStaffAndReservations(t, id)
+
+		e.provider.Advance(5 * time.Minute)
+		ownReservation(t, expect(t, e.site, get(t, operation, first), http.StatusOK))
+		if account(t, e.site, first) != id || e.provider.Refreshes() != 1 {
+			t.Fatal("expected one refresh preserving the customer")
+		}
+		logout := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/auth/logout", http.NoBody)
+		logout.Header.Set("Origin", origin)
+		logout.AddCookie(first)
+		expect(t, e.site, logout, http.StatusNoContent)
+		expect(t, e.site, get(t, operation, first), http.StatusUnauthorized)
+		again := sessionCookie(t, expect(t, e.site, callback(t, e.site, e.provider, "device-c"), http.StatusSeeOther))
+		if account(t, e.site, again) != id || again.Value == first.Value {
+			t.Fatal("a new login must rotate the cookie and preserve the customer")
+		}
+		ownReservation(t, expect(t, e.site, get(t, operation, again), http.StatusOK))
+	})
+
+	t.Run("ReadinessAndIssuerOutage", func(t *testing.T) {
+		e := newBookingSiteEnv(t)
+		expect(t, e.site, get(t, "/readyz", nil), http.StatusOK)
+		expect(t, e.api, get(t, "/readyz", nil), http.StatusOK)
+		_, err := e.pool.Exec(t.Context(), "ALTER TABLE reservations RENAME TO reservations_offline")
+		check(t, err)
+		t.Cleanup(func() {
+			cleanCtx, cancel := cleanupContext(t)
+			defer cancel()
+			_, _ = e.pool.Exec(cleanCtx, "ALTER TABLE IF EXISTS reservations_offline RENAME TO reservations")
+		})
+		expect(t, e.site, get(t, "/readyz", nil), http.StatusServiceUnavailable)
+		expect(t, e.api, get(t, "/readyz", nil), http.StatusServiceUnavailable)
+		_, err = e.pool.Exec(t.Context(), "ALTER TABLE reservations_offline RENAME TO reservations")
+		check(t, err)
+		expect(t, e.site, get(t, "/readyz", nil), http.StatusOK)
+		expect(t, e.api, get(t, "/readyz", nil), http.StatusOK)
+
+		e.provider.Down(true)
+		t.Cleanup(func() { e.provider.Down(false) })
+		e.provider.Advance(2 * time.Hour)
+		expect(t, e.site, get(t, "/readyz", nil), http.StatusOK)
+		expect(t, e.api, get(t, "/readyz", nil), http.StatusServiceUnavailable)
+	})
+
+	t.Run("RolePrivileges", func(t *testing.T) {
+		e := newBookingSiteEnv(t)
+		schema := e.pool.Config().ConnConfig.RuntimeParams["search_path"]
+		role := schema + "_booking_app"
+		_, err := e.pool.Exec(t.Context(), "CREATE ROLE "+role+
+			"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+
+			"; GRANT SELECT, INSERT, UPDATE, DELETE ON identity_attempts, identity_sessions TO "+role+
+			"; GRANT SELECT, INSERT ON customers TO "+role+
+			"; GRANT SELECT ON reservations, office_staff TO "+role)
+		check(t, err)
+		t.Cleanup(func() {
+			cleanCtx, cancel := cleanupContext(t)
+			defer cancel()
+			_, _ = e.pool.Exec(cleanCtx, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+		})
+		roleCfg := e.pool.Config().Copy()
+		roleCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+			_, err := conn.Exec(ctx, "SET ROLE "+role)
+			return err
+		}
+		rolePool, err := pgxpool.NewWithConfig(t.Context(), roleCfg)
+		check(t, err)
+		t.Cleanup(rolePool.Close)
+		roleApp, err := bookingsite.New(e.serverCfg, e.browser, e.trust, rolePool)
+		check(t, err)
+		roleSite, err := rest.NewServerless(roleApp.Routes)
+		check(t, err)
+		expect(t, roleSite.Serve, get(t, "/readyz", nil), http.StatusOK)
+		for _, revoke := range []struct {
+			priv, table string
+		}{
+			{"INSERT", "customers"},
+			{"SELECT", "office_staff"},
+			{"DELETE", "identity_sessions"},
+			{"UPDATE", "identity_attempts"},
+		} {
+			_, err = e.pool.Exec(t.Context(), "REVOKE "+revoke.priv+" ON "+revoke.table+" FROM "+role)
+			check(t, err)
+			expect(t, roleSite.Serve, get(t, "/readyz", nil), http.StatusServiceUnavailable)
+			_, err = e.pool.Exec(t.Context(), "GRANT "+revoke.priv+" ON "+revoke.table+" TO "+role)
+			check(t, err)
+			expect(t, roleSite.Serve, get(t, "/readyz", nil), http.StatusOK)
+		}
+	})
 }
 
 func TestBookingReadiness(t *testing.T) {
@@ -289,22 +357,22 @@ func TestBookingReadiness(t *testing.T) {
 	o := newOffice(t)
 	probe := func(status int) {
 		t.Helper()
-		expect(t, o.serve, get(t, "/livez", nil), 200)
+		expect(t, o.serve, get(t, "/livez", nil), http.StatusOK)
 		expect(t, o.serve, get(t, "/readyz", nil), status)
 	}
-	probe(200)
+	probe(http.StatusOK)
 	for _, grant := range []string{"UPDATE (lock_anchor) ON office_staff", "SELECT ON office_staff", "SELECT ON reservations", "SELECT ON customers"} {
 		_, err := o.owner.Exec(t.Context(), "REVOKE "+grant+" FROM "+o.role)
 		check(t, err)
-		probe(503)
+		probe(http.StatusServiceUnavailable)
 		_, err = o.owner.Exec(t.Context(), "GRANT "+grant+" TO "+o.role)
 		check(t, err)
-		probe(200)
+		probe(http.StatusOK)
 	}
 	location := o.reserve(t)
 	_, err := o.owner.Exec(t.Context(), "REVOKE INSERT ON reservations FROM "+o.role)
 	check(t, err)
-	probe(200)
+	probe(http.StatusOK)
 	if o.reserve(t) != location {
 		t.Fatal("failed to replay with INSERT unavailable")
 	}
@@ -330,11 +398,7 @@ func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a
 	defer cancel()
 	tx, err := pool.Begin(ctx)
 	check(t, err)
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.Background(), time.Second)
-		defer stop()
-		_ = tx.Rollback(cleanup)
-	}()
+	defer func() { _ = postgres.Rollback(ctx, tx) }()
 	_, err = tx.Exec(ctx, "LOCK TABLE customers IN SHARE MODE")
 	check(t, err)
 	first, second := httptest.NewRecorder(), httptest.NewRecorder()
@@ -345,7 +409,7 @@ func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a
 	pending := errors.New("waiting for concurrent inserts")
 	if waiting, err := backoff.Retry(waitCtx, func() (int, error) {
 		var waiting int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE relation = 'customers'::regclass
+		if err := tx.QueryRow(waitCtx, `SELECT count(*) FROM pg_locks WHERE relation = 'customers'::regclass
 			AND mode = 'RowExclusiveLock' AND NOT granted`).Scan(&waiting); err != nil {
 			return waiting, backoff.Permanent(err)
 		}
@@ -366,7 +430,7 @@ func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a
 
 func callback(t *testing.T, serve http.HandlerFunc, p *identitytest.Provider, sid string) *http.Request {
 	t.Helper()
-	login := expect(t, serve, get(t, "/auth/login", nil), 302)
+	login := expect(t, serve, get(t, "/auth/login", nil), http.StatusFound)
 	r := get(t, p.Authorize(t, login.Header().Get("Location"), subject, sid), nil)
 	for _, cookie := range login.Result().Cookies() {
 		r.AddCookie(cookie)
@@ -376,7 +440,7 @@ func callback(t *testing.T, serve http.HandlerFunc, p *identitytest.Provider, si
 
 func sessionCookie(t *testing.T, callback *httptest.ResponseRecorder) *http.Cookie {
 	t.Helper()
-	if callback.Code != 303 || callback.Header().Get("Location") != "/" {
+	if callback.Code != http.StatusSeeOther || callback.Header().Get("Location") != "/" {
 		t.Fatalf("callback returned %d, want 303 to /", callback.Code)
 	}
 	for _, cookie := range callback.Result().Cookies() {
@@ -390,7 +454,7 @@ func sessionCookie(t *testing.T, callback *httptest.ResponseRecorder) *http.Cook
 
 func account(t *testing.T, serve http.HandlerFunc, cookie *http.Cookie) uuid.UUID {
 	t.Helper()
-	w := expect(t, serve, get(t, "/auth/session", cookie), 200)
+	w := expect(t, serve, get(t, "/auth/session", cookie), http.StatusOK)
 	var session struct {
 		AccountID uuid.UUID `json:"accountId"`
 	}
@@ -414,7 +478,7 @@ func ownReservation(t *testing.T, w *httptest.ResponseRecorder) {
 
 func get(t *testing.T, path string, cookie *http.Cookie) *http.Request {
 	t.Helper()
-	r := httptest.NewRequestWithContext(t.Context(), "GET", path, nil)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody)
 	if cookie != nil {
 		r.AddCookie(cookie)
 	}

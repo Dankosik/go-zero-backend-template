@@ -26,6 +26,7 @@ import (
 	"example.com/backend/internal/platform/inbox/reconcile"
 	"example.com/backend/internal/platform/inbox/redrive"
 	"example.com/backend/internal/platform/jetstream"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -155,7 +156,23 @@ func fetchDelivery(t *testing.T, c js.Consumer, seq, attempt uint64) js.Msg {
 	return m
 }
 
-func (h history) exhaust(t *testing.T, c js.Consumer, seq uint64) js.Stream {
+func pollUntil(t *testing.T, ctx context.Context, interval time.Duration, desc string, check func() (bool, error)) {
+	t.Helper()
+	pending := errors.New(desc)
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		ok, err := check()
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		if ok {
+			return struct{}{}, nil
+		}
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(interval)), backoff.WithMaxElapsedTime(0))
+	requireHistory(t, err)
+}
+
+func (h history) exhaustDelivery(t *testing.T, c js.Consumer, seq uint64) js.Stream {
 	t.Helper()
 	limit := uint64(c.CachedInfo().Config.MaxDeliver)
 	for attempt := uint64(1); attempt <= limit; attempt++ {
@@ -166,18 +183,19 @@ func (h history) exhaust(t *testing.T, c js.Consumer, seq uint64) js.Stream {
 	}
 	alerts, err := h.admin.JS.Stream(h.ctx, "JS_ADVISORIES")
 	requireHistory(t, err)
-	pendingAdvisory := errors.New("waiting for advisory")
-	_, err = backoff.Retry(h.ctx, func() (struct{}, error) {
+	pollUntil(t, h.ctx, 20*time.Millisecond, "waiting for advisory", func() (bool, error) {
 		info, err := alerts.Info(h.ctx)
 		if err != nil {
-			return struct{}{}, backoff.Permanent(err)
+			return false, err
 		}
-		if info.State.Msgs == 1 {
-			return struct{}{}, nil
-		}
-		return struct{}{}, pendingAdvisory
-	}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0))
-	requireHistory(t, err)
+		return info.State.Msgs == 1, nil
+	})
+	return alerts
+}
+
+func (h history) exhaust(t *testing.T, c js.Consumer, seq uint64) js.Stream {
+	t.Helper()
+	alerts := h.exhaustDelivery(t, c, seq)
 	current, err := c.Info(h.ctx)
 	requireHistory(t, err)
 	if current.AckFloor.Stream != 0 || current.NumAckPending != 1 || current.NumPending != 0 {
@@ -190,6 +208,15 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	h := newHistory(t)
 	run := h.command(t)
 	messages := loadDrafted(t)
+
+	h.verifyMissedFinalDeliveryAndLateCommit(t, run, messages)
+	h.verifyRedriveRecoveredDelivery(t, messages)
+	h.verifyAdvisoryExhaustionAndConflict(t, run, messages)
+	h.verifyPreviousGenerationAdvisory(t)
+}
+
+func (h history) verifyMissedFinalDeliveryAndLateCommit(t *testing.T, run func(...string) reconcile.Report, messages map[string]event.Message) {
+	t.Helper()
 	h.send(t, messages["legacy"], 1)
 	h.send(t, messages["current"], 2)
 	initial := run("-init", "-start", "1", "-window", "5m")
@@ -204,7 +231,7 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	requireHistory(t, alerts.Purge(h.ctx))
 	late, err := h.pool.Begin(h.ctx)
 	requireHistory(t, err)
-	defer func() { _ = late.Rollback(h.ctx) }()
+	defer func() { _ = postgres.Rollback(h.ctx, late) }()
 	d := inbox.Delivery{
 		LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream, Generation: h.sub.Generation,
 		Sequence: 1, Message: messages["legacy"],
@@ -230,6 +257,10 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	if effects != 1 || copies != 2 {
 		t.Fatalf("late commit: %d effects, %d copies", effects, copies)
 	}
+}
+
+func (h history) verifyRedriveRecoveredDelivery(t *testing.T, messages map[string]event.Message) {
+	t.Helper()
 	var caseID string
 	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
 		WHERE logical_consumer=$1 AND stream_generation=$2 AND stream_sequence=2
@@ -254,16 +285,20 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 		JOIN app.inbox i USING (logical_consumer,event_id)
 		JOIN app.audit_entry a USING (logical_consumer,event_id)
 		WHERE q.quarantine_id=$1 AND q.event_id=$2`, caseID, event.ExtractID(messages["current"]))
+}
+
+func (h history) verifyAdvisoryExhaustionAndConflict(t *testing.T, run func(...string) reconcile.Report, messages map[string]event.Message) {
+	t.Helper()
 	again, err := jetstream.Open(h.ctx, h.server.Config(broker.Subscriber))
 	requireHistory(t, err)
 	defer again.Conn.Close()
-	c, err = again.JS.Consumer(h.ctx, h.sub.Stream, h.sub.Durable)
+	c, err := again.JS.Consumer(h.ctx, h.sub.Stream, h.sub.Durable)
 	requireHistory(t, err)
 	requireHistory(t, fetchDelivery(t, c, 3, 1).DoubleAck(h.ctx))
 	h.publish(t, h.sub.Filter, 4)
 	h.exhaust(t, c, 4)
 	h.send(t, messages["conflict"], 5)
-	report = run("-window", "5m")
+	report := run("-window", "5m")
 	if report.Advisories != 1 || report.Captured != 1 || report.Pending != 1 {
 		t.Fatalf("expected exact lookup of exhausted sequence: %+v", report)
 	}
@@ -273,12 +308,16 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	}
 	h.assertSQL(t, "conflicting duplicate was counted as applied",
 		"SELECT failure_code='conflict' FROM app.inbox_quarantine WHERE stream_sequence=5")
+}
+
+func (h history) verifyPreviousGenerationAdvisory(t *testing.T) {
+	t.Helper()
 	stream, err := h.admin.JS.Stream(h.ctx, h.sub.Stream)
 	requireHistory(t, err)
 	h.recreateStream(t, stream.CachedInfo().Config, 4)
 	h.sub.Generation = "replacement"
 	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 4, time.Minute))
-	report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
+	report, err := h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
 	requireHistory(t, err)
 	if report.Pending != 1 || report.Captured != 0 || report.UnverifiedAdvisories != 1 {
 		t.Fatalf("advisory from previous generation: %+v", report)
@@ -310,11 +349,16 @@ func TestReconcileSourceChecks(t *testing.T) {
 	consumer.LogicalConsumer += " "
 	generation.Generation = " " + generation.Generation
 	durable.Durable += "\u00a0"
-	for field, bad := range map[string]reconcile.Subscription{
-		"consumer": consumer, "generation": generation, "durable": durable,
+	for _, tc := range []struct {
+		field string
+		sub   reconcile.Subscription
+	}{
+		{field: "consumer", sub: consumer},
+		{field: "generation", sub: generation},
+		{field: "durable", sub: durable},
 	} {
-		if err := bad.Register(h.ctx, h.pool, h.recovery.JS, 1, 0); !errors.Is(err, reconcile.ErrSubscription) {
-			t.Errorf("registration with padded %s returned %v, want ErrSubscription", field, err)
+		if err := tc.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, 0); !errors.Is(err, reconcile.ErrSubscription) {
+			t.Errorf("registration with padded %s returned %v, want ErrSubscription", tc.field, err)
 		}
 	}
 	var registrations int
@@ -483,18 +527,13 @@ func TestReconcileUnverifiedHistory(t *testing.T) {
 			if expired || subject != "$JS.API.STREAM.MSG.GET.ORDERS" {
 				return
 			}
-			pendingExpiry := errors.New("waiting for stream expiry")
-			_, err := backoff.Retry(h.ctx, func() (struct{}, error) {
+			pollUntil(t, h.ctx, 10*time.Millisecond, "waiting for stream expiry", func() (bool, error) {
 				info, err := stream.Info(h.ctx)
 				if err != nil {
-					return struct{}{}, backoff.Permanent(err)
+					return false, err
 				}
-				if info.State.FirstSeq == 4 {
-					return struct{}{}, nil
-				}
-				return struct{}{}, pendingExpiry
-			}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
-			requireHistory(t, err)
+				return info.State.FirstSeq == 4, nil
+			})
 			expired = true
 			cfg.MaxAge = originalAge
 			_, err = h.admin.JS.UpdateStream(h.ctx, cfg)
@@ -607,27 +646,7 @@ func TestReconcilePurgedAdvisorySequence(t *testing.T) {
 
 	c, err := h.subscriber.JS.Consumer(h.ctx, h.sub.Stream, h.sub.Durable)
 	requireHistory(t, err)
-	limit := uint64(c.CachedInfo().Config.MaxDeliver)
-	for attempt := uint64(1); attempt <= limit; attempt++ {
-		msg := fetchDelivery(t, c, 2, attempt)
-		if attempt < limit {
-			requireHistory(t, msg.Nak())
-		}
-	}
-	alerts, err := h.admin.JS.Stream(h.ctx, "JS_ADVISORIES")
-	requireHistory(t, err)
-	pendingAdvisory := errors.New("waiting for advisory")
-	_, err = backoff.Retry(h.ctx, func() (struct{}, error) {
-		info, err := alerts.Info(h.ctx)
-		if err != nil {
-			return struct{}{}, backoff.Permanent(err)
-		}
-		if info.State.Msgs == 1 {
-			return struct{}{}, nil
-		}
-		return struct{}{}, pendingAdvisory
-	}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0))
-	requireHistory(t, err)
+	h.exhaustDelivery(t, c, 2)
 
 	stream, err := h.admin.JS.Stream(h.ctx, h.sub.Stream)
 	requireHistory(t, err)

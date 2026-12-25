@@ -7,9 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json/v2"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -18,15 +15,13 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/jackc/pgx/v5"
-
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/resend"
-	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
@@ -35,91 +30,28 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
-	admin, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
-	check(t, err)
-	defer admin.Close(t.Context())
-	appPool, err := postgres.NewPool(ctx, "invitations", cluster.Config("invitations_app"))
-	check(t, err)
-	defer appPool.Close()
+	admin := connectConn(t, cluster.AdminDSN("invitations"))
+	appPool := openPool(t, "invitations", cluster.Config("invitations_app"))
 	workerCfg := cluster.Config("invitations_worker")
-	workerPool, err := postgres.NewWorkerPool(ctx, "invitations", workerCfg)
-	check(t, err)
-	defer workerPool.Close()
+	workerPool := openWorkerPool(t, "invitations", workerCfg)
 	enqueue, err := producer.New()
 	check(t, err)
 
-	workerBin := filepath.Join(t.TempDir(), "invitations-worker")
-	if out, err := exec.CommandContext(ctx, "go", "build", "-o", workerBin, "../jobs/cmd/worker").CombinedOutput(); err != nil {
-		t.Fatalf("build invitations worker: %v\n%s", err, out)
-	}
+	workerBin := buildBinary(t, t.TempDir(), "invitations-worker", "../jobs/cmd/worker")
 
 	const fromAddr = "Invitations <no-reply@example.test>"
 
-	createInvitation := func(tb *testing.T, email string) (string, string) {
+	createInvitation := func(tb *testing.T, recipient string) (string, string) {
 		tb.Helper()
 		invID := uuid.New().String()
-		check(tb, pgx.BeginFunc(ctx, appPool, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
-				VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, email); err != nil {
-				return err
-			}
-			return enqueue(ctx, tx, invID)
-		}))
-		var deliveryID string
-		check(tb, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&deliveryID))
-		return invID, deliveryID
-	}
-
-	type workerProc struct {
-		cmd     *exec.Cmd
-		stderr  *bytes.Buffer
-		done    chan struct{}
-		waitErr error
-	}
-	startWorkerProc := func(tb *testing.T, cfgPath string) *workerProc {
-		tb.Helper()
-		var stderr bytes.Buffer
-		cmd := exec.CommandContext(ctx, workerBin, "-f", cfgPath)
-		cmd.Stderr = &stderr
-		check(tb, cmd.Start())
-		p := &workerProc{cmd: cmd, stderr: &stderr, done: make(chan struct{})}
-		go func() {
-			p.waitErr = cmd.Wait()
-			close(p.done)
-		}()
-		tb.Cleanup(func() {
-			select {
-			case <-p.done:
-			default:
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
-				}
-				<-p.done
-			}
-		})
-		return p
-	}
-
-	stopWorkerGracefully := func(tb *testing.T, p *workerProc) {
-		tb.Helper()
-		check(tb, p.cmd.Process.Signal(syscall.SIGTERM))
-		<-p.done
-		if p.waitErr != nil {
-			tb.Fatalf("worker graceful shutdown failed: %v stderr=%q", p.waitErr, p.stderr.String())
-		}
+		return invID, createInvitationWithMail(tb, ctx, appPool, admin, enqueue, invID, recipient)
 	}
 
 	prov := mailtest.Start(t)
 	mailCfg := prov.Config(fromAddr)
 	mailCfg.MaxWorkers = 1
-	workerClient, err := resend.New(mailCfg)
-	check(t, err)
-	t.Cleanup(workerClient.CloseIdleConnections)
-
-	rawCfg, err := json.Marshal(map[string]any{"Postgres": workerCfg, "Mail": mailCfg})
-	check(t, err)
-	cfgPath := filepath.Join(t.TempDir(), "worker.yaml")
-	check(t, os.WriteFile(cfgPath, rawCfg, 0o600))
+	workerClient := newResendClient(t, mailCfg)
+	cfgPath := writeJSONFile(t, t.TempDir(), "worker.yaml", map[string]any{"Postgres": workerCfg, "Mail": mailCfg})
 
 	inspectHandler := mailrecover.Handler{
 		Prepare:            prepare.Prepare,
@@ -167,18 +99,22 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 			acceptedCh, releaseResp := prov.HoldNextAccept(delID)
 			defer releaseResp()
 
-			proc1 := startWorkerProc(t, cfgPath)
+			proc1 := probe.StartProcess(t, probe.ProcessConfig{WaitDelay: 10 * time.Second}, workerBin, "-f", cfgPath)
+			acceptCtx, acceptCancel := context.WithTimeout(ctx, 15*time.Second)
 			select {
 			case <-acceptedCh:
-			case <-proc1.done:
-				t.Fatalf("worker exited before provider acceptance: %v stderr=%q", proc1.waitErr, proc1.stderr.String())
-			case <-time.After(15 * time.Second):
-				_ = proc1.cmd.Process.Kill()
-				<-proc1.done
-				t.Fatalf("worker did not reach provider acceptance; stderr=%q", proc1.stderr.String())
+			case <-proc1.Done():
+				acceptCancel()
+				t.Fatalf("worker exited before provider acceptance: %v stderr=%q", proc1.Wait(), proc1.Stderr())
+			case <-acceptCtx.Done():
+				acceptCancel()
+				_ = proc1.Kill()
+				_ = proc1.Wait()
+				t.Fatalf("worker did not reach provider acceptance; stderr=%q", proc1.Stderr())
 			}
-			check(t, proc1.cmd.Process.Kill())
-			<-proc1.done
+			acceptCancel()
+			check(t, proc1.Kill())
+			_ = proc1.Wait()
 			releaseResp()
 
 			storedRec, ok := prov.ByKey(delID)
@@ -259,12 +195,14 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 				WHERE args->>'delivery_id'=$1 AND state='running'`, delID)
 			check(t, err)
 
-			proc2 := startWorkerProc(t, cfgPath)
-			pgtest.AwaitSQL(t, admin, 20*time.Second, 20*time.Millisecond,
+			proc2 := probe.StartProcess(t, probe.ProcessConfig{WaitDelay: 10 * time.Second}, workerBin, "-f", cfgPath)
+			awaitSQLOrDone(t, ctx, admin, proc2.Done(), proc2.Wait, 20*time.Second, 20*time.Millisecond,
 				`SELECT d.status=$2 AND j.state=$3
 				FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 				WHERE d.delivery_id=$1`, delID, tc.wantStatus, tc.wantJob)
-			stopWorkerGracefully(t, proc2)
+			if err := proc2.Stop(); err != nil {
+				t.Fatalf("worker graceful shutdown failed: %v stderr=%q", err, proc2.Stderr())
+			}
 
 			_, acceptedAfter := prov.ByKey(delID)
 			if prov.CallsFor(delID) != tc.wantPosts || !acceptedAfter {
@@ -294,51 +232,52 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 	t.Run("sigterm_during_inflight_post_drains_and_confirms", func(t *testing.T) {
 		_, err := admin.Exec(ctx, "DELETE FROM app.river_leader")
 		check(t, err)
-		const email = "sigterm-inflight@example.test"
-		invID, delID := createInvitation(t, email)
+		const recipient = "sigterm-inflight@example.test"
+		invID, delID := createInvitation(t, recipient)
 		started := make(chan struct{})
 		release := make(chan struct{})
 		unlock := sync.OnceFunc(func() { close(release) })
 		defer unlock()
 		prov.QueueFor(delID, mailtest.Action{Started: started, Block: release})
 
-		proc := startWorkerProc(t, cfgPath)
+		proc := probe.StartProcess(t, probe.ProcessConfig{WaitDelay: 15 * time.Second}, workerBin, "-f", cfgPath)
+		startCtx, startCancel := context.WithTimeout(ctx, 15*time.Second)
 		select {
 		case <-started:
-		case <-proc.done:
-			t.Fatalf("worker exited before reaching POST /emails: %v stderr=%q", proc.waitErr, proc.stderr.String())
-		case <-time.After(15 * time.Second):
-			_ = proc.cmd.Process.Kill()
-			<-proc.done
-			t.Fatalf("worker did not reach POST /emails; stderr=%q", proc.stderr.String())
+		case <-proc.Done():
+			startCancel()
+			t.Fatalf("worker exited before reaching POST /emails: %v stderr=%q", proc.Wait(), proc.Stderr())
+		case <-startCtx.Done():
+			startCancel()
+			_ = proc.Kill()
+			_ = proc.Wait()
+			t.Fatalf("worker did not reach POST /emails; stderr=%q", proc.Stderr())
 		}
+		startCancel()
 
 		expect(t, admin, `SELECT d.status='dispatching' AND d.attempt_count=1 AND d.provider_message_id IS NULL
 			AND j.state='running'
 			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 			WHERE d.delivery_id=$1`, delID)
 
-		check(t, proc.cmd.Process.Signal(syscall.SIGTERM))
+		check(t, proc.Signal(syscall.SIGTERM))
 		select {
-		case <-proc.done:
-			t.Fatalf("worker exited while POST /emails was still blocked: %v stderr=%q", proc.waitErr, proc.stderr.String())
+		case <-proc.Done():
+			t.Fatalf("worker exited while POST /emails was still blocked: %v stderr=%q", proc.Wait(), proc.Stderr())
 		case <-time.After(200 * time.Millisecond):
 		}
 		unlock()
 
-		select {
-		case <-proc.done:
-		case <-time.After(15 * time.Second):
-			_ = proc.cmd.Process.Kill()
-			<-proc.done
-			t.Fatalf("worker did not drain after releasing POST /emails; stderr=%q", proc.stderr.String())
-		}
-		if proc.waitErr != nil {
-			t.Fatalf("worker SIGTERM drain during inflight POST failed: %v stderr=%q", proc.waitErr, proc.stderr.String())
+		drainCtx, drainCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer drainCancel()
+		if err := proc.WaitContext(drainCtx); err != nil {
+			_ = proc.Kill()
+			_ = proc.Wait()
+			t.Fatalf("worker SIGTERM drain during inflight POST failed: %v stderr=%q", err, proc.Stderr())
 		}
 
 		stored, ok := prov.ByKey(delID)
-		if !ok || prov.CallsFor(delID) != 1 || len(stored.To) != 1 || stored.To[0] != email || !strings.Contains(stored.Text, invID) {
+		if !ok || prov.CallsFor(delID) != 1 || len(stored.To) != 1 || stored.To[0] != recipient || !strings.Contains(stored.Text, invID) {
 			t.Fatalf("unexpected provider record after SIGTERM drain: ok=%v calls=%d rec=%+v", ok, prov.CallsFor(delID), stored)
 		}
 		expect(t, admin, `SELECT d.status='accepted' AND d.provider_name='resend'

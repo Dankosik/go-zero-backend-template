@@ -7,22 +7,18 @@ import (
 	"crypto/tls"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
-	"syscall"
 	"testing"
 	"time"
 	"uuid"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/invitations/internal/app"
 	"example.com/backend/internal/platform/tlsroots"
@@ -40,10 +36,8 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	t.Cleanup(cancel)
 
-	admin, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
-	check(t, err)
-	t.Cleanup(func() { _ = admin.Close(context.Background()) })
-	_, err = admin.Exec(ctx, "REVOKE CONNECT ON DATABASE invitations FROM invitations_app, invitations_worker")
+	admin := connectConn(t, cluster.AdminDSN("invitations"))
+	_, err := admin.Exec(ctx, "REVOKE CONNECT ON DATABASE invitations FROM invitations_app, invitations_worker")
 	check(t, err)
 	if out, err := cluster.MigrationFrom(t, "../jobs", "..", "invitations").CombinedOutput(); err != nil {
 		t.Fatalf("migrate Invitations Jobs: %v\n%s", err, out)
@@ -69,15 +63,8 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 		accountID = "20000000-0000-4000-8000-000000000001"
 	)
 
-	apiBin := filepath.Join(t.TempDir(), "invitations-api")
-	if out, err := exec.CommandContext(ctx, "go", "build", "-o", apiBin, "../jobs/cmd/api").CombinedOutput(); err != nil {
-		t.Fatalf("build ../jobs/cmd/api: %v\n%s", err, out)
-	}
-
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	check(t, err)
-	apiAddr := ln.Addr().String()
-	check(t, ln.Close())
+	apiBin := buildBinary(t, t.TempDir(), "invitations-api", "../jobs/cmd/api")
+	apiAddr := freeAddress(t)
 
 	validAPICfg := app.Config{
 		ListenOn:           apiAddr,
@@ -97,14 +84,6 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	validAPICfg.Identity.ClientID = "team-web"
 	validAPICfg.Identity.Audience = "team-api"
 
-	writeJSON := func(tb *testing.T, name string, v any) string {
-		tb.Helper()
-		raw, err := json.Marshal(v)
-		check(tb, err)
-		p := filepath.Join(tb.TempDir(), name)
-		check(tb, os.WriteFile(p, raw, 0o600))
-		return p
-	}
 	assertNoSecretLeak := func(tb *testing.T, text string, extra ...string) {
 		tb.Helper()
 		for _, s := range append([]string{dir, wrongDir, "PRIVATE KEY", "@example.test"}, extra...) {
@@ -117,7 +96,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	t.Run("startupTrustRefusal", func(t *testing.T) {
 		cfg := validAPICfg
 		cfg.Identity.CAFile = filepath.Join(wrongDir, "ca.pem")
-		cfgPath := writeJSON(t, "invitations.yaml", cfg)
+		cfgPath := writeJSONFile(t, t.TempDir(), "invitations.yaml", cfg)
 		runCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 		defer stop()
 		out, err := exec.CommandContext(runCtx, apiBin, "-f", cfgPath).CombinedOutput()
@@ -129,23 +108,8 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 		}
 	})
 
-	apiCfgPath := writeJSON(t, "invitations.yaml", validAPICfg)
-	apiLogs := &probe.SyncBuffer{}
-	apiCtx, stopAPI := context.WithCancel(ctx)
-	apiCmd := exec.CommandContext(apiCtx, apiBin, "-f", apiCfgPath)
-	apiCmd.Stdout, apiCmd.Stderr = apiLogs, apiLogs
-	apiCmd.Cancel = func() error { return apiCmd.Process.Signal(syscall.SIGTERM) }
-	apiCmd.WaitDelay = 8 * time.Second
-	check(t, apiCmd.Start())
-	waitAPI := sync.OnceValue(func() error {
-		stopAPI()
-		return apiCmd.Wait()
-	})
-	t.Cleanup(func() {
-		if err := waitAPI(); err != nil && (!errors.Is(err, context.Canceled) || apiCmd.ProcessState == nil || !apiCmd.ProcessState.Success()) {
-			t.Errorf("cleanup invitations API exit: %v", err)
-		}
-	})
+	apiCfgPath := writeJSONFile(t, t.TempDir(), "invitations.yaml", validAPICfg)
+	apiProc := probe.StartProcess(t, probe.ProcessConfig{WaitDelay: 8 * time.Second}, apiBin, "-f", apiCfgPath)
 
 	roots, err := tlsroots.LoadFile(filepath.Join(dir, "ca.pem"))
 	check(t, err)
@@ -160,7 +124,16 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	apiBase := "https://" + apiAddr
 	readyCtx, stopReady := context.WithTimeout(ctx, 10*time.Second)
 	_, err = backoff.Retry(readyCtx, func() (struct{}, error) {
-		resp, err := client.Get(apiBase + "/readyz")
+		select {
+		case <-apiProc.Done():
+			return struct{}{}, backoff.Permanent(fmt.Errorf("API exited early: %w", apiProc.Wait()))
+		default:
+		}
+		req, err := http.NewRequestWithContext(readyCtx, http.MethodGet, apiBase+"/readyz", http.NoBody)
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			return struct{}{}, err
 		}
@@ -172,7 +145,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0))
 	stopReady()
 	if err != nil {
-		t.Fatalf("API never became ready:\n%s", apiLogs.String())
+		t.Fatalf("API never became ready: %v\n%s", err, apiProc.Output())
 	}
 
 	_, err = admin.Exec(ctx, `WITH linked AS (
@@ -208,8 +181,8 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 		t.Fatal("missing enqueued mail delivery")
 	}
 
-	if err := waitAPI(); err != nil && (!errors.Is(err, context.Canceled) || apiCmd.ProcessState == nil || !apiCmd.ProcessState.Success()) {
-		t.Fatalf("invitations API did not stop cleanly: %v\n%s", err, apiLogs.String())
+	if err := apiProc.Stop(); err != nil {
+		t.Fatalf("invitations API did not stop cleanly: %v\n%s", err, apiProc.Output())
 	}
-	assertNoSecretLeak(t, apiLogs.String(), validTok)
+	assertNoSecretLeak(t, apiProc.Output(), validTok)
 }

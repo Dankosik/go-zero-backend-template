@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode"
@@ -190,16 +191,19 @@ func githubHeadingSlug(heading string) string {
 }
 
 type promGroupBy struct {
+	op      string
 	labels  []string
 	metrics map[string]bool
 }
 
 type promExprUsage struct {
-	metrics       map[string]map[string]bool
-	groupByLabels map[string]bool
-	groupBys      []promGroupBy
-	alertNames    map[string]bool
-	nameRegexes   []string
+	parsed           metricsql.Expr
+	metrics          map[string]map[string]bool
+	groupByLabels    map[string]bool
+	groupBys         []promGroupBy
+	alertNames       map[string]bool
+	nameRegexes      []string
+	missingJobFilter []string
 }
 
 func normalizeGrafanaPromQL(expr string) string {
@@ -222,6 +226,7 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 		t.Fatalf("parse PromQL %q: %v", expr, err)
 	}
 	usage := promExprUsage{
+		parsed:        parsed,
 		metrics:       map[string]map[string]bool{},
 		groupByLabels: map[string]bool{},
 		alertNames:    map[string]bool{},
@@ -231,7 +236,11 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 		case *metricsql.MetricExpr:
 			for _, group := range n.LabelFilterss {
 				var metricName string
+				hasJobFilter := false
 				for _, lf := range group {
+					if lf.Label == "job" && lf.IsRegexp && !lf.IsNegative && lf.Value == "$job" {
+						hasJobFilter = true
+					}
 					if lf.Label != "__name__" {
 						continue
 					}
@@ -244,6 +253,13 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 					case !lf.IsNegative && lf.IsRegexp:
 						usage.nameRegexes = append(usage.nameRegexes, lf.Value)
 					}
+				}
+				if !hasJobFilter {
+					selector := metricName
+					if selector == "" {
+						selector = string(n.AppendString(nil))
+					}
+					usage.missingJobFilter = append(usage.missingJobFilter, selector)
 				}
 				if metricName == "" {
 					continue
@@ -259,7 +275,8 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 				}
 			}
 		case *metricsql.AggrFuncExpr:
-			if !strings.EqualFold(n.Modifier.Op, "by") {
+			op := strings.ToLower(n.Modifier.Op)
+			if op != "by" && op != "without" {
 				return
 			}
 			for _, lbl := range n.Modifier.Args {
@@ -282,6 +299,7 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 				})
 			}
 			usage.groupBys = append(usage.groupBys, promGroupBy{
+				op:      op,
 				labels:  slices.Clone(n.Modifier.Args),
 				metrics: innerMetrics,
 			})
@@ -439,26 +457,32 @@ func emitRPCMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkCtx, cancelCheck := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelCheck()
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- srv.Serve(t.Context())
+		cancelCheck()
 	}()
+	stopServer := sync.OnceFunc(func() {
+		srv.Stop()
+		if err := <-serveErr; err != nil {
+			t.Errorf("peer server stopped with error: %v", err)
+		}
+	})
+	defer stopServer()
 
 	conn, err := rpcclient.ConnectLocal("contract",
 		rpcclient.Caller{ListenOn: callerAddr, TimeoutMillis: 2000, MaxBytes: 4096},
 		rpcclient.Target{Target: peerAddr, TimeoutMillis: 1500},
 	)
 	if err != nil {
-		srv.Stop()
 		t.Fatal(err)
 	}
 	defer conn.Close()
 
-	resp, checkErr := healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
-	srv.Stop()
-	if err := <-serveErr; err != nil {
-		t.Fatalf("peer server stopped with error: %v", err)
-	}
+	resp, checkErr := healthpb.NewHealthClient(conn).Check(checkCtx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+	stopServer()
 	if checkErr != nil || resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
 		t.Fatalf("rpc health check failed: resp=%v err=%v", resp, checkErr)
 	}
@@ -482,14 +506,14 @@ func emitPostgresMetrics(t *testing.T) func() {
 	return stopPool
 }
 
-func validatePromQLAgainstSchema(t *testing.T, origin, expr string, schema map[string]map[string]bool, alertRules map[string]bool) promExprUsage {
+func validatePromQLAgainstSchema(t *testing.T, origin, expr string, schema map[string]map[string]bool, alertRules map[string]bool) (promExprUsage, map[string]bool) {
 	t.Helper()
 	usage := parsePromQLExpr(t, expr)
+	unionLabels := map[string]bool{}
 	if len(usage.metrics) == 0 {
 		t.Errorf("%s references no metrics in %q", origin, expr)
-		return usage
+		return usage, unionLabels
 	}
-	unionLabels := map[string]bool{}
 	for metricName, labels := range usage.metrics {
 		if metricName == "ALERTS" {
 			for k := range labels {
@@ -537,7 +561,240 @@ func validatePromQLAgainstSchema(t *testing.T, origin, expr string, schema map[s
 			t.Errorf("%s groups by unknown label %q (available: %v)", origin, label, unionLabels)
 		}
 	}
-	return usage
+	return usage, unionLabels
+}
+
+func isScalarExpr(e metricsql.Expr) bool {
+	switch n := e.(type) {
+	case *metricsql.NumberExpr, *metricsql.StringExpr, *metricsql.DurationExpr:
+		return true
+	case *metricsql.FuncExpr:
+		return strings.EqualFold(n.Name, "scalar")
+	default:
+		return false
+	}
+}
+
+func intersectLabelSets(a, b map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for k := range a {
+		if b[k] {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func metricGroupLabels(group []metricsql.LabelFilter, schema, alertRuleLabels map[string]map[string]bool) map[string]bool {
+	var metricName, alertName string
+	for _, lf := range group {
+		if lf.Label == "__name__" && !lf.IsNegative && !lf.IsRegexp {
+			metricName = lf.Value
+		}
+		if lf.Label == "alertname" && !lf.IsNegative && !lf.IsRegexp {
+			alertName = lf.Value
+		}
+	}
+	out := map[string]bool{}
+	if metricName == "ALERTS" {
+		for _, k := range []string{"job", "instance", "alertname", "alertstate"} {
+			out[k] = true
+		}
+		if alertName != "" {
+			maps.Copy(out, alertRuleLabels[alertName])
+		}
+		return out
+	}
+	maps.Copy(out, schema[metricName])
+	return out
+}
+
+func promOutputLabels(e metricsql.Expr, schema, alertRuleLabels map[string]map[string]bool) map[string]bool {
+	switch n := e.(type) {
+	case *metricsql.MetricExpr:
+		var common map[string]bool
+		for _, group := range n.LabelFilterss {
+			lbls := metricGroupLabels(group, schema, alertRuleLabels)
+			if common == nil {
+				common = lbls
+			} else {
+				common = intersectLabelSets(common, lbls)
+			}
+		}
+		if common == nil {
+			return map[string]bool{}
+		}
+		return common
+	case *metricsql.RollupExpr:
+		return promOutputLabels(n.Expr, schema, alertRuleLabels)
+	case *metricsql.AggrFuncExpr:
+		var inner map[string]bool
+		for _, arg := range n.Args {
+			if isScalarExpr(arg) {
+				continue
+			}
+			lbls := promOutputLabels(arg, schema, alertRuleLabels)
+			if inner == nil {
+				inner = lbls
+			} else {
+				inner = intersectLabelSets(inner, lbls)
+			}
+		}
+		if inner == nil {
+			inner = map[string]bool{}
+		}
+		switch strings.ToLower(n.Name) {
+		case "topk", "bottomk", "limitk", "limit_ratio":
+			return inner
+		}
+		switch strings.ToLower(n.Modifier.Op) {
+		case "by":
+			out := map[string]bool{}
+			for _, lbl := range n.Modifier.Args {
+				if inner[lbl] {
+					out[lbl] = true
+				}
+			}
+			return out
+		case "without":
+			out := maps.Clone(inner)
+			for _, lbl := range n.Modifier.Args {
+				delete(out, lbl)
+			}
+			return out
+		default:
+			return map[string]bool{}
+		}
+	case *metricsql.FuncExpr:
+		switch strings.ToLower(n.Name) {
+		case "vector", "scalar", "time", "pi":
+			return map[string]bool{}
+		}
+		var out map[string]bool
+		for _, arg := range n.Args {
+			if isScalarExpr(arg) {
+				continue
+			}
+			out = promOutputLabels(arg, schema, alertRuleLabels)
+			break
+		}
+		if out == nil {
+			return map[string]bool{}
+		}
+		if strings.EqualFold(n.Name, "histogram_quantile") {
+			delete(out, "le")
+		}
+		if strings.EqualFold(n.Name, "label_replace") && len(n.Args) >= 2 {
+			if dst, ok := n.Args[1].(*metricsql.StringExpr); ok && dst.S != "" {
+				out[dst.S] = true
+			}
+		}
+		return out
+	case *metricsql.BinaryOpExpr:
+		leftScalar, rightScalar := isScalarExpr(n.Left), isScalarExpr(n.Right)
+		switch {
+		case leftScalar && rightScalar:
+			return map[string]bool{}
+		case leftScalar:
+			return promOutputLabels(n.Right, schema, alertRuleLabels)
+		case rightScalar:
+			return promOutputLabels(n.Left, schema, alertRuleLabels)
+		}
+		left := promOutputLabels(n.Left, schema, alertRuleLabels)
+		right := promOutputLabels(n.Right, schema, alertRuleLabels)
+		switch strings.ToLower(n.Op) {
+		case "or":
+			return intersectLabelSets(left, right)
+		case "and", "unless":
+			return left
+		}
+		switch strings.ToLower(n.JoinModifier.Op) {
+		case "group_left":
+			out := maps.Clone(left)
+			for _, lbl := range n.JoinModifier.Args {
+				if right[lbl] {
+					out[lbl] = true
+				}
+			}
+			return out
+		case "group_right":
+			out := maps.Clone(right)
+			for _, lbl := range n.JoinModifier.Args {
+				if left[lbl] {
+					out[lbl] = true
+				}
+			}
+			return out
+		default:
+			return intersectLabelSets(left, right)
+		}
+	default:
+		return map[string]bool{}
+	}
+}
+
+func TestPromQLOutputLabelsFalsification(t *testing.T) {
+	schema := map[string]map[string]bool{
+		"m_a": {"job": true, "route": true, "le": true},
+		"m_b": {"job": true, "code": true},
+	}
+	alerts := map[string]map[string]bool{
+		"AlertA": {"job": true, "route": true},
+	}
+	for _, tc := range []struct {
+		name string
+		expr string
+		want map[string]bool
+	}{
+		{
+			name: "ungrouped_sum_strips_all_labels",
+			expr: `sum(increase(m_a[5m])) > 0`,
+			want: map[string]bool{},
+		},
+		{
+			name: "without_drops_listed_labels",
+			expr: `sum without (job) (rate(m_a[5m]))`,
+			want: map[string]bool{"route": true, "le": true},
+		},
+		{
+			name: "or_intersects_mixed_grouped_and_ungrouped_branches",
+			expr: `sum by (job, route) (rate(m_a[5m])) or sum(rate(m_b[5m]))`,
+			want: map[string]bool{},
+		},
+		{
+			name: "or_intersects_mismatched_by_branches",
+			expr: `sum by (job, route) (rate(m_a[5m])) or sum by (job) (rate(m_b[5m]))`,
+			want: map[string]bool{"job": true},
+		},
+		{
+			name: "outer_ungrouped_strips_inner_by",
+			expr: `sum(sum by (job) (rate(m_a[5m])))`,
+			want: map[string]bool{},
+		},
+		{
+			name: "outer_by_cannot_resurrect_dropped_label",
+			expr: `sum by (job, route) (sum by (job) (rate(m_a[5m])))`,
+			want: map[string]bool{"job": true},
+		},
+		{
+			name: "histogram_quantile_drops_le",
+			expr: `histogram_quantile(0.95, sum by (job, le) (rate(m_a[5m])))`,
+			want: map[string]bool{"job": true},
+		},
+		{
+			name: "alerts_metric_includes_rule_labels",
+			expr: `ALERTS{alertname="AlertA",job=~"$job"}`,
+			want: map[string]bool{"job": true, "instance": true, "alertname": true, "alertstate": true, "route": true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := parsePromQLExpr(t, tc.expr)
+			got := promOutputLabels(usage.parsed, schema, alerts)
+			if !maps.Equal(got, tc.want) {
+				t.Fatalf("promOutputLabels(%s) = %v, want %v", tc.expr, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestOperationsArtifactsContract(t *testing.T) {
@@ -551,7 +808,8 @@ func TestOperationsArtifactsContract(t *testing.T) {
 	alertRuleLabels := map[string]map[string]bool{}
 	for _, r := range rulesDoc.Groups[0].Rules {
 		alertRules[r.Alert] = true
-		alertRuleLabels[r.Alert] = parsePromQLExpr(t, r.Expr).groupByLabels
+		usage := parsePromQLExpr(t, r.Expr)
+		alertRuleLabels[r.Alert] = promOutputLabels(usage.parsed, schema, nil)
 	}
 
 	t.Run("prometheus_rules", func(t *testing.T) {
@@ -613,12 +871,13 @@ func TestOperationsArtifactsContract(t *testing.T) {
 				t.Errorf("product-tunable rule %q must declare a starting for duration", r.Alert)
 			}
 			checkPrivateLabels(t, r.Alert, r.Expr)
-			usage := validatePromQLAgainstSchema(t, "rule "+r.Alert, r.Expr, schema, alertRules)
+			usage, _ := validatePromQLAgainstSchema(t, "rule "+r.Alert, r.Expr, schema, alertRules)
+			preserved := promOutputLabels(usage.parsed, schema, nil)
 			for _, annKey := range []string{"summary", "description"} {
 				for _, match := range labelTplPattern.FindAllStringSubmatch(r.Annotations[annKey], -1) {
 					lbl := match[1]
-					if len(usage.groupByLabels) > 0 && !usage.groupByLabels[lbl] {
-						t.Errorf("rule %q annotation %s references $labels.%s not preserved by grouping labels %v", r.Alert, annKey, lbl, usage.groupByLabels)
+					if !preserved[lbl] {
+						t.Errorf("rule %q annotation %s references $labels.%s not guaranteed by expression output labels %v", r.Alert, annKey, lbl, preserved)
 					}
 				}
 			}
@@ -677,28 +936,12 @@ func TestOperationsArtifactsContract(t *testing.T) {
 					t.Errorf("missing or duplicate refId %q on panel %d", tgt.RefID, p.ID)
 				}
 				refs[tgt.RefID] = true
-				if !strings.Contains(tgt.Expr, `job=~"$job"`) {
-					t.Errorf("panel %d/%s missing job=~\"$job\" filter: %s", p.ID, tgt.RefID, tgt.Expr)
-				}
 				checkPrivateLabels(t, p.Title+"/"+tgt.RefID, tgt.Expr)
-				usage := validatePromQLAgainstSchema(t, p.Title+"/"+tgt.RefID, tgt.Expr, schema, alertRules)
-				allowedLegend := map[string]bool{}
-				if len(usage.groupByLabels) > 0 {
-					maps.Copy(allowedLegend, usage.groupByLabels)
-				} else {
-					for metricName := range usage.metrics {
-						if metricName == "ALERTS" {
-							for _, lbl := range []string{"job", "instance", "alertname", "alertstate"} {
-								allowedLegend[lbl] = true
-							}
-							for alertName := range usage.alertNames {
-								maps.Copy(allowedLegend, alertRuleLabels[alertName])
-							}
-							continue
-						}
-						maps.Copy(allowedLegend, schema[metricName])
-					}
+				usage, _ := validatePromQLAgainstSchema(t, p.Title+"/"+tgt.RefID, tgt.Expr, schema, alertRules)
+				if len(usage.missingJobFilter) > 0 {
+					t.Errorf("panel %d/%s missing job=~\"$job\" filter on selectors %v in: %s", p.ID, tgt.RefID, usage.missingJobFilter, tgt.Expr)
 				}
+				allowedLegend := promOutputLabels(usage.parsed, schema, alertRuleLabels)
 				for _, match := range legendVarPattern.FindAllStringSubmatch(tgt.LegendFormat, -1) {
 					lbl := match[1]
 					if !allowedLegend[lbl] {

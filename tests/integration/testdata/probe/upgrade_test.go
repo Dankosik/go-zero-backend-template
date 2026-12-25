@@ -56,6 +56,7 @@ func ddlWaiter(t *testing.T, terminate bool) {
 	request(t.Context(), api, "/v1/notes/get", `{"id":70}`).expect(t, 200, `{"title":"prior","revision":2}`)
 	before := originalFields(t, observer)
 	execSQL(t, holder, "BEGIN; LOCK TABLE app.note IN ACCESS SHARE MODE")
+	defer execCleanupSQL(t, holder, "ROLLBACK")
 	t.Log("table held")
 	pid := lockedMigrator(t, observer, holder, "app.note")
 	started := time.Now()
@@ -126,7 +127,9 @@ func TestUpgrade(t *testing.T) {
     LOCK TABLE app.note IN ACCESS SHARE MODE;
     SAVEPOINT admission;
     LOCK TABLE migrations.release_file IN ACCESS EXCLUSIVE MODE`)
+	defer execCleanupSQL(t, gate, "ROLLBACK")
 	execSQL(t, observer, "SELECT pg_advisory_lock($1)", lock.DefaultLockID)
+	defer execCleanupSQL(t, observer, "SELECT pg_advisory_unlock($1)", lock.DefaultLockID)
 	t.Log("old reader ready")
 	waitForSQL(t, observer, `SELECT count(*)=2 FROM pg_stat_activity WHERE usename='notes_migrator' AND query ILIKE '%pg_try_advisory_lock%'`)
 	assertSQL(t, observer, "SELECT pg_advisory_unlock($1)", lock.DefaultLockID)
@@ -168,12 +171,14 @@ func TestAdjacent(t *testing.T) {
 	const public = `{"title":"old again","revision":4}`
 	cold := request(ctx, current, display, item(70))
 	execSQL(t, op, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
+	defer execCleanupSQL(t, op, "ROLLBACK")
 	warm := request(ctx, current, display, item(70))
 	execSQL(t, op, "ROLLBACK")
 	t.Run("cold", func(t *testing.T) { cold.expect(t, 200, public) })
 	t.Run("warm", func(t *testing.T) { warm.expect(t, 200, public) })
 	request(ctx, current, rename, change(70, 1, 70, "prior")).expect(t, 200, `{"revision":2}`)
 	execSQL(t, op, "REVOKE SELECT (subtitle) ON app.note FROM notes_app")
+	defer execCleanupSQL(t, op, "GRANT SELECT (subtitle) ON app.note TO notes_app")
 	get(ctx, current, "/readyz").expect(t, 503, "unavailable")
 	get(ctx, api, "/readyz").expect(t, 200, "")
 	execSQL(t, op, "GRANT SELECT (subtitle) ON app.note TO notes_app")
