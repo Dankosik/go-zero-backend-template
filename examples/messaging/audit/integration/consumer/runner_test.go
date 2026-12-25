@@ -12,9 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
+	js "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/examples/messaging/audit/internal/consumer"
 	"example.com/backend/examples/messaging/internal/drafted"
@@ -59,15 +61,23 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 		msg := delivery(t, 0).Message
 		ack, err := pub.Publish(ctx, drafted.Destination, &nats.Msg{Subject: msg.Subject, Header: msg.Header, Data: msg.Data})
 		check(t, err)
-		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		waitCtx, stopWait := context.WithTimeout(ctx, 2*time.Second)
+		defer stopWait()
+		pending := errors.New("not pending")
+		if info, err := backoff.Retry(waitCtx, func() (*js.ConsumerInfo, error) {
 			info, infoErr := obsCons.Info(ctx)
-			check(t, infoErr)
+			if infoErr != nil {
+				return info, backoff.Permanent(infoErr)
+			}
 			if info.NumPending >= before.NumPending+1 {
-				break
+				return info, nil
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("published sequence %d did not appear pending on consumer: %+v", ack.Sequence, info)
+			return info, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			if errors.Is(err, backoff.ErrPermanent) {
+				t.Fatal(err)
 			}
+			t.Fatalf("published sequence %d did not appear pending on consumer: %+v", ack.Sequence, info)
 		}
 		return publication{id: msg.Header["ce-id"][0], sequence: ack.Sequence, deliveredBefore: before.Delivered.Consumer}
 	}
@@ -82,16 +92,25 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 	}
 	awaitReleased := func(t *testing.T, minPGTotal int64, wantNATSTotalFn func(int64) bool) {
 		t.Helper()
-		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(15 * time.Millisecond) {
+		type snapshot struct {
+			pgOpen            int
+			pgTotal, natsOpen int64
+			natsTotal         int64
+		}
+		waitCtx, stopWait := context.WithTimeout(ctx, 3*time.Second)
+		defer stopWait()
+		pending := errors.New("resources still open")
+		if got, err := backoff.Retry(waitCtx, func() (snapshot, error) {
 			pgOpen, pgTotal := pgSessions(t)
 			natsOpen, natsTotal := natsProxy.Stats()
+			s := snapshot{pgOpen: pgOpen, pgTotal: pgTotal, natsOpen: natsOpen, natsTotal: natsTotal}
 			if pgOpen == 0 && natsOpen == 0 && pgTotal >= minPGTotal && wantNATSTotalFn(natsTotal) {
-				return
+				return s, nil
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("resources not released: pgOpen=%d pgTotal=%d (min %d) natsOpen=%d natsTotal=%d",
-					pgOpen, pgTotal, minPGTotal, natsOpen, natsTotal)
-			}
+			return s, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(15*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			t.Fatalf("resources not released: pgOpen=%d pgTotal=%d (min %d) natsOpen=%d natsTotal=%d",
+				got.pgOpen, got.pgTotal, minPGTotal, got.natsOpen, got.natsTotal)
 		}
 	}
 	expectPending := func(t *testing.T, p publication) {
@@ -113,16 +132,24 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 	}
 	awaitAck := func(t *testing.T, p publication, deliveries uint64) {
 		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-			info, err := obsCons.Info(ctx)
-			check(t, err)
+		waitCtx, stopWait := context.WithTimeout(ctx, 10*time.Second)
+		defer stopWait()
+		pending := errors.New("ack pending")
+		if info, err := backoff.Retry(waitCtx, func() (*js.ConsumerInfo, error) {
+			info, infoErr := obsCons.Info(ctx)
+			if infoErr != nil {
+				return info, backoff.Permanent(infoErr)
+			}
 			if info.Delivered.Consumer == p.deliveredBefore+deliveries && info.NumPending == 0 &&
 				info.NumAckPending == 0 && info.AckFloor.Stream == p.sequence {
-				return
+				return info, nil
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("waiting for ACK of sequence %d after %d deliveries, last=%+v", p.sequence, p.deliveredBefore+deliveries, info)
+			return info, pending
+		}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+			if errors.Is(err, backoff.ErrPermanent) {
+				t.Fatal(err)
 			}
+			t.Fatalf("waiting for ACK of sequence %d after %d deliveries, last=%+v", p.sequence, p.deliveredBefore+deliveries, info)
 		}
 	}
 
@@ -284,17 +311,25 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 			runCtx, stopRun := context.WithCancel(ctx)
 			done := make(chan error, 1)
 			go func() { done <- baseSpec.Run(runCtx, missingCfg) }()
-			for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(15 * time.Millisecond) {
+			type openSnapshot struct {
+				pgOpen              int
+				natsOpen, natsTotal int64
+			}
+			waitCtx, stopWait := context.WithTimeout(ctx, 3*time.Second)
+			defer stopWait()
+			pending := errors.New("waiting for pg and nats open")
+			if got, err := backoff.Retry(waitCtx, func() (openSnapshot, error) {
 				pgOpen, _ := pgSessions(t)
 				natsOpen, natsTotal := natsProxy.Stats()
+				s := openSnapshot{pgOpen: pgOpen, natsOpen: natsOpen, natsTotal: natsTotal}
 				if pgOpen > 0 && natsOpen > 0 && natsTotal > natsBefore {
-					break
+					return s, nil
 				}
-				if time.Now().After(deadline) {
-					stopRun()
-					t.Fatalf("timed out waiting for pg and nats open during bind: pgOpen=%d natsOpen=%d natsTotal=%d",
-						pgOpen, natsOpen, natsTotal)
-				}
+				return s, pending
+			}, backoff.WithBackOff(backoff.NewConstantBackOff(15*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+				stopRun()
+				t.Fatalf("timed out waiting for pg and nats open during bind: pgOpen=%d natsOpen=%d natsTotal=%d",
+					got.pgOpen, got.natsOpen, got.natsTotal)
 			}
 			select {
 			case err := <-done:
@@ -315,8 +350,7 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 		p := publish(t)
 		inHandler := make(chan struct{})
 		releaseHandler := make(chan struct{})
-		var releaseOnce sync.Once
-		release := func() { releaseOnce.Do(func() { close(releaseHandler) }) }
+		release := sync.OnceFunc(func() { close(releaseHandler) })
 		defer release()
 		spec := baseSpec
 		spec.Apply = func(string) (inbox.Apply, error) {

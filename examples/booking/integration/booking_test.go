@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
@@ -338,18 +340,24 @@ func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a
 	first, second := httptest.NewRecorder(), httptest.NewRecorder()
 	wg.Go(func() { serve(first, a) })
 	wg.Go(func() { serve(second, b) })
-	deadline := time.Now().Add(time.Second)
-	for {
+	waitCtx, stopWait := context.WithTimeout(ctx, time.Second)
+	defer stopWait()
+	pending := errors.New("waiting for concurrent inserts")
+	if waiting, err := backoff.Retry(waitCtx, func() (int, error) {
 		var waiting int
-		check(t, tx.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE relation = 'customers'::regclass
-			AND mode = 'RowExclusiveLock' AND NOT granted`).Scan(&waiting))
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE relation = 'customers'::regclass
+			AND mode = 'RowExclusiveLock' AND NOT granted`).Scan(&waiting); err != nil {
+			return waiting, backoff.Permanent(err)
+		}
 		if waiting == 2 {
-			break
+			return waiting, nil
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("expected two concurrent customer inserts, saw %d", waiting)
+		return waiting, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+		if errors.Is(err, backoff.ErrPermanent) {
+			t.Fatal(err)
 		}
-		time.Sleep(5 * time.Millisecond)
+		t.Fatalf("expected two concurrent customer inserts, saw %d", waiting)
 	}
 	check(t, tx.Commit(ctx))
 	wg.Wait()

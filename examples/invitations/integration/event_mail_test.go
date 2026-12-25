@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"example.com/backend/examples/invitations/events/contract"
 	mailsub "example.com/backend/examples/invitations/events/mail/subscriber"
@@ -339,7 +340,8 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	check(t, err)
 	rawHappy, err := stream.GetMsg(ctx, 1)
 	check(t, err)
-	if bytes.Contains(rawHappy.Data, []byte(happyEmail)) || !bytes.Equal(rawHappy.Data, append([]byte{10, 36}, happyID...)) {
+	wantHappyData := protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), happyID)
+	if bytes.Contains(rawHappy.Data, []byte(happyEmail)) || !bytes.Equal(rawHappy.Data, wantHappyData) {
 		t.Fatal("stream payload leaked PII or differed from invitation ID")
 	}
 
@@ -367,7 +369,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 
 	unappliedEvt := uuid.NewV7()
 	unappliedInv := uuid.New().String()
-	unappliedMsg, err := contract.Created.Encode(unappliedEvt.String(), unappliedInv, 1, time.Now(), append([]byte{10, byte(len(unappliedInv))}, unappliedInv...))
+	unappliedMsg, err := contract.EncodeCreated(unappliedEvt.String(), unappliedInv, time.Now())
 	check(t, err)
 	check(t, pgx.BeginFunc(ctx, mailWorkerPool, func(tx pgx.Tx) error {
 		ok, err := mailsub.Match(ctx, tx, inbox.Delivery{
@@ -387,7 +389,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		mismatchHdr["ce-subject"] = []string{unappliedInv}
 		if _, err := mailsub.Match(ctx, tx, inbox.Delivery{
 			LogicalConsumer: "mail.invitation_created", Stream: contract.Stream, Generation: generation, Sequence: 1,
-			Message: event.Message{Subject: rawHappy.Subject, Header: mismatchHdr, Data: append([]byte{10, byte(len(unappliedInv))}, unappliedInv...)},
+			Message: event.Message{Subject: rawHappy.Subject, Header: mismatchHdr, Data: unappliedMsg.Data},
 		}); !errors.Is(err, inbox.ErrConflict) {
 			t.Fatalf("mailsub.Match inbox conflict = %v, want inbox.ErrConflict", err)
 		}
@@ -475,8 +477,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		uuid.NewV7(), "invitation:"+specConflictInvID, specConflictInvID)
 	check(t, err)
 	specConflictEvt := uuid.NewV7()
-	specConflictBytes := append([]byte{10, byte(len(specConflictInvID))}, specConflictInvID...)
-	specConflictMsg, err := contract.Created.Encode(specConflictEvt.String(), specConflictInvID, 1, time.Now(), specConflictBytes)
+	specConflictMsg, err := contract.EncodeCreated(specConflictEvt.String(), specConflictInvID, time.Now())
 	check(t, err)
 	specAck, err := publisher.Publish(ctx, contract.Stream, &nats.Msg{
 		Subject: specConflictMsg.Subject, Header: specConflictMsg.Header, Data: specConflictMsg.Data,
@@ -594,8 +595,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 
 	missingEvtID := uuid.NewV7()
 	missingInvID := uuid.New().String()
-	missingMsg, err := contract.Created.Encode(missingEvtID.String(), missingInvID, 1, time.Now(),
-		append([]byte{10, byte(len(missingInvID))}, missingInvID...))
+	missingMsg, err := contract.EncodeCreated(missingEvtID.String(), missingInvID, time.Now())
 	check(t, err)
 	_, err = publisher.Publish(ctx, contract.Stream, &nats.Msg{
 		Subject: missingMsg.Subject, Header: missingMsg.Header, Data: missingMsg.Data,

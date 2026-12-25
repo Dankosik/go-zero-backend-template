@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -306,13 +307,12 @@ func (l *lab) obsolete(t *testing.T, cancelled bool) {
 	var extension trace.SpanID
 	if !cancelled {
 		t.Cleanup(func() {
-			for _, span := range record.Ended() {
-				if span.Name() == "order.expiry" && !span.Parent().IsValid() && len(span.Links()) == 1 &&
-					span.Links()[0].SpanContext.SpanID() == extension {
-					return
-				}
+			if !slices.ContainsFunc(record.Ended(), func(span sdktrace.ReadOnlySpan) bool {
+				return span.Name() == "order.expiry" && !span.Parent().IsValid() && len(span.Links()) == 1 &&
+					span.Links()[0].SpanContext.SpanID() == extension
+			}) {
+				t.Error("delayed expiry did not link back to the extension")
 			}
-			t.Error("delayed expiry did not link back to the extension")
 		})
 	}
 	if cancelled {
