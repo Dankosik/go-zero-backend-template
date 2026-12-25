@@ -731,16 +731,16 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 			var traceHits, metricHits atomic.Int32
 			srv := newLoopbackTLSServer(t, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}, func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
-				w.Header().Set("Content-Type", "application/x-protobuf")
-				w.WriteHeader(http.StatusOK)
-				if tc.bigPath == "" || r.URL.Path == tc.bigPath {
-					_, _ = w.Write(tc.payload)
-				}
 				switch r.URL.Path {
 				case "/v1/traces":
 					traceHits.Add(1)
 				case "/v1/metrics":
 					metricHits.Add(1)
+				}
+				w.Header().Set("Content-Type", "application/x-protobuf")
+				w.WriteHeader(http.StatusOK)
+				if tc.bigPath == "" || r.URL.Path == tc.bigPath {
+					_, _ = w.Write(tc.payload)
 				}
 			})
 
