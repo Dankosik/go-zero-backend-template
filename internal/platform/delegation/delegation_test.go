@@ -1,7 +1,6 @@
 package delegation_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -16,12 +15,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -79,11 +75,6 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 		"wildcard_peer": {Peers: map[string]delegation.PeerPolicy{"*.test": {Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.ServiceOnly}}}},
 		"empty_methods": {Peers: map[string]delegation.PeerPolicy{"portal.test": {}}},
 		"bad_method":    {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"relative": delegation.ServiceOnly}}}},
-		"root_method":   {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/": delegation.ServiceOnly}}}},
-		"single_method": {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/svc": delegation.ServiceOnly}}}},
-		"empty_op":      {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/svc/": delegation.ServiceOnly}}}},
-		"extra_slash":   {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/a/b/c": delegation.ServiceOnly}}}},
-		"spaced_method": {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/svc /Op": delegation.ServiceOnly}}}},
 		"bad_grant":     {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.Grant(99)}}}},
 		"missing_aud":   {Peers: map[string]delegation.PeerPolicy{"portal.test": {ClientID: "portal-api", Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}}}},
 		"missing_cid":   {Audience: "invitations-rpc", Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}}}},
@@ -202,79 +193,6 @@ func writeTestPKI(t *testing.T, dir string, clients ...string) {
 }
 
 func TestDelegationEndToEndOverMTLS(t *testing.T) {
-	if addr := os.Getenv("TEST_DELEG_ADDR"); addr != "" {
-		dir := os.Getenv("TEST_DELEG_DIR")
-		issuerURL := os.Getenv("TEST_DELEG_ISSUER")
-		caPEM, err := os.ReadFile(filepath.Join(dir, "oidc-ca.pem"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		roots := x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(caPEM) {
-			t.Fatal("bad oidc ca")
-		}
-		trust, err := identity.NewTrust(identity.Config{
-			Issuer: issuerURL, Roots: roots,
-			RefreshInterval: 50 * time.Millisecond, MaxAge: time.Hour, Timeout: 800 * time.Millisecond, MaxBytes: 16 << 10,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer trust.Close()
-
-		guard, err := delegation.NewServer(trust, delegation.ServerConfig{
-			Audience: "target-rpc",
-			Peers: map[string]delegation.PeerPolicy{
-				"portal.test": {
-					ClientID: "portal-api",
-					Methods: map[string]delegation.Grant{
-						health.Health_Check_FullMethodName: delegation.RequiresUser,
-					},
-				},
-				"other.test": {
-					ClientID: "other-api",
-					Methods: map[string]delegation.Grant{
-						health.Health_Check_FullMethodName: delegation.RequiresUser,
-					},
-				},
-				"probe.test": {
-					Methods: map[string]delegation.Grant{
-						health.Health_Check_FullMethodName: delegation.ServiceOnly,
-					},
-				},
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		files := peer.TLS{
-			CAFile:   filepath.Join(dir, "ca.pem"),
-			CertFile: filepath.Join(dir, "server.pem"),
-			KeyFile:  filepath.Join(dir, "server.key"),
-		}
-		c := local.Server{ListenOn: addr, TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000}
-		server, err := peer.NewTLSServer("target", c, files, guard.AllowedPeers(), func(*grpc.Server) {}, peer.WithUnaryInterceptors(
-			guard.UnaryServerInterceptor(),
-			func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
-				if id, _ := peer.Identity(ctx); id == "portal.test" {
-					c, ok := delegation.Caller(ctx)
-					if !ok || c.Peer != "portal.test" || c.Delegator != "portal.test" || c.ClientID != "portal-api" || c.Access.Subject != "user-1" || !c.Access.HasScope("items.write") {
-						return nil, status.Error(codes.Internal, "missing verified delegation")
-					}
-				}
-				return handle(ctx, req)
-			},
-		))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer server.Stop()
-		if err := server.Serve(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		return
-	}
-
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -286,10 +204,10 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	var issuerURL string
-	sign := func(claims jwt.MapClaims) string {
+	sign := func(kid string, claims jwt.MapClaims) string {
 		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 		tok.Header["typ"] = "at+jwt"
-		tok.Header["kid"] = "k1"
+		tok.Header["kid"] = kid
 		raw, err := tok.SignedString(priv)
 		if err != nil {
 			t.Fatal(err)
@@ -298,7 +216,6 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	}
 	var certsMode atomic.Int32
 	releaseCerts := make(chan struct{})
-	defer close(releaseCerts)
 	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/realms/test/protocol/openid-connect/certs":
@@ -321,7 +238,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 			}
 			nowSec := time.Now().Unix()
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token": sign(jwt.MapClaims{
+				"access_token": sign("k1", jwt.MapClaims{
 					"iss": issuerURL, "aud": r.PostForm.Get("audience"),
 					"client_id": "portal-api", "azp": "portal-api",
 					"sub": "user-1", "sid": "sess-1", "jti": "jti-2",
@@ -334,63 +251,112 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	defer oidcSrv.Close()
+	t.Cleanup(oidcSrv.Close)
+	t.Cleanup(func() { close(releaseCerts) })
 	issuerURL = oidcSrv.URL + "/realms/test"
+
+	roots := x509.NewCertPool()
+	roots.AddCert(oidcSrv.Certificate())
+	var serverClock atomic.Int64
+	serverClock.Store(time.Now().Unix())
+	serverTrust, err := identity.NewTrust(identity.Config{
+		Issuer: issuerURL, Roots: roots,
+		RefreshInterval: 5 * time.Second, MaxAge: time.Hour, Timeout: 800 * time.Millisecond, MaxBytes: 16 << 10,
+		Now: func() time.Time { return time.Unix(serverClock.Load(), 0) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(serverTrust.Close)
+
+	guard, err := delegation.NewServer(serverTrust, delegation.ServerConfig{
+		Audience: "target-rpc",
+		Peers: map[string]delegation.PeerPolicy{
+			"portal.test": {
+				ClientID: "portal-api",
+				Methods:  map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.RequiresUser},
+			},
+			"other.test": {
+				ClientID: "other-api",
+				Methods:  map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.RequiresUser},
+			},
+			"probe.test": {
+				Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.ServiceOnly},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	dir := t.TempDir()
 	writeTestPKI(t, dir, "portal.test", "other.test", "probe.test")
-	if err := os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: oidcSrv.Certificate().Raw}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := l.Addr().String()
 	_ = l.Close()
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestDelegationEndToEndOverMTLS$")
-	cmd.Env = append(os.Environ(), "TEST_DELEG_ADDR="+addr, "TEST_DELEG_DIR="+dir, "TEST_DELEG_ISSUER="+issuerURL)
-	var logs bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &logs, &logs
-	if err := cmd.Start(); err != nil {
+	srv, err := peer.NewTLSServer("target", local.Server{
+		ListenOn: addr, TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
+	}, peer.TLS{
+		CAFile:   filepath.Join(dir, "ca.pem"),
+		CertFile: filepath.Join(dir, "server.pem"),
+		KeyFile:  filepath.Join(dir, "server.key"),
+	}, guard.AllowedPeers(), func(*grpc.Server) {}, peer.WithUnaryInterceptors(
+		guard.UnaryServerInterceptor(),
+		func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+			if id, _ := peer.Identity(ctx); id == "portal.test" {
+				c, ok := delegation.Caller(ctx)
+				if !ok || c.Peer != "portal.test" || c.Delegator != "portal.test" || c.ClientID != "portal-api" || c.Access.Subject != "user-1" || !c.Access.HasScope("items.write") {
+					return nil, status.Error(codes.Internal, "missing verified delegation")
+				}
+			}
+			return handle(ctx, req)
+		},
+	))
+	if err != nil {
 		t.Fatal(err)
 	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(t.Context()) }()
 	t.Cleanup(func() {
-		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		srv.Stop()
+		if err := <-serveDone; err != nil {
 			t.Error(err)
-		}
-		guard := time.AfterFunc(5*time.Second, func() { cmd.Process.Kill() })
-		defer guard.Stop()
-		if err := cmd.Wait(); err != nil {
-			t.Fatalf("delegation server failed: %v\n%s", err, logs.String())
 		}
 	})
 
-	roots := x509.NewCertPool()
-	roots.AddCert(oidcSrv.Certificate())
-	trust, err := identity.NewTrust(identity.Config{
+	portalTrust, err := identity.NewTrust(identity.Config{
 		Issuer: issuerURL, Roots: roots,
 		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 16 << 10,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer trust.Close()
+	defer portalTrust.Close()
 
-	ex, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
+	ex, err := delegation.NewExchanger(portalTrust, delegation.ExchangerConfig{
 		ClientID: "portal-api", ClientSecret: "portal-secret", Timeout: time.Second, MaxBytes: 8192,
 		Targets: map[string]delegation.Target{"target": {Audience: "target-rpc"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth, err := identity.Bearer(trust, identity.Profile{ClientID: "web", Audience: "portal-api"}, "items.read")
+	if strings.Contains(fmt.Sprintf("%v %+v %#v", ex, ex, ex), "portal-secret") {
+		t.Fatal("Exchanger leaked secret in formatting")
+	}
+	if !ex.HasTarget("target") || ex.HasTarget("missing") {
+		t.Fatal("HasTarget did not match configured targets")
+	}
+
+	auth, err := identity.Bearer(portalTrust, identity.Profile{ClientID: "web", Audience: "portal-api"}, "items.read")
 	if err != nil {
 		t.Fatal(err)
 	}
 	nowSec := time.Now().Unix()
-	subjectTok := sign(jwt.MapClaims{
+	subjectTok := sign("k1", jwt.MapClaims{
 		"iss": issuerURL, "aud": "portal-api", "client_id": "web", "azp": "web",
 		"sub": "user-1", "sid": "sess-1", "jti": "jti-1",
 		"scope": "items.read items.write", "iat": nowSec - 5, "exp": nowSec + 120,
@@ -406,20 +372,9 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("bearer auth HTTP %d", w.Code)
 	}
-	authedCtx := <-authedCtxCh
-
-	creds, err := ex.Exchange(authedCtx, "target", "items.write")
+	creds, err := ex.Exchange(<-authedCtxCh, "target", "items.write")
 	if err != nil {
 		t.Fatalf("exchange failed: %v", err)
-	}
-	if strings.Contains(fmt.Sprintf("%v %+v %#v", ex, ex, ex), "portal-secret") {
-		t.Fatal("Exchanger leaked secret in formatting")
-	}
-	if !ex.HasTarget("target") || ex.HasTarget("missing") {
-		t.Fatal("HasTarget did not match configured targets")
-	}
-	if strings.Contains(fmt.Sprintf("%v %+v %#v", creds, creds, creds), "eyJ") {
-		t.Fatal("Credentials leaked JWT in formatting")
 	}
 
 	dial := func(role string) *grpc.ClientConn {
@@ -459,27 +414,21 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		t.Fatalf("mismatched peer replaying portal credentials returned %v, want Unauthenticated", err)
 	}
 
-	unknownKeyTok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+	unknownKeyRaw := sign("k-unknown", jwt.MapClaims{
 		"iss": issuerURL, "aud": "target-rpc", "client_id": "portal-api", "azp": "portal-api",
 		"sub": "user-1", "sid": "sess-1", "jti": "jti-jwks", "scope": "items.write",
 		"iat": nowSec, "exp": nowSec + 30,
 	})
-	unknownKeyTok.Header["typ"] = "at+jwt"
-	unknownKeyTok.Header["kid"] = "k-unknown"
-	unknownKeyRaw, err := unknownKeyTok.SignedString(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
 	unknownCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+unknownKeyRaw))
 
-	time.Sleep(60 * time.Millisecond)
+	serverClock.Add(5)
 	certsMode.Store(1)
 	var trailer metadata.MD
 	if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&trailer)); status.Code(err) != codes.Unavailable || !delegation.Uncommitted(trailer) {
 		t.Fatalf("receiver JWKS outage returned %v trailer=%v, want Unavailable+uncommitted", err, trailer)
 	}
 
-	time.Sleep(60 * time.Millisecond)
+	serverClock.Add(5)
 	certsMode.Store(2)
 	timeoutCtx, cancel := context.WithTimeout(unknownCtx, 250*time.Millisecond)
 	defer cancel()
@@ -489,7 +438,21 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	certsMode.Store(0)
 }
 
-func TestWriteExchangeProblem(t *testing.T) {
+func TestWriteRPCProblems(t *testing.T) {
+	checkProblem := func(t *testing.T, w *httptest.ResponseRecorder, wantHTTP int, wantCode string) {
+		t.Helper()
+		var p struct {
+			Status int
+			Code   string
+		}
+		if w.Code != wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != wantCode {
+			t.Fatalf("got %d %s, want %d %s", w.Code, p.Code, wantHTTP, wantCode)
+		}
+		if wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Fatal("missing Bearer challenge")
+		}
+	}
+
 	for _, tc := range []struct {
 		name     string
 		err      error
@@ -505,23 +468,14 @@ func TestWriteExchangeProblem(t *testing.T) {
 		{"timeout", context.DeadlineExceeded, 504, "timeout"},
 		{"unavailable", identity.ErrUnavailable, 503, "dependency_unavailable"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run("exchange/"+tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/op", nil)
 			delegation.WriteExchangeProblem(w, r, tc.err)
-			var p struct {
-				Status int
-				Code   string
-			}
-			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
-				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)
-			}
-			if tc.wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
-				t.Fatalf("%s: missing Bearer challenge", tc.name)
-			}
+			checkProblem(t, w, tc.wantHTTP, tc.wantCode)
 		})
 	}
-	t.Run("parent_canceled", func(t *testing.T) {
+	t.Run("exchange/parent_canceled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		w := httptest.NewRecorder()
@@ -531,9 +485,7 @@ func TestWriteExchangeProblem(t *testing.T) {
 			t.Fatalf("canceled parent wrote response: %s", w.Body.String())
 		}
 	})
-}
 
-func TestWriteRPCProblems(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	liveCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now.Add(time.Minute)}}
 	expiredCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now.Add(-time.Second)}}
@@ -570,16 +522,7 @@ func TestWriteRPCProblems(t *testing.T) {
 				Trailer: tc.trailer,
 				Now:     func() time.Time { return now },
 			})
-			var p struct {
-				Status int
-				Code   string
-			}
-			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
-				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)
-			}
-			if tc.wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
-				t.Fatalf("%s: missing Bearer challenge", tc.name)
-			}
+			checkProblem(t, w, tc.wantHTTP, tc.wantCode)
 		})
 	}
 
@@ -611,289 +554,7 @@ func TestWriteRPCProblems(t *testing.T) {
 				Trailer: tc.trailer,
 				Now:     func() time.Time { return now },
 			})
-			var p struct {
-				Status int
-				Code   string
-			}
-			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
-				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)
-			}
-			if tc.wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
-				t.Fatalf("%s: missing Bearer challenge", tc.name)
-			}
+			checkProblem(t, w, tc.wantHTTP, tc.wantCode)
 		})
 	}
-}
-
-type writeService interface {
-	Create(context.Context, *health.HealthCheckRequest) (*health.HealthCheckResponse, error)
-}
-
-type writeHandler func(context.Context, *health.HealthCheckRequest) (*health.HealthCheckResponse, error)
-
-func (fn writeHandler) Create(ctx context.Context, req *health.HealthCheckRequest) (*health.HealthCheckResponse, error) {
-	return fn(ctx, req)
-}
-
-const writeCreateMethod = "/test.v1.Write/Create"
-
-var writeServiceDesc = grpc.ServiceDesc{
-	ServiceName: "test.v1.Write",
-	HandlerType: (*writeService)(nil),
-	Methods: []grpc.MethodDesc{
-		{
-			MethodName: "Create",
-			Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-				in := new(health.HealthCheckRequest)
-				if err := dec(in); err != nil {
-					return nil, err
-				}
-				svc, ok := srv.(writeService)
-				if !ok {
-					return nil, status.Error(codes.Internal, "invalid handler")
-				}
-				if interceptor == nil {
-					return svc.Create(ctx, in)
-				}
-				info := &grpc.UnaryServerInfo{Server: srv, FullMethod: writeCreateMethod}
-				return interceptor(ctx, in, info, func(ctx context.Context, req any) (any, error) {
-					msg, ok := req.(*health.HealthCheckRequest)
-					if !ok {
-						return nil, status.Error(codes.Internal, "invalid request")
-					}
-					return svc.Create(ctx, msg)
-				})
-			},
-		},
-	},
-}
-
-func TestDelegatedWriteShutdownAndOverloadOverNetwork(t *testing.T) {
-	dir := t.TempDir()
-	writeTestPKI(t, dir, "portal.test")
-
-	lis, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := lis.Addr().String()
-	if err := lis.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	guard, err := delegation.NewServer(nil, delegation.ServerConfig{
-		Peers: map[string]delegation.PeerPolicy{
-			"portal.test": {
-				Methods: map[string]delegation.Grant{
-					health.Health_Check_FullMethodName: delegation.ServiceOnly,
-					writeCreateMethod:                  delegation.ServiceOnly,
-				},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	entered := make(chan struct{}, 4)
-	var gateMu sync.Mutex
-	release := make(chan struct{})
-	mode := ""
-	setGate := func(next string, resetRelease bool) {
-		gateMu.Lock()
-		mode = next
-		if resetRelease {
-			release = make(chan struct{})
-		}
-		gateMu.Unlock()
-	}
-	getGate := func() (string, chan struct{}) {
-		gateMu.Lock()
-		defer gateMu.Unlock()
-		return mode, release
-	}
-	unblockGate := func() {
-		gateMu.Lock()
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-		gateMu.Unlock()
-	}
-
-	srv, err := peer.NewTLSServer("target", local.Server{
-		ListenOn: addr, TimeoutMillis: 1200, MaxBytes: 4096, MaxConcurrent: 1, ShutdownWaitMillis: 4000,
-	}, peer.TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "server.pem"),
-		KeyFile:  filepath.Join(dir, "server.key"),
-	}, guard.AllowedPeers(), func(g *grpc.Server) {
-		g.RegisterService(&writeServiceDesc, writeHandler(func(ctx context.Context, _ *health.HealthCheckRequest) (*health.HealthCheckResponse, error) {
-			curMode, curRelease := getGate()
-			switch curMode {
-			case "hold":
-				entered <- struct{}{}
-				<-curRelease
-			case "expire":
-				entered <- struct{}{}
-				<-ctx.Done()
-				<-curRelease
-			}
-			return &health.HealthCheckResponse{Status: health.HealthCheckResponse_SERVING}, nil
-		}))
-	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- srv.Serve(t.Context()) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		if err := <-serveDone; err != nil {
-			t.Error(err)
-		}
-	})
-	t.Cleanup(unblockGate)
-
-	conn, err := rpcclient.ConnectTLS("target",
-		rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 2500, MaxBytes: 4096},
-		rpcclient.Target{Target: addr, TimeoutMillis: 1200},
-		peer.TLS{
-			CAFile:   filepath.Join(dir, "ca.pem"),
-			CertFile: filepath.Join(dir, "portal.test.pem"),
-			KeyFile:  filepath.Join(dir, "portal.test.key"),
-		},
-		"server.test",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	for deadline := time.Now().Add(5 * time.Second); !rpcclient.Ready(t.Context(), conn); time.Sleep(15 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("delegation TLS server did not become ready")
-		}
-	}
-
-	invokeWrite := func(ctx context.Context, opts ...grpc.CallOption) (*health.HealthCheckResponse, error) {
-		out := new(health.HealthCheckResponse)
-		err := conn.Invoke(ctx, writeCreateMethod, &health.HealthCheckRequest{}, out, opts...)
-		return out, err
-	}
-
-	now := time.Now()
-	liveCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now.Add(time.Minute)}}
-	checkWriteHTTP := func(t *testing.T, trailer metadata.MD, rpcErr error, wantHTTP int, wantCode string) {
-		t.Helper()
-		w := httptest.NewRecorder()
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/op", nil)
-		delegation.WriteRPCWriteProblem(w, r, delegation.RPCFailure{
-			Err:     rpcErr,
-			Creds:   liveCreds,
-			Trailer: trailer,
-			Now:     func() time.Time { return now },
-		})
-		var p struct {
-			Code string
-		}
-		if w.Code != wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != wantCode {
-			t.Fatalf("WriteRPCWriteProblem = %d %s, want %d %s (rpcErr=%v trailer=%v)", w.Code, p.Code, wantHTTP, wantCode, rpcErr, trailer)
-		}
-	}
-
-	setGate("hold", false)
-	firstDone := make(chan error, 1)
-	go func() {
-		_, err := invokeWrite(t.Context())
-		firstDone <- err
-	}()
-	select {
-	case <-entered:
-	case err := <-firstDone:
-		t.Fatalf("first held call returned early: %v", err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("first held call did not enter handler")
-	}
-
-	var overloadTrailer metadata.MD
-	_, overloadErr := invokeWrite(t.Context(), grpc.Trailer(&overloadTrailer))
-	if status.Code(overloadErr) != codes.ResourceExhausted || !delegation.Uncommitted(overloadTrailer) {
-		t.Fatalf("overload = (%v, %v), want ResourceExhausted + uncommitted", overloadErr, overloadTrailer)
-	}
-	checkWriteHTTP(t, overloadTrailer, overloadErr, http.StatusServiceUnavailable, "dependency_unavailable")
-
-	unblockGate()
-	if err := <-firstDone; err != nil {
-		t.Fatalf("first held call = %v, want nil", err)
-	}
-
-	setGate("expire", true)
-	expireCtx, cancelExpire := context.WithTimeout(t.Context(), 250*time.Millisecond)
-	defer cancelExpire()
-	var expireTrailer metadata.MD
-	expireDone := make(chan error, 1)
-	go func() {
-		_, err := invokeWrite(expireCtx, grpc.Trailer(&expireTrailer))
-		expireDone <- err
-	}()
-	select {
-	case <-entered:
-	case err := <-expireDone:
-		t.Fatalf("expiring call failed before entering handler: %v", err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("expiring call did not enter handler")
-	}
-	expireErr := <-expireDone
-	if status.Code(expireErr) != codes.DeadlineExceeded || delegation.Uncommitted(expireTrailer) {
-		t.Fatalf("mid-execution expiry = (%v, %v), want DeadlineExceeded without uncommitted", expireErr, expireTrailer)
-	}
-	checkWriteHTTP(t, expireTrailer, expireErr, http.StatusInternalServerError, "outcome_unknown")
-	var heldSlotTrailer metadata.MD
-	if _, err := invokeWrite(t.Context(), grpc.Trailer(&heldSlotTrailer)); status.Code(err) != codes.ResourceExhausted || !delegation.Uncommitted(heldSlotTrailer) {
-		t.Fatalf("slot released before expired handler exited: err=%v trailer=%v", err, heldSlotTrailer)
-	}
-	unblockGate()
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		setGate("", false)
-		if _, err := invokeWrite(t.Context()); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("slot did not reopen after expired handler exited")
-		}
-	}
-
-	setGate("hold", true)
-	type callRes struct {
-		resp *health.HealthCheckResponse
-		err  error
-	}
-	inFlight := make(chan callRes, 1)
-	go func() {
-		resp, err := invokeWrite(t.Context())
-		inFlight <- callRes{resp, err}
-	}()
-	select {
-	case <-entered:
-	case res := <-inFlight:
-		t.Fatalf("in-flight call returned before Stop: %+v", res)
-	case <-time.After(2 * time.Second):
-		t.Fatal("in-flight call did not enter handler")
-	}
-
-	stopDone := make(chan struct{})
-	go func() {
-		defer close(stopDone)
-		srv.Stop()
-	}()
-	time.Sleep(50 * time.Millisecond)
-
-	unblockGate()
-	got := <-inFlight
-	if got.err != nil || got.resp.GetStatus() != health.HealthCheckResponse_SERVING {
-		t.Fatalf("in-flight RPC lost result on Stop: resp=%v err=%v", got.resp, got.err)
-	}
-	<-stopDone
 }

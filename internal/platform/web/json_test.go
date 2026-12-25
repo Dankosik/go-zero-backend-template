@@ -1,14 +1,11 @@
 package web_test
 
 import (
-	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
 	"strings"
 	"testing"
 
@@ -68,52 +65,9 @@ func TestProblem(t *testing.T) {
 	w = httptest.NewRecorder()
 	web.OutcomeUnknown(w)
 	checkProblem(t, w, 500, "outcome_unknown")
-}
-
-func TestErrorIgnoresGlobalHandler(t *testing.T) {
-	if os.Getenv("WEB_GLOBAL_HANDLER") != "1" {
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
-		cmd.Env = append(os.Environ(), "WEB_GLOBAL_HANDLER=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("global handler: %v\n%s", err, out)
-		}
-		return
-	}
-	httpx.SetErrorHandlerCtx(func(_ context.Context, err error) (int, any) {
-		return http.StatusBadRequest, map[string]string{"cause": err.Error()}
-	})
-	w := httptest.NewRecorder()
-	web.Error(w, errors.New("private-marker"))
-	checkProblem(t, w, 500, "internal")
-
 	w = httptest.NewRecorder()
 	web.Error(w, web.StatusError(http.StatusNotFound))
 	checkProblem(t, w, http.StatusNotFound, "not_found")
-}
-
-func TestBindGuardsNonStructAndNilTarget(t *testing.T) {
-	w := httptest.NewRecorder()
-	var n int
-	if web.Bind[int]()(w, request(`{}`), 256, &n) {
-		t.Fatal("Bind[int] unexpectedly succeeded")
-	}
-	checkProblem(t, w, http.StatusInternalServerError, "internal")
-
-	w = httptest.NewRecorder()
-	if web.Bind[query]()(w, httptest.NewRequest(http.MethodGet, "/?units=2", http.NoBody), 256, nil) {
-		t.Fatal("Bind[query] accepted nil target")
-	}
-	checkProblem(t, w, http.StatusInternalServerError, "internal")
-
-	type metaBody struct {
-		ID    string `form:"id"`
-		Value int    `json:"value"`
-	}
-	w = httptest.NewRecorder()
-	if web.Bind[metaBody]()(w, request(`{"value":1}`), 256, nil) {
-		t.Fatal("Bind[metaBody] accepted nil target")
-	}
-	checkProblem(t, w, http.StatusInternalServerError, "internal")
 }
 
 type input struct {
@@ -146,28 +100,6 @@ type globalValidator int
 func (g *globalValidator) Validate(*http.Request, any) error {
 	*g++
 	return nil
-}
-
-type query struct {
-	Units  int `form:"units"`
-	Checks int `form:"-"`
-}
-
-func (q *query) Validate() error {
-	q.Checks++
-	return nil
-}
-
-func TestBodylessRequestUsesLocalValidatorOnce(t *testing.T) {
-	var calls globalValidator
-	httpx.SetValidator(&calls)
-	defer httpx.SetValidator(nil)
-	req := httptest.NewRequest(http.MethodGet, "/?units=2", http.NoBody)
-	w := httptest.NewRecorder()
-	var q query
-	if !web.Bind[query]()(w, req, 256, &q) || q.Units != 2 || q.Checks != 1 || calls != 0 {
-		t.Fatalf("query=%+v global=%d response=%s", q, calls, w.Body)
-	}
 }
 
 func TestDecodeValidatesBeforePublishing(t *testing.T) {

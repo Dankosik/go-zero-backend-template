@@ -1,10 +1,10 @@
 # Retained River arguments and publication repair
 
-`publish_event_v1.json` freezes an Orders event with a nanosecond timestamp (checked by every supported reader for bytes, ID, route, trace, decision binding); `order_draft_expiry_v1.json` is decoded by Orders expiry tests. Keep files immutable; register new `publish_event_*.json` in `TestRetainedPublication` and `order_draft_expiry_*.json` in `TestRetainedExpiryArguments`.
+[`publish_event_v1.json`](../../../internal/platform/outbox/record/testdata/publish_event_v1.json) freezes an Orders event with a nanosecond timestamp (checked by every supported reader for bytes, ID, route, trace, decision binding); `order_draft_expiry_v1.json` is decoded by Orders expiry tests. Keep files immutable; register new `publish_event_*.json` in `TestRetainedPublication` and `order_draft_expiry_*.json` in `TestRetainedExpiryArguments`.
 
 ```sh
 # Ordinary (no external services)
-go test -count=1 ./tests/compatibility/jobs ./internal/platform/outbox/... ./examples/messaging/orders/integration/expiry
+go test -count=1 ./internal/platform/outbox/... ./examples/messaging/orders/integration/expiry
 
 # Disposable repair rehearsal (Docker + pinned NATS on PATH)
 go test -count=1 -tags=integration ./examples/messaging/orders/integration/repair

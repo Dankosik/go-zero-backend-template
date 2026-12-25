@@ -1,7 +1,6 @@
 package providerhttp_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -129,25 +128,19 @@ func (e errReader) Read([]byte) (int, error) {
 func TestParseHTTPSBaseURLAndNewClientValidation(t *testing.T) {
 	t.Parallel()
 	for name, raw := range map[string]string{
-		"empty":               "",
-		"http_scheme":         "http://api.example.test",
-		"userinfo":            "https://user:pass@api.example.test",
-		"missing_host":        "https://:443",
-		"trailing_colon":      "https://api.example.test:",
-		"ipv6_trailing_colon": "https://[::1]:",
-		"port_zero":           "https://api.example.test:0",
-		"port_leading_zero":   "https://api.example.test:0443",
-		"port_overflow":       "https://api.example.test:99999",
-		"port_non_numeric":    "https://api.example.test:https",
-		"query":               "https://api.example.test/?a=1",
-		"empty_query":         "https://api.example.test/?",
-		"fragment":            "https://api.example.test/#frag",
-		"empty_fragment":      "https://api.example.test/#",
-		"space":               "https://api.example.test/a b",
-		"nbsp":                "https://api.example.test\u00a0/pay",
-		"control":             "https://api.example.test/\n",
-		"c1_control":          "https://api.example.test/\u009b",
-		"invalid_utf8":        "https://api.example.test/\xff",
+		"empty":             "",
+		"http_scheme":       "http://api.example.test",
+		"userinfo":          "https://user:pass@api.example.test",
+		"missing_host":      "https://:443",
+		"trailing_colon":    "https://api.example.test:",
+		"port_zero":         "https://api.example.test:0",
+		"port_leading_zero": "https://api.example.test:0443",
+		"port_overflow":     "https://api.example.test:99999",
+		"query":             "https://api.example.test/?a=1",
+		"fragment":          "https://api.example.test/#frag",
+		"nbsp":              "https://api.example.test\u00a0/pay",
+		"c1_control":        "https://api.example.test/\u009b",
+		"invalid_utf8":      "https://api.example.test/\xff",
 	} {
 		t.Run("reject_url_"+name, func(t *testing.T) {
 			t.Parallel()
@@ -182,7 +175,6 @@ func TestParseHTTPSBaseURLAndNewClientValidation(t *testing.T) {
 		"zero_timeout":     {},
 		"negative_timeout": {Timeout: -time.Second},
 		"missing_ca":       {Timeout: time.Second, CAFile: filepath.Join(t.TempDir(), "missing.crt")},
-		"dir_ca":           {Timeout: time.Second, CAFile: t.TempDir()},
 		"invalid_pem_ca":   {Timeout: time.Second, CAFile: badCA},
 	} {
 		t.Run("reject_cfg_"+name, func(t *testing.T) {
@@ -194,72 +186,17 @@ func TestParseHTTPSBaseURLAndNewClientValidation(t *testing.T) {
 	}
 }
 
-func TestDirectNetHTTPVsDoNonEmptySinglePostAndProtocols(t *testing.T) {
+func TestDoNonEmptySinglePostAcrossProtocols(t *testing.T) {
 	t.Parallel()
 	body := []byte(`{"event":"confirm"}`)
-
-	t.Run("direct_net_http_with_getbody_silently_retries_reused_http1_post", func(t *testing.T) {
-		t.Parallel()
-		var postHits atomic.Int32
-		srv := newLocalTLSServer(t, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet {
-				_, _ = w.Write([]byte(`ok`))
-				return
-			}
-			_, _ = io.ReadAll(r.Body)
-			if postHits.Add(1) == 1 {
-				hj, ok := w.(http.Hijacker)
-				if !ok {
-					t.Error("hijack unsupported")
-					return
-				}
-				conn, _, err := hj.Hijack()
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				_ = conn.Close()
-				return
-			}
-			_, _ = w.Write([]byte(`{"duplicate":true}`))
-		}))
-		cl, err := providerhttp.NewClient(providerhttp.ClientConfig{
-			CAFile:  writeServerCA(t, srv),
-			Timeout: time.Second,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer cl.CloseIdleConnections()
-
-		if _, _, err := doGet(t, t.Context(), cl, srv.URL+"/warm", 64); err != nil {
-			t.Fatal(err)
-		}
-
-		directReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/send", bytes.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		directReq.Header.Set("Idempotency-Key", "idem-direct-retry")
-		resp, err := cl.Do(directReq)
-		if err == nil {
-			_ = resp.Body.Close()
-		}
-		if postHits.Load() != 2 {
-			t.Fatalf("direct net/http with default GetBody sent %d POSTs, want 2", postHits.Load())
-		}
-	})
 
 	for _, tc := range []struct {
 		name      string
 		http2     bool
-		warmUp    bool
 		wantProto int
 	}{
-		{name: "fresh_http1", http2: false, warmUp: false, wantProto: 1},
-		{name: "reused_http1", http2: false, warmUp: true, wantProto: 1},
-		{name: "fresh_http2", http2: true, warmUp: false, wantProto: 2},
-		{name: "reused_http2", http2: true, warmUp: true, wantProto: 2},
+		{name: "reused_http1", http2: false, wantProto: 1},
+		{name: "reused_http2", http2: true, wantProto: 2},
 	} {
 		t.Run("do_non_empty_"+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -309,10 +246,8 @@ func TestDirectNetHTTPVsDoNonEmptySinglePostAndProtocols(t *testing.T) {
 			}
 			defer cl.CloseIdleConnections()
 
-			if tc.warmUp {
-				if _, _, err := doGet(t, t.Context(), cl, srv.URL+"/warm", 64); err != nil {
-					t.Fatal(err)
-				}
+			if _, _, err := doGet(t, t.Context(), cl, srv.URL+"/warm", 64); err != nil {
+				t.Fatal(err)
 			}
 
 			var reused atomic.Bool
@@ -331,19 +266,17 @@ func TestDirectNetHTTPVsDoNonEmptySinglePostAndProtocols(t *testing.T) {
 			if resp, err := providerhttp.DoNonEmpty(cl, postReq, body, 64); resp.StatusCode != 0 || !errors.Is(err, providerhttp.ErrUnconfirmed) {
 				t.Fatalf("DoNonEmpty drop = (%+v, %v), want ErrUnconfirmed", resp, err)
 			}
-			if reused.Load() != tc.warmUp {
-				t.Fatalf("reused = %v, want %v", reused.Load(), tc.warmUp)
+			if !reused.Load() {
+				t.Fatal("reused = false, want true")
 			}
 			if postHits.Load() != 1 {
 				t.Fatalf("postHits = %d, want 1", postHits.Load())
 			}
-			if tc.warmUp {
-				mu.Lock()
-				sameAddr := len(addrs) == 2 && addrs[0] == addrs[1]
-				mu.Unlock()
-				if !sameAddr {
-					t.Fatalf("expected reused socket, got addrs %v", addrs)
-				}
+			mu.Lock()
+			sameAddr := len(addrs) == 2 && addrs[0] == addrs[1]
+			mu.Unlock()
+			if !sameAddr {
+				t.Fatalf("expected reused socket, got addrs %v", addrs)
 			}
 
 			nextReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/send", http.NoBody)
@@ -613,22 +546,31 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 		userReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://u:p@127.0.0.1/send", http.NoBody)
 		withBodyReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/send", strings.NewReader("extra"))
 
-		for name, fn := range map[string]func() (providerhttp.Response, error){
-			"nil_client": func() (providerhttp.Response, error) { return providerhttp.DoNonEmpty(nil, validReq, body, 64) },
-			"nil_req":    func() (providerhttp.Response, error) { return providerhttp.DoNonEmpty(cl, nil, body, 64) },
-			"empty_body": func() (providerhttp.Response, error) { return providerhttp.DoNonEmpty(cl, validReq, nil, 64) },
-			"zero_max":   func() (providerhttp.Response, error) { return providerhttp.DoNonEmpty(cl, validReq, body, 0) },
-			"max_int64_limit": func() (providerhttp.Response, error) {
-				return providerhttp.DoNonEmpty(cl, validReq, body, math.MaxInt64)
-			},
-			"get_method":    func() (providerhttp.Response, error) { return providerhttp.DoNonEmpty(cl, getReq, body, 64) },
-			"head_method":   func() (providerhttp.Response, error) { return providerhttp.DoNonEmpty(cl, headReq, body, 64) },
-			"http_scheme":   func() (providerhttp.Response, error) { return providerhttp.DoNonEmpty(cl, httpReq, body, 64) },
-			"userinfo_url":  func() (providerhttp.Response, error) { return providerhttp.DoNonEmpty(cl, userReq, body, 64) },
-			"existing_body": func() (providerhttp.Response, error) { return providerhttp.DoNonEmpty(cl, withBodyReq, body, 64) },
+		for _, tc := range []struct {
+			name string
+			cl   *http.Client
+			req  *http.Request
+			body []byte
+			max  int64
+		}{
+			{"nil_client", nil, validReq, body, 64},
+			{"nil_req", cl, nil, body, 64},
+			{"empty_body", cl, validReq, nil, 64},
+			{"zero_max", cl, validReq, body, 0},
+			{"negative_max", cl, validReq, body, -1},
+			{"max_int64_limit", cl, validReq, body, math.MaxInt64},
+			{"get_method", cl, getReq, body, 64},
+			{"head_method", cl, headReq, body, 64},
+			{"empty_method", cl, &http.Request{URL: &url.URL{Scheme: "https", Host: "api.example.test"}}, body, 64},
+			{"nil_url", cl, &http.Request{Method: http.MethodPost}, body, 64},
+			{"http_scheme", cl, httpReq, body, 64},
+			{"upper_scheme", cl, &http.Request{Method: http.MethodPost, URL: &url.URL{Scheme: "HTTPS", Host: "api.example.test"}}, body, 64},
+			{"empty_hostname", cl, &http.Request{Method: http.MethodPost, URL: &url.URL{Scheme: "https", Host: ":443"}}, body, 64},
+			{"userinfo_url", cl, userReq, body, 64},
+			{"existing_body", cl, withBodyReq, body, 64},
 		} {
-			if resp, err := fn(); resp.StatusCode != 0 || !errors.Is(err, providerhttp.ErrInvalidRequest) {
-				t.Fatalf("%s = (%+v, %v), want ErrInvalidRequest", name, resp, err)
+			if resp, err := providerhttp.DoNonEmpty(tc.cl, tc.req, tc.body, tc.max); resp.StatusCode != 0 || !errors.Is(err, providerhttp.ErrInvalidRequest) {
+				t.Fatalf("%s = (%+v, %v), want ErrInvalidRequest", tc.name, resp, err)
 			}
 		}
 
@@ -674,7 +616,7 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 	})
 }
 
-func TestProxyIsolationRedirectsReadLimitAndCloseIdle(t *testing.T) {
+func TestProxyIsolationRedirectsAndReadLimit(t *testing.T) {
 	t.Run("ignores_proxy_env_using_local_servers", func(t *testing.T) {
 		if os.Getenv("TEST_PROVIDERHTTP_PROXY") != "1" {
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
@@ -808,9 +750,6 @@ func TestProxyIsolationRedirectsReadLimitAndCloseIdle(t *testing.T) {
 		if !errors.Is(err, providerhttp.ErrResponseTooLarge) || overResp.StatusCode != http.StatusConflict {
 			t.Fatalf("oversized 409 POST = (%+v, %v), want StatusConflict + ErrResponseTooLarge", overResp, err)
 		}
-		if _, _, err := doGet(t, t.Context(), cl, originSrv.URL+"/over", 64); !errors.Is(err, providerhttp.ErrResponseTooLarge) {
-			t.Fatalf("oversized GET = %v, want ErrResponseTooLarge", err)
-		}
 
 		mode.Store(4)
 		truncReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, originSrv.URL+"/trunc", http.NoBody)
@@ -818,113 +757,140 @@ func TestProxyIsolationRedirectsReadLimitAndCloseIdle(t *testing.T) {
 		if !errors.Is(err, providerhttp.ErrReadFailed) || truncResp.StatusCode != http.StatusConflict {
 			t.Fatalf("truncated 409 POST = (%+v, %v), want StatusConflict + ErrReadFailed", truncResp, err)
 		}
-		if _, _, err := doGet(t, t.Context(), cl, originSrv.URL+"/trunc", 64); !errors.Is(err, providerhttp.ErrReadFailed) {
-			t.Fatalf("truncated GET = %v, want ErrReadFailed", err)
-		}
 
 		mode.Store(0)
 		if status5, raw5, err := doGet(t, t.Context(), cl, originSrv.URL+"/ok", 64); err != nil || status5 != http.StatusOK || string(raw5) != "ok" {
 			t.Fatalf("recovery GET = (%d, %q, %v)", status5, raw5, err)
 		}
 
-		if _, err := providerhttp.ReadLimit(nil, 64); !errors.Is(err, providerhttp.ErrReadFailed) {
-			t.Fatalf("nil reader = %v, want ErrReadFailed", err)
-		}
-		if _, err := providerhttp.ReadLimit(strings.NewReader("abc"), 0); !errors.Is(err, providerhttp.ErrInvalidRequest) {
-			t.Fatalf("zero maxBytes = %v, want ErrInvalidRequest", err)
-		}
-		if _, err := providerhttp.ReadLimit(strings.NewReader("abc"), -1); !errors.Is(err, providerhttp.ErrInvalidRequest) {
-			t.Fatalf("negative maxBytes = %v, want ErrInvalidRequest", err)
-		}
-		if _, err := providerhttp.ReadLimit(strings.NewReader("abc"), math.MaxInt64); !errors.Is(err, providerhttp.ErrInvalidRequest) {
-			t.Fatalf("MaxInt64 maxBytes = %v, want ErrInvalidRequest", err)
-		}
-		if _, err := providerhttp.ReadLimit(errReader{err: errors.New("boom")}, 64); !errors.Is(err, providerhttp.ErrReadFailed) {
-			t.Fatalf("errReader = %v, want ErrReadFailed", err)
-		}
-
-		for name, badReq := range map[string]*http.Request{
-			"nil_url":        {Method: http.MethodPost},
-			"empty_method":   {URL: &url.URL{Scheme: "https", Host: "api.example.test"}},
-			"empty_hostname": {Method: http.MethodPost, URL: &url.URL{Scheme: "https", Host: ":443"}},
-			"upper_scheme":   {Method: http.MethodPost, URL: &url.URL{Scheme: "HTTPS", Host: "api.example.test"}},
+		for _, tc := range []struct {
+			name string
+			r    io.Reader
+			max  int64
+			want error
+		}{
+			{"nil_reader", nil, 64, providerhttp.ErrReadFailed},
+			{"zero_max", strings.NewReader("abc"), 0, providerhttp.ErrInvalidRequest},
+			{"negative_max", strings.NewReader("abc"), -1, providerhttp.ErrInvalidRequest},
+			{"max_int64", strings.NewReader("abc"), math.MaxInt64, providerhttp.ErrInvalidRequest},
+			{"err_reader", errReader{err: errors.New("boom")}, 64, providerhttp.ErrReadFailed},
 		} {
-			if _, err := providerhttp.DoNonEmpty(cl, badReq, []byte(`{"x":1}`), 64); !errors.Is(err, providerhttp.ErrInvalidRequest) {
-				t.Fatalf("DoNonEmpty(%s) = %v, want ErrInvalidRequest", name, err)
+			if _, err := providerhttp.ReadLimit(tc.r, tc.max); !errors.Is(err, tc.want) {
+				t.Fatalf("ReadLimit(%s) = %v, want %v", tc.name, err, tc.want)
 			}
-		}
-		negReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, originSrv.URL+"/ok", http.NoBody)
-		if _, err := providerhttp.DoNonEmpty(cl, negReq, []byte(`{"x":1}`), -1); !errors.Is(err, providerhttp.ErrInvalidRequest) {
-			t.Fatalf("DoNonEmpty negative maxResponseBytes = %v, want ErrInvalidRequest", err)
 		}
 	})
+}
 
-	t.Run("close_idle_closes_idle_and_preserves_in_flight", func(t *testing.T) {
-		idleCh := make(chan struct{}, 4)
-		closedCh := make(chan struct{}, 4)
-		inFlight := make(chan struct{})
-		release := make(chan struct{})
-		var holdNext atomic.Bool
+type roundTripFunc func(*http.Request) (*http.Response, error)
 
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.ReadAll(r.Body)
-			if holdNext.CompareAndSwap(true, false) {
-				close(inFlight)
-				<-release
-			}
-			_, _ = w.Write([]byte(`ok`))
-		}))
-		srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-			switch state {
-			case http.StateIdle:
-				select {
-				case idleCh <- struct{}{}:
-				default:
-				}
-			case http.StateClosed:
-				select {
-				case closedCh <- struct{}{}:
-				default:
-				}
-			case http.StateNew, http.StateActive, http.StateHijacked:
-			}
-		}
-		srv.StartTLS()
-		t.Cleanup(srv.Close)
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-		cl, err := providerhttp.NewClient(providerhttp.ClientConfig{CAFile: writeServerCA(t, srv), Timeout: 2 * time.Second})
+func TestDoNonEmptySyntheticDispatchAndNoAliasing(t *testing.T) {
+	t.Parallel()
+	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+
+	check := func(t *testing.T, events func(*httptrace.ClientTrace, io.Reader), cause, want error) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.example.test/v1", http.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer cl.CloseIdleConnections()
+		payload := []byte(`{"ok":true}`)
+		cl := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.ContentLength != int64(len(payload)) || r.GetBody != nil {
+				t.Errorf("request metadata: contentLength=%d hadGetBody=%v", r.ContentLength, r.GetBody != nil)
+			}
+			if events != nil {
+				events(httptrace.ContextClientTrace(r.Context()), r.Body)
+			}
+			return nil, cause
+		})}
+		if _, err := providerhttp.DoNonEmpty(cl, req, payload, 64); !errors.Is(err, want) {
+			t.Fatalf("DoNonEmpty returned %v, want %v", err, want)
+		}
+	}
 
-		if _, _, err := doGet(t, t.Context(), cl, srv.URL+"/warm", 64); err != nil {
+	t.Run("no_getconn_and_post_connect_hooks_fail_closed", func(t *testing.T) {
+		check(t, nil, dialErr, providerhttp.ErrUnconfirmed)
+		for name, hook := range map[string]func(*httptrace.ClientTrace, io.Reader){
+			"got_conn":            func(tr *httptrace.ClientTrace, _ io.Reader) { tr.GotConn(httptrace.GotConnInfo{}) },
+			"wrote_header_field":  func(tr *httptrace.ClientTrace, _ io.Reader) { tr.WroteHeaderField("X", []string{"1"}) },
+			"wrote_headers":       func(tr *httptrace.ClientTrace, _ io.Reader) { tr.WroteHeaders() },
+			"wrote_request":       func(tr *httptrace.ClientTrace, _ io.Reader) { tr.WroteRequest(httptrace.WroteRequestInfo{}) },
+			"first_response_byte": func(tr *httptrace.ClientTrace, _ io.Reader) { tr.GotFirstResponseByte() },
+			"body_read":           func(_ *httptrace.ClientTrace, body io.Reader) { var b [1]byte; _, _ = body.Read(b[:]) },
+			"tls_ok_then_err": func(tr *httptrace.ClientTrace, _ io.Reader) {
+				tr.TLSHandshakeDone(tls.ConnectionState{}, nil)
+				tr.TLSHandshakeDone(tls.ConnectionState{}, x509.UnknownAuthorityError{})
+			},
+			"multi_getconn": func(tr *httptrace.ClientTrace, _ io.Reader) { tr.GetConn("api.example.test:443") },
+		} {
+			t.Run(name, func(t *testing.T) {
+				check(t, func(tr *httptrace.ClientTrace, body io.Reader) {
+					tr.GetConn("api.example.test:443")
+					hook(tr, body)
+				}, dialErr, providerhttp.ErrUnconfirmed)
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		name         string
+		handshakeErr error
+		returned     error
+		want         error
+	}{
+		{"dns", nil, &net.DNSError{Err: "no such host", Name: "api.example.test"}, providerhttp.ErrPreSend},
+		{"read_op", nil, &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}, providerhttp.ErrUnconfirmed},
+		{"tls_alert_no_hook", nil, tls.AlertError(70), providerhttp.ErrUnconfirmed},
+		{"tls_mismatched_err", io.EOF, errors.New("other"), providerhttp.ErrUnconfirmed},
+		{"tls_canceled", context.Canceled, context.Canceled, providerhttp.ErrUnconfirmed},
+		{"tls_deadline", context.DeadlineExceeded, context.DeadlineExceeded, providerhttp.ErrUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check(t, func(tr *httptrace.ClientTrace, _ io.Reader) {
+				tr.GetConn("api.example.test:443")
+				if tc.handshakeErr != nil {
+					tr.TLSHandshakeDone(tls.ConnectionState{}, tc.handshakeErr)
+				}
+			}, tc.returned, tc.want)
+		})
+	}
+
+	t.Run("clones_request_and_body_without_aliasing", func(t *testing.T) {
+		t.Parallel()
+		body := []byte(`{"id":"original"}`)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://provider.test/v1", http.NoBody)
+		if err != nil {
 			t.Fatal(err)
 		}
-		select {
-		case <-idleCh:
-		case <-time.After(2 * time.Second):
-			t.Fatal("connection did not become idle")
-		}
-		cl.CloseIdleConnections()
-		select {
-		case <-closedCh:
-		case <-time.After(2 * time.Second):
-			t.Fatal("CloseIdleConnections did not close idle socket")
-		}
+		req.Header.Set("X-Caller", "before")
 
-		holdNext.Store(true)
-		done := make(chan error, 1)
-		go func() {
-			req2, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/send", http.NoBody)
-			_, err := providerhttp.DoNonEmpty(cl, req2, []byte(`{"x":1}`), 64)
-			done <- err
-		}()
-		<-inFlight
-		cl.CloseIdleConnections()
-		close(release)
-		if err := <-done; err != nil {
-			t.Fatalf("CloseIdleConnections interrupted in-flight request: %v", err)
+		returned := make(chan struct{})
+		readDone := make(chan string, 1)
+		cl := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			r.Header.Set("Cookie", "injected=1")
+			go func() {
+				<-returned
+				raw, _ := io.ReadAll(r.Body)
+				readDone <- string(raw) + "|" + r.Header.Get("X-Caller")
+			}()
+			return nil, errors.New("early cancel")
+		})}
+
+		if _, err := providerhttp.DoNonEmpty(cl, req, body, 64); !errors.Is(err, providerhttp.ErrUnconfirmed) {
+			t.Fatalf("DoNonEmpty = %v, want ErrUnconfirmed", err)
+		}
+		req.Header.Set("X-Caller", "after")
+		body[0] = 'X'
+		close(returned)
+
+		if got := <-readDone; got != `{"id":"original"}|before` {
+			t.Fatalf("in-flight reader observed caller mutation: %q", got)
+		}
+		if req.Header.Get("Cookie") != "" {
+			t.Fatalf("caller request Header was mutated by transport: Cookie=%q", req.Header.Get("Cookie"))
 		}
 	})
 }

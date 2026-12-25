@@ -14,6 +14,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zeromicro/go-zero/core/logx"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"example.com/backend/internal/platform/postgres"
 )
@@ -219,6 +223,150 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 	for i := range want {
 		if phases[i] != want[i] {
 			t.Fatalf("phase[%d] = %q, want %q (all=%v)", i, phases[i], want[i], phases)
+		}
+	}
+}
+
+func TestObservePoolAndOperationMetrics(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	prev := otel.GetMeterProvider()
+	otel.SetMeterProvider(mp)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prev)
+		if err := mp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Error(err)
+		}
+	})
+
+	var logs bytes.Buffer
+	defer logx.SetWriter(logx.Reset())
+	logx.SetWriter(logx.NewWriter(&logs))
+
+	ctx, cfg, _ := testConfig(t)
+	pool, err := postgres.NewPool(ctx, "ledger2", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	postgres.ObservePool(nil, "app")()
+	postgres.ObservePool(pool, "")()
+	stopPool := postgres.ObservePool(pool, "app")
+	defer stopPool()
+
+	obs := postgres.Observer{Pool: pool, Message: "ledger postgres"}
+	if conn, err := obs.Acquire(ctx, 0, 0); conn != nil || err == nil {
+		t.Fatalf("Observer.Acquire(0) = (%v, %v), want error", conn, err)
+	}
+	_ = obs.Report(ctx, "write", time.Now().Add(-5*time.Millisecond), &pgconn.PgError{Code: "57014"})
+	_ = obs.Report(ctx, "commit", time.Now().Add(-10*time.Millisecond), errors.Join(postgres.ErrCommitUnknown, io.ErrUnexpectedEOF))
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+
+	metricsByName := map[string]metricdata.Metrics{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			metricsByName[m.Name] = m
+		}
+	}
+
+	poolGauge, ok := metricsByName["db_pool_connections"].Data.(metricdata.Gauge[int64])
+	if !ok {
+		t.Fatalf("missing db_pool_connections gauge: %v", metricsByName)
+	}
+	gotStates := map[string]int64{}
+	for _, dp := range poolGauge.DataPoints {
+		role, _ := dp.Attributes.Value("db.pool.role")
+		state, _ := dp.Attributes.Value("state")
+		if role.AsString() != "app" {
+			t.Fatalf("unexpected pool role %q", role.AsString())
+		}
+		gotStates[state.AsString()] = dp.Value
+	}
+	for state, wantVal := range map[string]int64{"acquired": 0, "idle": 0, "constructing": 0, "max": 1} {
+		if got, present := gotStates[state]; !present || got != wantVal {
+			t.Fatalf("db_pool_connections[%s] = (%d, %v), want (%d, true)", state, got, present, wantVal)
+		}
+	}
+
+	for _, name := range []string{"db_pool_acquire_canceled_total", "db_pool_empty_wait_seconds_total"} {
+		m, present := metricsByName[name]
+		if !present {
+			t.Fatalf("missing pool metric %s", name)
+		}
+		roleAttr := attribute.NewSet(attribute.String("db.pool.role", "app"))
+		switch data := m.Data.(type) {
+		case metricdata.Sum[int64]:
+			if len(data.DataPoints) != 1 || !data.DataPoints[0].Attributes.Equals(&roleAttr) {
+				t.Fatalf("%s points = %+v", name, data.DataPoints)
+			}
+		case metricdata.Sum[float64]:
+			if len(data.DataPoints) != 1 || !data.DataPoints[0].Attributes.Equals(&roleAttr) {
+				t.Fatalf("%s points = %+v", name, data.DataPoints)
+			}
+		default:
+			t.Fatalf("unexpected %s data type %T", name, m.Data)
+		}
+	}
+
+	opsSum, ok := metricsByName["db_operations_total"].Data.(metricdata.Sum[int64])
+	if !ok || len(opsSum.DataPoints) != 3 {
+		t.Fatalf("db_operations_total = %+v, want 3 data points", metricsByName["db_operations_total"])
+	}
+	for _, wantSet := range []attribute.Set{
+		attribute.NewSet(attribute.String("db.phase", "acquire"), attribute.String("db.outcome", "unavailable"), attribute.String("db.cause", "deadline")),
+		attribute.NewSet(attribute.String("db.phase", "write"), attribute.String("db.outcome", "timeout"), attribute.String("db.cause", "57014")),
+		attribute.NewSet(attribute.String("db.phase", "commit"), attribute.String("db.outcome", "outcome_unknown"), attribute.String("db.cause", "connection")),
+	} {
+		found := false
+		for _, dp := range opsSum.DataPoints {
+			if dp.Attributes.Equals(&wantSet) && dp.Value == 1 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing db_operations_total point %v in %+v", wantSet.ToSlice(), opsSum.DataPoints)
+		}
+	}
+
+	durHist, ok := metricsByName["db_operation_duration_seconds"].Data.(metricdata.Histogram[float64])
+	if !ok {
+		t.Fatalf("missing db_operation_duration_seconds histogram")
+	}
+	var durCount uint64
+	for _, dp := range durHist.DataPoints {
+		durCount += dp.Count
+	}
+	if durCount != 3 {
+		t.Fatalf("db_operation_duration_seconds total count = %d, want 3", durCount)
+	}
+
+	commitSum, ok := metricsByName["db_commit_outcomes_total"].Data.(metricdata.Sum[int64])
+	if !ok || len(commitSum.DataPoints) != 1 || commitSum.DataPoints[0].Value != 1 {
+		t.Fatalf("db_commit_outcomes_total = %+v, want single commit point", metricsByName["db_commit_outcomes_total"])
+	}
+	wantCommit := attribute.NewSet(attribute.String("db.outcome", "outcome_unknown"))
+	if !commitSum.DataPoints[0].Attributes.Equals(&wantCommit) {
+		t.Fatalf("db_commit_outcomes_total attrs = %v, want %v", commitSum.DataPoints[0].Attributes.ToSlice(), wantCommit.ToSlice())
+	}
+
+	stopPool()
+	var afterStop metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &afterStop); err != nil {
+		t.Fatal(err)
+	}
+	for _, sm := range afterStop.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "db_pool_connections" {
+				if g, ok := m.Data.(metricdata.Gauge[int64]); ok && len(g.DataPoints) != 0 {
+					t.Fatalf("unregistered ObservePool still emitted %d points", len(g.DataPoints))
+				}
+			}
 		}
 	}
 }

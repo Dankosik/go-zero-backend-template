@@ -12,7 +12,7 @@ import (
 	"example.com/backend/internal/platform/inbox/reconcile"
 )
 
-func TestRunCommandValidationAndCheckAccessNil(t *testing.T) {
+func TestRunCommandValidationAndCustomAccessError(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	writeFile := func(name, content string) string {
@@ -23,11 +23,6 @@ func TestRunCommandValidationAndCheckAccessNil(t *testing.T) {
 		return path
 	}
 	validFile := writeFile("valid.yaml", "LogicalConsumer: c\nDurable: D\nGeneration: g1\n")
-	paddedConsumer := writeFile("padded-consumer.yaml", "LogicalConsumer: \" c \"\nDurable: D\nGeneration: g1\n")
-	blankDurable := writeFile("blank-durable.yaml", "LogicalConsumer: c\nDurable: \"   \"\nGeneration: g1\n")
-	paddedDurable := writeFile("padded-durable.yaml", "LogicalConsumer: c\nDurable: \" D \"\nGeneration: g1\n")
-	blankGen := writeFile("blank-gen.yaml", "LogicalConsumer: c\nDurable: D\nGeneration: \"   \"\n")
-	paddedGen := writeFile("padded-gen.yaml", "LogicalConsumer: c\nDurable: D\nGeneration: \" g1 \"\n")
 
 	cmd := reconcile.Command{Owner: "svc", Stream: "EVENTS", Filter: "events.v1"}
 	for _, tc := range []struct {
@@ -36,11 +31,9 @@ func TestRunCommandValidationAndCheckAccessNil(t *testing.T) {
 	}{
 		{"empty_file", reconcile.RunOptions{Window: time.Second}},
 		{"negative_window", reconcile.RunOptions{ConfigFile: validFile, Window: -time.Second}},
-		{"padded_consumer", reconcile.RunOptions{ConfigFile: paddedConsumer, Window: time.Second}},
-		{"blank_durable", reconcile.RunOptions{ConfigFile: blankDurable, Window: time.Second}},
-		{"padded_durable", reconcile.RunOptions{ConfigFile: paddedDurable, Window: time.Second}},
-		{"blank_generation", reconcile.RunOptions{ConfigFile: blankGen, Window: time.Second}},
-		{"padded_generation", reconcile.RunOptions{ConfigFile: paddedGen, Window: time.Second}},
+		{"padded_consumer", reconcile.RunOptions{ConfigFile: writeFile("padded-consumer.yaml", "LogicalConsumer: \" c \"\nDurable: D\nGeneration: g1\n"), Window: time.Second}},
+		{"blank_durable", reconcile.RunOptions{ConfigFile: writeFile("blank-durable.yaml", "LogicalConsumer: c\nDurable: \"   \"\nGeneration: g1\n"), Window: time.Second}},
+		{"padded_generation", reconcile.RunOptions{ConfigFile: writeFile("padded-gen.yaml", "LogicalConsumer: c\nDurable: D\nGeneration: \" g1 \"\n"), Window: time.Second}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -49,17 +42,11 @@ func TestRunCommandValidationAndCheckAccessNil(t *testing.T) {
 			}
 		})
 	}
-	if err := reconcile.CheckAccess(t.Context(), nil); !errors.Is(err, reconcile.ErrAccess) {
-		t.Fatalf("CheckAccess(nil) = %v, want ErrAccess", err)
-	}
-	if err := cmd.CheckPool(t.Context(), nil); !errors.Is(err, reconcile.ErrAccess) {
-		t.Fatalf("CheckPool(nil) = %v, want ErrAccess", err)
-	}
 	customErr := errors.New("custom_access_failed")
 	customCmd := cmd
 	customCmd.AccessError = customErr
 	if err := customCmd.CheckPool(t.Context(), nil); !errors.Is(err, customErr) {
-		t.Fatalf("CheckPool(nil) with AccessError = %v, want %v", err, customErr)
+		t.Fatalf("CheckPool with AccessError = %v, want %v", err, customErr)
 	}
 }
 

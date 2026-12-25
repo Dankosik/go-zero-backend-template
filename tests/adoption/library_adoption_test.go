@@ -118,7 +118,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 		required = append(required,
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/delegation", Test: "TestNewServerAndExchangerValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/idempotency", Test: "TestKey"},
-			adoptiontest.RequiredTest{Package: module + "/internal/platform/identity/bearer", Test: "TestBearerResourceAndIssuerIsolation"},
+			adoptiontest.RequiredTest{Package: module + "/internal/platform/identity/bearer", Test: "TestBearerRejectsInvalidCredentialsBeforeOperation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/inbox/consume", Test: "TestRetryDelayFollowsDurable"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/jetstream", Test: "TestPublishRequiresStableIdentity"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/jobs", Test: "TestServeWithRejectsInvalidConfigAndNilHooks"},
@@ -127,7 +127,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/postgres", Test: "TestCommitOutcome"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/providerhttp", Test: "TestParseHTTPSBaseURLAndNewClientValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/recovery", Test: "TestLoadOneConfiguration"},
-			adoptiontest.RequiredTest{Package: module + "/internal/platform/redis/display", Test: "TestFreshBoundaries"},
+			adoptiontest.RequiredTest{Package: module + "/internal/platform/redis/display", Test: "TestConfigValidationAndZeroValue"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/telemetry", Test: "TestConfigValidation"},
 		)
 	}

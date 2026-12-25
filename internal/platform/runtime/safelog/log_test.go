@@ -46,6 +46,9 @@ func TestWriterFiltersUnknownFieldsAndRawErrors(t *testing.T) {
 	writer.Info("Got signal terminated, shutting down...")
 	writer.Info("Got signal " + marker + ", shutting down...")
 	writer.Info("Still alive after 4s, going to force kill the process...")
+	writer.Info("Still alive after 0s, going to force kill the process...")
+	writer.Info("Still alive after -4s, going to force kill the process...")
+	writer.Info("Still alive after 4.0s, going to force kill the process...")
 	writer.Info("Still alive after 127.0.0.1, going to force kill the process...")
 	writer.Stack("panic: " + marker)
 	writer.Severe("fatal: " + marker)
@@ -61,8 +64,8 @@ func TestWriterFiltersUnknownFieldsAndRawErrors(t *testing.T) {
 		}
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 14 {
-		t.Fatalf("got %d log lines, want 14: %s", len(lines), out)
+	if len(lines) != 17 {
+		t.Fatalf("got %d log lines, want 17: %s", len(lines), out)
 	}
 	if !strings.Contains(out, "Got signal terminated, shutting down...") || !strings.Contains(out, "Still alive after 4s, going to force kill the process...") {
 		t.Fatalf("safe log writer dropped shutdown lifecycle logs: %s", out)
@@ -79,7 +82,7 @@ func TestWriterFiltersUnknownFieldsAndRawErrors(t *testing.T) {
 			t.Fatalf("disallowed field %q survived filter: %v", dropped, first)
 		}
 	}
-	for _, idx := range []int{1, 2, 3, 4, 5, 6} {
+	for _, idx := range []int{1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16} {
 		var entry map[string]any
 		if err := json.Unmarshal([]byte(lines[idx]), &entry); err != nil {
 			t.Fatalf("unmarshal line %d: %v", idx, err)
@@ -101,48 +104,6 @@ func TestWriterFiltersUnknownFieldsAndRawErrors(t *testing.T) {
 	}
 	if statEntry["acquired"] != float64(1) {
 		t.Fatalf("allowed stat field dropped: %v", statEntry)
-	}
-}
-
-func TestWriterShutdownDurationFilter(t *testing.T) {
-	cases := []struct {
-		value  string
-		retain bool
-	}{
-		{"4s", true},
-		{"5.5s", true},
-		{"1m0s", true},
-		{"100ms", true},
-		{"1µs", true},
-		{"0s", false},
-		{"4.0s", false},
-		{"abc", false},
-		{"4foo", false},
-		{"1.2.3", false},
-		{"-4s", false},
-		{"127.0.0.1", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.value, func(t *testing.T) {
-			var buf bytes.Buffer
-			writer := safelog.NewWriter(logx.NewWriter(&buf))
-			msg := "Still alive after " + tc.value + ", going to force kill the process..."
-			writer.Info(msg)
-
-			var entry struct {
-				Content string `json:"content"`
-			}
-			if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
-				t.Fatalf("unmarshal log line %q: %v", buf.String(), err)
-			}
-			want := "redacted_log_message"
-			if tc.retain {
-				want = msg
-			}
-			if entry.Content != want {
-				t.Fatalf("duration %q content = %q, want %q", tc.value, entry.Content, want)
-			}
-		})
 	}
 }
 

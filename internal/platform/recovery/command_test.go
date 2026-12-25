@@ -45,6 +45,34 @@ func (w failingWriter) Write([]byte) (int, error) {
 	return 0, errors.New("write failed: " + w.marker)
 }
 
+func TestLoadOneConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		input string
+		valid bool
+	}{
+		{"WindowSeconds: 0\n", true},
+		{`{"WindowSeconds":0}`, true},
+		{"", false},
+		{"WindowSeconds: 0\n---\nWindowSeconds: 1", false},
+		{`{"WindowSeconds":0} {"WindowSeconds":1}`, false},
+		{"WindowSeconds: 0\nWindowSeconds: 1", false},
+		{"WindowSeconds: 0\nSecret: private-marker", false},
+	} {
+		var c struct {
+			Window *uint32 `yaml:"WindowSeconds"`
+		}
+		path := filepath.Join(t.TempDir(), "config")
+		if err := os.WriteFile(path, []byte(tc.input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := recovery.Load(path, &c)
+		if tc.valid && (err != nil || c.Window == nil || *c.Window != 0) || !tc.valid && !errors.Is(err, recovery.ErrConfig) {
+			t.Errorf("load %q: %v", tc.input, err)
+		}
+	}
+}
+
 func TestLoadRejectsNonRegularMissingAndUnreadable(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -222,23 +221,15 @@ func TestCacheAdoptionExcludesTestServer(t *testing.T) {
 	rewriteProduct(t, dir, "example.com/backend/examples/notes", "example.org/acme/services/notes")
 
 	run(t, dir, "go", "mod", "tidy")
+	adoptiontest.Product(t, dir, "github.com/alicebob/miniredis/")
 	run(t, dir, "go", "mod", "verify")
 	withTestsBin := filepath.Join(binDir, "notes-with-tests")
 	run(t, dir, "go", "build", "-mod=readonly", "-o", withTestsBin, "./services/notes/cmd/notes")
 	adoptiontest.Binary(t, withTestsBin).Reject(t, "github.com/alicebob/miniredis/")
 	deps := adoptiontest.Paths(strings.Fields(run(t, dir, "go", "list", "-mod=readonly", "-deps", "./services/notes/cmd/notes")))
 	deps.Reject(t, "github.com/alicebob/miniredis/", "example.com/backend", "example.com/backend/")
-
-	check(t, filepath.WalkDir(filepath.Join(dir, "internal", "platform", "redis"), func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), "_test.go") {
-			return walkErr
-		}
-		return os.Remove(path)
-	}))
-	run(t, dir, "go", "mod", "tidy")
-	adoptiontest.Product(t, dir, "github.com/alicebob/miniredis/")
-	run(t, dir, "go", "mod", "verify")
-	noTestsBin := filepath.Join(binDir, "notes-without-tests")
-	run(t, dir, "go", "build", "-mod=readonly", "-o", noTestsBin, "./services/notes/cmd/notes")
-	adoptiontest.Binary(t, noTestsBin).Reject(t, "github.com/alicebob/miniredis/")
+	adoptiontest.RunGoTestResult(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./internal/platform/redis/..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/redis", Test: "TestNewClientRejectsInvalidConfig"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/redis/display", Test: "TestConfigValidationAndZeroValue"},
+	)
 }

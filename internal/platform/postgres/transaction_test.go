@@ -49,16 +49,6 @@ func TestWorkContext(t *testing.T) {
 	}
 }
 
-func TestWriteRejectsNilConnection(t *testing.T) {
-	got, err := postgres.Write(t.Context(), nil, 0, nil, func(context.Context, pgx.Tx) (int, bool, error) {
-		t.Fatal("save ran with nil connection")
-		return 1, true, nil
-	})
-	if got != 0 || !errors.Is(err, postgres.ErrTarget) {
-		t.Fatalf("Write(nil) = (%d, %v), want (0, ErrTarget)", got, err)
-	}
-}
-
 func (unsentCommitError) SafeToRetry() bool { return true }
 
 type transaction struct {

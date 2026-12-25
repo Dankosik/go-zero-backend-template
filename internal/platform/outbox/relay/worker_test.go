@@ -117,28 +117,12 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 	}
 }
 
-func TestReasonErrorsImplementJobReason(t *testing.T) {
-	for _, tc := range []struct {
-		err  error
-		want string
-	}{
-		{relay.ErrNotAuthorized, "publication_not_authorized"},
-		{relay.ErrUnavailable, "publication_unavailable"},
-		{relay.ErrRejected, "publication_rejected"},
-		{relay.ErrUnconfirmed, "publication_unconfirmed"},
-	} {
-		re, ok := tc.err.(jobs.ReasonError) //nolint:errorlint // direct assertion matches jobs.directSafeReason contract
-		if !ok || re.JobReason() != tc.want || tc.err.Error() != tc.want {
-			t.Fatalf("sentinel %v does not satisfy jobs.ReasonError(%q)", tc.err, tc.want)
-		}
-		if _, wraps := tc.err.(interface{ Unwrap() error }); wraps {
-			t.Fatalf("sentinel %v must not implement Unwrap() error", tc.err)
-		}
-		if _, wraps := tc.err.(interface{ Unwrap() []error }); wraps {
-			t.Fatalf("sentinel %v must not implement Unwrap() []error", tc.err)
-		}
-	}
-}
+var (
+	_ jobs.ReasonError = relay.ErrNotAuthorized
+	_ jobs.ReasonError = relay.ErrUnavailable
+	_ jobs.ReasonError = relay.ErrRejected
+	_ jobs.ReasonError = relay.ErrUnconfirmed
+)
 
 func TestIncompleteRelayRefusedBeforeStartup(t *testing.T) {
 	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/orders?sslmode=disable")

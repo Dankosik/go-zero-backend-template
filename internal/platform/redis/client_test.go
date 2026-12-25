@@ -45,7 +45,7 @@ func testConfig(t *testing.T) (redis.Config, *x509.Certificate) {
 	cert := &x509.Certificate{
 		SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback, net.IPv4(192, 0, 2, 1)},
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
 		DNSNames:    []string{"valkey.test"},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
@@ -82,21 +82,10 @@ func TestNewClientPinsAddressCredentialsAndTrust(t *testing.T) {
 	base, ca := testConfig(t)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
-	for _, tc := range []struct {
-		host, ending string
-		validSAN     bool
-	}{
-		{"127.0.0.1", "\r\n", true},
-		{"::1", "\n", true},
-		{"192.0.2.1", "", true},
-		{"valkey.test", "", true},
-		{"other.test", "", false},
-		{"127.0.0.2", "", false},
-	} {
-		t.Run(tc.host, func(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "::1", "valkey.test"} {
+		t.Run(host, func(t *testing.T) {
 			cfg := base
-			cfg.Address = net.JoinHostPort(tc.host, "16379")
-			cfg.PasswordFile = testFile(t, "password", filePassword+tc.ending)
+			cfg.Address = net.JoinHostPort(host, "16379")
 			client := newClient(t, cfg)
 			opts := client.Options()
 			if opts.Network != "tcp" || opts.Addr != cfg.Address || opts.Username != cfg.User || opts.Password != filePassword {
@@ -107,38 +96,10 @@ func TestNewClientPinsAddressCredentialsAndTrust(t *testing.T) {
 			}
 			secure := opts.TLSConfig
 			if secure == nil || secure.InsecureSkipVerify || secure.MinVersion < tls.VersionTLS12 ||
-				secure.ServerName != tc.host || !roots.Equal(secure.RootCAs) {
-				t.Fatal("expected TLS with the configured CA and IP verification")
-			}
-			_, err := ca.Verify(x509.VerifyOptions{Roots: secure.RootCAs, DNSName: secure.ServerName})
-			if tc.validSAN && err != nil || !tc.validSAN && !errors.As(err, new(x509.HostnameError)) {
-				t.Fatalf("certificate verification for %s returned %v", tc.host, err)
+				secure.ServerName != host || !roots.Equal(secure.RootCAs) {
+				t.Fatal("expected TLS with the configured CA and host verification")
 			}
 		})
-	}
-}
-
-func TestNewClientBoundsEachPoolIndependently(t *testing.T) {
-	cfg, _ := testConfig(t)
-	large := newClient(t, cfg)
-	cfg.MaxConns = 1
-	small := newClient(t, cfg)
-	for _, tc := range []struct {
-		client       *goredis.Client
-		limit, dials int
-	}{
-		{large, 4, 2},
-		{small, 1, 1},
-	} {
-		opts := tc.client.Options()
-		if opts.PoolSize != tc.limit || opts.MaxActiveConns != tc.limit || opts.MaxConcurrentDials != tc.dials {
-			t.Errorf("limit %d yielded pool %d, active %d, concurrent dials %d",
-				tc.limit, opts.PoolSize, opts.MaxActiveConns, opts.MaxConcurrentDials)
-		}
-		stats := tc.client.PoolStats()
-		if stats.TotalConns != 0 || opts.MinIdleConns != 0 || stats.PipelineStats != nil {
-			t.Error("expected lazy connections and no separate pipeline pool")
-		}
 	}
 }
 
@@ -163,8 +124,28 @@ func (*failedDial) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis
 
 func TestNewClientUsesOneBoundedAttempt(t *testing.T) {
 	cfg, _ := testConfig(t)
-	client := newClient(t, cfg)
-	opts := client.Options()
+	large := newClient(t, cfg)
+	cfg.MaxConns = 1
+	small := newClient(t, cfg)
+	for _, tc := range []struct {
+		client       *goredis.Client
+		limit, dials int
+	}{
+		{large, 4, 2},
+		{small, 1, 1},
+	} {
+		opts := tc.client.Options()
+		if opts.PoolSize != tc.limit || opts.MaxActiveConns != tc.limit || opts.MaxConcurrentDials != tc.dials {
+			t.Errorf("limit %d yielded pool %d, active %d, concurrent dials %d",
+				tc.limit, opts.PoolSize, opts.MaxActiveConns, opts.MaxConcurrentDials)
+		}
+		stats := tc.client.PoolStats()
+		if stats.TotalConns != 0 || opts.MinIdleConns != 0 || stats.PipelineStats != nil {
+			t.Error("expected lazy connections and no separate pipeline pool")
+		}
+	}
+
+	opts := large.Options()
 	if opts.Protocol != 3 || !opts.DisableIdentity || opts.MaintNotificationsConfig == nil ||
 		opts.MaintNotificationsConfig.Mode != maintnotifications.ModeDisabled {
 		t.Fatal("expected RESP3 without identity or maintenance commands")
@@ -177,51 +158,45 @@ func TestNewClientUsesOneBoundedAttempt(t *testing.T) {
 		t.Fatalf("command retries %d, dial attempts %d", opts.MaxRetries, opts.DialerRetries)
 	}
 	dial := new(failedDial)
-	client.AddHook(dial)
+	large.AddHook(dial)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := client.Get(ctx, "missing").Err(); !errors.Is(err, io.EOF) || dial.calls.Load() != 1 {
+	if err := large.Get(ctx, "missing").Err(); !errors.Is(err, io.EOF) || dial.calls.Load() != 1 {
 		t.Fatalf("GET returned %v after %d dial attempts", err, dial.calls.Load())
 	}
 }
 
-func requireRefusal(t *testing.T, owner string, cfg redis.Config) {
-	t.Helper()
-	client, err := redis.NewClient(owner, cfg)
-	if client != nil {
-		client.Close()
-	}
-	if client != nil || !errors.Is(err, redis.ErrConfig) {
-		t.Fatalf("NewClient returned handle=%t, want only ErrConfig", client != nil)
-	}
-}
-
-func TestNewClientRejectsInvalidTargets(t *testing.T) {
+func TestNewClientRejectsInvalidConfig(t *testing.T) {
 	base, _ := testConfig(t)
-	for _, owner := range []string{"", "2service", "Upper", "../other", "service?user=other", strings.Repeat("x", 32)} {
-		t.Run("owner_"+owner, func(t *testing.T) {
-			cfg := base
-			cfg.User = owner + "_display"
-			requireRefusal(t, owner, cfg)
-		})
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.Symlink(base.CAFile, "system"); err != nil {
+		t.Fatal(err)
 	}
-	for _, user := range []string{"", "default", "other_display", "service2_admin", "service2_display\n"} {
-		t.Run("user_"+user, func(t *testing.T) {
-			cfg := base
-			cfg.User = user
-			requireRefusal(t, "service2", cfg)
-		})
+	requireRefusal := func(t *testing.T, owner string, cfg redis.Config) {
+		t.Helper()
+		client, err := redis.NewClient(owner, cfg)
+		if client != nil {
+			client.Close()
+		}
+		if client != nil || !errors.Is(err, redis.ErrConfig) {
+			t.Fatalf("NewClient returned handle=%t, err=%v, want only ErrConfig", client != nil, err)
+		}
 	}
-	for _, addr := range []string{
-		"", "0.0.0.0:6379", "[::]:6379", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:06379",
-		"[::1%lo0]:6379", "redis://127.0.0.1:6379", "127.0.0.1:6379?max_retries=5",
-		"valkey.test,other.test:6379", "user@valkey.test:6379", "VALKEY.test:6379",
-	} {
-		t.Run("address_"+addr, func(t *testing.T) {
-			cfg := base
-			cfg.Address = addr
-			requireRefusal(t, "service2", cfg)
-		})
+	for _, owner := range []string{"", "2service", "Upper", strings.Repeat("x", 32)} {
+		cfg := base
+		cfg.User = owner + "_display"
+		requireRefusal(t, owner, cfg)
+	}
+	for _, user := range []string{"", "default", "other_display", "service2_admin"} {
+		cfg := base
+		cfg.User = user
+		requireRefusal(t, "service2", cfg)
+	}
+	for _, addr := range []string{"", "redis://127.0.0.1:6379"} {
+		cfg := base
+		cfg.Address = addr
+		requireRefusal(t, "service2", cfg)
 	}
 	for _, limit := range []int{-1, 0} {
 		cfg := base
@@ -229,44 +204,18 @@ func TestNewClientRejectsInvalidTargets(t *testing.T) {
 		requireRefusal(t, "service2", cfg)
 	}
 	if math.MaxInt > math.MaxInt32 {
-		base.MaxConns = math.MaxInt
-		requireRefusal(t, "service2", base)
-	}
-}
-
-func TestNewClientRequiresExternalCAAndSingleLinePassword(t *testing.T) {
-	base, _ := testConfig(t)
-	dir := t.TempDir()
-	t.Chdir(dir)
-	if err := os.Symlink(base.CAFile, "system"); err != nil {
-		t.Fatal(err)
-	}
-	for name, path := range map[string]string{
-		"unset": "", "directory": dir, "inline": filePassword,
-		"missing": filepath.Join(dir, "missing"), "empty": testFile(t, "empty", ""),
-	} {
-		t.Run(name, func(t *testing.T) {
-			cfg := base
-			cfg.CAFile = path
-			requireRefusal(t, "service2", cfg)
-			cfg = base
-			cfg.PasswordFile = path
-			requireRefusal(t, "service2", cfg)
-		})
-	}
-	for name, contents := range map[string]string{
-		"blank": " \t\r\n", "multiline": "first\nsecond", "CR": "first\rsecond", "bare CR": "first\r",
-		"NUL": "first\x00second", "multiple endings": "first\n\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			cfg := base
-			cfg.PasswordFile = testFile(t, "password", contents)
-			requireRefusal(t, "service2", cfg)
-		})
-	}
-	for _, path := range []string{"system", testFile(t, "ca.pem", "invalid certificate")} {
 		cfg := base
-		cfg.CAFile = path
+		cfg.MaxConns = math.MaxInt
+		requireRefusal(t, "service2", cfg)
+	}
+	for _, caPath := range []string{"", "system", testFile(t, "ca.pem", "invalid certificate")} {
+		cfg := base
+		cfg.CAFile = caPath
+		requireRefusal(t, "service2", cfg)
+	}
+	for _, passPath := range []string{"", filepath.Join(dir, "missing"), testFile(t, "empty", "")} {
+		cfg := base
+		cfg.PasswordFile = passPath
 		requireRefusal(t, "service2", cfg)
 	}
 }

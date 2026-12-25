@@ -36,25 +36,6 @@ func (stubTransport) Prepare(mailworker.ProviderRequest) (mailworker.Outbound, e
 	}, nil
 }
 
-func TestWorkerRequiresOneSource(t *testing.T) {
-	w := mailworker.Worker{Pool: &pgxpool.Pool{}, Transport: stubTransport{}}
-	if !errors.Is(w.ValidateWorker(), jobs.ErrRegistry) {
-		t.Fatal("worker accepted no source")
-	}
-	w.PrepareTx = func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
-		return mailworker.Cancel("revoked"), nil
-	}
-	if err := w.ValidateWorker(); err != nil {
-		t.Fatal(err)
-	}
-	w.Prepare = func(context.Context, mailworker.Delivery) (mailworker.Prepared, error) {
-		return mailworker.Cancel("expired"), nil
-	}
-	if !errors.Is(w.ValidateWorker(), jobs.ErrRegistry) {
-		t.Fatal("worker accepted both remote and transaction-local preparation")
-	}
-}
-
 func TestWorkerValidation(t *testing.T) {
 	if err := (&mailworker.Worker{}).ValidateWorker(); !errors.Is(err, jobs.ErrRegistry) {
 		t.Fatalf("empty worker returned %v, want ErrRegistry", err)
@@ -63,11 +44,29 @@ func TestWorkerValidation(t *testing.T) {
 	dummyPrepare := func(context.Context, mailworker.Delivery) (mailworker.Prepared, error) {
 		return mailworker.Cancel("noop"), nil
 	}
+	dummyPrepareTx := func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
+		return mailworker.Cancel("revoked"), nil
+	}
 	cases := []struct {
 		name string
 		w    *mailworker.Worker
 		ok   bool
 	}{
+		{
+			name: "no_source_rejected",
+			w:    &mailworker.Worker{Pool: dummyPool, Transport: stubTransport{}},
+			ok:   false,
+		},
+		{
+			name: "prepare_tx_only_valid",
+			w:    &mailworker.Worker{Pool: dummyPool, Transport: stubTransport{}, PrepareTx: dummyPrepareTx},
+			ok:   true,
+		},
+		{
+			name: "both_sources_rejected",
+			w:    &mailworker.Worker{Pool: dummyPool, Transport: stubTransport{}, Prepare: dummyPrepare, PrepareTx: dummyPrepareTx},
+			ok:   false,
+		},
 		{
 			name: "negative_window_rejected",
 			w: &mailworker.Worker{

@@ -4,7 +4,6 @@ go 1.27.5
 
 require (
 	github.com/MicahParks/jwkset v0.11.4
-	github.com/alicebob/miniredis/v2 v2.40.0
 	github.com/cenkalti/backoff/v7 v7.0.3
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/renameio/v2 v2.0.2

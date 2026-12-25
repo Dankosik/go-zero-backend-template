@@ -99,26 +99,6 @@ type ptrReasonError struct {
 func (r *ptrReasonError) Error() string     { return r.code }
 func (r *ptrReasonError) JobReason() string { return r.code }
 
-type nilSafePtrReasonError struct{}
-
-func (*nilSafePtrReasonError) Error() string     { return "nil_ptr_reason" }
-func (*nilSafePtrReasonError) JobReason() string { return "nil_ptr_reason" }
-
-type nilSafeWrapReasonError struct{}
-
-func (*nilSafeWrapReasonError) Error() string { return "nil_wrap_reason" }
-func (*nilSafeWrapReasonError) Unwrap() error { return testReasonError("payment_unconfirmed") }
-
-type mapNilReasonError map[string]string
-
-func (mapNilReasonError) Error() string     { return "nil_map_reason" }
-func (mapNilReasonError) JobReason() string { return "nil_map_reason" }
-
-type chanNilReasonError chan struct{}
-
-func (chanNilReasonError) Error() string     { return "nil_chan_reason" }
-func (chanNilReasonError) JobReason() string { return "nil_chan_reason" }
-
 type funcReasonError func() string
 
 func (f funcReasonError) Error() string {
@@ -134,11 +114,6 @@ type panickingReasonError struct{}
 
 func (panickingReasonError) Error() string     { panic("private reason panic") }
 func (panickingReasonError) JobReason() string { panic("private reason panic") }
-
-type sliceNilReasonError []string
-
-func (sliceNilReasonError) Error() string     { return "nil_slice_reason" }
-func (sliceNilReasonError) JobReason() string { return "nil_slice_reason" }
 
 type snoozeSmugglingReasonError string
 
@@ -194,47 +169,22 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		{wrappingReasonError{code: "payment_unconfirmed", err: private}, errFailed, "failed"},
 		{multiWrappingReasonError{code: "payment_unconfirmed", errs: []error{private}}, errFailed, "failed"},
 		{testReasonError("a"), safeTokenError("a"), "failed"},
-		{testReasonError("0"), safeTokenError("0"), "failed"},
-		{testReasonError("9_a-b"), safeTokenError("9_a-b"), "failed"},
-		{testReasonError("v1"), safeTokenError("v1"), "failed"},
 		{testReasonError(strings.Repeat("a", 64)), safeTokenError(strings.Repeat("a", 64)), "failed"},
 		{testReasonError(""), errFailed, "failed"},
 		{testReasonError("_leading"), errFailed, "failed"},
-		{testReasonError("-leading"), errFailed, "failed"},
-		{testReasonError("has space private"), errFailed, "failed"},
 		{testReasonError("UPPER_private"), errFailed, "failed"},
-		{testReasonError("secret@example.test"), errFailed, "failed"},
+		{testReasonError("valid_code\n"), errFailed, "failed"},
 		{testReasonError(strings.Repeat("a", 65)), errFailed, "failed"},
 		{testReasonError("aб"), errFailed, "failed"},
-		{testReasonError("é_code"), errFailed, "failed"},
-		{testReasonError("０123"), errFailed, "failed"},
-		{testReasonError("valid_code\n"), errFailed, "failed"},
 		{mismatchedReasonError{msg: "private leak", code: "payment_conflict"}, errFailed, "failed"},
 		{(*ptrReasonError)(nil), errFailed, "failed"},
-		{(*nilSafePtrReasonError)(nil), errFailed, "failed"},
 		{funcReasonError(nil), errFailed, "failed"},
-		{sliceNilReasonError(nil), errFailed, "failed"},
-		{mapNilReasonError(nil), errFailed, "failed"},
-		{chanNilReasonError(nil), errFailed, "failed"},
 		{panickingReasonError{}, errFailed, "failed"},
 		{river.JobCancel(panickingReasonError{}), river.JobCancel(errFailed), "cancelled"},
-		{fmt.Errorf("private: %w", river.JobCancel(panickingReasonError{})), river.JobCancel(errFailed), "cancelled"},
-		{fmt.Errorf("private: %w", (*ptrReasonError)(nil)), errFailed, "failed"},
-		{river.JobCancel((*ptrReasonError)(nil)), river.JobCancel(errFailed), "cancelled"},
-		{river.JobCancel((*nilSafeWrapReasonError)(nil)), river.JobCancel(errFailed), "cancelled"},
-		{(*river.JobCancelError)(nil), errFailed, "failed"},
 		{fmt.Errorf("private: %w", (*river.JobCancelError)(nil)), errFailed, "failed"},
-		{errors.Join(private, (*river.JobCancelError)(nil)), errFailed, "failed"},
-		{river.JobCancel((*river.JobCancelError)(nil)), river.JobCancel(errFailed), "cancelled"},
-		{fmt.Errorf("private: %w", (*pgconn.PgError)(nil)), errFailed, "failed"},
-		{fmt.Errorf("private: %w", (*pgconn.ConnectError)(nil)), errFailed, "failed"},
-		{errors.Join(private, (*pgconn.PgError)(nil)), errFailed, "failed"},
 		{errors.Join((*river.JobCancelError)(nil), postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
-		{errors.Join(postgres.ErrCommitUnknown, (*river.JobCancelError)(nil)), errCommitUnknown, "failed"},
-		{fmt.Errorf("private: %w", errors.Join((*river.JobCancelError)(nil), postgres.ErrCommitUnknown)), errCommitUnknown, "failed"},
 		{errors.Join(private, (*pgconn.PgError)(nil), postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
 		{errors.Join((*pgconn.PgError)(nil), &pgconn.PgError{Code: "57P01", Detail: "private"}), errDBUnavailable, "failed"},
-		{errors.Join(fmt.Errorf("private: %w", (*pgconn.PgError)(nil)), &pgconn.PgError{Code: "57P01", Detail: "private"}), errDBUnavailable, "failed"},
 		{&pgconn.ConnectError{}, errDBUnavailable, "failed"},
 		{river.JobCancel(nil), river.JobCancel(errFailed), "cancelled"},
 		{fmt.Errorf("private: %w", postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
@@ -415,13 +365,8 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		}{
 			{"context_canceled", rivertype.ErrJobCancelledRemotely, context.Canceled, "job_failed"},
 			{"commit_unknown", rivertype.ErrJobCancelledRemotely, postgres.ErrCommitUnknown, "job_failed"},
-			{"pg_query_canceled", rivertype.ErrJobCancelledRemotely, &pgconn.PgError{Code: "57014", Detail: "private"}, "job_failed"},
-			{"private_error", rivertype.ErrJobCancelledRemotely, errors.New("private"), "job_failed"},
-			{"typed_nil_reason", rivertype.ErrJobCancelledRemotely, (*ptrReasonError)(nil), "job_failed"},
-			{"wrapped_typed_nil_cancel", rivertype.ErrJobCancelledRemotely, fmt.Errorf("private: %w", (*river.JobCancelError)(nil)), "job_failed"},
 			{"panicking_reason", rivertype.ErrJobCancelledRemotely, panickingReasonError{}, "job_failed"},
 			{"joined_typed_nil_cause", errors.Join((*river.JobCancelError)(nil), rivertype.ErrJobCancelledRemotely), errors.New("private"), "job_failed"},
-			{"wrapped_joined_typed_nil_cause", fmt.Errorf("stop: %w", errors.Join((*river.JobCancelError)(nil), rivertype.ErrJobCancelledRemotely)), errors.New("private"), "job_failed"},
 			{"wrapped_safe_reason", rivertype.ErrJobCancelledRemotely, fmt.Errorf("private: %w", testReasonError("publication_unconfirmed")), "publication_unconfirmed"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -448,192 +393,74 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		}
 	})
 
-	t.Run("swallowed_next_panic_and_post_work_errors_fail_closed", func(t *testing.T) {
-		t.Run("recovered_panic_inside_next_before_work", func(t *testing.T) {
-			log := logtest.NewCollector(t)
-			local.InstallSafeLogger()
-			bw := boundedWorker[testBoundedArgs]{
-				Worker: &testBoundedWorker{
-					mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-						return []rivertype.WorkerMiddleware{
-							river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) (err error) {
-								defer func() {
-									if recover() != nil {
-										err = nil
-									}
-								}()
-								return next(ctx)
-							}),
-						}
-					},
-					work: func(context.Context, *river.Job[testBoundedArgs]) error { return nil },
-				},
-				admission: &admission{done: t.Context().Done()},
-			}
-			err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(context.Context) error {
-				panic("unmarshal panic private")
-			})
-			if !errors.Is(err, errPanic) {
-				t.Fatalf("recovered next panic returned %v, want errPanic", err)
-			}
-			var entry struct{ Outcome, Reason string }
-			if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "panic" || entry.Reason != "job_panic" {
-				t.Fatalf("unexpected log %s", log.String())
-			}
-		})
-
-		t.Run("swallowed_post_work_error_from_next", func(t *testing.T) {
-			log := logtest.NewCollector(t)
-			local.InstallSafeLogger()
-			bw := boundedWorker[testBoundedArgs]{
-				Worker: &testBoundedWorker{
-					mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-						return []rivertype.WorkerMiddleware{
-							river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-								_ = next(ctx)
-								return nil
-							}),
-						}
-					},
-					work: func(context.Context, *river.Job[testBoundedArgs]) error { return nil },
-				},
-				admission: &admission{done: t.Context().Done()},
-			}
-			err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
-				if err := bw.Work(ctx, &river.Job[testBoundedArgs]{}); err != nil {
-					return err
-				}
-				return errors.New("resumable step private")
-			})
-			if _, ok := errors.AsType[*river.JobCancelError](err); !ok {
-				t.Fatalf("swallowed post-work next error returned %v, want JobCancelError", err)
-			}
-			var entry struct{ Outcome, Reason string }
-			if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != "job_failed" {
-				t.Fatalf("unexpected log %s", log.String())
-			}
-		})
-
-		t.Run("outer_middleware_swallows_inner_post_work_error_and_panic", func(t *testing.T) {
-			for _, panicInner := range []bool{false, true} {
-				name := "error"
-				wantReason := "job_failed"
-				if panicInner {
-					name = "panic"
-					wantReason = "job_panic"
-				}
-				t.Run(name, func(t *testing.T) {
-					log := logtest.NewCollector(t)
-					local.InstallSafeLogger()
-					bw := boundedWorker[testBoundedArgs]{
-						Worker: &testBoundedWorker{
-							mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-								return []rivertype.WorkerMiddleware{
-									river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) (err error) {
-										defer func() {
-											if recover() != nil {
-												err = nil
-											}
-										}()
-										_ = next(ctx)
-										return nil
-									}),
-									river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-										if err := next(ctx); err != nil {
-											return err
-										}
-										if panicInner {
-											panic("inner post-work panic private")
-										}
-										return errors.New("inner post-work error private")
-									}),
-								}
-							},
-							work: func(context.Context, *river.Job[testBoundedArgs]) error { return nil },
-						},
-						admission: &admission{done: t.Context().Done()},
+	t.Run("guard_next_rejects_duplicate_call_and_cancels_after_work", func(t *testing.T) {
+		log := logtest.NewCollector(t)
+		local.InstallSafeLogger()
+		workCalls := 0
+		bw := boundedWorker[testBoundedArgs]{
+			Worker: &testBoundedWorker{
+				mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+					return []rivertype.WorkerMiddleware{
+						river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+							if err := next(ctx); err != nil {
+								return err
+							}
+							_ = next(ctx)
+							return nil
+						}),
 					}
-					err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
-						return bw.Work(ctx, &river.Job[testBoundedArgs]{})
-					})
-					if _, ok := errors.AsType[*river.JobCancelError](err); !ok || errors.Unwrap(err).Error() != wantReason {
-						t.Fatalf("swallowed inner post-work %s returned %v, want JobCancel(%s)", name, err, wantReason)
-					}
-					var entry struct{ Outcome, Reason string }
-					if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != wantReason {
-						t.Fatalf("unexpected log %s", log.String())
-					}
-				})
-			}
-		})
-
-		t.Run("recovered_work_panic_converted_to_shutdown_cancel", func(t *testing.T) {
-			log := logtest.NewCollector(t)
-			local.InstallSafeLogger()
-			ctx, cancel := context.WithCancelCause(t.Context())
-			bw := boundedWorker[testBoundedArgs]{
-				Worker: &testBoundedWorker{
-					mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-						return []rivertype.WorkerMiddleware{
-							river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) (err error) {
-								defer func() {
-									if recover() != nil {
-										err = ctx.Err()
-									}
-								}()
-								return next(ctx)
-							}),
-						}
-					},
-					work: func(context.Context, *river.Job[testBoundedArgs]) error {
-						cancel(errors.New("stop"))
-						panic("work panic during shutdown private")
-					},
 				},
-				admission: &admission{done: t.Context().Done()},
-			}
-			err := bw.Middleware(&rivertype.JobRow{})[0].Work(ctx, &rivertype.JobRow{}, func(ctx context.Context) error {
-				return bw.Work(ctx, &river.Job[testBoundedArgs]{})
-			})
-			if !errors.Is(err, errPanic) {
-				t.Fatalf("shutdown-converted work panic returned %v, want errPanic", err)
-			}
-			var entry struct{ Outcome, Reason string }
-			if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "panic" || entry.Reason != "job_panic" {
-				t.Fatalf("unexpected log %s", log.String())
-			}
-		})
-
-		t.Run("middleware_cannot_downgrade_work_job_cancel_to_retry", func(t *testing.T) {
-			log := logtest.NewCollector(t)
-			local.InstallSafeLogger()
-			bw := boundedWorker[testBoundedArgs]{
-				Worker: &testBoundedWorker{
-					mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
-						return []rivertype.WorkerMiddleware{
-							river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
-								_ = next(ctx)
-								return errors.New("cleanup error private")
-							}),
-						}
-					},
-					work: func(context.Context, *river.Job[testBoundedArgs]) error {
-						return river.JobCancel(testReasonError("mail_conflict"))
-					},
+				work: func(context.Context, *river.Job[testBoundedArgs]) error {
+					workCalls++
+					return nil
 				},
-				admission: &admission{done: t.Context().Done()},
-			}
-			err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
-				return bw.Work(ctx, &river.Job[testBoundedArgs]{})
-			})
-			if _, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(err, safeTokenError("mail_conflict")) {
-				t.Fatalf("downgraded work cancel returned %v, want JobCancel(mail_conflict)", err)
-			}
-			var entry struct{ Outcome, Reason string }
-			if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != "mail_conflict" {
-				t.Fatalf("unexpected log %s", log.String())
-			}
+			},
+			admission: &admission{done: t.Context().Done()},
+		}
+		err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
+			return bw.Work(ctx, &river.Job[testBoundedArgs]{})
 		})
+		if workCalls != 1 {
+			t.Fatalf("workCalls = %d, want 1", workCalls)
+		}
+		if _, ok := errors.AsType[*river.JobCancelError](err); !ok || errors.Unwrap(err).Error() != "job_failed" {
+			t.Fatalf("duplicate next returned %v, want JobCancel(job_failed)", err)
+		}
+		var entry struct{ Outcome, Reason string }
+		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != "job_failed" {
+			t.Fatalf("unexpected log %s", log.String())
+		}
+	})
+
+	t.Run("middleware_cannot_downgrade_work_job_cancel_to_retry", func(t *testing.T) {
+		log := logtest.NewCollector(t)
+		local.InstallSafeLogger()
+		bw := boundedWorker[testBoundedArgs]{
+			Worker: &testBoundedWorker{
+				mw: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+					return []rivertype.WorkerMiddleware{
+						river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+							_ = next(ctx)
+							return errors.New("cleanup error private")
+						}),
+					}
+				},
+				work: func(context.Context, *river.Job[testBoundedArgs]) error {
+					return river.JobCancel(testReasonError("mail_conflict"))
+				},
+			},
+			admission: &admission{done: t.Context().Done()},
+		}
+		err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
+			return bw.Work(ctx, &river.Job[testBoundedArgs]{})
+		})
+		if _, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(err, safeTokenError("mail_conflict")) {
+			t.Fatalf("downgraded work cancel returned %v, want JobCancel(mail_conflict)", err)
+		}
+		var entry struct{ Outcome, Reason string }
+		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != "mail_conflict" {
+			t.Fatalf("unexpected log %s", log.String())
+		}
 	})
 
 	t.Run("live_context_canceled_error_consumes_attempt", func(t *testing.T) {

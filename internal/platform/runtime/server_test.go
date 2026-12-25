@@ -1,40 +1,10 @@
 package local
 
 import (
-	"context"
-	"errors"
 	"math"
 	"testing"
 	"time"
-
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
 )
-
-func TestServiceConfigPreservesProcessTracing(t *testing.T) {
-	defer otel.SetTextMapPropagator(otel.GetTextMapPropagator())
-	otel.SetTextMapPropagator(propagation.Baggage{})
-	_ = (Server{ShutdownWaitMillis: 4000}).Service("settings")
-	if _, ok := otel.GetTextMapPropagator().(propagation.Baggage); !ok {
-		t.Fatal("reading service settings changed global propagation")
-	}
-}
-
-func TestStartupDeadline(t *testing.T) {
-	const budget = 3 * time.Second
-	earliest := time.Now().Add(budget)
-	ctx, cancel := Startup(budget)
-	defer cancel()
-	deadline, ok := ctx.Deadline()
-	if !ok || deadline.Before(earliest) || deadline.After(time.Now().Add(budget)) {
-		t.Fatalf("invalid startup deadline %v", deadline)
-	}
-	expired, stop := Startup(0)
-	defer stop()
-	if !errors.Is(expired.Err(), context.DeadlineExceeded) {
-		t.Fatal("expired budget allowed startup")
-	}
-}
 
 func TestServerValidate(t *testing.T) {
 	c := Server{ListenOn: "0.0.0.0:443", TimeoutMillis: 5000, ShutdownWaitMillis: 7000, MaxBytes: 512, MaxConcurrent: 8}

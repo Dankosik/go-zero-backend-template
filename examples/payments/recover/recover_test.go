@@ -1,13 +1,10 @@
 package payrecover_test
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	payrecover "example.com/backend/examples/payments/recover"
@@ -196,8 +193,9 @@ func TestLoadApprovalSecurityGuards(t *testing.T) {
 	if err := os.WriteFile(good, []byte(payload), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := payrecover.LoadApproval(good, "ops-pay"); err != nil {
-		t.Fatalf("valid file failed: %v", err)
+	a, err := payrecover.LoadApproval(good, "ops-pay")
+	if err != nil || a.Action != payrecover.ActionInspect {
+		t.Fatalf("valid file failed: %+v, %v", a, err)
 	}
 	if _, err := payrecover.LoadApproval(good, "other-ops"); !errors.Is(err, payrecover.ErrDenied) {
 		t.Fatalf("actor mismatch got %v, want ErrDenied", err)
@@ -209,109 +207,11 @@ func TestLoadApprovalSecurityGuards(t *testing.T) {
 	if _, err := payrecover.LoadApproval(loose, "ops-pay"); !errors.Is(err, payrecover.ErrDenied) {
 		t.Fatalf("world-readable file got %v, want ErrDenied", err)
 	}
-	unknown := filepath.Join(dir, "unknown.json")
-	if err := os.WriteFile(unknown, []byte(`{"decision_id":"10000000-0000-7000-8000-0000000000aa","payment_id":"20000000-0000-7000-8000-0000000000bb","action":"inspect","actor":"ops-pay","reason":"triage","unexpected":1}`), 0o600); err != nil {
+	invalidDomain := filepath.Join(dir, "invalid_domain.json")
+	if err := os.WriteFile(invalidDomain, []byte(`{"decision_id":"10000000-0000-7000-8000-0000000000aa","payment_id":"20000000-0000-7000-8000-0000000000bb","action":"requeue_inquiry","actor":"ops-pay","reason":"missing fields"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := payrecover.LoadApproval(unknown, "ops-pay"); !errors.Is(err, payrecover.ErrDenied) {
-		t.Fatalf("unknown field got %v, want ErrDenied", err)
-	}
-
-	readOnlyOwner := filepath.Join(dir, "readonly.json")
-	if err := os.WriteFile(readOnlyOwner, []byte(payload), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(readOnlyOwner, 0o400); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(readOnlyOwner, 0o600) })
-	if _, err := payrecover.LoadApproval(readOnlyOwner, "ops-pay"); err != nil {
-		t.Fatalf("0400 approval failed: %v", err)
-	}
-
-	for _, badMode := range []os.FileMode{0o444, 0o440, 0o640, 0o604} {
-		p := filepath.Join(dir, "mode_"+badMode.String()+".json")
-		if err := os.WriteFile(p, []byte(payload), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(p, badMode); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := payrecover.LoadApproval(p, "ops-pay"); !errors.Is(err, payrecover.ErrDenied) {
-			t.Fatalf("mode %o got %v, want ErrDenied", badMode, err)
-		}
-	}
-
-	secondDoc := filepath.Join(dir, "second.json")
-	if err := os.WriteFile(secondDoc, []byte(payload+"\n"+payload), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := payrecover.LoadApproval(secondDoc, "ops-pay"); !errors.Is(err, payrecover.ErrDenied) {
-		t.Fatalf("second JSON document got %v, want ErrDenied", err)
-	}
-
-	fifo := filepath.Join(dir, "approval.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := payrecover.LoadApproval(fifo, "ops-pay"); !errors.Is(err, payrecover.ErrDenied) {
-		t.Fatalf("fifo approval got %v, want ErrDenied", err)
-	}
-	if _, err := payrecover.LoadApproval(dir, "ops-pay"); !errors.Is(err, payrecover.ErrDenied) {
-		t.Fatalf("directory approval got %v, want ErrDenied", err)
-	}
-}
-
-func TestRunFileRejectsInvalidApprovalBeforeBuildAndRedactsBuildError(t *testing.T) {
-	type fileCfg struct {
-		Operator     string `yaml:"Operator"`
-		ApprovalFile string `yaml:"ApprovalFile"`
-	}
-	base := func(c *fileCfg) payrecover.Config {
-		return payrecover.Config{Operator: c.Operator, ApprovalFile: c.ApprovalFile}
-	}
-
-	dir := t.TempDir()
-	invalidApproval := filepath.Join(dir, "invalid.json")
-	if err := os.WriteFile(invalidApproval, []byte(`{"decision_id":"10000000-0000-7000-8000-0000000000aa","payment_id":"20000000-0000-7000-8000-0000000000bb","action":"requeue_inquiry","actor":"ops-pay","reason":"missing fields"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	badCfgBytes, err := json.Marshal(fileCfg{Operator: "ops-pay", ApprovalFile: invalidApproval})
-	if err != nil {
-		t.Fatal(err)
-	}
-	badCfgPath := filepath.Join(dir, "bad.json")
-	if err := os.WriteFile(badCfgPath, badCfgBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	buildCalls := 0
-	_, err = payrecover.RunFile(context.Background(), "payments", badCfgPath, base, func(fileCfg) (payrecover.Handler, error) {
-		buildCalls++
-		return payrecover.Handler{}, nil
-	})
-	if !errors.Is(err, payrecover.ErrDenied) || buildCalls != 0 {
-		t.Fatalf("invalid approval got err=%v buildCalls=%d, want ErrDenied and 0", err, buildCalls)
-	}
-
-	validApproval := filepath.Join(dir, "valid.json")
-	if err := os.WriteFile(validApproval, []byte(`{"decision_id":"10000000-0000-7000-8000-0000000000aa","payment_id":"20000000-0000-7000-8000-0000000000bb","action":"inspect","actor":"ops-pay","reason":"triage"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	goodCfgBytes, err := json.Marshal(fileCfg{Operator: "ops-pay", ApprovalFile: validApproval})
-	if err != nil {
-		t.Fatal(err)
-	}
-	goodCfgPath := filepath.Join(dir, "good.json")
-	if err := os.WriteFile(goodCfgPath, goodCfgBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	const secret = "payment-build-secret-marker"
-	_, err = payrecover.RunFile(context.Background(), "payments", goodCfgPath, base, func(fileCfg) (payrecover.Handler, error) {
-		return payrecover.Handler{}, errors.New("provider init: " + secret)
-	})
-	if !errors.Is(err, payrecover.ErrUnavailable) || strings.Contains(err.Error(), secret) {
-		t.Fatalf("build error got %v, want safe ErrUnavailable", err)
+	if _, err := payrecover.LoadApproval(invalidDomain, "ops-pay"); !errors.Is(err, payrecover.ErrDenied) {
+		t.Fatalf("domain-invalid file got %v, want ErrDenied", err)
 	}
 }

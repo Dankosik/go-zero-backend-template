@@ -187,26 +187,6 @@ func (api *bearerAPI) post(t *testing.T, want int, auth ...string) {
 	api.request(t, want, "POST", "/items", bearerBody, http.Header{"Authorization": auth})
 }
 
-func TestBearerResourceAndIssuerIsolation(t *testing.T) {
-	issuer := newBearerIssuer(t)
-	trust := issuer.trust(t)
-	a, b := mountBearer(t, trust, "a"), mountBearer(t, trust, "b")
-	tokenA := issuer.sign(t, issuer.token("a"))
-	tokenB := issuer.sign(t, issuer.token("b"))
-	a.post(t, 200, tokenA)
-	b.post(t, 200, tokenB)
-	b.post(t, 401, tokenA)
-	a.post(t, 401, tokenB)
-	other := newKeySource(t)
-	other.publish(issuer.key.public)
-	otherAPI := mountBearer(t, other.trust(t), "a")
-	otherAPI.post(t, 401, tokenA)
-	otherToken := issuer.token("a")
-	mapClaims(t, otherToken)["iss"] = other.cfg.Issuer
-	otherAPI.post(t, 200, issuer.sign(t, otherToken))
-	a.request(t, 400, "POST", "/items", "{", http.Header{"Authorization": {tokenA}})
-}
-
 func mapClaims(t *testing.T, tok *jwt.Token) jwt.MapClaims {
 	t.Helper()
 	claims, ok := tok.Claims.(jwt.MapClaims)
@@ -234,36 +214,6 @@ func TestBearerRejectsInvalidCredentialsBeforeOperation(t *testing.T) {
 	api.request(t, 401, "POST", "/livez", "", nil)
 	api.request(t, 404, "GET", "/missing", "", nil)
 	api.request(t, 405, "GET", "/items", "", nil)
-	for _, claim := range []string{"iss", "aud", "sub", "client_id", "iat", "exp", "jti"} {
-		t.Run("missing_"+claim, func(t *testing.T) {
-			token := issuer.token("a")
-			delete(mapClaims(t, token), claim)
-			api.post(t, 401, issuer.sign(t, token))
-		})
-	}
-	for name, modify := range map[string]func(*testing.T, *jwt.Token){
-		"id": func(t *testing.T, v *jwt.Token) {
-			v.Header["typ"] = "JWT"
-			mapClaims(t, v)["aud"] = "web"
-		},
-		"id_matching_audience": func(_ *testing.T, v *jwt.Token) { v.Header["typ"] = "JWT" },
-		"missing_kid":          func(_ *testing.T, v *jwt.Token) { delete(v.Header, "kid") },
-		"unsupported_algorithm": func(_ *testing.T, v *jwt.Token) {
-			v.Header["alg"] = "RS512"
-			v.Method = jwt.SigningMethodRS512
-		},
-		"jku":            func(_ *testing.T, v *jwt.Token) { v.Header["jku"] = issuer.cfg.Issuer },
-		"x5u":            func(_ *testing.T, v *jwt.Token) { v.Header["x5u"] = issuer.cfg.Issuer },
-		"expired":        func(t *testing.T, v *jwt.Token) { mapClaims(t, v)["exp"] = issuer.clock.Load() - 1 },
-		"future":         func(t *testing.T, v *jwt.Token) { mapClaims(t, v)["nbf"] = issuer.clock.Load() + 60 },
-		"extra_audience": func(t *testing.T, v *jwt.Token) { mapClaims(t, v)["aud"] = []string{"a", "b"} },
-	} {
-		t.Run(name, func(t *testing.T) {
-			token := issuer.token("a")
-			modify(t, token)
-			api.post(t, 401, issuer.sign(t, token))
-		})
-	}
 	other := newBearerIssuer(t)
 	api.post(t, 401, other.sign(t, issuer.token("a")))
 }

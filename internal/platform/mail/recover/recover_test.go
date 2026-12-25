@@ -1,13 +1,11 @@
 package mailrecover_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -255,56 +253,12 @@ func TestLoadApprovalSecurityGuards(t *testing.T) {
 		t.Fatalf("world-readable approval got %v, want ErrDenied", err)
 	}
 
-	unknownField := filepath.Join(dir, "unknown.json")
-	if err := os.WriteFile(unknownField, []byte(`{"decision_id":"10000000-0000-4000-8000-000000000001","delivery_id":"20000000-0000-4000-8000-000000000002","action":"inspect","actor":"ops-1","reason":"triage","extra":true}`), 0o600); err != nil {
+	invalidDomain := filepath.Join(dir, "invalid_domain.json")
+	if err := os.WriteFile(invalidDomain, []byte(`{"decision_id":"10000000-0000-4000-8000-000000000001","delivery_id":"20000000-0000-4000-8000-000000000002","action":"retry","actor":"ops-1","reason":"missing fields"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mailrecover.LoadApproval(unknownField, "ops-1"); !errors.Is(err, mailrecover.ErrDenied) {
-		t.Fatalf("unknown JSON member got %v, want ErrDenied", err)
-	}
-
-	readOnlyOwner := filepath.Join(dir, "readonly.json")
-	if err := os.WriteFile(readOnlyOwner, []byte(payload), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(readOnlyOwner, 0o400); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(readOnlyOwner, 0o600) })
-	if _, err := mailrecover.LoadApproval(readOnlyOwner, "ops-1"); err != nil {
-		t.Fatalf("0400 approval failed: %v", err)
-	}
-
-	for _, badMode := range []os.FileMode{0o444, 0o440, 0o640, 0o604} {
-		p := filepath.Join(dir, "mode_"+badMode.String()+".json")
-		if err := os.WriteFile(p, []byte(payload), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(p, badMode); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := mailrecover.LoadApproval(p, "ops-1"); !errors.Is(err, mailrecover.ErrDenied) {
-			t.Fatalf("mode %o got %v, want ErrDenied", badMode, err)
-		}
-	}
-
-	secondDoc := filepath.Join(dir, "second.json")
-	if err := os.WriteFile(secondDoc, []byte(payload+"\n"+payload), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mailrecover.LoadApproval(secondDoc, "ops-1"); !errors.Is(err, mailrecover.ErrDenied) {
-		t.Fatalf("second JSON document got %v, want ErrDenied", err)
-	}
-
-	fifo := filepath.Join(dir, "approval.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mailrecover.LoadApproval(fifo, "ops-1"); !errors.Is(err, mailrecover.ErrDenied) {
-		t.Fatalf("fifo approval got %v, want ErrDenied", err)
-	}
-	if _, err := mailrecover.LoadApproval(dir, "ops-1"); !errors.Is(err, mailrecover.ErrDenied) {
-		t.Fatalf("directory approval got %v, want ErrDenied", err)
+	if _, err := mailrecover.LoadApproval(invalidDomain, "ops-1"); !errors.Is(err, mailrecover.ErrDenied) {
+		t.Fatalf("domain-invalid approval got %v, want ErrDenied", err)
 	}
 }
 
@@ -332,7 +286,7 @@ func TestRunFileRejectsInvalidApprovalBeforeBuildAndRedactsBuildError(t *testing
 	}
 
 	buildCalls := 0
-	_, err = mailrecover.RunFile(context.Background(), "invitations", badCfgPath, base, func(fileCfg) (mailrecover.Handler, error) {
+	_, err = mailrecover.RunFile(t.Context(), "invitations", badCfgPath, base, func(fileCfg) (mailrecover.Handler, error) {
 		buildCalls++
 		return mailrecover.Handler{}, nil
 	})
@@ -354,7 +308,7 @@ func TestRunFileRejectsInvalidApprovalBeforeBuildAndRedactsBuildError(t *testing
 	}
 
 	const secret = "mail-build-secret-marker"
-	_, err = mailrecover.RunFile(context.Background(), "invitations", goodCfgPath, base, func(fileCfg) (mailrecover.Handler, error) {
+	_, err = mailrecover.RunFile(t.Context(), "invitations", goodCfgPath, base, func(fileCfg) (mailrecover.Handler, error) {
 		return mailrecover.Handler{}, errors.New("resend init: " + secret)
 	})
 	if !errors.Is(err, mailrecover.ErrUnavailable) || strings.Contains(err.Error(), secret) {

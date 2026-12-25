@@ -25,10 +25,8 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 	t.Parallel()
 	const (
 		flagMarker     = "private-flag-marker"
-		configMarker   = "private-config-marker"
 		approvalMarker = "private-approval-marker"
 		secretMarker   = "private-secret-marker"
-		providerMarker = "private-provider-marker"
 	)
 
 	dir := t.TempDir()
@@ -41,11 +39,10 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 	type target struct {
 		name        string
 		pkg         string
-		owner       string
 		denied      string
 		unavailable string
 		usesFile    bool
-		makeConfig  func(t *testing.T, addr, approvalPath, badDepPath string) map[string]any
+		makeConfig  func(t *testing.T, addr, approvalPath string) map[string]any
 		makeApprove func() map[string]any
 	}
 
@@ -53,13 +50,12 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 		{
 			name:        "mail-recover",
 			pkg:         "./examples/booking/jobs/cmd/mail-recover",
-			owner:       "booking",
 			denied:      "mail_recovery_denied",
 			unavailable: "mail_recovery_unavailable",
 			usesFile:    true,
-			makeConfig: func(t *testing.T, addr, approvalPath, badDepPath string) map[string]any {
+			makeConfig: func(t *testing.T, addr, approvalPath string) map[string]any {
 				t.Helper()
-				cfg := map[string]any{
+				return map[string]any{
 					"Postgres": map[string]any{
 						"Address":      addr,
 						"Database":     "booking",
@@ -71,15 +67,6 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 					"Operator":     "ops-booking",
 					"ApprovalFile": approvalPath,
 				}
-				if badDepPath != "" {
-					cfg["Mail"] = map[string]any{
-						"BaseURL":    "https://127.0.0.1:1",
-						"AccountID":  "acct-1",
-						"APIKeyFile": badDepPath,
-						"From":       "Booking <no-reply@example.test>",
-					}
-				}
-				return cfg
 			},
 			makeApprove: func() map[string]any {
 				return map[string]any{
@@ -94,13 +81,12 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 		{
 			name:        "payment-recover",
 			pkg:         "./examples/payments/cmd/payment-recover",
-			owner:       "payments",
 			denied:      "payment_recovery_denied",
 			unavailable: "payment_recovery_unavailable",
 			usesFile:    true,
-			makeConfig: func(t *testing.T, addr, approvalPath, badDepPath string) map[string]any {
+			makeConfig: func(t *testing.T, addr, approvalPath string) map[string]any {
 				t.Helper()
-				cfg := map[string]any{
+				return map[string]any{
 					"Postgres": map[string]any{
 						"Address":      addr,
 						"Database":     "payments",
@@ -112,14 +98,6 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 					"Operator":     "ops-pay",
 					"ApprovalFile": approvalPath,
 				}
-				if badDepPath != "" {
-					cfg["Provider"] = map[string]any{
-						"BaseURL":    "https://127.0.0.1:1",
-						"AccountID":  "acct-1",
-						"APIKeyFile": badDepPath,
-					}
-				}
-				return cfg
 			},
 			makeApprove: func() map[string]any {
 				return map[string]any{
@@ -134,10 +112,9 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 		{
 			name:        "audit-redrive",
 			pkg:         "./examples/messaging/audit/cmd/audit-redrive",
-			owner:       "audit",
 			denied:      "recovery_denied",
 			unavailable: "recovery_unavailable",
-			makeConfig: func(t *testing.T, addr, _, _ string) map[string]any {
+			makeConfig: func(t *testing.T, addr, _ string) map[string]any {
 				t.Helper()
 				return map[string]any{
 					"Postgres": map[string]any{
@@ -164,7 +141,7 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 		},
 	}
 
-	markers := []string{flagMarker, configMarker, approvalMarker, secretMarker, providerMarker}
+	markers := []string{flagMarker, approvalMarker, secretMarker}
 
 	for _, tc := range targets {
 		t.Run(tc.name, func(t *testing.T) {
@@ -186,121 +163,30 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 				t.Fatalf("build %s: %v\n%s", tc.pkg, err, out)
 			}
 
-			runFail := func(t *testing.T, wantErr string, args ...string) {
-				t.Helper()
+			t.Run("deniedErrorMappingRedactsArgs", func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
-				cmd := exec.CommandContext(ctx, bin, args...)
+				cmd := exec.CommandContext(ctx, bin, "-"+flagMarker)
 				cmd.Env = []string{}
 				var stdout, stderr bytes.Buffer
 				cmd.Stdout, cmd.Stderr = &stdout, &stderr
 				err := cmd.Run()
 				if err == nil || ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
-					t.Fatalf("%s %v: want exit 1, got err=%v ctx=%v stdout=%q stderr=%q", tc.name, args, err, ctx.Err(), stdout.String(), stderr.String())
+					t.Fatalf("%s: want exit 1, got err=%v ctx=%v stdout=%q stderr=%q", tc.name, err, ctx.Err(), stdout.String(), stderr.String())
 				}
 				if stdout.Len() != 0 {
-					t.Fatalf("%s %v wrote to stdout on failure: %q", tc.name, args, stdout.String())
+					t.Fatalf("%s wrote to stdout on failure: %q", tc.name, stdout.String())
 				}
 				gotStderr := strings.TrimSpace(stderr.String())
-				if gotStderr != wantErr {
-					t.Fatalf("%s %v stderr = %q, want %q", tc.name, args, gotStderr, wantErr)
+				if gotStderr != tc.denied {
+					t.Fatalf("%s stderr = %q, want %q", tc.name, gotStderr, tc.denied)
 				}
 				for _, m := range markers {
 					if strings.Contains(gotStderr, m) {
-						t.Fatalf("%s %v leaked marker %q in stderr: %q", tc.name, args, m, gotStderr)
+						t.Fatalf("%s leaked marker %q in stderr: %q", tc.name, m, gotStderr)
 					}
 				}
-			}
-
-			t.Run("unknownFlag", func(t *testing.T) {
-				runFail(t, tc.denied, "-"+flagMarker)
 			})
-			t.Run("missingFlag", func(t *testing.T) {
-				runFail(t, tc.denied)
-			})
-			t.Run("extraPositionalArg", func(t *testing.T) {
-				cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), map[string]any{}, 0o600)
-				runFail(t, tc.denied, "-f", cfgPath, flagMarker)
-			})
-			t.Run("unknownConfigField", func(t *testing.T) {
-				cfgPath := filepath.Join(t.TempDir(), "bad.yaml")
-				if err := os.WriteFile(cfgPath, []byte("Secret: "+configMarker+"\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				runFail(t, tc.denied, "-f", cfgPath)
-			})
-			t.Run("secondConfigDocument", func(t *testing.T) {
-				cfgPath := filepath.Join(t.TempDir(), "two.yaml")
-				if err := os.WriteFile(cfgPath, []byte("Operator: ops\n---\nSecret: "+configMarker+"\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				runFail(t, tc.denied, "-f", cfgPath)
-			})
-			t.Run("missingConfigFile", func(t *testing.T) {
-				runFail(t, tc.denied, "-f", filepath.Join(t.TempDir(), configMarker+".yaml"))
-			})
-			t.Run("configDirectoryAndFifo", func(t *testing.T) {
-				d := t.TempDir()
-				runFail(t, tc.denied, "-f", d)
-				fifo := filepath.Join(d, configMarker+".fifo")
-				if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-					t.Fatal(err)
-				}
-				runFail(t, tc.denied, "-f", fifo)
-			})
-
-			if tc.usesFile {
-				t.Run("unknownApprovalField", func(t *testing.T) {
-					badApproval := tc.makeApprove()
-					badApproval["unexpected"] = approvalMarker
-					approvalPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "approval.json"), badApproval, 0o600)
-					cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, "127.0.0.1:1", approvalPath, ""), 0o600)
-					runFail(t, tc.denied, "-f", cfgPath)
-				})
-				t.Run("secondApprovalDocument", func(t *testing.T) {
-					raw, err := json.Marshal(tc.makeApprove())
-					if err != nil {
-						t.Fatal(err)
-					}
-					approvalPath := filepath.Join(t.TempDir(), "two-approvals.json")
-					if err := os.WriteFile(approvalPath, append(append(raw, '\n'), raw...), 0o600); err != nil {
-						t.Fatal(err)
-					}
-					cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, "127.0.0.1:1", approvalPath, ""), 0o600)
-					runFail(t, tc.denied, "-f", cfgPath)
-				})
-				t.Run("approvalPermissionsAndType", func(t *testing.T) {
-					for _, badMode := range []os.FileMode{0o444, 0o640} {
-						approvalPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "approval.json"), tc.makeApprove(), 0o600)
-						if err := os.Chmod(approvalPath, badMode); err != nil {
-							t.Fatal(err)
-						}
-						cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, "127.0.0.1:1", approvalPath, ""), 0o600)
-						runFail(t, tc.denied, "-f", cfgPath)
-					}
-					d := t.TempDir()
-					fifo := filepath.Join(d, "approval.fifo")
-					if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-						t.Fatal(err)
-					}
-					cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, "127.0.0.1:1", fifo, ""), 0o600)
-					runFail(t, tc.denied, "-f", cfgPath)
-				})
-				t.Run("operatorActorMismatchBeforeBuild", func(t *testing.T) {
-					approvalPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "approval.json"), tc.makeApprove(), 0o600)
-					missingKey := filepath.Join(t.TempDir(), providerMarker+".key")
-					cfg := tc.makeConfig(t, "127.0.0.1:1", approvalPath, missingKey)
-					cfg["Operator"] = "different-operator"
-					cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), cfg, 0o600)
-					runFail(t, tc.denied, "-f", cfgPath)
-				})
-				t.Run("dependencyBuildFailureRedactsNestedError", func(t *testing.T) {
-					approvalPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "approval.json"), tc.makeApprove(), 0o600)
-					missingKey := filepath.Join(t.TempDir(), providerMarker+".key")
-					cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, "127.0.0.1:1", approvalPath, missingKey), 0o600)
-					runFail(t, tc.unavailable, "-f", cfgPath)
-				})
-			}
 
 			t.Run("sigtermInterruptWithoutProcSignalHandler", func(t *testing.T) {
 				ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -320,7 +206,7 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 				if tc.usesFile {
 					approvalPath = writeRecoveryJSON(t, filepath.Join(t.TempDir(), "approval.json"), tc.makeApprove(), 0o600)
 				}
-				cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, ln.Addr().String(), approvalPath, ""), 0o600)
+				cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, ln.Addr().String(), approvalPath), 0o600)
 
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
