@@ -51,6 +51,7 @@ func testSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout(t *testing.T) {
 	expect(t, peer, get(path), 400)
 	expect(t, peer, get(path+"&error=denied", binding), 400)
 	expect(t, peer, get("https://outside.invalid"+path, binding), 400)
+	expect(t, peer, get("http://app.example.com"+path, binding), 400)
 	loginLoc, loginBinding := begin(t, peer)
 	loginState := parse(t, loginLoc).Query().Get("state")
 	expect(t, peer, get("/auth/signed-out?state="+url.QueryEscape(loginState), loginBinding), 400)
@@ -546,4 +547,91 @@ func testBackchannelBodyTimeoutReturns408(t *testing.T) {
 	if !strings.Contains(logs.String(), `"outcome":"timeout"`) {
 		t.Fatalf("expected timeout outcome in logs: %s", logs.String())
 	}
+}
+
+func testRevokeAuthEscapesSpecialClientSecret(t *testing.T) {
+	f := setup(t)
+	c := f.login(t, "device-a")
+	wantRefresh := f.idp.Latest().Refresh
+	const specialSecret = "sec+ret/with=chars&more"
+	f.cfg.ClientSecret = specialSecret
+	replica := f.replica(t)
+	var sawRevoke bool
+	f.idp.Revoke(func(w http.ResponseWriter, r *http.Request) {
+		sawRevoke = true
+		rawUser, rawPass, ok := r.BasicAuth()
+		if !ok {
+			t.Error("missing Basic auth header on refresh revocation")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		wantEscapedPass := url.QueryEscape(specialSecret)
+		if rawUser != url.QueryEscape(f.cfg.ClientID) || rawPass != wantEscapedPass {
+			t.Errorf("Basic auth got (%q, %q), want escaped (%q, %q)", rawUser, rawPass, url.QueryEscape(f.cfg.ClientID), wantEscapedPass)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		decodedPass, err := url.QueryUnescape(rawPass)
+		if err != nil || decodedPass != specialSecret {
+			t.Errorf("unescaped client secret = (%q, %v), want %q", decodedPass, err, specialSecret)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.PostFormValue("token") != wantRefresh || r.PostFormValue("token_type_hint") != "refresh_token" {
+			t.Errorf("unexpected revoke form: token=%q hint=%q", r.PostFormValue("token"), r.PostFormValue("token_type_hint"))
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	logs := logtest.NewCollector(t)
+	expect(t, replica, post(logout, c, "", ""), http.StatusNoContent)
+	if !sawRevoke {
+		t.Fatal("logout did not call provider revocation endpoint")
+	}
+	if !strings.Contains(logs.String(), `"action":"revocation"`) || !strings.Contains(logs.String(), `"outcome":"accepted"`) {
+		t.Fatalf("missing accepted revocation log: %s", logs.String())
+	}
+	f.count(t, "SELECT count(*) FROM identity_sessions", 0)
+}
+
+func testLogoutRejectsAmbiguousCredentials(t *testing.T) {
+	f := setup(t)
+	c := f.login(t, "device-a")
+	other := f.login(t, "device-b")
+	for _, path := range []string{logout, sso} {
+		t.Run(path, func(t *testing.T) {
+			dup := post(path, c, "", "")
+			dup.AddCookie(other)
+			expect(t, f.api, dup, http.StatusUnauthorized)
+
+			empty := post(path, &http.Cookie{Name: "__Host-session", Value: ""}, "", "")
+			expect(t, f.api, empty, http.StatusUnauthorized)
+
+			withAuth := post(path, c, "", "")
+			withAuth.Header.Set("Authorization", "Bearer "+f.idp.Latest().Access)
+			expect(t, f.api, withAuth, http.StatusUnauthorized)
+
+			csrf(t, f.api, c)
+			csrf(t, f.api, other)
+		})
+	}
+	f.count(t, "SELECT count(*) FROM identity_sessions", 2)
+}
+
+func testBackchannelLogoutReturns503WhenJWKSUnavailable(t *testing.T) {
+	f := setup(t)
+	c := f.login(t, "device-a")
+	token := f.idp.SignLogout(t, nil)
+	cold := f.replica(t)
+
+	f.idp.Down(true)
+	defer f.idp.Down(false)
+	expect(t, cold, notice(token), http.StatusServiceUnavailable)
+	f.idp.Advance(2 * time.Minute)
+	expect(t, f.api, notice(token), http.StatusServiceUnavailable)
+	f.count(t, "SELECT count(*) FROM identity_sessions", 1)
+
+	f.idp.Down(false)
+	expect(t, cold, notice(token), http.StatusOK)
+	expect(t, f.api, get(session, c), http.StatusUnauthorized)
+	f.count(t, "SELECT count(*) FROM identity_sessions", 0)
 }

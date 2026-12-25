@@ -4,6 +4,7 @@ package projection_test
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"testing"
 	"time"
@@ -13,6 +14,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
+	js "github.com/nats-io/nats.go/jetstream"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/messaging/internal/drafted"
@@ -20,6 +25,8 @@ import (
 	"example.com/backend/examples/messaging/projection"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/outbox/record"
+	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -39,8 +46,13 @@ func check(t *testing.T, err error) {
 
 func message(t *testing.T, draft string, revision int64, quantity int32) event.Message {
 	t.Helper()
+	return messageWithProduct(t, draft, "81254c63-9f7d-46c1-8134-479092e76ebb", revision, quantity)
+}
+
+func messageWithProduct(t *testing.T, draft, product string, revision int64, quantity int32) event.Message {
+	t.Helper()
 	payload := &v1.OrderDrafted{
-		DraftId: draft, ProductId: "81254c63-9f7d-46c1-8134-479092e76ebb", Quantity: new(quantity),
+		DraftId: draft, ProductId: product, Quantity: new(quantity),
 		Currency: "USD", AmountMinor: new(120 * int64(quantity)), OfferRevision: proto.Int64(8),
 	}
 	id := uuid.NewV7()
@@ -204,4 +216,147 @@ func TestProjectionContinuation(t *testing.T) {
 		AND (SELECT count(*) FROM app.river_job)=2
 		AND (SELECT stream_sequence=4 AND original_payload=$1 AND failure_code='conflict'
 		     FROM app.inbox_quarantine)`, third.Data)
+}
+
+func TestProjectionAuthorizeRejectsUnauthorized(t *testing.T) {
+	ctx := t.Context()
+	cluster := db(t)
+	pool, store := worker(t, cluster.Config("projection_worker"))
+	admin, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
+	check(t, err)
+	defer admin.Close(ctx)
+
+	first := message(t, entity, 1, 2)
+	d := inbox.Delivery{Message: first, LogicalConsumer: logical, Stream: "ORDERS", Generation: "test", Sequence: 1}
+	check(t, inbox.Process(ctx, pool, d, store.Apply))
+
+	var jobID int64
+	var rawArgs []byte
+	check(t, admin.QueryRow(ctx, `SELECT id, args FROM app.river_job WHERE queue=$1`, outbox.Queue).Scan(&jobID, &rawArgs))
+	var validPub outbox.PublishEventV1
+	check(t, json.Unmarshal(rawArgs, &validPub))
+	check(t, store.Authorize(ctx, jobID, validPub))
+
+	appliedBinding := event.Binding{
+		Subject: "projection.applied.v1",
+		Source:  "urn:example:projection",
+		Type:    "example.projection.applied.v1",
+		Schema:  "urn:example:orders:drafted:v1",
+	}
+	tamperedMsg, err := appliedBinding.Encode(validPub.EventID, entity, 1, time.Now().UTC(), []byte("tampered"))
+	check(t, err)
+	tamperedPub, err := outbox.New("PROJECTIONS", tamperedMsg)
+	check(t, err)
+
+	wrongSubjectMsg, err := drafted.Encode(validPub.EventID, time.Now().UTC(), &v1.OrderDrafted{
+		DraftId: entity, ProductId: "81254c63-9f7d-46c1-8134-479092e76ebb", Quantity: proto.Int32(2),
+		Currency: "USD", AmountMinor: proto.Int64(240), OfferRevision: proto.Int64(8),
+	})
+	check(t, err)
+	wrongSubjectPub, err := outbox.New("PROJECTIONS", wrongSubjectMsg)
+	check(t, err)
+
+	unknownEventMsg, err := appliedBinding.Encode(uuid.NewV7().String(), entity, 1, time.Now().UTC(), first.Data)
+	check(t, err)
+	unknownEventPub, err := outbox.New("PROJECTIONS", unknownEventMsg)
+	check(t, err)
+
+	wrongDestPub := validPub
+	wrongDestPub.Destination = "ORDERS"
+
+	relayWorker := &relay.Worker{
+		Authorize: store.Authorize,
+		Publish: func(context.Context, string, *nats.Msg) (*js.PubAck, error) {
+			t.Fatal("unauthorized publication reached publisher")
+			return nil, nil
+		},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		jobID   int64
+		pub     outbox.PublishEventV1
+		wantErr error
+	}{
+		{"wrong_destination", jobID + 9999, wrongDestPub, outbox.ErrInvalid},
+		{"wrong_subject", jobID + 9999, wrongSubjectPub, outbox.ErrInvalid},
+		{"tampered_binding", jobID, tamperedPub, outbox.ErrInvalid},
+		{"unknown_job_id", jobID + 9999, validPub, pgx.ErrNoRows},
+		{"unknown_event_id", jobID, unknownEventPub, pgx.ErrNoRows},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := store.Authorize(ctx, tc.jobID, tc.pub); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Authorize(%s) = %v, want %v", tc.name, err, tc.wantErr)
+			}
+			job := &river.Job[outbox.PublishEventV1]{
+				JobRow: &rivertype.JobRow{ID: tc.jobID, Queue: outbox.Queue},
+				Args:   tc.pub,
+			}
+			if err := relayWorker.Work(ctx, job); !errors.Is(err, relay.ErrNotAuthorized) {
+				t.Fatalf("relay.Work(%s) = %v, want ErrNotAuthorized", tc.name, err)
+			}
+		})
+	}
+
+	_, err = admin.Exec(ctx, `UPDATE app.projection_changes
+		SET status='conflict', continuation_id=NULL, publication_job_id=NULL, publication_binding=NULL
+		WHERE publication_job_id=$1`, jobID)
+	check(t, err)
+	if err := store.Authorize(ctx, jobID, validPub); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("Authorize non-applied change = %v, want pgx.ErrNoRows", err)
+	}
+	job := &river.Job[outbox.PublishEventV1]{
+		JobRow: &rivertype.JobRow{ID: jobID, Queue: outbox.Queue},
+		Args:   validPub,
+	}
+	if err := relayWorker.Work(ctx, job); !errors.Is(err, relay.ErrNotAuthorized) {
+		t.Fatalf("relay.Work non-applied change = %v, want ErrNotAuthorized", err)
+	}
+}
+
+func TestProjectionProductIDMismatchQuarantined(t *testing.T) {
+	ctx := t.Context()
+	cluster := db(t)
+	pool, store := worker(t, cluster.Config("projection_worker"))
+	const (
+		product1 = "81254c63-9f7d-46c1-8134-479092e76ebb"
+		product2 = "f67b0859-0f61-4d4a-9498-2065ce0a5874"
+	)
+
+	t.Run("in_order", func(t *testing.T) {
+		rev1 := messageWithProduct(t, entity, product1, 1, 2)
+		rev2 := messageWithProduct(t, entity, product2, 2, 3)
+		check(t, inbox.Process(ctx, pool, inbox.Delivery{
+			Message: rev1, LogicalConsumer: logical, Stream: "ORDERS", Generation: "test", Sequence: 1,
+		}, store.Apply))
+		if err := inbox.Process(ctx, pool, inbox.Delivery{
+			Message: rev2, LogicalConsumer: logical, Stream: "ORDERS", Generation: "test", Sequence: 2,
+		}, store.Apply); !errors.Is(err, inbox.ErrQuarantined) {
+			t.Fatalf("mismatched product_id rev 2 = %v, want ErrQuarantined", err)
+		}
+		inspect(t, cluster, `SELECT (SELECT revision=1 AND product_id=$1 AND quantity=2 FROM app.projection WHERE entity=$2)
+			AND (SELECT count(*)=1 FROM app.inbox WHERE ce_subject=$2::text)
+			AND (SELECT count(*)=1 FROM app.river_job)
+			AND (SELECT failure_code='conflict' AND stream_sequence=2 FROM app.inbox_quarantine WHERE event_id=$3)`,
+			product1, entity, event.ExtractID(rev2))
+	})
+
+	t.Run("out_of_order_repair", func(t *testing.T) {
+		rev1 := messageWithProduct(t, other, product1, 1, 2)
+		rev2 := messageWithProduct(t, other, product2, 2, 3)
+		check(t, inbox.Process(ctx, pool, inbox.Delivery{
+			Message: rev2, LogicalConsumer: logical, Stream: "ORDERS", Generation: "test", Sequence: 3,
+		}, store.Apply))
+		check(t, inbox.Process(ctx, pool, inbox.Delivery{
+			Message: rev1, LogicalConsumer: logical, Stream: "ORDERS", Generation: "test", Sequence: 4,
+		}, store.Apply))
+		if repaired, err := store.Repair(ctx, logical); err != nil || !repaired {
+			t.Fatalf("Repair mismatched product_id = (repaired=%v, err=%v), want (true, nil)", repaired, err)
+		}
+		inspect(t, cluster, `SELECT (SELECT revision=1 AND product_id=$1 AND quantity=2 FROM app.projection WHERE entity=$2)
+			AND (SELECT status='conflict' FROM app.projection_changes WHERE event_id=$3)
+			AND NOT EXISTS (SELECT FROM app.inbox WHERE event_id=$3)
+			AND (SELECT failure_code='conflict' AND stream_sequence=3 FROM app.inbox_quarantine WHERE event_id=$3)`,
+			product1, other, event.ExtractID(rev2))
+	})
 }

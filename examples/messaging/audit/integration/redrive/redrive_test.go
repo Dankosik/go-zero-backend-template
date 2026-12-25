@@ -162,6 +162,58 @@ func TestRedriveDisposition(t *testing.T) {
 			AND NOT EXISTS (SELECT FROM app.inbox) AND NOT EXISTS (SELECT FROM app.audit_entry)
 			AND (SELECT result='rolled_back' FROM app.inbox_recovery WHERE decision_id=$1)
 			FROM app.inbox_quarantine WHERE quarantine_id=$2`, approval.ID, approval.CaseID)
+		_, err = admin.Exec(ctx, `DROP TRIGGER skip_closure ON app.inbox_quarantine`)
+		check(t, err)
+	})
+	t.Run("mismatched audit outcome", func(t *testing.T) {
+		admin, err := pgx.Connect(ctx, cluster.AdminDSN("audit"))
+		check(t, err)
+		defer admin.Close(ctx)
+		d := delivery(t, 5)
+		check(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return audit.Apply(ctx, tx, d) }))
+		d.Sequence = 6
+		unknown := capture(t, pool, d, inbox.Missing)
+		_, err = admin.Exec(ctx, `CREATE FUNCTION app.interrupt_quarantine_commit() RETURNS trigger LANGUAGE plpgsql
+			AS $$ BEGIN RAISE SQLSTATE '40003'; END $$;
+			CREATE CONSTRAINT TRIGGER interrupt_quarantine_commit AFTER UPDATE ON app.inbox_quarantine
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+			WHEN (NEW.resolution_state='resolved_redriven') EXECUTE FUNCTION app.interrupt_quarantine_commit()`)
+		check(t, err)
+		if _, err := redrive.Run(ctx, pool, unknown, audit); !errors.Is(err, inbox.ErrUncertain) {
+			t.Fatalf("commit error: %v", err)
+		}
+		_, err = admin.Exec(ctx, `DROP TRIGGER interrupt_quarantine_commit ON app.inbox_quarantine`)
+		check(t, err)
+		_, err = admin.Exec(ctx, `UPDATE app.audit_entry SET quantity=quantity+1, amount_minor=amount_minor+100
+			WHERE logical_consumer=$1 AND event_id=$2`, d.LogicalConsumer, d.Message.Header["ce-id"][0])
+		check(t, err)
+
+		rec := unknown
+		rec.ID, rec.AttemptID, rec.Action, rec.Budget = uuid.New().String(), unknown.ID, "reconcile", 0
+		if _, err := redrive.Run(ctx, pool, rec, audit); !errors.Is(err, redrive.ErrDenied) {
+			t.Fatalf("reconcile mismatched audit outcome: %v, want ErrDenied", err)
+		}
+		verify(t, pool, `SELECT resolution_state='investigating'
+			AND (SELECT result='conflict' AND finished_at IS NOT NULL FROM app.inbox_recovery WHERE decision_id=$1)
+			AND (SELECT result='refused' AND finished_at IS NOT NULL FROM app.inbox_recovery WHERE decision_id=$2)
+			FROM app.inbox_quarantine WHERE quarantine_id=$3`, unknown.ID, rec.ID, unknown.CaseID)
+
+		retry := unknown
+		retry.ID = uuid.New().String()
+		if _, err := redrive.Run(ctx, pool, retry, audit); !errors.Is(err, redrive.ErrDenied) {
+			t.Fatalf("redrive mismatched audit outcome: %v, want ErrDenied", err)
+		}
+		verify(t, pool, `SELECT resolution_state='investigating'
+			AND (SELECT result='refused' AND finished_at IS NOT NULL FROM app.inbox_recovery WHERE decision_id=$1)
+			FROM app.inbox_quarantine WHERE quarantine_id=$2`, retry.ID, unknown.CaseID)
+
+		discard := unknown
+		discard.ID, discard.Action, discard.Budget, discard.Dependents, discard.Reason = uuid.New().String(), "discard", 0, "audit repaired", "mismatched audit entry confirmed"
+		report, err := redrive.Run(ctx, pool, discard, audit)
+		check(t, err)
+		if report.State != "resolved_discarded" {
+			t.Fatalf("discard after conflict: %+v", report)
+		}
 	})
 }
 

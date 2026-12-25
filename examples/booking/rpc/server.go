@@ -160,6 +160,7 @@ func (h *Handler) GetReservation(ctx context.Context, req *bookingv1.GetReservat
 }
 
 func rpcError(ctx context.Context, err error) error {
+	aborted := errors.Is(err, postgres.ErrCommitAborted)
 	kind, _ := postgres.Classify(ctx, err)
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown):
@@ -173,15 +174,17 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, idempotency.ErrMismatch):
 		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 		return status.Error(codes.FailedPrecondition, "idempotency_payload_mismatch")
+	case (errors.Is(err, context.Canceled) || kind == postgres.Canceled) && (ctx.Err() != nil || !aborted):
+		return status.Error(codes.Canceled, "canceled")
 	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
 		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceTimeout)
 		delegation.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
-	case errors.Is(err, context.Canceled):
-		return status.Error(codes.Canceled, "canceled")
-	default:
+	case kind == postgres.Unavailable || kind == postgres.Target || aborted:
 		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceUnavailable)
 		delegation.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
+	default:
+		return status.Error(codes.Internal, "internal")
 	}
 }

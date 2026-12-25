@@ -476,6 +476,58 @@ func TestBookingDelegation(t *testing.T) {
 		_, err = owner.Exec(ctx, `DROP TRIGGER trg_fail_bkg_57014 ON reservations; DROP FUNCTION fail_bkg_57014()`)
 		check(t, err)
 
+		portalRPC := bookingv1.NewBookingServiceClient(dialRPC("portal.test"))
+		delegWriteCtx := func() context.Context {
+			tok := provider.SignAccess(t, map[string]any{
+				"sub": "employee", "sid": "sess-b1", "aud": "booking-rpc",
+				"client_id": "booking-portal", "azp": "booking-portal", "scope": "booking.read booking.write",
+			})
+			return metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+tok))
+		}
+
+		_, err = owner.Exec(ctx, `CREATE FUNCTION fail_bkg_unclassified() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'unclassified trigger failure' USING ERRCODE = '23514';
+		END $$;
+		CREATE TRIGGER trg_fail_bkg_unclassified BEFORE INSERT ON reservations
+		FOR EACH ROW EXECUTE FUNCTION fail_bkg_unclassified()`)
+		check(t, err)
+		var unclassifiedTrailer metadata.MD
+		_, unclassifiedErr := portalRPC.CreateReservation(delegWriteCtx(), &bookingv1.CreateReservationRequest{
+			RequestKey: new(uuid.New().String()),
+			Room:       new("R2"),
+		}, grpc.Trailer(&unclassifiedTrailer))
+		if status.Code(unclassifiedErr) != codes.Internal || delegation.Uncommitted(unclassifiedTrailer) {
+			t.Fatalf("unclassified RPC error = %v trailer=%v, want Internal without uncommitted", unclassifiedErr, unclassifiedTrailer)
+		}
+		st, h, body = post(empToken, uuid.New().String(), "R2")
+		checkProblem(st, h, body, http.StatusInternalServerError, "outcome_unknown", resID, "R1")
+		_, err = owner.Exec(ctx, `DROP TRIGGER trg_fail_bkg_unclassified ON reservations; DROP FUNCTION fail_bkg_unclassified()`)
+		check(t, err)
+
+		_, err = owner.Exec(ctx, `ALTER TABLE reservations ALTER CONSTRAINT
+			reservations_customer_id_fkey DEFERRABLE INITIALLY DEFERRED`)
+		check(t, err)
+		holdTx, err := owner.Begin(ctx)
+		check(t, err)
+		_, err = holdTx.Exec(ctx, "SELECT FROM customers WHERE subject = 'employee' FOR UPDATE")
+		check(t, err)
+		var commitTrailer metadata.MD
+		_, commitErr := portalRPC.CreateReservation(delegWriteCtx(), &bookingv1.CreateReservationRequest{
+			RequestKey: new(uuid.New().String()),
+			Room:       new("R2"),
+		}, grpc.Trailer(&commitTrailer))
+		if status.Code(commitErr) != codes.Internal || delegation.Uncommitted(commitTrailer) {
+			_ = holdTx.Rollback(ctx)
+			t.Fatalf("commit-unknown RPC = %v trailer=%v, want Internal without uncommitted", commitErr, commitTrailer)
+		}
+		st, h, body = post(empToken, uuid.New().String(), "R2")
+		checkProblem(st, h, body, http.StatusInternalServerError, "outcome_unknown", resID, "R1")
+		check(t, holdTx.Rollback(ctx))
+		_, err = owner.Exec(ctx, `ALTER TABLE reservations ALTER CONSTRAINT
+			reservations_customer_id_fkey NOT DEFERRABLE`)
+		check(t, err)
+
 		var count int
 		check(t, owner.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&count))
 		if count != 1 {

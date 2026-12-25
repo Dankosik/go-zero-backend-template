@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -381,6 +382,21 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	})
 
 	t.Run("incomplete_history_purged_prefix_and_recreated_stream", func(t *testing.T) {
+		priorAccOb := saveObligation(t, "prior-accepted-purged@example.test")
+		exhaustRelay(t, priorAccOb, func(work context.Context, dst string, m *nats.Msg) (*js.PubAck, error) {
+			if _, err := publisher.Publish(work, dst, m); err != nil {
+				return nil, err
+			}
+			return nil, jetstream.ErrUnconfirmed
+		})
+		priorAccInspect := invokeRepair(t, cfgPath, eventsrepair.Approval{
+			ID: uuid.NewV7().String(), JobID: priorAccOb.jobID, EventID: priorAccOb.eventID,
+			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "record accepted sequence before purge",
+		}, "")
+		if priorAccInspect.AcceptedSeq == 0 || priorAccInspect.NextAction != eventsrepair.NextDisposeAndReconcile {
+			t.Fatalf("expected prior accepted inspect before purge, got %+v", priorAccInspect)
+		}
+
 		purgeOb := saveObligation(t, "purged-history@example.test")
 		exhaustRelay(t, purgeOb, func(context.Context, string, *nats.Msg) (*js.PubAck, error) {
 			return nil, jetstream.ErrUnavailable
@@ -405,6 +421,25 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		}, outboxrepair.ErrHistory.Error())
 
 		check(t, adminStream.Purge(ctx))
+		afterPurgePriorRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
+			ID: uuid.NewV7().String(), JobID: priorAccOb.jobID, EventID: priorAccOb.eventID,
+			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "inspect prior accepted after stream purge",
+		}, "")
+		if afterPurgePriorRep.AcceptedSeq != 0 || afterPurgePriorRep.HistoryComplete ||
+			afterPurgePriorRep.EligibleForRetry || afterPurgePriorRep.NextAction != eventsrepair.NextDisposeAndReconcile {
+			t.Fatalf("priorAccepted veto failed on inspect after purge: %+v", afterPurgePriorRep)
+		}
+		invokeRepair(t, cfgPath, eventsrepair.Approval{
+			ID: uuid.NewV7().String(), JobID: priorAccOb.jobID, EventID: priorAccOb.eventID,
+			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
+			Reason: "priorAccepted must veto retry as ineligible", DependentOutcome: "already accepted before purge",
+		}, outboxrepair.ErrIneligible.Error())
+		invokeRepair(t, cfgPath, eventsrepair.Approval{
+			ID: uuid.NewV7().String(), JobID: priorAccOb.jobID, EventID: priorAccOb.eventID,
+			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionDispose,
+			Reason: "dispose prior accepted after purge", DependentOutcome: "reconciled",
+		}, "")
+
 		emptyPurgeRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
 			ID: uuid.NewV7().String(), JobID: purgeOb.jobID, EventID: purgeOb.eventID,
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "inspect after full purge",
@@ -433,14 +468,16 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		exhaustRelay(t, recreatedOb, func(context.Context, string, *nats.Msg) (*js.PubAck, error) {
 			return nil, jetstream.ErrUnavailable
 		})
-		rescuedOb := saveObligation(t, "rescued-recreated@example.test")
-		softStoppedOb := saveObligation(t, "soft-stopped-recreated@example.test")
 		neverAttemptedOb := saveObligation(t, "never-attempted-recreated@example.test")
 		streamCfg := adminStream.CachedInfo().Config
 		check(t, provisioner.JS.DeleteStream(ctx, contract.Stream))
 		time.Sleep(25 * time.Millisecond)
-		_, err = provisioner.JS.CreateStream(ctx, streamCfg)
+		recreatedStream, err := provisioner.JS.CreateStream(ctx, streamCfg)
 		check(t, err)
+		streamCreatedAt := recreatedStream.CachedInfo().Created
+		time.Sleep(25 * time.Millisecond)
+		rescuedOb := saveObligation(t, "rescued-recreated@example.test")
+		softStoppedOb := saveObligation(t, "soft-stopped-recreated@example.test")
 
 		recreatedRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
 			ID: uuid.NewV7().String(), JobID: recreatedOb.jobID, EventID: recreatedOb.eventID,
@@ -456,12 +493,14 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			Reason: "must refuse retry on recreated stream", DependentOutcome: "unverified",
 		}, outboxrepair.ErrHistory.Error())
 
+		earlierThanStream := streamCreatedAt.Add(-time.Second).UTC()
 		_, err = invAdmin.Exec(ctx, `UPDATE app.river_job
 			SET state='discarded', attempt=2, max_attempts=2,
 				attempted_at=now(), finalized_at=now(),
-				errors=ARRAY[jsonb_build_object('at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'attempt', 1, 'error', 'rescued')]
-			WHERE id=$1`, rescuedOb.jobID)
+				errors=ARRAY[jsonb_build_object('at', $2::text, 'attempt', 1, 'error', 'rescued')]
+			WHERE id=$1`, rescuedOb.jobID, earlierThanStream.Format(time.RFC3339Nano))
 		check(t, err)
+		expect(t, invAdmin, "SELECT created_at > $2 AND attempted_at > $2 FROM app.river_job WHERE id=$1", rescuedOb.jobID, streamCreatedAt)
 		rescuedRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
 			ID: uuid.NewV7().String(), JobID: rescuedOb.jobID, EventID: rescuedOb.eventID,
 			State: "discarded", Attempt: 2, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "rescued multi-attempt across recreated stream",
@@ -476,9 +515,10 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		}, outboxrepair.ErrHistory.Error())
 
 		_, err = invAdmin.Exec(ctx, `UPDATE app.river_job
-			SET state='cancelled', attempt=0, attempted_at=now(), finalized_at=now()
-			WHERE id=$1`, softStoppedOb.jobID)
+			SET state='cancelled', attempt=0, attempted_at=$2, finalized_at=now()
+			WHERE id=$1`, softStoppedOb.jobID, earlierThanStream)
 		check(t, err)
+		expect(t, invAdmin, "SELECT created_at > $2 AND attempted_at < $2 FROM app.river_job WHERE id=$1", softStoppedOb.jobID, streamCreatedAt)
 		softRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
 			ID: uuid.NewV7().String(), JobID: softStoppedOb.jobID, EventID: softStoppedOb.eventID,
 			State: "cancelled", Attempt: 0, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "soft-stopped attempt across recreated stream",
@@ -601,6 +641,76 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			if !errors.Is(err, pgx.ErrTxClosed) || errors.Is(err, outboxrepair.ErrIneligible) || errors.Is(err, outboxrepair.ErrHistory) {
 				t.Fatalf("closed tx got %v, want pgx.ErrTxClosed", err)
 			}
+		})
+
+		t.Run("commit_unknown_after_durable_insert", func(t *testing.T) {
+			commitOb := saveObligation(t, "commit-unknown-repair@example.test")
+			_, err := invAdmin.Exec(ctx, `UPDATE app.river_job SET state='discarded', attempt=1, attempted_at=now(), finalized_at=now() WHERE id=$1`, commitOb.jobID)
+			check(t, err)
+			commitApproval := eventsrepair.Approval{
+				ID: uuid.NewV7().String(), JobID: commitOb.jobID, EventID: commitOb.eventID,
+				State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionDispose,
+				Reason: "dispose with dropped commit reply", DependentOutcome: "manually reconciled",
+			}
+			gate := cluster.Gate(t, "invitations_worker")
+			defer gate.Drop()
+			rawCfg, err := json.Marshal(eventsrepair.Config{
+				Postgres:     gate.Config,
+				JetStream:    brokerSrv.Config(broker.Recovery),
+				Operator:     "ops-invitations",
+				ApprovalFile: approvalPath,
+			})
+			check(t, err)
+			gateCfgPath := filepath.Join(workDir, "repair-gate.json")
+			check(t, os.WriteFile(gateCfgPath, rawCfg, 0o600))
+			rawApp, err := json.Marshal(commitApproval)
+			check(t, err)
+			check(t, os.WriteFile(approvalPath, rawApp, 0o600))
+
+			_, err = invAdmin.Exec(ctx, `CREATE FUNCTION app.pause_repair_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF NEW.approval_id = '`+commitApproval.ID+`'::uuid THEN
+					PERFORM pg_advisory_xact_lock(782);
+				END IF;
+				RETURN NEW;
+			END;
+			$$;
+			CREATE CONSTRAINT TRIGGER pause_repair_commit AFTER INSERT ON app.publication_repair
+				DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.pause_repair_commit();`)
+			check(t, err)
+			defer func() {
+				_, _ = invAdmin.Exec(ctx, "DROP TRIGGER IF EXISTS pause_repair_commit ON app.publication_repair; DROP FUNCTION IF EXISTS app.pause_repair_commit()")
+			}()
+
+			_, err = invAdmin.Exec(ctx, "SELECT pg_advisory_lock(782)")
+			check(t, err)
+			unlock := sync.OnceFunc(func() {
+				cleanup, stop := context.WithTimeout(context.Background(), time.Second)
+				defer stop()
+				_, _ = invAdmin.Exec(cleanup, "SELECT pg_advisory_unlock(782)")
+			})
+			defer unlock()
+
+			cmd := exec.CommandContext(ctx, repairBin, "-f", gateCfgPath)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			check(t, cmd.Start())
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+
+			awaitSQL(t, ctx, invAdmin, `SELECT EXISTS (
+				SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objsubid=1 AND objid=782::oid
+			)`)
+			gate.Hold()
+			unlock()
+			gate.Wait(t)
+			gate.Drop()
+
+			if runErr := <-done; runErr == nil || stdout.Len() != 0 || strings.TrimSpace(stderr.String()) != "publication_repair_commit_unknown" {
+				t.Fatalf("commit-unknown binary = (err=%v stdout=%q stderr=%q), want publication_repair_commit_unknown", runErr, stdout.String(), stderr.String())
+			}
+			expect(t, invAdmin, `SELECT EXISTS (SELECT FROM app.publication_repair WHERE approval_id=$1 AND job_id=$2 AND action='dispose')`, commitApproval.ID, commitOb.jobID)
+			invokeRepair(t, cfgPath, commitApproval, outboxrepair.ErrIneligible.Error())
 		})
 	})
 }

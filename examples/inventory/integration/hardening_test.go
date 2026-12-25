@@ -8,10 +8,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"uuid"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/inventory/internal/stock"
@@ -507,5 +510,388 @@ func TestInventoryHardening(t *testing.T) {
 				w.assertConservation(t, tenant, tc.sku, tc.avail, tc.avail-1)
 			})
 		}
+	})
+
+	t.Run("RepeatableReadUnresolvedAndSerialization", func(t *testing.T) {
+		tenant := uuid.NewV7()
+		actor := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
+		store := stock.Store{DB: w.app, Authorize: allowAuthorizer}
+
+		for _, tc := range []struct {
+			name        string
+			sku         string
+			winnerOut   stock.Outcome
+			contenderOp stock.Outcome
+			sameKey     bool
+		}{
+			{"confirm_tx_same_key_after_confirm", "RR-CFM-SAME", stock.OutcomeConfirmed, stock.OutcomeConfirmed, true},
+			{"confirm_tx_distinct_key_after_confirm", "RR-CFM-DIFF", stock.OutcomeConfirmed, stock.OutcomeConfirmed, false},
+			{"release_tx_same_key_after_release", "RR-REL-SAME", stock.OutcomeReleased, stock.OutcomeReleased, true},
+			{"release_tx_distinct_key_after_release", "RR-REL-DIFF", stock.OutcomeReleased, stock.OutcomeReleased, false},
+			{"release_tx_after_confirm", "RR-REL-CFM", stock.OutcomeConfirmed, stock.OutcomeReleased, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w.seed(t, tenant, tc.sku, 1)
+				orderID := uuid.NewV7()
+				hold, _, err := store.Reserve(ctx, actor, stock.ReserveRequest{
+					OrderID: orderID, SKU: tc.sku, Quantity: 1, Key: uuid.NewV7(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				tx, err := w.app.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = postgres.Rollback(ctx, tx) }()
+				var one int
+				if err := tx.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
+					t.Fatal(err)
+				}
+
+				winnerKey := uuid.NewV7()
+				if tc.winnerOut == stock.OutcomeConfirmed {
+					if _, err := store.Confirm(ctx, actor, stock.DecisionRequest{
+						ReservationID: hold.ID, OrderID: orderID, Key: winnerKey,
+						Reason: stock.ReasonPaymentSettled, EvidenceRef: "rr-win",
+					}); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if _, err := store.Release(ctx, actor, stock.DecisionRequest{
+						ReservationID: hold.ID, OrderID: orderID, Key: winnerKey,
+						Reason: stock.ReasonPaymentDeclined, EvidenceRef: "rr-win",
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				contenderKey := uuid.NewV7()
+				if tc.sameKey {
+					contenderKey = winnerKey
+				}
+				var (
+					dec     stock.Decision
+					changed bool
+				)
+				if tc.contenderOp == stock.OutcomeConfirmed {
+					dec, changed, err = stock.ConfirmTx(ctx, tx, actor, stock.DecisionRequest{
+						ReservationID: hold.ID, OrderID: orderID, Key: contenderKey,
+						Reason: stock.ReasonPaymentSettled, EvidenceRef: "rr-win",
+					}, allowAuthorizer)
+				} else {
+					dec, changed, err = stock.ReleaseTx(ctx, tx, actor, stock.DecisionRequest{
+						ReservationID: hold.ID, OrderID: orderID, Key: contenderKey,
+						Reason: stock.ReasonPaymentDeclined, EvidenceRef: "rr-win",
+					}, allowAuthorizer)
+				}
+				if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != pgerrcode.SerializationFailure || changed || dec != (stock.Decision{}) {
+					t.Fatalf("RepeatableRead %s = (dec=%+v, changed=%v, err=%v), want (zero, false, SQLSTATE 40001)",
+						tc.name, dec, changed, err)
+				}
+				if err := postgres.Rollback(ctx, tx); err != nil {
+					t.Fatal(err)
+				}
+				wantAvail := int64(0)
+				if tc.winnerOut == stock.OutcomeReleased {
+					wantAvail = 1
+				}
+				w.assertConservation(t, tenant, tc.sku, 1, wantAvail)
+			})
+		}
+
+		t.Run("release_tx_concurrent_stock_item_update_serialization_failure", func(t *testing.T) {
+			sku := "RR-REL-SERIAL"
+			w.seed(t, tenant, sku, 2)
+			order1 := uuid.NewV7()
+			hold1, _, err := store.Reserve(ctx, actor, stock.ReserveRequest{
+				OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.NewV7(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			tx, err := w.app.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = postgres.Rollback(ctx, tx) }()
+			var one int
+			if err := tx.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, _, err := store.Reserve(ctx, actor, stock.ReserveRequest{
+				OrderID: uuid.NewV7(), SKU: sku, Quantity: 1, Key: uuid.NewV7(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			_, changed, err := stock.ReleaseTx(ctx, tx, actor, stock.DecisionRequest{
+				ReservationID: hold1.ID, OrderID: order1, Key: uuid.NewV7(),
+				Reason: stock.ReasonPaymentDeclined, EvidenceRef: "rr-serial",
+			}, allowAuthorizer)
+			if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != pgerrcode.SerializationFailure || changed {
+				t.Fatalf("RepeatableRead ReleaseTx concurrent stock_item update = (changed=%v, err=%v), want SQLSTATE 40001", changed, err)
+			}
+			if err := postgres.Rollback(ctx, tx); err != nil {
+				t.Fatal(err)
+			}
+			w.assertConservation(t, tenant, sku, 2, 0)
+		})
+
+		t.Run("reserve_tx_same_key_repeatable_read_serialization_failure", func(t *testing.T) {
+			sku := "RR-RES-SAME"
+			w.seed(t, tenant, sku, 2)
+			req := stock.ReserveRequest{OrderID: uuid.NewV7(), SKU: sku, Quantity: 1, Key: uuid.NewV7()}
+
+			tx, err := w.app.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = postgres.Rollback(ctx, tx) }()
+			var one int
+			if err := tx.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := store.Reserve(ctx, actor, req); err != nil {
+				t.Fatal(err)
+			}
+			res, changed, err := stock.ReserveTx(ctx, tx, actor, req, allowAuthorizer)
+			if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != pgerrcode.SerializationFailure || changed || res != (stock.Reservation{}) {
+				t.Fatalf("RepeatableRead ReserveTx same key = (res=%+v, changed=%v, err=%v), want SQLSTATE 40001", res, changed, err)
+			}
+			if err := postgres.Rollback(ctx, tx); err != nil {
+				t.Fatal(err)
+			}
+			w.assertConservation(t, tenant, sku, 2, 1)
+		})
+
+		t.Run("zero_row_decision_insert_returns_unresolved", func(t *testing.T) {
+			sku := "RR-ZERO-ROW"
+			w.seed(t, tenant, sku, 1)
+			orderID := uuid.NewV7()
+			hold, _, err := store.Reserve(ctx, actor, stock.ReserveRequest{
+				OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.NewV7(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.admin.Exec(ctx, `CREATE FUNCTION app.skip_decision_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN RETURN NULL; END $$;
+				CREATE TRIGGER skip_decision_insert BEFORE INSERT ON app.stock_reservation_decision
+				FOR EACH ROW EXECUTE FUNCTION app.skip_decision_insert()`); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = w.admin.Exec(context.Background(), `DROP TRIGGER IF EXISTS skip_decision_insert ON app.stock_reservation_decision;
+					DROP FUNCTION IF EXISTS app.skip_decision_insert()`)
+			})
+
+			for _, tc := range []struct {
+				name    string
+				confirm bool
+				reason  stock.Reason
+			}{
+				{"confirm_tx", true, stock.ReasonPaymentSettled},
+				{"release_tx", false, stock.ReasonPaymentDeclined},
+			} {
+				tx, err := w.app.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := stock.DecisionRequest{
+					ReservationID: hold.ID, OrderID: orderID, Key: uuid.NewV7(),
+					Reason: tc.reason, EvidenceRef: "zero-row",
+				}
+				var (
+					dec     stock.Decision
+					changed bool
+				)
+				if tc.confirm {
+					dec, changed, err = stock.ConfirmTx(ctx, tx, actor, req, allowAuthorizer)
+				} else {
+					dec, changed, err = stock.ReleaseTx(ctx, tx, actor, req, allowAuthorizer)
+				}
+				_ = postgres.Rollback(ctx, tx)
+				if !errors.Is(err, idempotency.ErrUnresolved) || changed || dec != (stock.Decision{}) {
+					t.Fatalf("zero-row %s = (dec=%+v, changed=%v, err=%v), want (zero, false, ErrUnresolved)",
+						tc.name, dec, changed, err)
+				}
+			}
+			w.assertConservation(t, tenant, sku, 1, 0)
+		})
+	})
+
+	t.Run("AfterHooksFireOnceNeverOnReplay", func(t *testing.T) {
+		tenant := uuid.NewV7()
+		actor := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
+
+		t.Run("after_reserve_sequential_and_race_replay", func(t *testing.T) {
+			sku := "HOOK-RES-REPLAY"
+			w.seed(t, tenant, sku, 2)
+			var calls atomic.Int32
+			var hookResID uuid.UUID
+			hookStore := stock.Store{
+				DB:        w.rrApp,
+				Authorize: allowAuthorizer,
+				AfterReserve: func(hCtx context.Context, tx pgx.Tx, res stock.Reservation) error {
+					var count int
+					if err := tx.QueryRow(hCtx, `SELECT count(*) FROM app.stock_reservation WHERE tenant_id = $1 AND reservation_id = $2`,
+						tenant, res.ID).Scan(&count); err != nil {
+						return err
+					}
+					if count != 1 {
+						return errors.New("reservation missing inside AfterReserve tx")
+					}
+					hookResID = res.ID
+					calls.Add(1)
+					return nil
+				},
+			}
+			req := stock.ReserveRequest{OrderID: uuid.NewV7(), SKU: sku, Quantity: 1, Key: uuid.NewV7()}
+			created, out, err := hookStore.Reserve(ctx, actor, req)
+			if err != nil || out != idempotency.OutcomeCreated || calls.Load() != 1 || hookResID != created.ID {
+				t.Fatalf("fresh Reserve hook: res=%+v out=%q err=%v calls=%d hookID=%s", created, out, err, calls.Load(), hookResID)
+			}
+			replayed, out, err := hookStore.Reserve(ctx, actor, req)
+			if err != nil || out != idempotency.OutcomeReplayed || replayed.ID != created.ID || calls.Load() != 1 {
+				t.Fatalf("sequential Reserve replay hook: res=%+v out=%q err=%v calls=%d", replayed, out, err, calls.Load())
+			}
+
+			var raceCalls atomic.Int32
+			raceStore := stock.Store{
+				DB:        w.rrApp,
+				Authorize: allowAuthorizer,
+				AfterReserve: func(context.Context, pgx.Tx, stock.Reservation) error {
+					raceCalls.Add(1)
+					return nil
+				},
+			}
+			raceReq := stock.ReserveRequest{OrderID: uuid.NewV7(), SKU: sku, Quantity: 1, Key: uuid.NewV7()}
+			var (
+				holderRes stock.Reservation
+				raceRes   stock.Reservation
+				raceOut   idempotency.Outcome
+				raceErr   error
+			)
+			runWhileBlocked(t, func(tx pgx.Tx) {
+				var changed bool
+				var err error
+				holderRes, changed, err = stock.ReserveTx(ctx, tx, actor, raceReq, allowAuthorizer)
+				if err != nil || !changed {
+					t.Fatalf("holder ReserveTx failed: changed=%v err=%v", changed, err)
+				}
+			}, func() {
+				raceRes, raceOut, raceErr = raceStore.Reserve(ctx, actor, raceReq)
+			}, nil, false)
+			if raceErr != nil || raceOut != idempotency.OutcomeReplayedRace || raceRes.ID != holderRes.ID || raceCalls.Load() != 0 {
+				t.Fatalf("race Reserve replay hook: res=%+v out=%q err=%v raceCalls=%d", raceRes, raceOut, raceErr, raceCalls.Load())
+			}
+			w.assertConservation(t, tenant, sku, 2, 0)
+		})
+
+		t.Run("after_decision_sequential_and_race_replay", func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				sku     string
+				outcome stock.Outcome
+				reason  stock.Reason
+			}{
+				{"confirm", "HOOK-DEC-CFM", stock.OutcomeConfirmed, stock.ReasonPaymentSettled},
+				{"release", "HOOK-DEC-REL", stock.OutcomeReleased, stock.ReasonPaymentDeclined},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					w.seed(t, tenant, tc.sku, 2)
+					var calls atomic.Int32
+					var hookDec stock.Decision
+					hookStore := stock.Store{
+						DB:        w.rrApp,
+						Authorize: allowAuthorizer,
+						AfterDecision: func(hCtx context.Context, tx pgx.Tx, dec stock.Decision) error {
+							var count int
+							if err := tx.QueryRow(hCtx, `SELECT count(*) FROM app.stock_reservation_decision
+								WHERE tenant_id = $1 AND reservation_id = $2`, tenant, dec.ReservationID).Scan(&count); err != nil {
+								return err
+							}
+							if count != 1 {
+								return errors.New("decision missing inside AfterDecision tx")
+							}
+							hookDec = dec
+							calls.Add(1)
+							return nil
+						},
+					}
+					order1 := uuid.NewV7()
+					h1, _, err := hookStore.Reserve(ctx, actor, stock.ReserveRequest{
+						OrderID: order1, SKU: tc.sku, Quantity: 1, Key: uuid.NewV7(),
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					req1 := stock.DecisionRequest{
+						ReservationID: h1.ID, OrderID: order1, Key: uuid.NewV7(),
+						Reason: tc.reason, EvidenceRef: "hook-dec-1",
+					}
+					invoke := func(s stock.Store, req stock.DecisionRequest) (stock.Decision, error) {
+						if tc.outcome == stock.OutcomeConfirmed {
+							return s.Confirm(ctx, actor, req)
+						}
+						return s.Release(ctx, actor, req)
+					}
+					dec1, err := invoke(hookStore, req1)
+					if err != nil || dec1.Replayed || calls.Load() != 1 || hookDec != dec1 {
+						t.Fatalf("fresh %s hook: dec=%+v hookDec=%+v err=%v calls=%d", tc.name, dec1, hookDec, err, calls.Load())
+					}
+					replay1, err := invoke(hookStore, req1)
+					if err != nil || !replay1.Replayed || !replay1.DecidedAt.Equal(dec1.DecidedAt) || calls.Load() != 1 {
+						t.Fatalf("sequential %s replay hook: dec=%+v err=%v calls=%d", tc.name, replay1, err, calls.Load())
+					}
+
+					order2 := uuid.NewV7()
+					h2, _, err := hookStore.Reserve(ctx, actor, stock.ReserveRequest{
+						OrderID: order2, SKU: tc.sku, Quantity: 1, Key: uuid.NewV7(),
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					var raceCalls atomic.Int32
+					raceStore := stock.Store{
+						DB:        w.rrApp,
+						Authorize: allowAuthorizer,
+						AfterDecision: func(context.Context, pgx.Tx, stock.Decision) error {
+							raceCalls.Add(1)
+							return nil
+						},
+					}
+					req2 := stock.DecisionRequest{
+						ReservationID: h2.ID, OrderID: order2, Key: uuid.NewV7(),
+						Reason: tc.reason, EvidenceRef: "hook-dec-2",
+					}
+					var (
+						raceDec stock.Decision
+						raceErr error
+					)
+					runWhileBlocked(t, func(tx pgx.Tx) {
+						var changed bool
+						var err error
+						if tc.outcome == stock.OutcomeConfirmed {
+							_, changed, err = stock.ConfirmTx(ctx, tx, actor, req2, allowAuthorizer)
+						} else {
+							_, changed, err = stock.ReleaseTx(ctx, tx, actor, req2, allowAuthorizer)
+						}
+						if err != nil || !changed {
+							t.Fatalf("holder %s tx failed: changed=%v err=%v", tc.name, changed, err)
+						}
+					}, func() {
+						raceDec, raceErr = invoke(raceStore, req2)
+					}, nil, false)
+					if raceErr != nil || !raceDec.Replayed || raceDec.ReservationID != h2.ID || raceCalls.Load() != 0 {
+						t.Fatalf("race %s replay hook: dec=%+v err=%v raceCalls=%d", tc.name, raceDec, raceErr, raceCalls.Load())
+					}
+				})
+			}
+		})
 	})
 }

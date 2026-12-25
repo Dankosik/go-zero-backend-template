@@ -88,6 +88,28 @@ func (c *nthCommitTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data
 
 func (*nthCommitTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+type receiptInsertBarrierTracer struct {
+	target   int32
+	arrivals atomic.Int32
+	release  chan struct{}
+	once     sync.Once
+}
+
+func (b *receiptInsertBarrierTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "INSERT INTO app.request_receipt") {
+		if b.arrivals.Add(1) >= b.target {
+			b.once.Do(func() { close(b.release) })
+		}
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+		}
+	}
+	return ctx
+}
+
+func (*receiptInsertBarrierTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
 func check(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
@@ -153,17 +175,11 @@ func getPayment(t *testing.T, baseURL, paymentID string) (int, svc.PaymentView) 
 	return resp.StatusCode, view
 }
 
-func runWorkerUntil(t *testing.T, ctx context.Context, admin *pgx.Conn, pool *pgxpool.Pool, prov provider.Provider, settleWait time.Duration, cond string, args ...any) {
+func runWorkerWithUntil(t *testing.T, ctx context.Context, admin *pgx.Conn, pool *pgxpool.Pool, w *payworker.Worker, cond string, args ...any) {
 	t.Helper()
 	r := jobs.NewRegistry()
 	r.SetStopBudget(payworker.DefaultSoftStop, payworker.DefaultDrain)
-	jobs.Register(r, payenqueue.Queue, 2, &payworker.Worker{
-		Pool:               pool,
-		Provider:           prov,
-		OnSettledTx:        payworker.RecordFactTx,
-		CallTimeout:        2 * time.Second,
-		DispatchSettleWait: settleWait,
-	})
+	jobs.Register(r, payenqueue.Queue, 2, w)
 	runCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- jobs.Run(runCtx, pool, r) }()
@@ -174,13 +190,24 @@ func runWorkerUntil(t *testing.T, ctx context.Context, admin *pgx.Conn, pool *pg
 	pgtest.AwaitSQL(t, admin, 20*time.Second, 20*time.Millisecond, cond, args...)
 }
 
+func runWorkerUntil(t *testing.T, ctx context.Context, admin *pgx.Conn, pool *pgxpool.Pool, prov provider.Provider, settleWait time.Duration, cond string, args ...any) {
+	t.Helper()
+	runWorkerWithUntil(t, ctx, admin, pool, &payworker.Worker{
+		Pool:               pool,
+		Provider:           prov,
+		OnSettledTx:        payworker.RecordFactTx,
+		CallTimeout:        2 * time.Second,
+		DispatchSettleWait: settleWait,
+	}, cond, args...)
+}
+
 func TestPaymentReconciliationSuite(suiteT *testing.T) {
 	t := suiteT
 	cluster := pgtest.Start(t)
 	cluster.Provision(t, "..", "payments", "app,worker")
 	cluster.Prepare(t, "provider", "app")
 
-	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
 
 	payAdmin, err := pgx.Connect(ctx, cluster.AdminDSN("payments"))
@@ -3055,6 +3082,583 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		if retryResp := postJSON(ctx, abortKey, abortReq); retryResp.Code != http.StatusAccepted {
 			t.Fatalf("retry after confirmed abort = %d body=%s, want 202", retryResp.Code, retryResp.Body.String())
 		}
+	})
+
+	t.Run("permanentRejectionAfterUncertainEscalatesWithoutDeclining", func(t *testing.T) {
+		liveClient, err := httpprovider.New(sim.Config())
+		check(t, err)
+		t.Cleanup(liveClient.CloseIdleConnections)
+
+		for _, tc := range []struct {
+			name    string
+			status  int
+			errCode string
+		}{
+			{name: "http_400_after_uncertain", status: http.StatusBadRequest, errCode: "invalid_request"},
+			{name: "http_422_after_uncertain", status: http.StatusUnprocessableEntity, errCode: "validation_error"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resID := uuid.New().String()
+				acc, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+					ReservationID: resID, OrderID: uuid.New().String(), AmountMinor: 3200, Currency: "USD", PaymentToken: "tok_synth_ok",
+				})
+				check(t, err)
+				sim.QueueCharge(acc.PaymentID,
+					paymenttest.ChargeAction{VisibleDelay: time.Hour, DropAfterCommit: true},
+					paymenttest.ChargeAction{Status: tc.status, ErrorCode: tc.errCode},
+				)
+
+				runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+					`SELECT status='uncertain' AND dispatch_count=1 AND uncertain_since IS NOT NULL FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+				resumePayment(t, acc.PaymentID)
+				runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+					`SELECT status='uncertain' AND not_found_since IS NOT NULL AND inquiry_count=1 FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+
+				_, err = payAdmin.Exec(ctx, `UPDATE app.payments
+					SET not_found_since = now() - interval '1 minute',
+						last_inquired_at = now() - interval '1 minute',
+						last_dispatched_at = now() - interval '1 minute'
+					WHERE payment_id=$1`, acc.PaymentID)
+				check(t, err)
+				resumePayment(t, acc.PaymentID)
+				runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+					`SELECT status='uncertain' AND inquiry_count=2 AND last_error_code='payment_not_found' FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+
+				resumePayment(t, acc.PaymentID)
+				runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+					`SELECT p.status='needs_reconciliation' AND p.last_error_code='payment_reconciliation_required'
+						AND p.decline_code IS NULL AND p.evidence_source IS NULL
+						AND p.uncertain_since IS NOT NULL AND p.dispatch_count=2 AND j.state='cancelled'
+						FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+						WHERE p.payment_id=$1`, acc.PaymentID)
+				assertFacts(t, resID, 0, 0)
+				assertCounts(t, resID, 2, 2, 1)
+			})
+		}
+	})
+
+	t.Run("directPostChargeMismatchEscalatesWithoutSettling", func(t *testing.T) {
+		liveClient, err := httpprovider.New(sim.Config())
+		check(t, err)
+		t.Cleanup(liveClient.CloseIdleConnections)
+
+		for _, tc := range []struct {
+			name  string
+			reply func(paymentID string) string
+		}{
+			{
+				name: "mismatched_currency",
+				reply: func(paymentID string) string {
+					return `{"id":"chg-direct-cur","merchant_ref":"` + paymentID + `","amount_minor":3900,"currency":"EUR","status":"succeeded"}`
+				},
+			},
+			{
+				name: "mismatched_amount",
+				reply: func(paymentID string) string {
+					return `{"id":"chg-direct-amt","merchant_ref":"` + paymentID + `","amount_minor":3901,"currency":"USD","status":"succeeded"}`
+				},
+			},
+			{
+				name: "mismatched_merchant_ref",
+				reply: func(string) string {
+					return `{"id":"chg-direct-ref","merchant_ref":"` + uuid.New().String() + `","amount_minor":3900,"currency":"USD","status":"succeeded"}`
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resID := uuid.New().String()
+				acc, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+					ReservationID: resID, OrderID: uuid.New().String(), AmountMinor: 3900, Currency: "USD", PaymentToken: "tok_synth_ok",
+				})
+				check(t, err)
+				sim.QueueCharge(acc.PaymentID, paymenttest.ChargeAction{RawReply: tc.reply(acc.PaymentID)})
+				runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+					`SELECT p.status='needs_reconciliation' AND p.last_error_code='payment_conflict'
+						AND p.provider_charge_id IS NULL AND p.outcome_event_id IS NULL
+						AND p.evidence_source IS NULL AND p.uncertain_since IS NOT NULL
+						AND p.dispatch_count=1 AND j.state='cancelled'
+						FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+						WHERE p.payment_id=$1`, acc.PaymentID)
+				assertFacts(t, resID, 0, 0)
+			})
+		}
+	})
+
+	t.Run("knownChargeIDInquiryNotFoundEscalatesAnd503StaysProcessing", func(t *testing.T) {
+		liveClient, err := httpprovider.New(sim.Config())
+		check(t, err)
+		t.Cleanup(liveClient.CloseIdleConnections)
+
+		t.Run("known_charge_404_escalates_to_conflict", func(t *testing.T) {
+			resID := uuid.New().String()
+			acc, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+				ReservationID: resID, OrderID: uuid.New().String(), AmountMinor: 3300, Currency: "USD", PaymentToken: "tok_synth_async",
+			})
+			check(t, err)
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT status='processing' AND provider_charge_id IS NOT NULL FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+			var chargeID string
+			check(t, payAdmin.QueryRow(ctx, `SELECT provider_charge_id FROM app.payments WHERE payment_id=$1`, acc.PaymentID).Scan(&chargeID))
+			sim.QueueInquiry(chargeID, paymenttest.InquiryAction{Status: http.StatusNotFound, ErrorCode: "not_found"})
+			resumePayment(t, acc.PaymentID)
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT p.status='needs_reconciliation' AND p.last_error_code='payment_conflict'
+					AND p.provider_charge_id=$2 AND p.not_found_since IS NULL
+					AND p.dispatch_count=1 AND p.inquiry_count=1 AND j.state='cancelled'
+					FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+					WHERE p.payment_id=$1`, acc.PaymentID, chargeID)
+			assertFacts(t, resID, 0, 0)
+		})
+
+		t.Run("known_charge_503_keeps_processing_and_later_reconciles", func(t *testing.T) {
+			resID := uuid.New().String()
+			acc, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+				ReservationID: resID, OrderID: uuid.New().String(), AmountMinor: 3400, Currency: "USD", PaymentToken: "tok_synth_async",
+			})
+			check(t, err)
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT status='processing' AND provider_charge_id IS NOT NULL AND uncertain_since IS NULL FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+			var chargeID string
+			check(t, payAdmin.QueryRow(ctx, `SELECT provider_charge_id FROM app.payments WHERE payment_id=$1`, acc.PaymentID).Scan(&chargeID))
+			sim.QueueInquiry(chargeID, paymenttest.InquiryAction{Status: http.StatusServiceUnavailable, ErrorCode: "upstream_down"})
+			resumePayment(t, acc.PaymentID)
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT p.status='processing' AND p.uncertain_since IS NULL AND p.provider_charge_id=$2
+					AND p.last_error_code='payment_provider_unavailable' AND p.dispatch_count=1 AND p.inquiry_count=1
+					AND j.state IN ('retryable', 'available')
+					FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+					WHERE p.payment_id=$1`, acc.PaymentID, chargeID)
+			assertFacts(t, resID, 0, 0)
+
+			check(t, sim.SettleCharge(ctx, chargeID, "succeeded", ""))
+			resumePayment(t, acc.PaymentID)
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT status='succeeded' AND provider_charge_id=$2 AND uncertain_since IS NULL
+					AND dispatch_count=1 AND inquiry_count=2 AND evidence_source='provider_inquiry'
+					FROM app.payments WHERE payment_id=$1`, acc.PaymentID, chargeID)
+			assertFacts(t, resID, 1, 0)
+		})
+
+		t.Run("known_charge_503_on_final_attempt_escalates", func(t *testing.T) {
+			resID := uuid.New().String()
+			acc, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+				ReservationID: resID, OrderID: uuid.New().String(), AmountMinor: 3450, Currency: "USD", PaymentToken: "tok_synth_async",
+			})
+			check(t, err)
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT status='processing' AND provider_charge_id IS NOT NULL FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+			var chargeID string
+			check(t, payAdmin.QueryRow(ctx, `SELECT provider_charge_id FROM app.payments WHERE payment_id=$1`, acc.PaymentID).Scan(&chargeID))
+			_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=2 WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+			check(t, err)
+			sim.QueueInquiry(chargeID, paymenttest.InquiryAction{Status: http.StatusServiceUnavailable, ErrorCode: "upstream_down"})
+			resumePayment(t, acc.PaymentID)
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT p.status='needs_reconciliation' AND p.last_error_code='payment_provider_unavailable'
+					AND p.provider_charge_id=$2 AND p.dispatch_count=1 AND p.inquiry_count=1 AND j.state='cancelled'
+					FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+					WHERE p.payment_id=$1`, acc.PaymentID, chargeID)
+			assertFacts(t, resID, 0, 0)
+		})
+	})
+
+	t.Run("workerDispatchCapSettleWaitAndPrepareTxGuards", func(t *testing.T) {
+		liveClient, err := httpprovider.New(sim.Config())
+		check(t, err)
+		t.Cleanup(liveClient.CloseIdleConnections)
+		caps := liveClient.Capabilities()
+
+		seedPostLagUncertain := func(tb *testing.T, amount int64, dispatchCount int64, lastDispatchedExpr string) (string, string) {
+			tb.Helper()
+			resID := uuid.New().String()
+			acc, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+				ReservationID: resID, OrderID: uuid.New().String(), AmountMinor: amount, Currency: "USD", PaymentToken: "tok_synth_ok",
+			})
+			check(tb, err)
+			prepared, err := liveClient.PrepareCharge(provider.ChargeRequest{
+				PaymentID: acc.PaymentID, ReservationID: resID, AmountMinor: amount, Currency: "USD", PaymentToken: "tok_synth_ok",
+			})
+			check(tb, err)
+			_, err = payAdmin.Exec(ctx, `UPDATE app.payments
+				SET status='uncertain', dedupe_scope=$2, request_sha256=$3, dispatch_count=$4, inquiry_count=2,
+					first_dispatched_at=now() - interval '2 minutes', last_dispatched_at=`+lastDispatchedExpr+`,
+					uncertain_since=now() - interval '2 minutes', not_found_since=now() - interval '2 minutes',
+					last_inquired_at=now() - interval '30 seconds', last_error_code='payment_not_found'
+				WHERE payment_id=$1`, acc.PaymentID, caps.DedupeScope, prepared.RequestSHA256[:], dispatchCount)
+			check(tb, err)
+			return resID, acc.PaymentID
+		}
+
+		t.Run("max_dispatch_attempts_blocks_extra_post", func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				maxAttempts   int64
+				dispatchCount int64
+			}{
+				{name: "explicit_cap_1", maxAttempts: 1, dispatchCount: 1},
+				{name: "default_cap_2", maxAttempts: 0, dispatchCount: 2},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					resID, payID := seedPostLagUncertain(t, 2600, tc.dispatchCount, "now() - interval '2 minutes'")
+					runWorkerWithUntil(t, ctx, payAdmin, workerPool, &payworker.Worker{
+						Pool:                workerPool,
+						Provider:            liveClient,
+						OnSettledTx:         payworker.RecordFactTx,
+						CallTimeout:         2 * time.Second,
+						DispatchSettleWait:  50 * time.Millisecond,
+						MaxDispatchAttempts: tc.maxAttempts,
+					}, `SELECT p.status='needs_reconciliation' AND p.dispatch_count=$2
+						AND p.last_error_code='payment_reconciliation_required' AND j.state='cancelled'
+						FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+						WHERE p.payment_id=$1`, payID, tc.dispatchCount)
+					assertCounts(t, resID, 0, 0, 0)
+					assertFacts(t, resID, 0, 0)
+				})
+			}
+		})
+
+		t.Run("dispatch_settle_wait_defers_in_flight_and_escalates_on_final_attempt", func(t *testing.T) {
+			resID, payID := seedPostLagUncertain(t, 2700, 1, "clock_timestamp()")
+			_, err := payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=2 WHERE args @> jsonb_build_object('payment_id', $1::text)`, payID)
+			check(t, err)
+			longSettleWorker := &payworker.Worker{
+				Pool:               workerPool,
+				Provider:           liveClient,
+				OnSettledTx:        payworker.RecordFactTx,
+				CallTimeout:        2 * time.Second,
+				DispatchSettleWait: 5 * time.Minute,
+			}
+			runWorkerWithUntil(t, ctx, payAdmin, workerPool, longSettleWorker,
+				`SELECT p.status='uncertain' AND p.dispatch_count=1 AND j.state IN ('retryable', 'available')
+					AND j.attempt=1 AND j.errors[1]->>'error'='payment_in_flight'
+					FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+					WHERE p.payment_id=$1`, payID)
+			assertCounts(t, resID, 0, 0, 0)
+			assertFacts(t, resID, 0, 0)
+
+			resumePayment(t, payID)
+			runWorkerWithUntil(t, ctx, payAdmin, workerPool, longSettleWorker,
+				`SELECT p.status='needs_reconciliation' AND p.dispatch_count=1
+					AND p.last_error_code='payment_reconciliation_required' AND j.state='cancelled' AND j.attempt=2
+					FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+					WHERE p.payment_id=$1`, payID)
+			assertCounts(t, resID, 0, 0, 0)
+			assertFacts(t, resID, 0, 0)
+		})
+
+		t.Run("prepare_tx_fresh_decline_custom_and_default_code", func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				given    string
+				wantCode string
+			}{
+				{name: "custom_code", given: "reservation_cancelled", wantCode: "reservation_cancelled"},
+				{name: "blank_defaults_to_ineligible", given: "  ", wantCode: "ineligible_before_dispatch"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					resID := uuid.New().String()
+					acc, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+						ReservationID: resID, OrderID: uuid.New().String(), AmountMinor: 2800, Currency: "USD", PaymentToken: "tok_synth_ok",
+					})
+					check(t, err)
+					runWorkerWithUntil(t, ctx, payAdmin, workerPool, &payworker.Worker{
+						Pool:        workerPool,
+						Provider:    liveClient,
+						OnSettledTx: payworker.RecordFactTx,
+						CallTimeout: 2 * time.Second,
+						PrepareTx: func(context.Context, pgx.Tx, payworker.Payment) (payworker.Prepared, error) {
+							return payworker.DeclineBeforeSend(tc.given), nil
+						},
+					}, `SELECT p.status='declined' AND p.decline_code=$2 AND p.evidence_source='pre_send_rejected'
+						AND p.payment_token IS NULL AND j.state='completed'
+						FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+						WHERE p.payment_id=$1`, acc.PaymentID, tc.wantCode)
+					assertCounts(t, resID, 0, 0, 0)
+					assertFacts(t, resID, 0, 1)
+				})
+			}
+		})
+
+		t.Run("prepare_tx_fresh_retry_redaction_and_token_fallback", func(t *testing.T) {
+			const secretMarker = "pg_secret_prepare_canary_99"
+			resID := uuid.New().String()
+			acc, _, err := paySvc.StartPayment(ctx, actor, uuid.New().String(), svc.StartRequest{
+				ReservationID: resID, OrderID: uuid.New().String(), AmountMinor: 2850, Currency: "USD", PaymentToken: "tok_synth_ok",
+			})
+			check(t, err)
+
+			runWorkerWithUntil(t, ctx, payAdmin, workerPool, &payworker.Worker{
+				Pool:        workerPool,
+				Provider:    liveClient,
+				OnSettledTx: payworker.RecordFactTx,
+				CallTimeout: 2 * time.Second,
+				PrepareTx: func(context.Context, pgx.Tx, payworker.Payment) (payworker.Prepared, error) {
+					return payworker.RetryPrepare(errors.New(secretMarker)), nil
+				},
+			}, `SELECT status='retryable' AND last_error_code='payment_provider_unavailable' AND uncertain_since IS NULL
+				FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+			var leaked bool
+			check(t, payAdmin.QueryRow(ctx, `SELECT EXISTS (
+				SELECT FROM app.river_job, unnest(errors) AS e
+				WHERE args @> jsonb_build_object('payment_id', $1::text) AND e::text LIKE $2
+			)`, acc.PaymentID, "%"+secretMarker+"%").Scan(&leaked))
+			if leaked {
+				t.Fatal("raw PrepareTx RetryPrepare error leaked into app.river_job")
+			}
+			assertCounts(t, resID, 0, 0, 0)
+
+			resumePayment(t, acc.PaymentID)
+			runWorkerWithUntil(t, ctx, payAdmin, workerPool, &payworker.Worker{
+				Pool:        workerPool,
+				Provider:    liveClient,
+				OnSettledTx: payworker.RecordFactTx,
+				CallTimeout: 2 * time.Second,
+				PrepareTx: func(context.Context, pgx.Tx, payworker.Payment) (payworker.Prepared, error) {
+					return payworker.RetryPrepare(nil), nil
+				},
+			}, `SELECT status='retryable' AND last_error_code='payment_source_unavailable' AND uncertain_since IS NULL
+				FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+			assertCounts(t, resID, 0, 0, 0)
+
+			var deadlineBounded atomic.Bool
+			resumePayment(t, acc.PaymentID)
+			runWorkerWithUntil(t, ctx, payAdmin, workerPool, &payworker.Worker{
+				Pool:           workerPool,
+				Provider:       liveClient,
+				OnSettledTx:    payworker.RecordFactTx,
+				PrepareTimeout: 600 * time.Millisecond,
+				CallTimeout:    2 * time.Second,
+				PrepareTx: func(prepCtx context.Context, _ pgx.Tx, _ payworker.Payment) (payworker.Prepared, error) {
+					if dl, ok := prepCtx.Deadline(); ok && time.Until(dl) <= 700*time.Millisecond {
+						deadlineBounded.Store(true)
+					}
+					return payworker.Ready(""), nil
+				},
+			}, `SELECT status='succeeded' AND evidence_source='provider_direct' AND dispatch_count=1
+				FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+			if !deadlineBounded.Load() {
+				t.Fatal("PrepareTx context was not bounded by PrepareTimeout")
+			}
+			assertCounts(t, resID, 1, 0, 1)
+			assertFacts(t, resID, 1, 0)
+		})
+
+		t.Run("prepare_tx_post_uncertain_ineligible_and_retry_guards", func(t *testing.T) {
+			resInel, payInel := seedPostLagUncertain(t, 2900, 1, "now() - interval '2 minutes'")
+			runWorkerWithUntil(t, ctx, payAdmin, workerPool, &payworker.Worker{
+				Pool:               workerPool,
+				Provider:           liveClient,
+				OnSettledTx:        payworker.RecordFactTx,
+				CallTimeout:        2 * time.Second,
+				DispatchSettleWait: 50 * time.Millisecond,
+				PrepareTx: func(context.Context, pgx.Tx, payworker.Payment) (payworker.Prepared, error) {
+					return payworker.DeclineBeforeSend("reservation_expired"), nil
+				},
+			}, `SELECT p.status='needs_reconciliation' AND p.last_error_code='payment_reconciliation_required'
+				AND p.decline_code IS NULL AND p.dispatch_count=1 AND j.state='cancelled'
+				FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+				WHERE p.payment_id=$1`, payInel)
+			assertCounts(t, resInel, 0, 0, 0)
+			assertFacts(t, resInel, 0, 0)
+
+			resRetry, payRetry := seedPostLagUncertain(t, 2950, 1, "now() - interval '2 minutes'")
+			_, err := payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=2 WHERE args @> jsonb_build_object('payment_id', $1::text)`, payRetry)
+			check(t, err)
+			retryWorker := &payworker.Worker{
+				Pool:               workerPool,
+				Provider:           liveClient,
+				OnSettledTx:        payworker.RecordFactTx,
+				CallTimeout:        2 * time.Second,
+				DispatchSettleWait: 50 * time.Millisecond,
+				PrepareTx: func(context.Context, pgx.Tx, payworker.Payment) (payworker.Prepared, error) {
+					return payworker.RetryPrepare(payenqueue.ErrSourceUnavailable), nil
+				},
+			}
+			runWorkerWithUntil(t, ctx, payAdmin, workerPool, retryWorker,
+				`SELECT p.status='uncertain' AND p.last_error_code='payment_source_unavailable'
+					AND p.dispatch_count=1 AND p.inquiry_count=2 AND j.state IN ('retryable', 'available') AND j.attempt=1
+					FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+					WHERE p.payment_id=$1`, payRetry)
+			resumePayment(t, payRetry)
+			runWorkerWithUntil(t, ctx, payAdmin, workerPool, retryWorker,
+				`SELECT p.status='needs_reconciliation' AND p.last_error_code='payment_not_found'
+					AND p.dispatch_count=1 AND p.inquiry_count=3 AND j.state='cancelled' AND j.attempt=2
+					FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+					WHERE p.payment_id=$1`, payRetry)
+			assertCounts(t, resRetry, 0, 0, 0)
+			assertFacts(t, resRetry, 0, 0)
+
+			resRetryFinal, payRetryFinal := seedPostLagUncertain(t, 2975, 1, "now() - interval '2 minutes'")
+			_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=1 WHERE args @> jsonb_build_object('payment_id', $1::text)`, payRetryFinal)
+			check(t, err)
+			runWorkerWithUntil(t, ctx, payAdmin, workerPool, retryWorker,
+				`SELECT p.status='needs_reconciliation' AND p.last_error_code='payment_source_unavailable'
+					AND p.dispatch_count=1 AND p.inquiry_count=2 AND j.state='cancelled' AND j.attempt=1
+					FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+					WHERE p.payment_id=$1`, payRetryFinal)
+			assertCounts(t, resRetryFinal, 0, 0, 0)
+			assertFacts(t, resRetryFinal, 0, 0)
+		})
+	})
+
+	t.Run("getPaymentPrincipalIsolation", func(t *testing.T) {
+		mountFor := func(a svc.Actor) http.HandlerFunc {
+			srv, err := payapp.Mount(local.Config{
+				Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 16,
+			}, paySvc, a)
+			check(t, err)
+			t.Cleanup(srv.Routes.Stop)
+			router, err := rest.NewServerless(srv.Routes)
+			check(t, err)
+			return router.Serve
+		}
+		otherPrincipal := svc.Actor{TenantID: tenantID, PrincipalID: uuid.New().String()}
+		otherTenant := svc.Actor{TenantID: uuid.New().String(), PrincipalID: principalID}
+		ownerServe := mountFor(actor)
+		otherPrincipalServe := mountFor(otherPrincipal)
+		otherTenantServe := mountFor(otherTenant)
+
+		resID, orderID := uuid.New().String(), uuid.New().String()
+		body, err := json.Marshal(svc.StartRequest{
+			ReservationID: resID, OrderID: orderID, AmountMinor: 4200, Currency: "USD", PaymentToken: "tok_synth_ok",
+		})
+		check(t, err)
+		postReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/payments", bytes.NewReader(body))
+		postReq.Header.Set("Content-Type", "application/json")
+		postReq.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
+		postRec := httptest.NewRecorder()
+		ownerServe(postRec, postReq)
+		if postRec.Code != http.StatusAccepted {
+			t.Fatalf("owner POST status=%d body=%s, want 202", postRec.Code, postRec.Body.String())
+		}
+		var accepted svc.AcceptedPayment
+		check(t, json.Unmarshal(postRec.Body.Bytes(), &accepted))
+
+		ownerGet := httptest.NewRecorder()
+		ownerServe(ownerGet, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/payments/"+accepted.PaymentID, http.NoBody))
+		if ownerGet.Code != http.StatusOK {
+			t.Fatalf("owner GET status=%d body=%s, want 200", ownerGet.Code, ownerGet.Body.String())
+		}
+		var view svc.PaymentView
+		check(t, json.Unmarshal(ownerGet.Body.Bytes(), &view))
+		if view.PaymentID != accepted.PaymentID || view.ReservationID != resID || view.OrderID != orderID || view.AmountMinor != 4200 {
+			t.Fatalf("owner GET view mismatch: %+v", view)
+		}
+
+		for name, serve := range map[string]http.HandlerFunc{
+			"same_tenant_different_principal": otherPrincipalServe,
+			"different_tenant_same_principal": otherTenantServe,
+		} {
+			rec := httptest.NewRecorder()
+			serve(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/payments/"+accepted.PaymentID, http.NoBody))
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s GET status=%d body=%s, want 404", name, rec.Code, rec.Body.String())
+			}
+			if !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/problem+json") {
+				t.Fatalf("%s GET content-type=%q, want application/problem+json", name, rec.Header().Get("Content-Type"))
+			}
+			for _, secret := range []string{accepted.PaymentID, resID, orderID, "4200"} {
+				if strings.Contains(rec.Body.String(), secret) {
+					t.Fatalf("%s GET leaked %q in body: %s", name, secret, rec.Body.String())
+				}
+			}
+		}
+		if _, err := paySvc.GetPayment(ctx, otherPrincipal, accepted.PaymentID); !errors.Is(err, svc.ErrNotFound) {
+			t.Fatalf("same-tenant different-principal GetPayment got %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("concurrentEqualIdempotencyKeyRaceReplaysSinglePayment", func(t *testing.T) {
+		liveClient, err := httpprovider.New(sim.Config())
+		check(t, err)
+		t.Cleanup(liveClient.CloseIdleConnections)
+
+		raceLogs := logtest.NewCollector(t)
+		raceCfg := cluster.Config("payments_app")
+		raceCfg.MaxConns = 4
+		baseRacePool, err := postgres.NewPool(ctx, "payments", raceCfg)
+		check(t, err)
+		defer baseRacePool.Close()
+		barrier := &receiptInsertBarrierTracer{target: 2, release: make(chan struct{})}
+		tracedCfg := baseRacePool.Config()
+		tracedCfg.ConnConfig.Tracer = barrier
+		racePool, err := pgxpool.NewWithConfig(ctx, tracedCfg)
+		check(t, err)
+		defer racePool.Close()
+		raceSvc, err := svc.New(racePool)
+		check(t, err)
+		srv, err := payapp.Mount(local.Config{
+			Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 16,
+		}, raceSvc, actor)
+		check(t, err)
+		defer srv.Routes.Stop()
+		router, err := rest.NewServerless(srv.Routes)
+		check(t, err)
+
+		var jobsBefore int
+		check(t, payAdmin.QueryRow(ctx, `SELECT count(*) FROM app.river_job WHERE kind=$1`, payenqueue.Kind).Scan(&jobsBefore))
+
+		resID, orderID, idemKey := uuid.New().String(), uuid.New().String(), uuid.New().String()
+		payload, err := json.Marshal(svc.StartRequest{
+			ReservationID: resID, OrderID: orderID, AmountMinor: 5100, Currency: "USD", PaymentToken: "tok_synth_ok",
+		})
+		check(t, err)
+
+		type httpResult struct {
+			code int
+			loc  string
+			body []byte
+		}
+		startGate := make(chan struct{})
+		results := make(chan httpResult, 2)
+		for range 2 {
+			go func() {
+				<-startGate
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/payments", bytes.NewReader(payload))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Idempotency-Key", `"`+idemKey+`"`)
+				rec := httptest.NewRecorder()
+				router.Serve(rec, req)
+				results <- httpResult{code: rec.Code, loc: rec.Header().Get("Location"), body: rec.Body.Bytes()}
+			}()
+		}
+		close(startGate)
+		r1, r2 := <-results, <-results
+		if r1.code != http.StatusAccepted || r2.code != http.StatusAccepted {
+			t.Fatalf("concurrent equal-key POST statuses = (%d, %d) bodies=(%s, %s), want (202, 202)",
+				r1.code, r2.code, r1.body, r2.body)
+		}
+		var a1, a2 svc.AcceptedPayment
+		check(t, json.Unmarshal(r1.body, &a1))
+		check(t, json.Unmarshal(r2.body, &a2))
+		if a1.PaymentID == "" || a1 != a2 || r1.loc != "/v1/payments/"+a1.PaymentID || r2.loc != r1.loc ||
+			a1.ReservationID != resID || a1.OrderID != orderID || a1.Status != "pending" {
+			t.Fatalf("concurrent equal-key replay diverged: r1=(%+v, %q) r2=(%+v, %q)", a1, r1.loc, a2, r2.loc)
+		}
+		if barrier.arrivals.Load() != 2 {
+			t.Fatalf("expected both concurrent requests to reach receipt SaveTx, got %d arrivals", barrier.arrivals.Load())
+		}
+		logText := raceLogs.String()
+		if !strings.Contains(logText, string(idempotency.OutcomeCreated)) || !strings.Contains(logText, string(idempotency.OutcomeReplayedRace)) {
+			t.Fatalf("expected both created and replayed_race outcomes in logs, got:\n%s", logText)
+		}
+
+		var paymentRows, receiptRows, paymentJobs, jobsAfter int
+		check(t, payAdmin.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM app.payments WHERE tenant_id=$1 AND reservation_id=$2),
+			(SELECT count(*) FROM app.request_receipt WHERE tenant_id=$1 AND principal_id=$3 AND idempotency_key=$4),
+			(SELECT count(*) FROM app.river_job WHERE args @> jsonb_build_object('payment_id', $5::text)),
+			(SELECT count(*) FROM app.river_job WHERE kind=$6)`,
+			tenantID, resID, principalID, idemKey, a1.PaymentID, payenqueue.Kind).Scan(&paymentRows, &receiptRows, &paymentJobs, &jobsAfter))
+		if paymentRows != 1 || receiptRows != 1 || paymentJobs != 1 || jobsAfter-jobsBefore != 1 {
+			t.Fatalf("concurrent equal-key race left wrong state: payments=%d receipts=%d paymentJobs=%d totalJobDelta=%d",
+				paymentRows, receiptRows, paymentJobs, jobsAfter-jobsBefore)
+		}
+
+		runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+			`SELECT status='succeeded' AND dispatch_count=1 FROM app.payments WHERE payment_id=$1`, a1.PaymentID)
+		assertCounts(t, resID, 1, 0, 1)
+		assertFacts(t, resID, 1, 0)
 	})
 }
 

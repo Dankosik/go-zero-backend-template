@@ -847,3 +847,114 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 		}
 	})
 }
+
+func TestClientSuppressesHealthyCheckLogsAndSetsTLSAuthority(t *testing.T) {
+	t.Run("health_check_log_suppression", func(t *testing.T) {
+		logs := logtest.NewCollector(t)
+		call := callBudget("catalog", 500*time.Millisecond, true)
+
+		if err := call(t.Context(), healthpb.Health_Check_FullMethodName, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+			return nil
+		}); err != nil {
+			t.Fatalf("healthy check = %v", err)
+		}
+		if logs.String() != "" {
+			t.Fatalf("healthy Health/Check emitted log: %s", logs.String())
+		}
+
+		if err := call(t.Context(), healthpb.Health_Check_FullMethodName, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+			return status.Error(codes.Unavailable, "down")
+		}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("failed health check = %v, want Unavailable", err)
+		}
+		failedLog := logs.String()
+		if !strings.Contains(failedLog, `"content":"rpc client"`) ||
+			!strings.Contains(failedLog, `"rpc_method":"/grpc.health.v1.Health/Check"`) ||
+			!strings.Contains(failedLog, `"grpc_code":"Unavailable"`) {
+			t.Fatalf("failed Health/Check missing expected log: %s", failedLog)
+		}
+
+		logs.Reset()
+		if err := call(t.Context(), "/catalog.v1.CatalogService/GetOffer", nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+			return nil
+		}); err != nil {
+			t.Fatalf("normal RPC = %v", err)
+		}
+		normalLog := logs.String()
+		if !strings.Contains(normalLog, `"content":"rpc client"`) ||
+			!strings.Contains(normalLog, `"rpc_method":"/catalog.v1.CatalogService/GetOffer"`) ||
+			!strings.Contains(normalLog, `"grpc_code":"OK"`) {
+			t.Fatalf("healthy non-health RPC missing expected log: %s", normalLog)
+		}
+	})
+
+	t.Run("tls_authority_matches_server_name", func(t *testing.T) {
+		logtest.Discard(t)
+		dir := writeClientPKI(t, time.Now())
+		serverFiles := rpctls.TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, "server.pem"),
+			KeyFile:  filepath.Join(dir, "server.key"),
+		}
+		clientFiles := rpctls.TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, "quotes.test.pem"),
+			KeyFile:  filepath.Join(dir, "quotes.test.key"),
+		}
+		serverCreds, err := serverFiles.Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		authorities := make(chan []string, 2)
+		lis, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := grpc.NewServer(
+			grpc.Creds(serverCreds),
+			grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+				md, _ := metadata.FromIncomingContext(ctx)
+				authorities <- slices.Clone(md.Get(":authority"))
+				return handler(ctx, req)
+			}),
+		)
+		hs := health.NewServer()
+		hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+		healthpb.RegisterHealthServer(srv, hs)
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(lis) }()
+		t.Cleanup(func() {
+			srv.Stop()
+			if err := <-serveDone; err != nil {
+				t.Error(err)
+			}
+		})
+
+		target := Target{Target: lis.Addr().String(), TimeoutMillis: 1000}
+
+		connTLS, err := ConnectTLS("rates", Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 2000, MaxBytes: 4096}, target, clientFiles, "server.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connTLS.Close()
+		if !Ready(t.Context(), connTLS) {
+			t.Fatal("ConnectTLS health check failed")
+		}
+		if got := <-authorities; !slices.Equal(got, []string{"server.test"}) {
+			t.Fatalf("ConnectTLS :authority = %v, want [server.test]", got)
+		}
+
+		connWorker, err := ConnectWorkerTLS("rates", 4096, target, clientFiles, "server.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connWorker.Close()
+		if !Ready(t.Context(), connWorker) {
+			t.Fatal("ConnectWorkerTLS health check failed")
+		}
+		if got := <-authorities; !slices.Equal(got, []string{"server.test"}) {
+			t.Fatalf("ConnectWorkerTLS :authority = %v, want [server.test]", got)
+		}
+	})
+}

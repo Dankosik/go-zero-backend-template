@@ -174,14 +174,17 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		}
 		return nil
 	}
+	var rpcCalls int
 	client := stubClient{
 		createFn: func(_ context.Context, _ *invitationsv1.CreateInvitationRequest, opts ...grpc.CallOption) (*invitationsv1.CreateInvitationResponse, error) {
+			rpcCalls++
 			if err := applyTrailer(opts); err != nil {
 				return nil, err
 			}
 			return rpcReply, rpcErr
 		},
 		getFn: func(_ context.Context, _ *invitationsv1.GetInvitationRequest, opts ...grpc.CallOption) (*invitationsv1.GetInvitationResponse, error) {
+			rpcCalls++
 			if err := applyTrailer(opts); err != nil {
 				return nil, err
 			}
@@ -248,6 +251,15 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 	}
 	if w := call(fullTok, "bad", `{"email":"alex@example.test"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("bad key HTTP %d, want 400", w.Code)
+	}
+	beforeBadEmailCalls := rpcCalls
+	for _, badBody := range []string{`{}`, `{"email":null}`, `{"email":""}`, `{"email":"not-an-email"}`, `{"email":"Alice <alex@example.test>"}`} {
+		if w := call(fullTok, key, badBody); w.Code != http.StatusBadRequest {
+			t.Fatalf("body %s HTTP %d, want 400", badBody, w.Code)
+		}
+	}
+	if rpcCalls != beforeBadEmailCalls {
+		t.Fatalf("invalid create payloads invoked RPC %d times", rpcCalls-beforeBadEmailCalls)
 	}
 
 	createdID := uuid.New().String()

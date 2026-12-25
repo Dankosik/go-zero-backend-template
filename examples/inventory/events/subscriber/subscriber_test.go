@@ -2,6 +2,7 @@ package subscriber_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 	"uuid"
@@ -146,10 +147,24 @@ func TestDecodeRejectsInvalidPayloadsAndEnvelopes(t *testing.T) {
 		{"succeeded_pre_send", validSucceededProto, func(p *v1.PaymentOutcome) { p.EvidenceSource = "pre_send_rejected" }},
 		{"succeeded_missing_charge", validSucceededProto, func(p *v1.PaymentOutcome) { p.ProviderChargeId = "" }},
 		{"succeeded_missing_provider_name", validSucceededProto, func(p *v1.PaymentOutcome) { p.ProviderName = "" }},
+		{"succeeded_provider_name_control_char", validSucceededProto, func(p *v1.PaymentOutcome) { p.ProviderName = "sim\npay" }},
+		{"succeeded_provider_name_nul", validSucceededProto, func(p *v1.PaymentOutcome) { p.ProviderName = "sim\x00pay" }},
+		{"succeeded_provider_name_padded", validSucceededProto, func(p *v1.PaymentOutcome) { p.ProviderName = " simpay" }},
+		{"succeeded_provider_name_too_long", validSucceededProto, func(p *v1.PaymentOutcome) { p.ProviderName = strings.Repeat("p", 65) }},
+		{"succeeded_charge_control_char", validSucceededProto, func(p *v1.PaymentOutcome) { p.ProviderChargeId = "chg\t1" }},
+		{"succeeded_charge_padded", validSucceededProto, func(p *v1.PaymentOutcome) { p.ProviderChargeId = "chg_1 " }},
+		{"succeeded_charge_too_long", validSucceededProto, func(p *v1.PaymentOutcome) { p.ProviderChargeId = strings.Repeat("c", 257) }},
 		{"succeeded_with_decline_code", validSucceededProto, func(p *v1.PaymentOutcome) { p.DeclineCode = "x" }},
 		{"declined_missing_code", validDeclinedProto, func(p *v1.PaymentOutcome) { p.DeclineCode = "" }},
+		{"declined_code_control_char", validDeclinedProto, func(p *v1.PaymentOutcome) { p.DeclineCode = "bad\r\ncode" }},
+		{"declined_code_padded", validDeclinedProto, func(p *v1.PaymentOutcome) { p.DeclineCode = "insufficient_funds " }},
+		{"declined_code_too_long", validDeclinedProto, func(p *v1.PaymentOutcome) { p.DeclineCode = strings.Repeat("d", 129) }},
 		{"declined_provider_missing_charge", validDeclinedProto, func(p *v1.PaymentOutcome) { p.ProviderChargeId = "" }},
 		{"declined_provider_missing_name", validDeclinedProto, func(p *v1.PaymentOutcome) { p.ProviderName = "" }},
+		{"declined_provider_name_control_char", validDeclinedProto, func(p *v1.PaymentOutcome) { p.ProviderName = "sim\x1fpay" }},
+		{"declined_provider_name_too_long", validDeclinedProto, func(p *v1.PaymentOutcome) { p.ProviderName = strings.Repeat("p", 65) }},
+		{"declined_charge_control_char", validDeclinedProto, func(p *v1.PaymentOutcome) { p.ProviderChargeId = "chg_\x7f1" }},
+		{"declined_charge_too_long", validDeclinedProto, func(p *v1.PaymentOutcome) { p.ProviderChargeId = strings.Repeat("c", 257) }},
 		{"declined_pre_send_provider_name", validDeclinedProto, func(p *v1.PaymentOutcome) { p.EvidenceSource, p.ProviderChargeId = "pre_send_rejected", "" }},
 		{"declined_operator_asserted_charge_id", validDeclinedProto, func(p *v1.PaymentOutcome) { p.EvidenceSource, p.ProviderName = "operator_asserted", "" }},
 		{"declined_unknown_evidence", validDeclinedProto, func(p *v1.PaymentOutcome) { p.EvidenceSource = "timeout" }},

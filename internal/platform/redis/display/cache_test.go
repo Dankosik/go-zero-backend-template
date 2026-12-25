@@ -658,21 +658,101 @@ func TestLateSetAfterDeleteBoundsStaleness(t *testing.T) {
 		rec := captureOutcomes(t)
 		srv := startRespServer(t, "127.0.0.1:0", nil)
 		policy := fastPolicy(true)
+		policy.MaxAge = 400 * time.Millisecond
+		policy.ClockError = 50 * time.Millisecond
 		policy.GetBudget = 250 * time.Millisecond
 		cache, err := display.New(newTestClient(t, srv.addr, nil), policy, cardCodec())
 		if err != nil {
 			t.Fatal(err)
 		}
+		if cache.Limit() != 299*time.Millisecond {
+			t.Fatalf("Limit = %v, want 299ms", cache.Limit())
+		}
 		key := cardKey(11)
+		srv.takeCmds()
 		_, _, err = cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
-			time.Sleep(cache.Limit() + 30*time.Millisecond)
+			time.Sleep(330 * time.Millisecond)
 			return card{ID: 11, Title: "late", Revision: 1}, true, nil
 		})
 		if !errors.Is(err, display.ErrUnavailable) || !rec.has("cache_set_skipped") || !rec.has("source_stale") {
-			t.Fatalf("expected ErrUnavailable + skipped SET on stale load, got err=%v", err)
+			t.Fatalf("expected ErrUnavailable + skipped SET on stale load between Limit and MaxAge, got err=%v", err)
+		}
+		if slices.Contains(srv.takeCmds(), "set") {
+			t.Fatal("stale load sent SET past freshness limit")
 		}
 		if _, ok := srv.getEntry(key); ok {
 			t.Fatal("stale load wrote to cache past freshness bound")
+		}
+
+		untrustedPolicy := policy
+		untrustedPolicy.TrustedClock = false
+		untrusted, err := display.New(nil, untrustedPolicy, cardCodec())
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := card{ID: 11, Title: "within-max-age", Revision: 2}
+		got, found, err := untrusted.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
+			time.Sleep(330 * time.Millisecond)
+			return want, true, nil
+		})
+		if err != nil || !found || got != want {
+			t.Fatalf("untrusted clock between Limit and MaxAge = (%+v, %t, %v), want success", got, found, err)
+		}
+	})
+
+	t.Run("jitter_exhausted_ttl_skips_set_without_immortal_key", func(t *testing.T) {
+		rec := captureOutcomes(t)
+		srv := startRespServer(t, "127.0.0.1:0", nil)
+		policy := fastPolicy(true)
+		policy.MaxAge = 400 * time.Millisecond
+		policy.ClockError = 50 * time.Millisecond
+		policy.SourceBurst = 50
+		policy.SourceRate = rate.Limit(1000)
+		cache, err := display.New(newTestClient(t, srv.addr, nil), policy, cardCodec())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawSkipped := false
+		for i := range 30 {
+			key := cardKey(120 + int64(i))
+			want := card{ID: 120 + int64(i), Title: "near-limit", Revision: 1}
+			rec.reset()
+			srv.takeCmds()
+			got, found, err := cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
+				time.Sleep(280 * time.Millisecond)
+				return want, true, nil
+			})
+			cmds := srv.takeCmds()
+			if errors.Is(err, display.ErrUnavailable) {
+				if slices.Contains(cmds, "set") {
+					t.Fatal("stale load issued SET")
+				}
+				continue
+			}
+			if err != nil || !found || got != want {
+				t.Fatalf("attempt %d failed: got=%+v found=%t err=%v", i, got, found, err)
+			}
+			if rec.has("cache_set") {
+				entry, ok := srv.getEntry(key)
+				if !ok || entry.ttlMS <= 0 || entry.ttlMS > cache.Limit().Milliseconds() {
+					t.Fatalf("SET wrote unbounded or immortal entry: ok=%t ttlMS=%d", ok, entry.ttlMS)
+				}
+				continue
+			}
+			if rec.has("cache_set_skipped") {
+				if slices.Contains(cmds, "set") {
+					t.Fatal("skipped SET still sent SET command")
+				}
+				if _, ok := srv.getEntry(key); ok {
+					t.Fatal("skipped SET persisted entry in cache")
+				}
+				sawSkipped = true
+				break
+			}
+			t.Fatalf("attempt %d emitted unexpected outcomes without cache_set or cache_set_skipped", i)
+		}
+		if !sawSkipped {
+			t.Fatal("expected jitter near Limit to hit ms <= 0 cache_set_skipped path")
 		}
 	})
 }

@@ -69,6 +69,10 @@ func TestBookingPortalValidation(t *testing.T) {
 		}
 		return raw
 	}
+	var (
+		tokenStatus int
+		tokenBody   string
+	)
 	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/realms/test/protocol/openid-connect/certs":
@@ -76,6 +80,12 @@ func TestBookingPortalValidation(t *testing.T) {
 		case "/realms/test/protocol/openid-connect/token":
 			if err := r.ParseForm(); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if tokenStatus != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tokenStatus)
+				_, _ = w.Write([]byte(tokenBody))
 				return
 			}
 			nowSec := time.Now().Unix()
@@ -134,14 +144,17 @@ func TestBookingPortalValidation(t *testing.T) {
 		}
 		return nil
 	}
+	var rpcCalls int
 	client := stubBookingClient{
 		createFn: func(_ context.Context, _ *bookingv1.CreateReservationRequest, opts ...grpc.CallOption) (*bookingv1.CreateReservationResponse, error) {
+			rpcCalls++
 			if err := applyTrailer(opts); err != nil {
 				return nil, err
 			}
 			return rpcReply, rpcErr
 		},
 		getFn: func(_ context.Context, _ *bookingv1.GetReservationRequest, opts ...grpc.CallOption) (*bookingv1.GetReservationResponse, error) {
+			rpcCalls++
 			if err := applyTrailer(opts); err != nil {
 				return nil, err
 			}
@@ -290,10 +303,38 @@ func TestBookingPortalValidation(t *testing.T) {
 		{"invalid_id", &bookingv1.CreateReservationResponse{Id: new("not-a-uuid")}, nil, nil, http.StatusBadGateway, "invalid_reply"},
 		{"occupied", nil, status.Error(codes.AlreadyExists, "AlreadyExists"), nil, http.StatusConflict, "conflict"},
 		{"unavailable_uncommitted", nil, status.Error(codes.Unavailable, "Unavailable"), metadata.Pairs("write-outcome", "uncommitted"), http.StatusServiceUnavailable, "dependency_unavailable"},
+		{"unavailable_without_trailer", nil, status.Error(codes.Unavailable, "Unavailable"), nil, http.StatusInternalServerError, "outcome_unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rpcReply, rpcErr, rpcTrailer = tc.reply, tc.err, tc.trailer
 			checkProblem(t, call(fullTok, key, `{"room":"R1"}`), tc.wantHTTP, tc.wantCode)
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		idpStatus int
+		idpBody   string
+		wantHTTP  int
+		wantCode  string
+	}{
+		{"unavailable", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`, http.StatusServiceUnavailable, "dependency_unavailable"},
+		{"denied", http.StatusBadRequest, `{"error":"access_denied"}`, http.StatusForbidden, "forbidden"},
+		{"invalid_reply", http.StatusOK, `{"access_token":"not-a-jwt","token_type":"Bearer","issued_token_type":"urn:ietf:params:oauth:token-type:access_token"}`, http.StatusBadGateway, "invalid_reply"},
+	} {
+		t.Run("exchange/"+tc.name, func(t *testing.T) {
+			tokenStatus, tokenBody = tc.idpStatus, tc.idpBody
+			defer func() { tokenStatus, tokenBody = 0, "" }()
+			beforeCalls := rpcCalls
+			checkProblem(t, call(fullTok, key, `{"room":"R1"}`), tc.wantHTTP, tc.wantCode)
+			getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/"+createdID, http.NoBody)
+			getReq.Header.Set("Authorization", "Bearer "+readTok)
+			gw := httptest.NewRecorder()
+			router.Serve(gw, getReq)
+			checkProblem(t, gw, tc.wantHTTP, tc.wantCode)
+			if rpcCalls != beforeCalls {
+				t.Fatalf("failed token exchange still invoked RPC %d times", rpcCalls-beforeCalls)
+			}
 		})
 	}
 }

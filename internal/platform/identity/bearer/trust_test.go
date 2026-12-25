@@ -303,17 +303,63 @@ func TestJWKSRequiresUsableSigningKeys(t *testing.T) {
 	rs512.KID = "rs512"
 	invalid := good
 	invalid.N = "invalid"
-	for _, set := range [][]jwkset.JWKMarshal{{}, {enc}, {rs512}, {invalid}, {good, good}} {
+
+	weakPrivate, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakJWK, err := jwkset.NewJWKFromKey(&weakPrivate.PublicKey, jwkset.JWKOptions{
+		Metadata: jwkset.JWKMetadataOptions{KID: "rsa1024", USE: "sig", ALG: "RS256"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakRSA := weakJWK.Marshal()
+
+	withPrivateD := good
+	withPrivateD.KID = "private-d"
+	withPrivateD.D = "AQAB"
+
+	withX5U := good
+	withX5U.KID = "x5u"
+	withX5U.X5U = "https://untrusted.example.test/cert.pem"
+
+	keyOpsSign := good
+	keyOpsSign.KID = "ops-sign"
+	keyOpsSign.KEYOPS = []jwkset.KEYOPS{"sign"}
+
+	keyOpsVerifyAndSign := good
+	keyOpsVerifyAndSign.KID = "ops-verify-sign"
+	keyOpsVerifyAndSign.KEYOPS = []jwkset.KEYOPS{"verify", "sign"}
+
+	for _, set := range [][]jwkset.JWKMarshal{
+		{},
+		{enc},
+		{rs512},
+		{invalid},
+		{good, good},
+		{weakRSA},
+		{good, weakRSA},
+		{withPrivateD},
+		{good, withPrivateD},
+		{withX5U},
+		{good, withX5U},
+		{keyOpsSign},
+		{good, keyOpsSign},
+		{keyOpsVerifyAndSign},
+	} {
 		s.publish(set...)
 		s.clock.Add(60)
 		if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
 			t.Fatalf("unusable set = %v", err)
 		}
 	}
-	s.publish(enc, good)
+	verifyOnly := good
+	verifyOnly.KEYOPS = []jwkset.KEYOPS{"verify"}
+	s.publish(enc, verifyOnly)
 	s.clock.Add(60)
 	if err := trust.Ready(t.Context()); err != nil {
-		t.Fatalf("mixed set = %v", err)
+		t.Fatalf("mixed set with verify key_ops = %v", err)
 	}
 }
 

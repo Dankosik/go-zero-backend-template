@@ -33,6 +33,7 @@ type exchangeProvider struct {
 	tokenRequests atomic.Int32
 
 	mu           sync.Mutex
+	certsHandler http.HandlerFunc
 	tokenHandler http.HandlerFunc
 }
 
@@ -43,6 +44,13 @@ func newExchangeProvider(t *testing.T) *exchangeProvider {
 	p.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/realms/test/protocol/openid-connect/certs":
+			p.mu.Lock()
+			h := p.certsHandler
+			p.mu.Unlock()
+			if h != nil {
+				h(w, r)
+				return
+			}
 			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{p.key.public}})
 		case "/realms/test/protocol/openid-connect/token":
 			p.tokenRequests.Add(1)
@@ -77,6 +85,12 @@ func (p *exchangeProvider) onToken(h http.HandlerFunc) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.tokenHandler = h
+}
+
+func (p *exchangeProvider) onCerts(h http.HandlerFunc) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.certsHandler = h
 }
 
 func (p *exchangeProvider) trust(t *testing.T) *identity.Trust {
@@ -453,6 +467,43 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 		}
 		if strings.Contains(logs.String(), `"unavailable"`) {
 			t.Fatalf("canceled exchange logged unavailable: %s", logs.String())
+		}
+	})
+
+	t.Run("jwks_outage_during_exchange_returns_unavailable", func(t *testing.T) {
+		logs := logtest.NewCollector(t)
+		rotatedKey := newSigningKey(t, "k2-rotated")
+		subjectLong := p.signSubject(t, "openid invitations.get", 300)
+		longCtx := p.authenticatedContext(t, trust, subjectLong)
+
+		p.clock.Add(60)
+		now := p.clock.Load()
+		rotatedTok := rotatedKey.sign(t, "at+jwt", jwt.MapClaims{
+			"iss": p.cfg.Issuer, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
+			"sub": "private-user", "sid": "private-sid", "jti": "exch-jti-2", "scope": "invitations.get",
+			"iat": now, "exp": now + 30,
+		})
+		p.onCerts(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})
+		t.Cleanup(func() { p.onCerts(nil) })
+		p.onToken(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.MarshalWrite(w, map[string]any{
+				"access_token":      rotatedTok,
+				"token_type":        "Bearer",
+				"issued_token_type": validIssuedType,
+				"expires_in":        30,
+			})
+		})
+
+		if _, err := ex.Exchange(longCtx, req); !errors.Is(err, identity.ErrUnavailable) || errors.Is(err, identity.ErrInvalidReply) {
+			t.Fatalf("JWKS outage during exchange = %v, want ErrUnavailable", err)
+		}
+		if _, err := ex.Exchange(longCtx, req); !errors.Is(err, identity.ErrUnavailable) || errors.Is(err, identity.ErrInvalidReply) {
+			t.Fatalf("JWKS refresh-limited during exchange = %v, want ErrUnavailable", err)
+		}
+		if !strings.Contains(logs.String(), `"outcome":"unavailable"`) || strings.Contains(logs.String(), `"invalid_reply"`) {
+			t.Fatalf("unexpected exchange logs during JWKS outage: %s", logs.String())
 		}
 	})
 }

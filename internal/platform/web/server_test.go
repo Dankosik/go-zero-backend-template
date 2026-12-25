@@ -4,17 +4,24 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1078,6 +1085,153 @@ func TestErrorHeaderBoundaries(t *testing.T) {
 	for _, forbidden := range []string{"X-Private", "Location", "Allow", "WWW-Authenticate"} {
 		if h.Get(forbidden) != "" {
 			t.Errorf("408 leaked header %s=%q", forbidden, h.Get(forbidden))
+		}
+	}
+}
+
+func writeProtectedCertPair(t *testing.T, dir, name string, notBefore, notAfter time.Time, eku []x509.ExtKeyUsage) web.TLS {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           eku,
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(dir, name+".crt")
+	keyPath := filepath.Join(dir, name+".key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return web.TLS{CertFile: certPath, KeyFile: keyPath}
+}
+
+func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
+	logtest.Discard(t)
+	dir := t.TempDir()
+	now := time.Now()
+	validFiles := writeProtectedCertPair(t, dir, "valid", now.Add(-time.Hour), now.Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	clientOnlyFiles := writeProtectedCertPair(t, dir, "client_only", now.Add(-time.Hour), now.Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	expiredFiles := writeProtectedCertPair(t, dir, "expired", now.Add(-2*time.Hour), now.Add(-time.Minute), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	futureFiles := writeProtectedCertPair(t, dir, "future", now.Add(time.Hour), now.Add(2*time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+
+	fifo := filepath.Join(dir, "trust.fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	httpsCfg := local.Server{
+		ListenOn:           "127.0.0.1:8443",
+		TimeoutMillis:      1000,
+		ShutdownWaitMillis: 5000,
+		MaxBytes:           4096,
+		MaxConcurrent:      2,
+	}
+	var authCalls atomic.Int32
+	auth := web.Auth{
+		Ready: func(context.Context) bool { return true },
+		Middleware: func(next http.HandlerFunc) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				authCalls.Add(1)
+				web.Problem(w, http.StatusUnauthorized)
+			}
+		},
+	}
+
+	for _, tc := range []struct {
+		name  string
+		files web.TLS
+	}{
+		{"missing_server_auth_eku", clientOnlyFiles},
+		{"expired_cert", expiredFiles},
+		{"not_yet_valid_cert", futureFiles},
+		{"dir_as_cert", web.TLS{CertFile: dir, KeyFile: validFiles.KeyFile}},
+		{"dir_as_key", web.TLS{CertFile: validFiles.CertFile, KeyFile: dir}},
+		{"fifo_as_cert", web.TLS{CertFile: fifo, KeyFile: validFiles.KeyFile}},
+		{"fifo_as_key", web.TLS{CertFile: validFiles.CertFile, KeyFile: fifo}},
+	} {
+		t.Run("trust/"+tc.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() {
+				_, err := web.NewProtected(t.Context(), "protected", httpsCfg, tc.files, auth, nil)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, web.ErrTrust) {
+					t.Fatalf("NewProtected(%s) = %v, want ErrTrust", tc.name, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("NewProtected(%s) blocked instead of refusing non-regular file", tc.name)
+			}
+		})
+	}
+
+	srv, err := web.NewProtected(t.Context(), "protected", httpsCfg, validFiles, auth, nil)
+	if err != nil {
+		t.Fatalf("NewProtected(valid) = %v", err)
+	}
+	routes, err := rest.NewServerless(srv.Routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/a/../livez"},
+		{http.MethodGet, "//livez"},
+		{http.MethodGet, "/%6civez"},
+		{http.MethodGet, "/livez/"},
+		{http.MethodPost, "/livez"},
+		{http.MethodHead, "/livez"},
+		{http.MethodGet, "/a/../readyz"},
+		{http.MethodGet, "//readyz"},
+		{http.MethodGet, "/%72eadyz"},
+	} {
+		t.Run("probe_bypass/"+tc.method+"_"+tc.target, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "https://example.test"+tc.target, http.NoBody)
+			if web.IsHealthProbe(req) {
+				t.Fatalf("IsHealthProbe(%s %s) = true, want false", tc.method, tc.target)
+			}
+			before := authCalls.Load()
+			w := httptest.NewRecorder()
+			routes.Serve(w, req)
+			if w.Code != http.StatusUnauthorized || authCalls.Load() != before+1 {
+				t.Fatalf("%s %s bypassed auth: status=%d authCalls=%d", tc.method, tc.target, w.Code, authCalls.Load()-before)
+			}
+		})
+	}
+
+	for _, path := range []string{"/livez", "/readyz"} {
+		req := httptest.NewRequest(http.MethodGet, "https://example.test"+path, http.NoBody)
+		if !web.IsHealthProbe(req) {
+			t.Fatalf("IsHealthProbe(GET %s) = false, want true", path)
+		}
+		before := authCalls.Load()
+		w := httptest.NewRecorder()
+		routes.Serve(w, req)
+		if w.Code != http.StatusOK || authCalls.Load() != before {
+			t.Fatalf("GET %s failed health probe: status=%d authCalls=%d", path, w.Code, authCalls.Load()-before)
 		}
 	}
 }

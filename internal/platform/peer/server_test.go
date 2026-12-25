@@ -29,10 +29,12 @@ import (
 	"golang.org/x/net/http2/hpack"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
@@ -1237,5 +1239,139 @@ func TestServerEnforcesMaxConcurrentStreamsAndHeaderLimit(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("handler ran %d times on >8 KiB request headers, want 0", calls.Load())
+	}
+}
+
+type echoService interface {
+	Echo(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckRequest, error)
+}
+
+type echoHandler func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckRequest, error)
+
+func (fn echoHandler) Echo(ctx context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckRequest, error) {
+	return fn(ctx, req)
+}
+
+const echoFullMethod = "/test.v1.Echo/Echo"
+
+var echoServiceDesc = grpc.ServiceDesc{
+	ServiceName: "test.v1.Echo",
+	HandlerType: (*echoService)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Echo",
+			Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+				in := new(healthpb.HealthCheckRequest)
+				if err := dec(in); err != nil {
+					return nil, err
+				}
+				svc, ok := srv.(echoService)
+				if !ok {
+					return nil, status.Error(codes.Internal, "invalid handler")
+				}
+				if interceptor == nil {
+					return svc.Echo(ctx, in)
+				}
+				info := &grpc.UnaryServerInfo{Server: srv, FullMethod: echoFullMethod}
+				return interceptor(ctx, in, info, func(ctx context.Context, req any) (any, error) {
+					msg, ok := req.(*healthpb.HealthCheckRequest)
+					if !ok {
+						return nil, status.Error(codes.Internal, "invalid request")
+					}
+					return svc.Echo(ctx, msg)
+				})
+			},
+		},
+	},
+}
+
+func TestServerEnforcesMaxRecvAndSendMsgSizeWithBareClient(t *testing.T) {
+	logtest.Discard(t)
+	const maxBytes = 512
+	exactPayload := strings.Repeat("a", maxBytes-3)
+	overPayload := strings.Repeat("b", maxBytes-2)
+	if got := proto.Size(&healthpb.HealthCheckRequest{Service: exactPayload}); got != maxBytes {
+		t.Fatalf("exact payload size = %d, want %d", got, maxBytes)
+	}
+	if got := proto.Size(&healthpb.HealthCheckRequest{Service: overPayload}); got != maxBytes+1 {
+		t.Fatalf("over payload size = %d, want %d", got, maxBytes+1)
+	}
+
+	addr := freeTestAddr(t)
+	var handlerCalls atomic.Int32
+	srv, err := NewServer("msgsize", local.Config{
+		Profile:       "local",
+		ListenOn:      addr,
+		TimeoutMillis: 1000,
+		MaxBytes:      maxBytes,
+		MaxConcurrent: 4,
+	}, func(g *grpc.Server) {
+		g.RegisterService(&echoServiceDesc, echoHandler(func(_ context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckRequest, error) {
+			handlerCalls.Add(1)
+			switch req.GetService() {
+			case "send-exact":
+				return &healthpb.HealthCheckRequest{Service: exactPayload}, nil
+			case "send-over":
+				return &healthpb.HealthCheckRequest{Service: overPayload}, nil
+			default:
+				return &healthpb.HealthCheckRequest{Service: "ok"}, nil
+			}
+		}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(t.Context()) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		if err := <-serveDone; err != nil {
+			t.Error(err)
+		}
+	})
+
+	bareConn, err := grpc.NewClient(
+		"passthrough:///"+addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallSendMsgSize(1<<20),
+			grpc.MaxCallRecvMsgSize(1<<20),
+		),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bareConn.Close()
+
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(15 * time.Millisecond) {
+		resp, err := healthpb.NewHealthClient(bareConn).Check(t.Context(), &healthpb.HealthCheckRequest{})
+		if err == nil && resp.GetStatus() == healthpb.HealthCheckResponse_SERVING {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server did not become ready: resp=%v err=%v", resp, err)
+		}
+	}
+
+	reply := new(healthpb.HealthCheckRequest)
+	if err := bareConn.Invoke(t.Context(), echoFullMethod, &healthpb.HealthCheckRequest{Service: exactPayload}, reply); err != nil || reply.GetService() != "ok" {
+		t.Fatalf("MaxBytes recv = (%v, %v), want ok", reply, err)
+	}
+
+	beforeOverRecv := handlerCalls.Load()
+	if err := bareConn.Invoke(t.Context(), echoFullMethod, &healthpb.HealthCheckRequest{Service: overPayload}, new(healthpb.HealthCheckRequest)); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("MaxBytes+1 recv = %v, want ResourceExhausted", err)
+	}
+	if handlerCalls.Load() != beforeOverRecv {
+		t.Fatalf("handler ran on MaxBytes+1 recv: before=%d after=%d", beforeOverRecv, handlerCalls.Load())
+	}
+
+	exactReply := new(healthpb.HealthCheckRequest)
+	if err := bareConn.Invoke(t.Context(), echoFullMethod, &healthpb.HealthCheckRequest{Service: "send-exact"}, exactReply); err != nil || exactReply.GetService() != exactPayload {
+		t.Fatalf("MaxBytes send = (%dB, %v), want %dB payload", len(exactReply.GetService()), err, len(exactPayload))
+	}
+
+	if err := bareConn.Invoke(t.Context(), echoFullMethod, &healthpb.HealthCheckRequest{Service: "send-over"}, new(healthpb.HealthCheckRequest)); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("MaxBytes+1 send = %v, want ResourceExhausted", err)
 	}
 }

@@ -53,7 +53,7 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 		return false, err
 	}
 	if !ok {
-		return false, errors.New("mismatched audit outcome")
+		return false, inbox.ErrConflict
 	}
 	return true, nil
 }

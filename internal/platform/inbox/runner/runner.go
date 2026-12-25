@@ -22,15 +22,17 @@ import (
 )
 
 const (
-	startupTimeout           = 5 * time.Second
 	shutdownWait             = 4 * time.Second
 	drainTimeout             = time.Second
 	telemetryShutdownTimeout = 500 * time.Millisecond
 )
 
+var startupTimeout = 5 * time.Second
+
 var (
-	ErrConfig = inbox.ErrConfig
-	ErrAccess = inbox.ErrAccess
+	ErrConfig  = inbox.ErrConfig
+	ErrAccess  = inbox.ErrAccess
+	errStartup = errors.New("subscriber_startup_failed")
 )
 
 type Config struct {
@@ -90,22 +92,18 @@ func (s Subscriber) Run(ctx context.Context, cfg Config) (err error) {
 	}
 	tel, err := telemetry.Start(ctx, s.ServiceName, telCfg)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return classifyStartupError(ctx, ctx, err)
 	}
-	defer func() { _ = tel.Shutdown(telemetryShutdownTimeout) }() //nolint:contextcheck // detached telemetry flush during shutdown
+	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
+		_ = tel.Shutdown(telemetryShutdownTimeout)
+	}()
 
 	startup, cancel := context.WithTimeout(ctx, startupTimeout)
 	defer cancel()
 
 	pool, err := postgres.NewWorkerPool(startup, s.Owner, cfg.Postgres)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return classifyStartupError(ctx, startup, err)
 	}
 	defer pool.Close()
 	stopPoolMetrics := postgres.ObservePool(pool, "worker")
@@ -113,24 +111,15 @@ func (s Subscriber) Run(ctx context.Context, cfg Config) (err error) {
 
 	subRunner, err := inbox.NewSubscriber(startup, pool)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return classifyStartupError(ctx, startup, err)
 	}
 	if err := s.CheckAccess(startup, pool); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return classifyStartupError(ctx, startup, err)
 	}
 
 	client, err := jetstream.Open(startup, cfg.JetStream)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return classifyStartupError(ctx, startup, err)
 	}
 	defer func() {
 		drain, done := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
@@ -147,10 +136,7 @@ func (s Subscriber) Run(ctx context.Context, cfg Config) (err error) {
 		HandlerBudget: inbox.HandlerBudget,
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return classifyStartupError(ctx, startup, err)
 	}
 	cancel()
 	if err := ctx.Err(); err != nil {
@@ -158,6 +144,22 @@ func (s Subscriber) Run(ctx context.Context, cfg Config) (err error) {
 	}
 	logx.Info(s.readyEvent())
 	return subRunner.Run(ctx, consumer, cfg.LogicalConsumer, cfg.Generation, apply)
+}
+
+func classifyStartupError(ctx, startup context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, ErrConfig) || errors.Is(err, postgres.ErrConfig) ||
+		errors.Is(err, jetstream.ErrConfig) || errors.Is(err, telemetry.ErrConfig) ||
+		errors.Is(err, ErrAccess) || errors.Is(err, jetstream.ErrConsumer) ||
+		errors.Is(err, jetstream.ErrUnavailable) {
+		return err
+	}
+	if startup.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return errStartup
+	}
+	return err
 }
 
 func (s Subscriber) reason(err error) string {
@@ -175,6 +177,8 @@ func (s Subscriber) reason(err error) string {
 		return "startup_canceled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "startup_timeout"
+	case errors.Is(err, errStartup):
+		return s.logPrefix() + "_failed"
 	case errors.Is(err, jetstream.ErrDrain):
 		return jetstream.ErrDrain.Error()
 	default:
