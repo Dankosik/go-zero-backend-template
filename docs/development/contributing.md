@@ -1,6 +1,6 @@
 # Contributing to the template
 
-[Product vision](../vision.md) · [Architecture](../architecture/README.md) · [Decisions](../decisions/README.md)
+[Building a service](../building-a-service.md) · [Product vision](../vision.md) · [Architecture](../architecture/README.md) · [Decisions](../decisions/README.md)
 
 ## Branches and parallel agents
 
@@ -24,15 +24,16 @@
 
 ### Design for reuse
 
-* **Start from the call site:** Trace one user action (decision, guarantee, recovery) against native APIs before adding an abstraction; trace the same failure across two distinct callers before extracting into the shared platform library, keeping domain outcomes and divergent failure policies local.
-* **Weigh total cost:** Extract shared code only when saved work outweighs added dependencies, tests, and maintenance. Respect process seams (for example, keep one-shot recovery commands free of server signal-handling dependencies).
-* **Delete obsolete paths:** The template has no backward-compatibility obligation ([ADR 003](../decisions/003-distribution.md)); remove superseded code, config, tests, CI rules, and docs completely.
+* **Build deep bricks proactively, filtered by the overnight-agent test:** Expand the platform library ahead of upcoming products for common technical pipelines and frequent external SaaS adapters, keeping a brick only when it saves an overnight agent from writing technical plumbing or missing a real failure mode ([ADR 001](../decisions/001-stdlib-foundation.md)).
+* **Keep standard Go seams:** Encapsulate dangerous technical assembly inside the brick while keeping its public API on standard Go types; keep domain rules and divergent business failure policies local to callers.
+* **Revisit constraints before writing workarounds:** Follow the selection order (Go stdlib → mature library / official SDK → thin glue). When enforcing a local rule requires heavy adapters, reflection, or banning stdlib, challenge the rule before adding custom glue.
+* **Weigh total cost and delete obsolete paths:** Respect process seams (keep one-shot recovery and migration commands isolated from long-running server lifecycles). The template has no backward-compatibility obligation ([ADR 003](../decisions/003-distribution.md)); remove superseded code, config, tests, CI rules, and docs completely.
 
 ### Code, contracts, and documentation rules
 
-* Prefer go-zero conventions and native libraries; document missing guarantees before working around or duplicating framework behavior.
+* Build directly on Go stdlib, mature libraries, and official SDKs; document concrete missing guarantees before adding thin platform glue.
 * Express invariants through clear names, types, and falsifiable tests, and architectural rationale in `docs/`; keep handwritten Go source and tests free of comments except required tool directives.
-* Never hand-edit generated contract bindings; edit the contract source, regenerate cleanly, and verify a clean second pass. Preserve applied migration history in adopting products.
+* Never hand-edit generated OpenAPI or Protobuf bindings; edit the contract source, regenerate cleanly, and verify a clean second pass. Preserve applied migration history in adopting products.
 * Keep documentation strictly high-level and durable: update ADRs or architectural docs when high-level contracts, boundaries, or recovery models change, without adding links to source files, Go symbols, versions, or test inventories.
 
 ### Test design and placement
@@ -40,7 +41,7 @@
 Give every invariant one clear owner at the real boundary that makes the promise. Keep a test only if a plausible bug in handwritten production code turns it red and would slip past the owning layer:
 
 * **Platform packages:** Own standalone, Docker-free contracts so every platform package passes untagged unit tests when copied out into a product; never import test harnesses or cross-service flows. Co-located test-only helper packages inside a platform subtree may be imported only by tests, never by production packages.
-* **Reference examples:** Own example business rules, SQL schemas, role grants, and wiring without duplicating platform-package test matrices.
+* **Verification examples:** Keep examples minimal and focused on proving platform contracts, wiring, schemas, role grants, and integration paths rather than duplicating platform-package test matrices or serving as an exhaustive copy-paste catalogue.
 * **Cross-boundary suites:** Own cross-process, authentication, contract, resilience, and end-to-end verification (end-to-end tests exercise real processes rather than direct database shortcuts).
 * **Adoption suites:** Own source-copy, module-rewrite, regeneration, and container-boundary checks.
 * **Falsifiable assertions:** Pair every negative or refusal test with a positive control so an unconditional refusal cannot pass silently; test redaction with realistic secret canaries across error, panic, and unmatched-route paths.
