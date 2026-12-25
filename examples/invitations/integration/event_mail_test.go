@@ -31,6 +31,7 @@ import (
 	"example.com/backend/examples/invitations/events/producer"
 	relayworker "example.com/backend/examples/invitations/events/worker"
 	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/examples/invitations/internal/types"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	"example.com/backend/examples/invitations/rpc/mailserver"
 	"example.com/backend/internal/platform/event"
@@ -143,8 +144,9 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 
 	postInvitation := func(idemKey, recipient string) string {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiServer.URL+"/v1/invitations",
-			strings.NewReader(`{"email":`+jsonString(t, recipient)+`}`))
+		payload, err := json.Marshal(types.CreateInvitationRequest{Email: new(recipient)})
+		check(t, err)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiServer.URL+"/v1/invitations", bytes.NewReader(payload))
 		check(t, err)
 		req.Header.Set("Authorization", "Bearer "+adminToken)
 		req.Header.Set("Content-Type", "application/json")
@@ -188,17 +190,9 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	check(t, os.WriteFile(configPath, raw, 0o600))
 	startMailRPC := func() *childProc {
 		t.Helper()
-		p := &childProc{cmd: exec.Command(sourceBin, "-f", configPath)}
-		p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
-		check(t, p.cmd.Start())
-		return p
+		return startChildProc(t, nil, sourceBin, "-f", configPath)
 	}
 	rpcServer := startMailRPC()
-	t.Cleanup(func() {
-		if rpcServer != nil {
-			rpcServer.stop(t)
-		}
-	})
 
 	workerConn, err := rpcclient.ConnectWorkerTLS("invitations", 64<<10,
 		rpcclient.Target{Target: rpcAddr, TimeoutMillis: 1500},
@@ -495,7 +489,6 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	runRelayUntil(`SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, rpcDownEventID)
 
 	rpcServer.stop(t)
-	rpcServer = nil
 	runSubscriberUntil(`SELECT EXISTS(SELECT FROM app.inbox WHERE event_id=$1)
 		AND EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$2 AND status='pending')`, rpcDownEventID, rpcDownID)
 	rpcDownDelID := deliveryIDFor(rpcDownID)
@@ -546,7 +539,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		t.Fatal("retry approved without the invitation owner")
 	}
 	expect(t, mailAdmin, "SELECT count(*)=0 FROM app.mail_delivery_recovery WHERE decision_id=$1", approval.ID)
-	rpcServer = startMailRPC()
+	_ = startMailRPC()
 	awaitCond(t, ctx, "mail RPC recovered", func() bool { return rpcclient.Ready(ctx, workerConn) })
 	for _, repeated := range []bool{false, true} {
 		out, err := retry()
@@ -669,14 +662,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		t.Fatalf("expected 1 pending delivery for mail-subscriber binary, got %+v", infoBeforeCmd)
 	}
 
-	subProc := &childProc{cmd: exec.Command(subBin, "-f", subCfgPath)}
-	subProc.cmd.Stdout, subProc.cmd.Stderr = &subProc.logs, &subProc.logs
-	check(t, subProc.cmd.Start())
-	t.Cleanup(func() {
-		if subProc.cmd != nil {
-			subProc.stop(t)
-		}
-	})
+	subProc := startChildProc(t, nil, subBin, "-f", subCfgPath)
 	awaitSQL(t, ctx, mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
 		AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$2 AND status='pending')`, cmdSubEventID, cmdSubID)
 	awaitCond(t, ctx, "mail-subscriber binary acknowledged delivery", func() bool {
@@ -713,14 +699,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	check(t, err)
 	workerCfgPath := filepath.Join(certDir, "mail-worker.yaml")
 	check(t, os.WriteFile(workerCfgPath, workerCfgRaw, 0o600))
-	workerProc := &childProc{cmd: exec.Command(workerBin, "-f", workerCfgPath)}
-	workerProc.cmd.Stdout, workerProc.cmd.Stderr = &workerProc.logs, &workerProc.logs
-	check(t, workerProc.cmd.Start())
-	t.Cleanup(func() {
-		if workerProc.cmd != nil {
-			workerProc.stop(t)
-		}
-	})
+	workerProc := startChildProc(t, nil, workerBin, "-f", workerCfgPath)
 	awaitSQL(t, ctx, mailAdmin, `SELECT d.status='accepted' AND d.provider_name='resend' AND d.provider_message_id IS NOT NULL
 		AND d.attempt_count=1 AND j.state='completed'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
@@ -755,13 +734,4 @@ func awaitCond(t *testing.T, ctx context.Context, desc string, checkFn func() bo
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
 		t.Fatalf("timed out waiting for %s: %v", desc, err)
 	}
-}
-
-func jsonString(t *testing.T, s string) string {
-	t.Helper()
-	raw, err := json.Marshal(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(raw)
 }

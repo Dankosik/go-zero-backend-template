@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
-	"net/url"
 	"testing"
 	"time"
 	"uuid"
@@ -189,11 +188,46 @@ func TestRevokeAuthEscapesBasicCredentials(t *testing.T) {
 		clientID     = "web+client/id=1"
 		clientSecret = "sec+ret/val=2&3"
 	)
-	srv := newStandaloneServer(t, clientID, clientSecret, "k1", map[string][]byte{"k1": bytes.Repeat([]byte{0x33}, 32)})
-	wantRaw := url.QueryEscape(clientID) + ":" + url.QueryEscape(clientSecret)
-	wantHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte(wantRaw))
-	if srv.revokeAuth != wantHeader {
-		t.Fatalf("revokeAuth = %q, want %q", srv.revokeAuth, wantHeader)
+	gotAuth := make(chan string, 1)
+	trust := bearertest.NewTrustServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/realms/test/protocol/openid-connect/revoke" {
+			gotAuth <- r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}, func(c *identity.Config) {
+		c.MaxAge = time.Minute
+		c.RefreshInterval = time.Second
+	})
+	pool := postgrestest.UnreachablePool(t)
+	srv, err := New(Config{
+		Origin:         "https://app.example.test",
+		ClientID:       clientID,
+		Audience:       "api",
+		ClientSecret:   clientSecret,
+		Scope:          "read",
+		ActiveKey:      "k1",
+		Keys:           map[string][]byte{"k1": bytes.Repeat([]byte{0x33}, 32)},
+		AttemptTTL:     time.Minute,
+		IdleTTL:        time.Hour,
+		AbsoluteTTL:    time.Hour,
+		RefreshTimeout: time.Second,
+	}, trust, pool, func(context.Context, AccountQuery) (uuid.UUID, error) {
+		return uuid.Nil(), ErrForbidden
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.revokeRefresh(t.Context(), "refresh-token")
+	wantHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte("web%2Bclient%2Fid%3D1:sec%2Bret%2Fval%3D2%263"))
+	select {
+	case got := <-gotAuth:
+		if got != wantHeader {
+			t.Fatalf("Authorization = %q, want %q", got, wantHeader)
+		}
+	default:
+		t.Fatal("revocation request was not sent")
 	}
 	if srv.cfg.ClientSecret != "" {
 		t.Fatalf("cfg.ClientSecret was not scrubbed after New: %q", srv.cfg.ClientSecret)

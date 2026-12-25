@@ -16,20 +16,16 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivertype"
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/jobs/enqueue"
+	jobtelemetry "example.com/backend/internal/platform/jobs/internal/telemetry"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
-	"example.com/backend/internal/platform/runtime/otelcache"
 )
-
-const jobScopeName = "example.com/backend/internal/platform/jobs"
 
 var (
 	ErrConfig         = enqueue.ErrConfig
@@ -45,21 +41,6 @@ var (
 	errDBUnavailable  = errors.New("job_db_unavailable")
 	errDBTimeout      = errors.New("job_db_timeout")
 )
-
-type jobMetrics struct {
-	attempts metric.Int64Counter
-	duration metric.Float64Histogram
-}
-
-var cachedJobMetrics otelcache.Cache[jobMetrics]
-
-func jobInstruments() jobMetrics {
-	return cachedJobMetrics.Get(jobScopeName, func(meter metric.Meter) jobMetrics {
-		attempts, _ := meter.Int64Counter("jobs_attempts_total")
-		duration, _ := meter.Float64Histogram("jobs_attempt_duration_seconds", otelcache.DurationBucketBoundaries())
-		return jobMetrics{attempts: attempts, duration: duration}
-	})
-}
 
 func StartupReason(err error) string {
 	switch {
@@ -111,6 +92,7 @@ func config() *river.Config {
 		DiscardedJobRetentionPeriod: retainIndefinitely,
 		CompletedJobRetentionPeriod: 7 * 24 * time.Hour,
 		ReindexerIndexNames:         []string{},
+		Plugins:                     []rivertype.Plugin{enqueue.TracePlugin()},
 	}
 }
 
@@ -435,7 +417,7 @@ func (a admission) work(
 			span.SetStatus(otelcodes.Error, reason)
 		}
 		span.End()
-		recordAttemptTelemetry(spanCtx, job, start, elapsed, outcome, reason, exhausted)
+		jobtelemetry.RecordAttempt(spanCtx, job, start, elapsed, string(outcome), reason, exhausted)
 	}()
 	run, ok := buildAttemptChain(attemptCtx, job, state, workerMW, next)
 	if !ok {
@@ -564,28 +546,6 @@ func attemptReason(err error) string {
 	return ""
 }
 
-func recordAttemptTelemetry(ctx context.Context, job *rivertype.JobRow, start time.Time, elapsed time.Duration, outcome attemptOutcome, reason string, exhausted bool) {
-	m := jobInstruments()
-	m.attempts.Add(ctx, 1, metric.WithAttributes(
-		attribute.String("job.queue", job.Queue),
-		attribute.String("job.kind", job.Kind),
-		attribute.String("job.outcome", string(outcome)),
-		attribute.Bool("job.exhausted", exhausted),
-	))
-	m.duration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(
-		attribute.String("job.queue", job.Queue),
-		attribute.String("job.kind", job.Kind),
-		attribute.String("job.outcome", string(outcome)),
-	))
-	logx.WithContext(ctx).WithDuration(elapsed).Infow("river attempt",
-		logx.Field("job_id", job.ID),
-		logx.Field("queue", job.Queue), logx.Field("kind", job.Kind),
-		logx.Field("attempt", job.Attempt), logx.Field("max_attempts", job.MaxAttempts),
-		logx.Field("exhausted", exhausted),
-		logx.Field("outcome", string(outcome)), logx.Field("reason", reason),
-		logx.Field("overdue_ms", max(0, start.Sub(job.ScheduledAt).Milliseconds())))
-}
-
 func startJobSpan(ctx context.Context, job *rivertype.JobRow, parent, opRef string) (context.Context, trace.Span) {
 	attrs := []attribute.KeyValue{
 		attribute.Int64("job.id", job.ID),
@@ -600,7 +560,7 @@ func startJobSpan(ctx context.Context, job *rivertype.JobRow, parent, opRef stri
 	delayed := !job.CreatedAt.IsZero() && job.ScheduledAt.After(job.CreatedAt.Add(time.Second))
 	retry := job.Attempt > 1 || delayed
 	return correlation.StartAttempt(ctx, correlation.Attempt{
-		Scope:  jobScopeName,
+		Scope:  jobtelemetry.ScopeName,
 		Name:   "river.attempt",
 		Parent: parent,
 		Retry:  retry,

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -218,13 +219,11 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 		cmd.WaitDelay = 10 * time.Second
 		check(t, cmd.Start())
-		relayStopped := false
-		t.Cleanup(func() {
+		waitRelay := sync.OnceValue(func() error {
 			stopRelay()
-			if !relayStopped {
-				_ = cmd.Wait()
-			}
+			return cmd.Wait()
 		})
+		t.Cleanup(func() { _ = waitRelay() })
 
 		waitSQL(t, payAdmin, `SELECT state='completed' AND metadata->'publication'->>'stream'='PAYMENTS'
 			FROM app.river_job WHERE id=$1`, pubJobID)
@@ -244,10 +243,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 				pendingState, pendingAttempt, stuckStatus, pendingStatus)
 		}
 
-		stopRelay()
-		relayErr := cmd.Wait()
-		relayStopped = true
-		if !cleanCancelExit(cmd, relayErr) || relayErrBuf.Len() != 0 {
+		if relayErr := waitRelay(); !cleanCancelExit(cmd, relayErr) || relayErrBuf.Len() != 0 {
 			t.Fatalf("payments-relay clean shutdown failed: err=%v stderr=%q", relayErr, relayErrBuf.String())
 		}
 	})

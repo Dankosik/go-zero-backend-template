@@ -57,7 +57,7 @@ func NewIssuer(t testing.TB) *Issuer {
 		jwksJSON: jwksJSON,
 	}
 	iss.Clock.Store(time.Now().Unix())
-	iss.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	iss.server = httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/realms/test/protocol/openid-connect/certs":
 			iss.mu.Lock()
@@ -82,7 +82,7 @@ func NewIssuer(t testing.TB) *Issuer {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	t.Cleanup(iss.server.Close)
+	iss.server.StartTLS()
 	iss.URL = iss.server.URL + "/realms/test"
 	iss.roots = x509.NewCertPool()
 	iss.roots.AddCert(iss.server.Certificate())
@@ -150,8 +150,8 @@ func (i *Issuer) Trust(t testing.TB, overrides ...func(*identity.Config)) *ident
 
 func NewTrustServer(t testing.TB, handler http.HandlerFunc, overrides ...func(*identity.Config)) *identity.Trust {
 	t.Helper()
-	srv := httptest.NewTLSServer(handler)
-	t.Cleanup(srv.Close)
+	srv := httptest.NewTestServer(t, handler)
+	srv.StartTLS()
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
 	cfg := identity.Config{

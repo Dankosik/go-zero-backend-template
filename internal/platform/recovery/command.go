@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -76,10 +77,7 @@ func Execute[R any](ctx context.Context, args []string, stdout, stderr io.Writer
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	name := cmd.Name
-	if name == "" {
-		name = "recovery"
-	}
+	name := cmp.Or(cmd.Name, "recovery")
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var file string
@@ -98,10 +96,7 @@ func Execute[R any](ctx context.Context, args []string, stdout, stderr io.Writer
 		_, _ = fmt.Fprintln(stderr, safeError(cmd.PublicError, ErrUnavailable))
 		return 1
 	}
-	timeout := cmd.Timeout
-	if timeout == 0 {
-		timeout = defaultCommandTimeout
-	}
+	timeout := cmp.Or(cmd.Timeout, defaultCommandTimeout)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	report, err := cmd.Run(runCtx, file)
 	cancel()

@@ -68,10 +68,9 @@ func writeUnrelatedCA(t *testing.T) string {
 
 func newLocalTLSServer(t *testing.T, enableHTTP2 bool, h http.Handler) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewUnstartedServer(h)
+	srv := httptest.NewTestServer(t, h)
 	srv.EnableHTTP2 = enableHTTP2
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
 	return srv
 }
 
@@ -369,13 +368,12 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 		}
 
 		var tls11Hits atomic.Int32
-		tls11Srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tls11Srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			tls11Hits.Add(1)
 			w.WriteHeader(http.StatusOK)
 		}))
 		tls11Srv.TLS = &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11}
 		tls11Srv.StartTLS()
-		t.Cleanup(tls11Srv.Close)
 		tls11Cl, err := providerhttp.NewClient(providerhttp.ClientConfig{CAFile: writeServerCA(t, tls11Srv), Timeout: time.Second})
 		if err != nil {
 			t.Fatal(err)
@@ -386,11 +384,11 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 		}
 
 		var plainHits atomic.Int32
-		plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		plainSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			plainHits.Add(1)
 			w.WriteHeader(http.StatusOK)
 		}))
-		t.Cleanup(plainSrv.Close)
+		plainSrv.Start()
 		plainHTTPSURL := "https://" + strings.TrimPrefix(plainSrv.URL, "http://") + "/send"
 		if _, err := postTo(t, t.Context(), wrongCACl, plainHTTPSURL); !errors.Is(err, providerhttp.ErrPreSend) || plainHits.Load() != 0 {
 			t.Fatalf("plain HTTP on HTTPS URL = %v hits=%d, want ErrPreSend with 0 hits", err, plainHits.Load())
@@ -580,7 +578,7 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 		} {
 			t.Run(ver.name, func(t *testing.T) {
 				t.Parallel()
-				s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.TLS == nil {
 						t.Errorf("expected TLS connection, want version %x", ver.v)
 					} else if r.TLS.Version != ver.v {
@@ -590,7 +588,6 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 				}))
 				s.TLS = &tls.Config{MinVersion: ver.v, MaxVersion: ver.v}
 				s.StartTLS()
-				t.Cleanup(s.Close)
 
 				verCl, err := providerhttp.NewClient(providerhttp.ClientConfig{CAFile: writeServerCA(t, s), Timeout: time.Second})
 				if err != nil {
@@ -619,14 +616,14 @@ func TestProxyIsolationRedirectsAndReadLimit(t *testing.T) {
 
 		const host = "provider.example.com"
 		var proxyHits, originHits atomic.Int32
-		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxySrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodConnect || r.Host != host+":443" {
 				t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
 			}
 			proxyHits.Add(1)
 			w.WriteHeader(http.StatusForbidden)
 		}))
-		t.Cleanup(proxySrv.Close)
+		proxySrv.Start()
 		t.Setenv("HTTPS_PROXY", proxySrv.URL)
 		t.Setenv("https_proxy", proxySrv.URL)
 		t.Setenv("HTTP_PROXY", proxySrv.URL)

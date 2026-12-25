@@ -9,8 +9,10 @@ export GOWORK := "off"
 export GOENV := "off"
 export GOFLAGS := ""
 
-tools profile="all":
-    bash dev/tools.sh "$1"
+tools:
+    mkdir -p "{{ tools_bin }}"
+    [[ "$(go env GOVERSION)" == "go$(awk '$1 == "go" {print $2}' go.mod)" ]] || { echo "Use Go from go.mod" >&2; exit 1; }
+    GOBIN="{{ tools_bin }}" go -C dev/tools install -mod=readonly github.com/zeromicro/go-zero/tools/goctl google.golang.org/protobuf/cmd/protoc-gen-go google.golang.org/grpc/cmd/protoc-gen-go-grpc
 
 generate surface="":
     python3 -IB dev/generate.py generate ${1:+"$1"}
@@ -42,7 +44,7 @@ lint-static: lint-docs
     promtool check rules deploy/observability/prometheus-rules.yaml
     promtool test rules deploy/observability/prometheus-rules-test.yaml
     go run ./dev/checkconfigs
-    git ls-files --cached --others --exclude-standard -z -- '*.sql' ':!deploy/postgres.sql' ':!*grants.sql' | xargs -0 sqruff lint --
+    git ls-files --cached --others --exclude-standard -z -- '*.sql' ':!deploy/postgres.sql' | xargs -0 sqruff lint --
     buf lint
     buf format -d --exit-code
     go mod tidy -diff
@@ -86,8 +88,8 @@ test-keycloak:
     python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=keycloak -timeout=5m ./tests/authentication/keycloak
 
 audit:
-    govulncheck -tags=integration,keycloak ./...
-    go -C dev/tools list tool | xargs govulncheck -C dev/tools
+    go tool -modfile=dev/tools/go.mod govulncheck -tags=integration,keycloak ./...
+    go -C dev/tools list tool | xargs go -C dev/tools tool govulncheck
     osv-scanner scan source -r .
 
 [parallel]

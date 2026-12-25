@@ -23,7 +23,7 @@ func TestShutdownStopsBothExporters(t *testing.T) {
 			var metrics, traces atomic.Int32
 			disconnected := make(chan struct{}, 1)
 			traceArrived := make(chan struct{}, 1)
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if n, err := io.Copy(io.Discard, r.Body); err != nil || n == 0 {
 					t.Error("empty OTLP request")
 					return
@@ -50,7 +50,7 @@ func TestShutdownStopsBothExporters(t *testing.T) {
 					}
 				}
 			}))
-			defer srv.Close()
+			srv.StartTLS()
 			rt, err := telemetry.Start(t.Context(), "sample", telemetry.Config{
 				Enabled: true, Endpoint: strings.TrimPrefix(srv.URL, "https://"),
 				CAFile: writeCertPEM(t, srv.Certificate()), SampleRatio: 1, ExportIntervalMs: 1000,

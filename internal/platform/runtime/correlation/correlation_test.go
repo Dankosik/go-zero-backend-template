@@ -77,6 +77,7 @@ func TestParseTraceparentMatchesOTelExtractor(t *testing.T) {
 		{"00-4bf92f3577b34da6a3ce929d0e0e4736_00f067aa01234567-01", false},
 		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567_01", false},
 		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01-extra", false},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01-", false},
 		{"", false},
 		{"invalid", false},
 	}

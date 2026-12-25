@@ -24,13 +24,11 @@ import (
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/pathvar"
-	"go.opentelemetry.io/otel"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
@@ -149,16 +147,8 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	defer func() {
-		if err := provider.Shutdown(t.Context()); err != nil {
-			t.Error(err)
-		}
-	}()
-	defer otel.SetTracerProvider(otel.GetTracerProvider())
-	otel.SetTracerProvider(provider)
 	logs := safelogtest.CaptureRaw(t)
+	recorder := oteltest.RecordSpans(t)
 
 	var routes *rest.Serverless
 	requests := 0

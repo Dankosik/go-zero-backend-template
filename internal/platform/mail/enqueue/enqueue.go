@@ -35,6 +35,10 @@ type Args struct {
 
 func (Args) Kind() string { return Kind }
 
+func (Args) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: Queue}
+}
+
 type Spec struct {
 	DeliveryKey     string
 	SourceKind      string
@@ -80,8 +84,7 @@ func RecordTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec
 	if tag.RowsAffected() == 0 {
 		return "", false, nil
 	}
-	opts := &river.InsertOpts{Queue: Queue}
-	if _, err := client.InsertTx(ctx, tx, Args{DeliveryID: deliveryID}, opts); err != nil {
+	if _, err := client.InsertTx(ctx, tx, Args{DeliveryID: deliveryID}, nil); err != nil {
 		return "", false, err
 	}
 	return deliveryID, true, nil

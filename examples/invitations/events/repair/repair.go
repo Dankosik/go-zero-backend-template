@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/examples/invitations/events/contract"
 	"example.com/backend/internal/platform/event"
@@ -160,6 +161,23 @@ func HistoryComplete(evidence outboxrepair.Evidence, attempt int, hadAttempt boo
 	return true
 }
 
+func earliestJobTime(job *rivertype.JobRow) *time.Time {
+	var earliest *time.Time
+	consider := func(t time.Time) {
+		if !t.IsZero() && (earliest == nil || t.Before(*earliest)) {
+			earliest = new(t)
+		}
+	}
+	consider(job.CreatedAt)
+	if job.AttemptedAt != nil {
+		consider(*job.AttemptedAt)
+	}
+	for _, e := range job.Errors {
+		consider(e.At)
+	}
+	return earliest
+}
+
 func Run(ctx context.Context, file string) (Report, error) {
 	var cfg Config
 	if file == "" || recovery.Load(file, &cfg) != nil {
@@ -240,19 +258,15 @@ func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Ev
 		}
 		return Report{}, err
 	}
-	var hadAttempt bool
-	var earliest *time.Time
-	err = tx.QueryRow(ctx, `SELECT attempted_at IS NOT NULL,
-			LEAST(
-				created_at,
-				attempted_at,
-				(SELECT min((e->>'at')::timestamptz) FROM unnest(errors) AS e WHERE e ? 'at')
-			)
-		FROM app.river_job WHERE id=$1`, a.JobID).Scan(&hadAttempt, &earliest)
+	client, err := enqueue.NewInserter()
 	if err != nil {
 		return Report{}, err
 	}
-	complete := HistoryComplete(evidence, c.Attempt, hadAttempt, earliest)
+	job, err := client.JobGetTx(ctx, tx, a.JobID)
+	if err != nil {
+		return Report{}, err
+	}
+	complete := HistoryComplete(evidence, c.Attempt, job.AttemptedAt != nil, earliestJobTime(job))
 
 	var priorDisposed, priorAccepted bool
 	err = tx.QueryRow(ctx, `SELECT
@@ -272,10 +286,6 @@ func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Ev
 		}
 		if !complete {
 			return Report{}, outboxrepair.ErrHistory
-		}
-		client, err := enqueue.NewInserter()
-		if err != nil {
-			return Report{}, err
 		}
 		if err := c.Retry(ctx, client, evidence); err != nil {
 			return Report{}, err

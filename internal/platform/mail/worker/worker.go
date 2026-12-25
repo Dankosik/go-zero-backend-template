@@ -69,13 +69,13 @@ type Transport interface {
 }
 
 type Delivery struct {
-	ID              string
-	DeliveryKey     string
-	SourceKind      string
-	SourceID        string
-	TemplateName    string
-	TemplateVersion int64
-	SendBy          time.Time
+	ID              string    `db:"-"`
+	DeliveryKey     string    `db:"delivery_key"`
+	SourceKind      string    `db:"source_kind"`
+	SourceID        string    `db:"source_id"`
+	TemplateName    string    `db:"template_name"`
+	TemplateVersion int64     `db:"template_version"`
+	SendBy          time.Time `db:"send_by"`
 }
 
 type Prepared struct {
@@ -249,66 +249,61 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	return w.finishAttempt(ctx, job, deliveryID, claim.attemptID, res, sendErr)
 }
 
+type preflightRow struct {
+	Delivery
+	Status         string     `db:"status"`
+	FirstAttempted *time.Time `db:"first_attempted_at"`
+	LastAttempted  *time.Time `db:"last_attempted_at"`
+	UncertainSince *time.Time `db:"uncertain_since"`
+	DBNow          time.Time  `db:"db_now"`
+}
+
 func (w *Worker) preflight(ctx context.Context, deliveryID uuid.UUID) (preflightResult, error) {
-	var (
-		d              Delivery
-		status         string
-		firstAttempted *time.Time
-		lastAttempted  *time.Time
-		uncertainSince *time.Time
-		dbNow          time.Time
-	)
-	d.ID = deliveryID.String()
-	err := w.Pool.QueryRow(ctx, `SELECT delivery_key, source_kind, source_id::text, template_name,
+	rows, err := w.Pool.Query(ctx, `SELECT delivery_key, source_kind, source_id::text, template_name,
 			template_version, send_by, status, first_attempted_at,
-			last_attempted_at, uncertain_since, clock_timestamp()
+			last_attempted_at, uncertain_since, clock_timestamp() AS db_now
 		FROM app.mail_deliveries
-		WHERE delivery_id = $1`, deliveryID).Scan(
-		&d.DeliveryKey, &d.SourceKind, &d.SourceID, &d.TemplateName,
-		&d.TemplateVersion, &d.SendBy, &status, &firstAttempted,
-		&lastAttempted, &uncertainSince, &dbNow,
-	)
+		WHERE delivery_id = $1`, deliveryID)
+	if err != nil {
+		return preflightResult{}, preSendError(ctx, err)
+	}
+	row, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[preflightRow])
 	if errors.Is(err, pgx.ErrNoRows) {
 		return preflightResult{}, river.JobCancel(ErrRejected)
 	}
 	if err != nil {
 		return preflightResult{}, preSendError(ctx, err)
 	}
-	switch status {
+	row.ID = deliveryID.String()
+	switch row.Status {
 	case "accepted", "cancelled":
-		return preflightResult{delivery: d, skipPrepare: true}, nil
+		return preflightResult{delivery: row.Delivery, skipPrepare: true}, nil
 	case "failed_permanent":
 		return preflightResult{}, river.JobCancel(ErrRejected)
 	case "needs_reconciliation":
 		return preflightResult{}, river.JobCancel(ErrReconciliationRequired)
 	}
-	effectiveUncertain, hadUncertain := uncertainState(status, firstAttempted, lastAttempted, uncertainSince, dbNow)
-	if !dbNow.Before(d.SendBy) {
-		return preflightResult{delivery: d, skipPrepare: true}, nil
+	effectiveUncertain, hadUncertain := uncertainState(row.Status, row.FirstAttempted, row.LastAttempted, row.UncertainSince, row.DBNow)
+	if !row.DBNow.Before(row.SendBy) {
+		return preflightResult{delivery: row.Delivery, skipPrepare: true}, nil
 	}
 	if hadUncertain {
 		window := w.Transport.IdempotencyWindow()
-		if window <= 0 || dbNow.Sub(effectiveUncertain) >= window {
-			return preflightResult{delivery: d, skipPrepare: true}, nil
+		if window <= 0 || row.DBNow.Sub(effectiveUncertain) >= window {
+			return preflightResult{delivery: row.Delivery, skipPrepare: true}, nil
 		}
 	}
-	return preflightResult{delivery: d}, nil
+	return preflightResult{delivery: row.Delivery}, nil
 }
 
 func uncertainState(status string, firstAttempted, lastAttempted, uncertainSince *time.Time, dbNow time.Time) (time.Time, bool) {
 	if status != "uncertain" && status != "dispatching" && uncertainSince == nil {
 		return time.Time{}, false
 	}
-	switch {
-	case uncertainSince != nil:
-		return *uncertainSince, true
-	case lastAttempted != nil:
-		return *lastAttempted, true
-	case firstAttempted != nil:
-		return *firstAttempted, true
-	default:
-		return dbNow, true
+	if ts := cmp.Or(uncertainSince, lastAttempted, firstAttempted); ts != nil {
+		return *ts, true
 	}
+	return dbNow, true
 }
 
 func (w *Worker) prepareOutbound(d Delivery, prepared Prepared, err error) (preparedOutcome, error) {
@@ -341,14 +336,14 @@ func (w *Worker) buildPreparedOutbound(d Delivery, prepared Prepared) preparedOu
 }
 
 type lockedDelivery struct {
-	delivery       Delivery
-	status         string
-	savedScope     string
-	savedHash      []byte
-	firstAttempted *time.Time
-	lastAttempted  *time.Time
-	uncertainSince *time.Time
-	dbNow          time.Time
+	Delivery
+	Status         string     `db:"status"`
+	SavedScope     string     `db:"dedupe_scope"`
+	SavedHash      []byte     `db:"request_sha256"`
+	FirstAttempted *time.Time `db:"first_attempted_at"`
+	LastAttempted  *time.Time `db:"last_attempted_at"`
+	UncertainSince *time.Time `db:"uncertain_since"`
+	DBNow          time.Time  `db:"db_now"`
 }
 
 type attemptTx struct {
@@ -381,7 +376,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 	if res, handled, err := a.handleTerminalDelivery(ctx); handled {
 		return res, err
 	}
-	if effectiveUncertain, ok := uncertainState(row.status, row.firstAttempted, row.lastAttempted, row.uncertainSince, row.dbNow); ok {
+	if effectiveUncertain, ok := uncertainState(row.Status, row.FirstAttempted, row.LastAttempted, row.UncertainSince, row.DBNow); ok {
 		a.uncertainAt = new(effectiveUncertain)
 	}
 	if res, handled, err := a.checkAttemptDeadlines(ctx); handled {
@@ -412,28 +407,28 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 }
 
 func lockDeliveryForAttempt(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID) (lockedDelivery, error) {
-	row := lockedDelivery{delivery: Delivery{ID: deliveryID.String()}}
-	err := tx.QueryRow(ctx, `SELECT delivery_key, source_kind, source_id::text, template_name,
-			template_version, send_by, status, COALESCE(dedupe_scope, ''), request_sha256, first_attempted_at,
-			last_attempted_at, uncertain_since, clock_timestamp()
+	rows, err := tx.Query(ctx, `SELECT delivery_key, source_kind, source_id::text, template_name,
+			template_version, send_by, status, COALESCE(dedupe_scope, '') AS dedupe_scope, request_sha256, first_attempted_at,
+			last_attempted_at, uncertain_since, clock_timestamp() AS db_now
 		FROM app.mail_deliveries
 		WHERE delivery_id = $1
-		FOR UPDATE`, deliveryID).Scan(
-		&row.delivery.DeliveryKey, &row.delivery.SourceKind, &row.delivery.SourceID, &row.delivery.TemplateName,
-		&row.delivery.TemplateVersion, &row.delivery.SendBy, &row.status, &row.savedScope, &row.savedHash,
-		&row.firstAttempted, &row.lastAttempted, &row.uncertainSince, &row.dbNow,
-	)
+		FOR UPDATE`, deliveryID)
+	if err != nil {
+		return lockedDelivery{}, preSendError(ctx, err)
+	}
+	row, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[lockedDelivery])
 	if errors.Is(err, pgx.ErrNoRows) {
 		return lockedDelivery{}, river.JobCancel(ErrRejected)
 	}
 	if err != nil {
 		return lockedDelivery{}, preSendError(ctx, err)
 	}
+	row.ID = deliveryID.String()
 	return row, nil
 }
 
 func (a *attemptTx) handleTerminalDelivery(ctx context.Context) (claimResult, bool, error) {
-	switch a.row.status {
+	switch a.row.Status {
 	case "accepted", "cancelled":
 		if err := a.completeAndCommit(ctx); err != nil {
 			return claimResult{}, true, preSendError(ctx, err)
@@ -449,12 +444,12 @@ func (a *attemptTx) handleTerminalDelivery(ctx context.Context) (claimResult, bo
 }
 
 func (a *attemptTx) checkAttemptDeadlines(ctx context.Context) (claimResult, bool, error) {
-	if !a.row.dbNow.Before(a.row.delivery.SendBy) {
+	if !a.row.DBNow.Before(a.row.SendBy) {
 		return a.finishExpiredDelivery(ctx)
 	}
 	if a.uncertainAt != nil {
 		window := a.w.Transport.IdempotencyWindow()
-		if window <= 0 || a.row.dbNow.Sub(*a.uncertainAt) >= window {
+		if window <= 0 || a.row.DBNow.Sub(*a.uncertainAt) >= window {
 			if err := a.markNeedsReconciliation(ctx, ErrReconciliationRequired); err != nil {
 				return claimResult{}, true, preSendError(ctx, err)
 			}
@@ -480,10 +475,10 @@ func (a *attemptTx) finishExpiredDelivery(ctx context.Context) (claimResult, boo
 func (a *attemptTx) resolvePreparedOutcome(ctx context.Context, outcome preparedOutcome) (preparedOutcome, error) {
 	if a.w.PrepareTx != nil {
 		prepCtx, cancel := context.WithTimeout(ctx, a.w.prepareTimeout())
-		prepared, err := a.w.PrepareTx(prepCtx, a.tx, a.row.delivery)
+		prepared, err := a.w.PrepareTx(prepCtx, a.tx, a.row.Delivery)
 		cancel()
 		var prepErr error
-		outcome, prepErr = a.w.prepareOutbound(a.row.delivery, prepared, err)
+		outcome, prepErr = a.w.prepareOutbound(a.row.Delivery, prepared, err)
 		if prepErr != nil {
 			return preparedOutcome{}, preSendError(ctx, prepErr)
 		}
@@ -531,13 +526,13 @@ func (a *attemptTx) handleNonSendOutcome(ctx context.Context, outcome preparedOu
 }
 
 func (a *attemptTx) verifyUncertainMailReplay(ctx context.Context, currentScope string, requestHash [sha256.Size]byte) error {
-	if a.row.savedScope == "" || currentScope == "" || a.row.savedScope != currentScope {
+	if a.row.SavedScope == "" || currentScope == "" || a.row.SavedScope != currentScope {
 		if err := a.markNeedsReconciliation(ctx, ErrReconciliationRequired); err != nil {
 			return preSendError(ctx, err)
 		}
 		return river.JobCancel(ErrReconciliationRequired)
 	}
-	if len(a.row.savedHash) != sha256.Size || !bytes.Equal(a.row.savedHash, requestHash[:]) {
+	if len(a.row.SavedHash) != sha256.Size || !bytes.Equal(a.row.SavedHash, requestHash[:]) {
 		if err := a.markNeedsReconciliation(ctx, ErrConflict); err != nil {
 			return preSendError(ctx, err)
 		}
@@ -745,7 +740,7 @@ func (a *attemptTx) cancelAndComplete(ctx context.Context, reason string) error 
 }
 
 func (a *attemptTx) markNeedsReconciliation(ctx context.Context, code error) error {
-	uncertainSince := a.row.dbNow
+	uncertainSince := a.row.DBNow
 	if a.uncertainAt != nil {
 		uncertainSince = *a.uncertainAt
 	}

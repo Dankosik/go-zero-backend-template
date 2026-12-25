@@ -282,11 +282,11 @@ func TestDeadlinePreservesServiceResponse(t *testing.T) {
 }
 
 func TestEarlyHintsDoNotCommitFinalResponse(t *testing.T) {
-	server := httptest.NewServer(mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusEarlyHints)
 		panic("private")
 	}}))
-	defer server.Close()
+	server.Start()
 	checkResponses(t, server, "GET / HTTP/1.1\r\nHost: local\r\n\r\n", wantReply{103, ""}, wantReply{500, "internal"})
 }
 
@@ -303,8 +303,8 @@ func TestImplicitOKAfterEarlyHints(t *testing.T) {
 	}
 	recorder.Reset()
 	logs := safelogtest.CaptureRaw(t)
-	server := httptest.NewServer(serve)
-	defer server.Close()
+	server := httptest.NewTestServer(t, serve)
+	server.Start()
 	checkResponses(t, server, "GET /?hints HTTP/1.1\r\nHost: local\r\n\r\n", wantReply{103, ""}, wantReply{200, ""})
 	server.Close()
 	checkCompletion(t, logs.Bytes(), "GET", "/", 200, "", false)
@@ -555,13 +555,12 @@ func TestResetDuringJSONResponse(t *testing.T) {
 		web.JSON(w, 201, map[string]string{"email": "hidden@example.test", "payload": strings.Repeat("x", 64<<10)}, "/items/private-location")
 	}})
 	var probe writeProbe
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		probe.ResponseWriter = w
 		serve(&probe, r)
 	}))
 	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
-	defer server.Close()
 	conn, ok := connect(t, server).(*net.TCPConn)
 	if !ok {
 		t.Fatal("expected TCP connection")
@@ -622,7 +621,7 @@ func TestUploadAfterAccessCheck(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			releaseOnce := sync.OnceFunc(func() { close(release) })
 			var operations atomic.Int32
-			server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewTestServer(t, mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
 				close(entered)
 				select {
 				case <-release:
@@ -642,7 +641,6 @@ func TestUploadAfterAccessCheck(t *testing.T) {
 			}}))
 			web.ConfigureServerForTest(server.Config, c.Server())
 			server.Start()
-			t.Cleanup(server.Close)
 			t.Cleanup(releaseOnce)
 			conn := connect(t, server)
 			defer conn.Close()
@@ -672,7 +670,7 @@ func TestParentReadDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewUnstartedServer(mountRoutes(t, api, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, mountRoutes(t, api, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
 		if web.Decode(w, r, c.MaxBytes, &input{}) {
 			t.Error("accepted incomplete upload")
 		}
@@ -685,7 +683,6 @@ func TestParentReadDeadline(t *testing.T) {
 		serve.ServeHTTP(w, r.WithContext(ctx))
 	})
 	server.Start()
-	defer server.Close()
 	h := checkResponses(t, server, "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{", wantReply{408, "request_timeout"})
 	if got := h.Values("Cache-Control"); !slices.Equal(got, []string{"no-store"}) {
 		t.Fatalf("upload timeout: Cache-Control = %q, want no-store", got)
@@ -698,7 +695,7 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 			<-r.Context().Done()
 		}
 	}})
-	server := httptest.NewUnstartedServer(serve)
+	server := httptest.NewTestServer(t, serve)
 	web.ConfigureServerForTest(server.Config, config().Server())
 	if server.Config.ReadHeaderTimeout <= 0 || server.Config.ReadTimeout <= 0 || server.Config.WriteTimeout <= server.Config.ReadTimeout ||
 		server.Config.IdleTimeout <= 0 || server.Config.IdleTimeout > time.Minute {
@@ -709,7 +706,6 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 		handler.ServeHTTP(struct{ http.ResponseWriter }{w}, r)
 	})
 	server.Start()
-	defer server.Close()
 	request := "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{"
 	if got := checkResponses(t, server, request, wantReply{408, "request_timeout"}).Values("Cache-Control"); len(got) != 0 {
 		t.Errorf("unexpected Cache-Control on upload timeout: %q", got)
@@ -743,10 +739,9 @@ func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 		t.Errorf("GET returned %d %q", w.Code, w.Body)
 	}
 
-	server := httptest.NewUnstartedServer(serve)
+	server := httptest.NewTestServer(t, serve)
 	web.ConfigureServerForTest(server.Config, config().Server())
 	server.Start()
-	defer server.Close()
 	for _, tc := range []struct {
 		method, body string
 		allow        []string
@@ -794,7 +789,7 @@ func TestRejectedUploadReleasesConnection(t *testing.T) {
 	c.TimeoutMillis = 2000
 	var watchAddr atomic.Pointer[string]
 	closed := make(chan struct{})
-	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/protected", Handler: func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/protected", Handler: func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("Authorization") {
 		case "":
 			w.Header().Set("WWW-Authenticate", "Bearer")
@@ -816,7 +811,6 @@ func TestRejectedUploadReleasesConnection(t *testing.T) {
 		}
 	}
 	server.Start()
-	defer server.Close()
 
 	for path, framing := range map[string]string{"livez": "Content-Length: 2", "readyz": "Transfer-Encoding: chunked"} {
 		checkResponses(t, server, "GET /"+path+" HTTP/1.1\r\nHost: local\r\n"+framing+"\r\n\r\n", wantReply{http.StatusOK, ""})
@@ -845,12 +839,11 @@ func TestRejectedUploadReleasesConnection(t *testing.T) {
 func TestImplicitResponseBeforeUpload(t *testing.T) {
 	c := config()
 	c.TimeoutMillis = 2000
-	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ready")
 	}}))
 	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
-	defer server.Close()
 	conn := connect(t, server)
 	defer conn.Close()
 	send(t, conn, "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n")
@@ -866,7 +859,7 @@ func TestImplicitResponseBeforeUpload(t *testing.T) {
 }
 
 func TestRejectionAfterUploadKeepsConnection(t *testing.T) {
-	server := httptest.NewUnstartedServer(mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusEarlyHints)
 		if web.Decode(w, r, config().MaxBytes, &input{}) {
 			web.Problem(w, http.StatusForbidden)
@@ -874,7 +867,6 @@ func TestRejectionAfterUploadKeepsConnection(t *testing.T) {
 	}}))
 	web.ConfigureServerForTest(server.Config, config().Server())
 	server.Start()
-	defer server.Close()
 	conn := connect(t, server)
 	defer conn.Close()
 	reader := bufio.NewReader(conn)
@@ -1062,10 +1054,9 @@ func TestErrorHeaderBoundaries(t *testing.T) {
 		}
 	}
 
-	server := httptest.NewUnstartedServer(serve)
+	server := httptest.NewTestServer(t, serve)
 	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
-	defer server.Close()
 	h := checkResponses(t, server, "POST /timeout HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{", wantReply{http.StatusRequestTimeout, "request_timeout"})
 	if h.Get("Traceparent") == "" {
 		t.Error("408 upload timeout dropped Traceparent")
@@ -1306,10 +1297,9 @@ func TestResponseControllerFlush(t *testing.T) {
 			case <-r.Context().Done():
 			}
 		}})
-		server := httptest.NewUnstartedServer(streamServe)
+		server := httptest.NewTestServer(t, streamServe)
 		web.ConfigureServerForTest(server.Config, c.Server())
 		server.Start()
-		t.Cleanup(server.Close)
 		t.Cleanup(releaseOnce)
 
 		reqCtx, cancel := context.WithTimeout(t.Context(), time.Second)

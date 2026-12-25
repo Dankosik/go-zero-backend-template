@@ -1150,13 +1150,13 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		w1Ctx, w1Stop := context.WithCancel(ctx)
 		w1Done := make(chan error, 1)
 		go func() { w1Done <- jobs.Run(w1Ctx, workerPool, r1) }()
-		w1Stopped := false
+		waitW1 := sync.OnceValue(func() error {
+			w1Stop()
+			return <-w1Done
+		})
 		defer func() {
-			if !w1Stopped {
-				w1Stop()
-				if runErr := <-w1Done; runErr != nil {
-					t.Errorf("w1 worker exit: %v", runErr)
-				}
+			if runErr := waitW1(); runErr != nil {
+				t.Errorf("w1 worker exit: %v", runErr)
 			}
 		}()
 		<-started
@@ -1201,9 +1201,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		pgtest.AwaitSQL(t, payAdmin, 10*time.Second, 20*time.Millisecond,
 			`SELECT state::text IN ('retryable', 'available') FROM app.river_job WHERE args @> jsonb_build_object('payment_id', $1::text)`,
 			acc.PaymentID)
-		w1Stop()
-		w1Stopped = true
-		check(t, <-w1Done)
+		check(t, waitW1())
 
 		var stillDispatching bool
 		check(t, payAdmin.QueryRow(ctx, `SELECT status='dispatching' AND active_attempt_id=$2 AND provider_charge_id IS NULL FROM app.payments WHERE payment_id=$1`, acc.PaymentID, newAttempt).Scan(&stillDispatching))
@@ -1624,21 +1622,19 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		tx2RunCtx, tx2Stop := context.WithCancel(ctx)
 		tx2Done := make(chan error, 1)
 		go func() { tx2Done <- jobs.Run(tx2RunCtx, workerPool, rTx2) }()
-		tx2Stopped := false
+		waitTx2 := sync.OnceValue(func() error {
+			tx2Stop()
+			return <-tx2Done
+		})
 		defer func() {
-			if !tx2Stopped {
-				tx2Stop()
-				if runErr := <-tx2Done; runErr != nil {
-					t.Errorf("tx2 worker exit: %v", runErr)
-				}
+			if runErr := waitTx2(); runErr != nil {
+				t.Errorf("tx2 worker exit: %v", runErr)
 			}
 		}()
 		select {
 		case <-tx2Dropped:
 		case <-time.After(15 * time.Second):
-			tx2Stop()
-			tx2Stopped = true
-			if runErr := <-tx2Done; runErr != nil {
+			if runErr := waitTx2(); runErr != nil {
 				t.Errorf("tx2 worker exit: %v", runErr)
 			}
 			t.Fatal("Tx 2 commit gate did not trigger")
@@ -1646,9 +1642,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		pgtest.AwaitSQL(t, payAdmin, 15*time.Second, 20*time.Millisecond, `SELECT p.status='succeeded' AND j.state='completed' AND j.attempt=1 AND array_length(j.errors, 1) IS NULL
 			FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
 			WHERE p.payment_id=$1`, accTx2Drop.PaymentID)
-		tx2Stop()
-		tx2Stopped = true
-		check(t, <-tx2Done)
+		check(t, waitTx2())
 		assertFacts(t, resTx2Drop, 1, 0)
 		assertCounts(t, resTx2Drop, 1, 0, 1)
 	})
@@ -2165,11 +2159,11 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		check(t, err)
 		check(t, os.WriteFile(approvalPath, approvalRaw, 0o600))
 
-		failProvider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		failProvider := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"` + providerMarker + `"}`))
 		}))
-		defer failProvider.Close()
+		failProvider.StartTLS()
 		failCAPath := filepath.Join(dir, "fail_ca.crt")
 		check(t, os.WriteFile(failCAPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: failProvider.Certificate().Raw}), 0o600))
 		failKeyPath := filepath.Join(dir, "fail_key")
@@ -2203,7 +2197,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 
 		blockStarted := make(chan struct{})
 		blockRelease := make(chan struct{})
-		blockingProvider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		blockingProvider := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			close(blockStarted)
 			select {
 			case <-blockRelease:
@@ -2211,7 +2205,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			}
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}))
-		defer blockingProvider.Close()
+		blockingProvider.StartTLS()
 		defer close(blockRelease)
 		blockCAPath := filepath.Join(dir, "block_ca.crt")
 		check(t, os.WriteFile(blockCAPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: blockingProvider.Certificate().Raw}), 0o600))
@@ -2241,24 +2235,18 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		intCmd.Cancel = func() error { return intCmd.Process.Signal(syscall.SIGTERM) }
 		intCmd.WaitDelay = 10 * time.Second
 		check(t, intCmd.Start())
-		intStopped := false
-		t.Cleanup(func() {
+		waitInt := sync.OnceValue(func() error {
 			stopInt()
-			if !intStopped {
-				_ = intCmd.Wait()
-			}
+			return intCmd.Wait()
 		})
+		t.Cleanup(func() { _ = waitInt() })
 		select {
 		case <-blockStarted:
 		case <-time.After(5 * time.Second):
-			stopInt()
-			_ = intCmd.Wait()
-			intStopped = true
+			_ = waitInt()
 			t.Fatalf("payment-recover did not reach blocking provider; stderr=%q", stderr.String())
 		}
-		stopInt()
-		intErr := intCmd.Wait()
-		intStopped = true
+		intErr := waitInt()
 		if intErr == nil || intCmd.ProcessState == nil || intCmd.ProcessState.ExitCode() != 1 || stdout.Len() != 0 ||
 			strings.TrimSpace(stderr.String()) != payrecover.ErrUnavailable.Error() ||
 			strings.Contains(stderr.String(), "Got signal") || strings.Contains(stderr.String(), "shutting down...") {
@@ -2509,7 +2497,8 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 
 	t.Run("preSendPrecisionLostInquiryBoundariesAndTelemetryRedaction", func(t *testing.T) {
 		t.Run("confirmedPreSendDialAndTLSKeepRetryableEvenWithoutLookup", func(t *testing.T) {
-			closedSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			closedSrv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			closedSrv.StartTLS()
 			closedURL := closedSrv.URL
 			closedSrv.Close()
 
@@ -2712,13 +2701,13 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			})
 			check(t, err)
 
-			mismatchSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mismatchSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
 					panic(http.ErrAbortHandler)
 				}
 				_, _ = w.Write([]byte(`{"charges":[{"id":"chg-eur-1","merchant_ref":"` + acc.PaymentID + `","amount_minor":3900,"currency":"EUR","status":"succeeded"}]}`))
 			}))
-			t.Cleanup(mismatchSrv.Close)
+			mismatchSrv.StartTLS()
 			dir := t.TempDir()
 			caPath := filepath.Join(dir, "ca.crt")
 			keyPath := filepath.Join(dir, "api.key")
@@ -2764,7 +2753,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			check(t, err)
 
 			var postAttempts atomic.Int32
-			canarySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			canarySrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
 					postAttempts.Add(1)
 					w.WriteHeader(http.StatusInternalServerError)
@@ -2773,7 +2762,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 				}
 				_, _ = w.Write([]byte(`{"charges":[{"id":"chg-canary-ok","merchant_ref":"` + acc.PaymentID + `","amount_minor":4700,"currency":"USD","status":"succeeded"}]}`))
 			}))
-			t.Cleanup(canarySrv.Close)
+			canarySrv.StartTLS()
 			dir := t.TempDir()
 			caPath := filepath.Join(dir, "ca.crt")
 			keyPath := filepath.Join(dir, "api.key")
@@ -3843,11 +3832,11 @@ func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {
 		}))
 
 		var providerHits atomic.Int32
-		denySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		denySrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			providerHits.Add(1)
 			w.WriteHeader(http.StatusInternalServerError)
 		}))
-		t.Cleanup(denySrv.Close)
+		denySrv.StartTLS()
 		wDir := t.TempDir()
 		caPath, keyPath := filepath.Join(wDir, "ca.crt"), filepath.Join(wDir, "api.key")
 		check(t, os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: denySrv.Certificate().Raw}), 0o600))
@@ -3876,21 +3865,16 @@ func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {
 		evCmd.Cancel = func() error { return evCmd.Process.Signal(syscall.SIGTERM) }
 		evCmd.WaitDelay = 10 * time.Second
 		check(t, evCmd.Start())
-		evStopped := false
-		t.Cleanup(func() {
+		waitEV := sync.OnceValue(func() error {
 			stopEV()
-			if !evStopped {
-				_ = evCmd.Wait()
-			}
+			return evCmd.Wait()
 		})
+		t.Cleanup(func() { _ = waitEV() })
 		pgtest.AwaitSQL(t, admin, 20*time.Second, 25*time.Millisecond, `SELECT
 			EXISTS (SELECT FROM app.river_job WHERE queue='payments' AND args->>'payment_id'=$1 AND state='cancelled' AND attempt=1)
 			AND EXISTS (SELECT FROM app.payments WHERE payment_id=$2 AND status='declined' AND decline_code='payment_token_missing' AND evidence_source='pre_send_rejected')`,
 			legacyNoOrderID, missingTokenID)
-		stopEV()
-		evErr := evCmd.Wait()
-		evStopped = true
-		if !cleanCancelExit(evCmd, evErr) {
+		if evErr := waitEV(); !cleanCancelExit(evCmd, evErr) {
 			t.Fatalf("events worker did not drain cleanly: %v\n%s", evErr, evLogs.String())
 		}
 

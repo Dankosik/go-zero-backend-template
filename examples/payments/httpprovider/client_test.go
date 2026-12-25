@@ -64,10 +64,10 @@ func assertProviderError(t *testing.T, err error, wantKind provider.OutcomeKind,
 }
 
 func TestClientConfigAndDedupeScopeExcludesSecret(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	t.Cleanup(srv.Close)
+	srv.StartTLS()
 	const secretMarker = "secret-payment-key-xyz"
 	caPath, keyPath := testTLSFiles(t, srv, secretMarker)
 
@@ -177,10 +177,10 @@ func TestClientConfigAndDedupeScopeExcludesSecret(t *testing.T) {
 
 func TestClientChargeAndInquiryClassifications(t *testing.T) {
 	var handler http.HandlerFunc
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler(w, r)
 	}))
-	t.Cleanup(srv.Close)
+	srv.StartTLS()
 	const apiKey = "test-secret"
 	caPath, keyPath := testTLSFiles(t, srv, apiKey)
 	client, err := httpprovider.New(httpprovider.Config{
@@ -436,7 +436,8 @@ func TestClientChargeAndInquiryClassifications(t *testing.T) {
 	})
 
 	t.Run("dial_failure_is_pre_send_unavailable", func(t *testing.T) {
-		closedSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		closedSrv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		closedSrv.StartTLS()
 		closedCA, closedKey := testTLSFiles(t, closedSrv, "closed-secret")
 		closedURL := closedSrv.URL
 		closedSrv.Close()
@@ -514,13 +515,13 @@ func TestClientInquireClassificationsAndValidation(t *testing.T) {
 		handler = h
 		mu.Unlock()
 	}
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		h := handler
 		mu.Unlock()
 		h(w, r)
 	}))
-	t.Cleanup(srv.Close)
+	srv.StartTLS()
 	ca, key := testTLSFiles(t, srv, apiKey)
 	cl, err := httpprovider.New(httpprovider.Config{
 		BaseURL: srv.URL, AccountID: "merchant-01", APIKeyFile: key, CAFile: ca,

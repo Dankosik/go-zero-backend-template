@@ -454,10 +454,9 @@ func (c *otlpCollector) hasMetric(name string) bool {
 
 func startOTLPServer(t *testing.T, handler http.HandlerFunc) (endpoint, caFile string) {
 	t.Helper()
-	srv := httptest.NewUnstartedServer(handler)
+	srv := httptest.NewTestServer(t, handler)
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
 	caFile = filepath.Join(t.TempDir(), "collector-ca.pem")
 	check(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
 	return strings.TrimPrefix(srv.URL, "https://"), caFile
@@ -755,13 +754,19 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		}, "enabled-worker")
 
 		procCtx, procCancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer procCancel()
 		cmd := exec.CommandContext(procCtx, os.Args[0], "-test.run=^TestJobsWorkerTelemetrySubprocess$")
 		cmd.Env = append(cleanPGEnv(os.Environ()), "JOBS_TELEMETRY_SUBPROCESS=main_with", "JOBS_TELEMETRY_CONFIG="+cfgPath)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 10 * time.Second
 		check(t, cmd.Start())
+		waitCmd := sync.OnceValue(func() error {
+			procCancel()
+			return cmd.Wait()
+		})
+		t.Cleanup(func() { _ = waitCmd() })
 
 		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
 			`SELECT (SELECT state='completed' AND attempt=1 FROM app.river_job WHERE id=$1)
@@ -769,8 +774,7 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 			okJobID, failJobID)
 		awaitCollectorMetric(t, captured, "db_pool_connections")
 
-		check(t, cmd.Process.Signal(syscall.SIGTERM))
-		if err := cmd.Wait(); err != nil {
+		if err := waitCmd(); err != nil && (!errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !cmd.ProcessState.Success()) {
 			t.Fatalf("enabled worker shutdown failed: %v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 		}
 		awaitWorkerSessionsClosed(t, db)
@@ -980,13 +984,19 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		}, "")
 
 		procCtx, procCancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer procCancel()
 		cmd := exec.CommandContext(procCtx, bin, "-f", cfgPath)
 		cmd.Env = cleanPGEnv(os.Environ())
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 10 * time.Second
 		check(t, cmd.Start())
+		waitCmd := sync.OnceValue(func() error {
+			procCancel()
+			return cmd.Wait()
+		})
+		t.Cleanup(func() { _ = waitCmd() })
 
 		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
 			`SELECT (SELECT status='expired' AND revision=2 FROM app.order_draft WHERE tenant_id=$1 AND draft_id=$2)
@@ -994,8 +1004,7 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 			tenantID, draftID, jobID)
 		awaitCollectorMetric(t, captured, "db_pool_connections")
 
-		check(t, cmd.Process.Signal(syscall.SIGTERM))
-		if err := cmd.Wait(); err != nil {
+		if err := waitCmd(); err != nil && (!errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !cmd.ProcessState.Success()) {
 			t.Fatalf("orders-jobs shutdown failed: %v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 		}
 		awaitWorkerSessionsClosed(t, db)
@@ -1300,15 +1309,22 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 			t.Fatal("pending job was altered by canceled startup")
 		}
 
-		healthy := exec.CommandContext(procCtx, os.Args[0], "-test.run=^TestJobsWorkerTelemetrySubprocess$")
+		healthyCtx, stopHealthy := context.WithCancel(procCtx)
+		healthy := exec.CommandContext(healthyCtx, os.Args[0], "-test.run=^TestJobsWorkerTelemetrySubprocess$")
 		healthy.Env = append(cleanPGEnv(os.Environ()), "JOBS_TELEMETRY_SUBPROCESS=main_with", "JOBS_TELEMETRY_CONFIG="+healthyCfg)
 		var healthyStderr bytes.Buffer
 		healthy.Stderr = &healthyStderr
+		healthy.Cancel = func() error { return healthy.Process.Signal(syscall.SIGTERM) }
+		healthy.WaitDelay = 10 * time.Second
 		check(t, healthy.Start())
+		waitHealthy := sync.OnceValue(func() error {
+			stopHealthy()
+			return healthy.Wait()
+		})
+		t.Cleanup(func() { _ = waitHealthy() })
 		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
 			`SELECT state='completed' AND attempt=1 FROM app.river_job WHERE id=$1`, jobID)
-		check(t, healthy.Process.Signal(syscall.SIGTERM))
-		if err := healthy.Wait(); err != nil {
+		if err := waitHealthy(); err != nil && (!errors.Is(err, context.Canceled) || healthy.ProcessState == nil || !healthy.ProcessState.Success()) {
 			t.Fatalf("healthy subprocess shutdown failed: %v stderr=%q", err, healthyStderr.String())
 		}
 		awaitWorkerSessionsClosed(t, db)

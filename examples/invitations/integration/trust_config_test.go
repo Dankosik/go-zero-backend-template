@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -58,10 +59,9 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	serverCert, err := tls.LoadX509KeyPair(filepath.Join(dir, "server.pem"), filepath.Join(dir, "server.key"))
 	check(t, err)
 	provider := identitytest.New(t, "team-web", "team-api", "invitations.get invitations.create")
-	issuerSrv := httptest.NewUnstartedServer(provider)
+	issuerSrv := httptest.NewTestServer(t, provider)
 	issuerSrv.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS13}
 	issuerSrv.StartTLS()
-	t.Cleanup(issuerSrv.Close)
 	issuerURL := issuerSrv.URL + "/realms/test"
 
 	const (
@@ -131,17 +131,19 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 
 	apiCfgPath := writeJSON(t, "invitations.yaml", validAPICfg)
 	apiLogs := &probe.SyncBuffer{}
-	apiCmd := exec.CommandContext(ctx, apiBin, "-f", apiCfgPath)
+	apiCtx, stopAPI := context.WithCancel(ctx)
+	apiCmd := exec.CommandContext(apiCtx, apiBin, "-f", apiCfgPath)
 	apiCmd.Stdout, apiCmd.Stderr = apiLogs, apiLogs
+	apiCmd.Cancel = func() error { return apiCmd.Process.Signal(syscall.SIGTERM) }
+	apiCmd.WaitDelay = 8 * time.Second
 	check(t, apiCmd.Start())
-	apiDone := make(chan error, 1)
-	go func() { apiDone <- apiCmd.Wait() }()
+	waitAPI := sync.OnceValue(func() error {
+		stopAPI()
+		return apiCmd.Wait()
+	})
 	t.Cleanup(func() {
-		if apiCmd.Process != nil {
-			_ = apiCmd.Process.Signal(syscall.SIGTERM)
-			if err := <-apiDone; err != nil {
-				t.Errorf("cleanup invitations API exit: %v", err)
-			}
+		if err := waitAPI(); err != nil && (!errors.Is(err, context.Canceled) || apiCmd.ProcessState == nil || !apiCmd.ProcessState.Success()) {
+			t.Errorf("cleanup invitations API exit: %v", err)
 		}
 	})
 
@@ -206,16 +208,8 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 		t.Fatal("missing enqueued mail delivery")
 	}
 
-	check(t, apiCmd.Process.Signal(syscall.SIGTERM))
-	select {
-	case err := <-apiDone:
-		apiCmd.Process = nil
-		if err != nil {
-			t.Fatalf("invitations API exited with error: %v\n%s", err, apiLogs.String())
-		}
-	case <-time.After(8 * time.Second):
-		_ = apiCmd.Process.Kill()
-		t.Fatalf("invitations API did not stop cleanly\n%s", apiLogs.String())
+	if err := waitAPI(); err != nil && (!errors.Is(err, context.Canceled) || apiCmd.ProcessState == nil || !apiCmd.ProcessState.Success()) {
+		t.Fatalf("invitations API did not stop cleanly: %v\n%s", err, apiLogs.String())
 	}
 	assertNoSecretLeak(t, apiLogs.String(), validTok)
 }

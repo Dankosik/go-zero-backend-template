@@ -309,10 +309,9 @@ func testBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "device-a")
 	token := csrf(t, f.api, c)
-	srv := httptest.NewServer(f.api)
-	defer srv.Close()
-	client := &http.Client{Transport: &http.Transport{}}
-	defer client.CloseIdleConnections()
+	srv := httptest.NewTestServer(t, f.api)
+	srv.Start()
+	client := srv.Client()
 
 	f.idp.Down(true)
 	defer f.idp.Down(false)
@@ -408,7 +407,7 @@ func testCallbackRejectsNonBearerTokenType(t *testing.T) {
 		}
 		return raw
 	}
-	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	oidcSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/realms/test/protocol/openid-connect/certs":
@@ -441,7 +440,7 @@ func testCallbackRejectsNonBearerTokenType(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	defer oidcSrv.Close()
+	oidcSrv.StartTLS()
 	issuerURL = oidcSrv.URL + "/realms/test"
 	if _, err := pool.Exec(t.Context(), "INSERT INTO employees(account_id,issuer,subject) VALUES ($1,$2,'employee')", account, issuerURL); err != nil {
 		t.Fatal(err)

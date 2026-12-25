@@ -84,10 +84,9 @@ func otlpCaptureHandler(capture *collectorCapture, status int) http.HandlerFunc 
 func newTLSCollector(t *testing.T, status int) (*httptest.Server, string, *collectorCapture) {
 	t.Helper()
 	capture := &collectorCapture{}
-	srv := httptest.NewUnstartedServer(otlpCaptureHandler(capture, status))
+	srv := httptest.NewTestServer(t, otlpCaptureHandler(capture, status))
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
 	caFile := writeCertPEM(t, srv.Certificate())
 	return srv, caFile, capture
 }
@@ -420,10 +419,9 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string
 
 func newLoopbackTLSServer(t *testing.T, tlsCfg *tls.Config, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewUnstartedServer(handler)
+	srv := httptest.NewTestServer(t, handler)
 	srv.TLS = tlsCfg
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
 	return srv
 }
 
@@ -585,6 +583,7 @@ func TestOTLPCollectorRestartRecovery(t *testing.T) {
 	}
 	capture := &collectorCapture{}
 	srv := httptest.NewUnstartedServer(otlpCaptureHandler(capture, http.StatusOK))
+	_ = srv.Listener.Close()
 	srv.Listener = ln2
 	srv.TLS = &tls.Config{
 		MinVersion:   tls.VersionTLS13,

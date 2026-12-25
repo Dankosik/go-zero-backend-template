@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -381,23 +382,28 @@ func writeBookingAPIConfig(t *testing.T, path, listenOn, certDir, issuerCA, issu
 type bookingProc struct {
 	cmd  *exec.Cmd
 	logs *probe.SyncBuffer
-	done bool
+	wait func() error
 }
 
 func startBookingProc(t *testing.T, binary, cfgFile string, client *http.Client, baseURL string) *bookingProc {
 	t.Helper()
 	logs := &probe.SyncBuffer{}
-	cmd := exec.CommandContext(t.Context(), binary, "-f", cfgFile)
+	cmdCtx, stop := context.WithCancel(t.Context())
+	cmd := exec.CommandContext(cmdCtx, binary, "-f", cfgFile)
 	cmd.Env = cleanPGEnv(os.Environ())
 	cmd.Stdout, cmd.Stderr = logs, logs
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 10 * time.Second
 	check(t, cmd.Start())
-	p := &bookingProc{cmd: cmd, logs: logs}
-	t.Cleanup(func() {
-		if !p.done {
-			_ = p.cmd.Process.Signal(syscall.SIGTERM)
-			_ = p.cmd.Wait()
-		}
-	})
+	p := &bookingProc{
+		cmd:  cmd,
+		logs: logs,
+		wait: sync.OnceValue(func() error {
+			stop()
+			return cmd.Wait()
+		}),
+	}
+	t.Cleanup(func() { _ = p.wait() })
 	if client == nil {
 		return p
 	}
@@ -427,11 +433,9 @@ func startBookingProc(t *testing.T, binary, cfgFile string, client *http.Client,
 
 func stopBookingProc(t *testing.T, p *bookingProc, name string) string {
 	t.Helper()
-	check(t, p.cmd.Process.Signal(syscall.SIGTERM))
-	if err := p.cmd.Wait(); err != nil {
+	if err := p.wait(); err != nil && (!errors.Is(err, context.Canceled) || p.cmd.ProcessState == nil || !p.cmd.ProcessState.Success()) {
 		t.Fatalf("%s did not drain cleanly: %v\n%s", name, err, p.logs.String())
 	}
-	p.done = true
 	return p.logs.String()
 }
 

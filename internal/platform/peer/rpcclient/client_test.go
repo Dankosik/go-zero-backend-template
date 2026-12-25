@@ -385,14 +385,14 @@ func TestClientIgnoresProxyWithNonLoopbackSubprocess(t *testing.T) {
 
 	target, files := startDNSHealthServer(t, "rates.proxy.test", "", nil)
 	var proxyHits atomic.Int32
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	proxy := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || r.Host != target {
 			t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
 		}
 		proxyHits.Add(1)
 		w.WriteHeader(http.StatusForbidden)
 	}))
-	t.Cleanup(proxy.Close)
+	proxy.Start()
 	t.Setenv("HTTPS_PROXY", proxy.URL)
 	t.Setenv("https_proxy", proxy.URL)
 	t.Setenv("NO_PROXY", "")

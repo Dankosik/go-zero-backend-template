@@ -204,7 +204,7 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 		}
 
 		var sawTraces, sawMetrics, sawRiverSpan, sawPublishSpan, sawPoolMetric, sawAttemptMetric atomic.Bool
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			var reader io.Reader = req.Body
 			if req.Header.Get("Content-Encoding") == "gzip" {
 				gz, gzErr := gzip.NewReader(req.Body)
@@ -244,7 +244,6 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 		}))
 		srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 		srv.StartTLS()
-		defer srv.Close()
 
 		caPath := filepath.Join(t.TempDir(), "otel-ca.pem")
 		check(t, os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))

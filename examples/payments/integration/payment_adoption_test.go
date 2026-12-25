@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -297,13 +298,11 @@ Postgres:
 	apiCmd.Cancel = func() error { return apiCmd.Process.Signal(syscall.SIGTERM) }
 	apiCmd.WaitDelay = 10 * time.Second
 	check(t, apiCmd.Start())
-	apiStopped := false
-	t.Cleanup(func() {
+	waitAPI := sync.OnceValue(func() error {
 		stopAPI()
-		if !apiStopped {
-			_ = apiCmd.Wait()
-		}
+		return apiCmd.Wait()
 	})
+	t.Cleanup(func() { _ = waitAPI() })
 
 	baseURL := "http://" + apiAddr
 	waitReady(t, baseURL, apiLogs)
@@ -372,32 +371,26 @@ Provider:
 	workerCmd.Cancel = func() error { return workerCmd.Process.Signal(syscall.SIGTERM) }
 	workerCmd.WaitDelay = 10 * time.Second
 	check(t, workerCmd.Start())
-	workerStopped := false
+	waitWorker := sync.OnceValue(func() error {
+		stopWorker()
+		return workerCmd.Wait()
+	})
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("worker logs:\n%s", workerLogs.String())
 		}
-		stopWorker()
-		if !workerStopped {
-			_ = workerCmd.Wait()
-		}
+		_ = waitWorker()
 	})
 
 	pgtest.AwaitSQL(t, payAdmin, 20*time.Second, 50*time.Millisecond, `SELECT p.status = 'succeeded'
 		AND EXISTS (SELECT 1 FROM app.payment_facts f WHERE f.payment_id = p.payment_id AND f.outcome = 'succeeded')
 		FROM app.payments p WHERE p.payment_id = $1`, accepted.PaymentID)
 
-	stopWorker()
-	workerErr := workerCmd.Wait()
-	workerStopped = true
-	if !cleanCancelExit(workerCmd, workerErr) {
+	if workerErr := waitWorker(); !cleanCancelExit(workerCmd, workerErr) {
 		t.Fatalf("adopted payments-worker did not drain cleanly: %v\n%s", workerErr, workerLogs.String())
 	}
 
-	stopAPI()
-	apiErr := apiCmd.Wait()
-	apiStopped = true
-	if !cleanCancelExit(apiCmd, apiErr) {
+	if apiErr := waitAPI(); !cleanCancelExit(apiCmd, apiErr) {
 		t.Fatalf("adopted payments-api did not drain cleanly: %v\n%s", apiErr, apiLogs.String())
 	}
 

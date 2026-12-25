@@ -71,7 +71,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 	var connected atomic.Bool
 	var connections atomic.Int32
 	var jwksHits atomic.Int32
-	issuer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	issuer := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		jwksHits.Add(1)
 		connected.Store(hasSession())
 		provider.ServeHTTP(w, r)
@@ -87,7 +87,6 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 		}
 	}
 	issuer.StartTLS()
-	defer issuer.Close()
 	c.Identity.Issuer = issuer.URL + "/realms/test"
 	assertClosed := func(t *testing.T) {
 		t.Helper()

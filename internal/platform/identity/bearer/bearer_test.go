@@ -109,8 +109,8 @@ func mountBearer(t *testing.T, trust *identity.Trust, audience string) *bearerAP
 	if err != nil {
 		t.Fatal(err)
 	}
-	api.server = httptest.NewServer(http.HandlerFunc(router.Serve))
-	t.Cleanup(api.server.Close)
+	api.server = httptest.NewTestServer(t, http.HandlerFunc(router.Serve))
+	api.server.Start()
 	api.server.Client().CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return api
 }

@@ -75,7 +75,7 @@ func newKeySource(t *testing.T) *keySource {
 	t.Helper()
 	s := &keySource{}
 	s.handle(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.requests.Add(1)
 		if r.Method != http.MethodGet || r.URL.RequestURI() != "/realms/test/protocol/openid-connect/certs" {
 			t.Errorf("unexpected JWKS request %s %s", r.Method, r.URL.RequestURI())
@@ -90,7 +90,7 @@ func newKeySource(t *testing.T) *keySource {
 		}
 		(*handler)(w, r)
 	}))
-	t.Cleanup(server.Close)
+	server.StartTLS()
 	roots := x509.NewCertPool()
 	s.cert = server.Certificate()
 	roots.AddCert(s.cert)
@@ -532,11 +532,11 @@ func TestShutdownAndTimeoutCancelProviderRequest(t *testing.T) {
 
 func TestZeroTrustFailsClosed(t *testing.T) {
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer srv.Close()
+	srv.Start()
 
 	var zero identity.Trust
 	profile := identity.Profile{ClientID: "web", Audience: "api"}
@@ -602,13 +602,12 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 func TestTrustRequiresTLS13(t *testing.T) {
 	key := newSigningKey(t, "k")
 	var hits atomic.Int32
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
 	}))
 	srv.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
 	trust, err := identity.NewTrust(identity.Config{
@@ -808,7 +807,7 @@ func TestTrustIgnoresAmbientProxy(t *testing.T) {
 
 	key := newSigningKey(t, "k1")
 	var issuerHits atomic.Int32
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		issuerHits.Add(1)
 		if r.URL.RequestURI() != "/realms/test/protocol/openid-connect/certs" {
 			w.WriteHeader(http.StatusNotFound)
@@ -821,7 +820,6 @@ func TestTrustIgnoresAmbientProxy(t *testing.T) {
 		MinVersion:   tls.VersionTLS13,
 	}
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
 
 	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
 	if err != nil {
@@ -831,14 +829,14 @@ func TestTrustIgnoresAmbientProxy(t *testing.T) {
 	issuerURL := "https://" + issuerHost + "/realms/test"
 
 	var proxyHits atomic.Int32
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	proxy := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || r.Host != issuerHost {
 			t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
 		}
 		proxyHits.Add(1)
 		w.WriteHeader(http.StatusForbidden)
 	}))
-	t.Cleanup(proxy.Close)
+	proxy.Start()
 	t.Setenv("HTTPS_PROXY", proxy.URL)
 	t.Setenv("https_proxy", proxy.URL)
 	t.Setenv("NO_PROXY", "")

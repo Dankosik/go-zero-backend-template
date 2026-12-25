@@ -37,14 +37,17 @@ func TestMigrationInput(t *testing.T) {
 		"CREATE INDEX CONCURRENTLY \"by_id\" ON \"app\".\"example\"(id);",
 		"CREATE INDEX CONCURRENTLY BY_ID ON APP.EXAMPLE(id);",
 	} {
-		if index, ok := validateUp([]byte(concurrent + valid)); !ok || index != "app.by_id" {
-			t.Errorf("missing pending-index identity for %q", valid)
+		if index, ok := validateUp([]byte(concurrent + valid)); !ok || index != `"app"."by_id"` {
+			t.Errorf("missing pending-index identity for %q: got %q, %v", valid, index, ok)
 		}
 	}
-	if index, ok := validateUp([]byte(concurrent + `CREATE INDEX CONCURRENTLY "By_ID" ON app.example(id);`)); !ok || index != `app."By_ID"` {
+	if index, ok := validateUp([]byte(concurrent + `CREATE INDEX CONCURRENTLY "By_ID" ON app.example(id);`)); !ok || index != `"app"."By_ID"` {
 		t.Errorf("quoted mixed-case pending-index identity = %q, %v", index, ok)
 	}
-	if index, ok := validateUp([]byte(concurrent + "CREATE INDEX CONCURRENTLY " + strings.Repeat("a", 64) + " ON app.example(id);")); !ok || index != "app."+strings.Repeat("a", 63) {
+	if index, ok := validateUp([]byte(concurrent + `CREATE INDEX CONCURRENTLY "select" ON app.example(id);`)); !ok || index != `"app"."select"` {
+		t.Errorf("reserved-keyword pending-index identity = %q, %v", index, ok)
+	}
+	if index, ok := validateUp([]byte(concurrent + "CREATE INDEX CONCURRENTLY " + strings.Repeat("a", 64) + " ON app.example(id);")); !ok || index != `"app"."`+strings.Repeat("a", 63)+`"` {
 		t.Errorf("truncated pending-index identity = %q, %v", index, ok)
 	}
 	for _, invalid := range []string{

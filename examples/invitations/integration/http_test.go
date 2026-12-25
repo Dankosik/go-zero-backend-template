@@ -51,11 +51,11 @@ func mountInvitations(t *testing.T, service *svc.ServiceContext, ready func(cont
 	handler.RegisterHandlers(server.Routes, service)
 	router, err := rest.NewServerless(server.Routes)
 	check(t, err)
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = observedBody{r.Body, reads}
 		router.Serve(w, r)
 	}))
-	t.Cleanup(s.Close)
+	s.Start()
 	return s
 }
 

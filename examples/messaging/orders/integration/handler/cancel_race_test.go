@@ -129,18 +129,21 @@ func startExpiryWorkerWith(t *testing.T, cluster *pgtest.Cluster, wrap func(*exp
 	runCtx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- jobs.Run(runCtx, pool, r) }()
-	stopped := false
-	finish := func() {
-		if stopped {
-			return
-		}
-		stopped = true
+	wait := sync.OnceValue(func() error {
 		stop()
-		check(t, <-done)
+		err := <-done
 		pool.Close()
+		return err
+	})
+	t.Cleanup(func() {
+		if err := wait(); err != nil {
+			t.Errorf("expiry worker exit: %v", err)
+		}
+	})
+	return func() {
+		t.Helper()
+		check(t, wait())
 	}
-	t.Cleanup(finish)
-	return finish
 }
 
 func installCommitBarrier(t *testing.T, db *pgx.Conn, lockID int64, status string) func() {

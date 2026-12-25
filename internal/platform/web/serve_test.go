@@ -114,21 +114,21 @@ func TestShutdownServerBoundsStuckHandler(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		close(entered)
 		<-release
 	}))
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	defer srv.Close()
 	defer close(release)
+	client := srv.Client()
 
 	wg.Go(func() {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, http.NoBody)
 		if err != nil {
 			return
 		}
-		resp, err := srv.Client().Do(req)
+		resp, err := client.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
 		}

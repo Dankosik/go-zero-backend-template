@@ -136,11 +136,11 @@ func startServerWithLimit(t *testing.T, maxBytes int64) (*httptest.Server, *stub
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = observedBody{r.Body, &st.bodyReads}
 		router.Serve(w, r)
 	}))
-	t.Cleanup(s.Close)
+	_ = s.Client()
 	return s, st
 }
 

@@ -76,14 +76,14 @@ func newTestResendClient(t *testing.T, baseURL, caFile, secret string, timeoutMi
 func newDispatchTLSServer(t *testing.T) (*httptest.Server, func(http.HandlerFunc)) {
 	t.Helper()
 	var handler atomic.Pointer[http.HandlerFunc]
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h := handler.Load(); h != nil && *h != nil {
 			(*h)(w, r)
 			return
 		}
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
-	t.Cleanup(srv.Close)
+	srv.StartTLS()
 	return srv, func(h http.HandlerFunc) { handler.Store(&h) }
 }
 
@@ -99,10 +99,10 @@ func sendReq(t *testing.T, client *resend.Client, req mailworker.ProviderRequest
 func TestConfigRejectsUnsafeInputs(t *testing.T) {
 	t.Parallel()
 	var srvHits atomic.Int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		srvHits.Add(1)
 	}))
-	t.Cleanup(srv.Close)
+	srv.StartTLS()
 	ca := writeServerCA(t, srv)
 	key := writeKey(t, "test-mail-secret")
 	valid := resend.Config{
@@ -212,8 +212,8 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 
 func TestDedupeScopeAndOutboundHash(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	t.Cleanup(srv.Close)
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	srv.StartTLS()
 	ca := writeServerCA(t, srv)
 	base := resend.Config{
 		BaseURL:    srv.URL,
@@ -697,13 +697,13 @@ func TestClientTimeoutsAndConfigDefaults(t *testing.T) {
 	const secretMarker = "test-secret-marker-value"
 	req := sampleProviderRequest("30000000-0000-4000-8000-000000000001")
 
-	stalledSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	stalledSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "1")
 		w.WriteHeader(http.StatusOK)
 		_ = http.NewResponseController(w).Flush()
 		<-r.Context().Done()
 	}))
-	t.Cleanup(stalledSrv.Close)
+	stalledSrv.StartTLS()
 	shortClient := newTestResendClient(t, stalledSrv.URL, writeServerCA(t, stalledSrv), secretMarker, 150)
 	if shortClient.IdempotencyWindow() != 22*time.Hour {
 		t.Fatalf("unexpected idempotency window %v", shortClient.IdempotencyWindow())
@@ -734,7 +734,8 @@ func TestClientTimeoutsAndConfigDefaults(t *testing.T) {
 		t.Fatalf("unexpected defaults: %+v", loaded.Mail)
 	}
 
-	closedSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedSrv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedSrv.StartTLS()
 	closedCA := writeServerCA(t, closedSrv)
 	closedURL := closedSrv.URL
 	closedSrv.Close()
@@ -839,7 +840,7 @@ func TestResendRetrieveAbortIdentityAndInputValidation(t *testing.T) {
 
 	t.Run("aborted_get_keeps_status_unknown_and_never_sends_post", func(t *testing.T) {
 		var getHits, postHits atomic.Int32
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			switch r.Method {
 			case http.MethodGet:
 				if r.URL.Path != "/emails/email-1" {
@@ -851,7 +852,7 @@ func TestResendRetrieveAbortIdentityAndInputValidation(t *testing.T) {
 				postHits.Add(1)
 			}
 		}))
-		t.Cleanup(srv.Close)
+		srv.StartTLS()
 
 		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
 
@@ -874,11 +875,11 @@ func TestResendRetrieveAbortIdentityAndInputValidation(t *testing.T) {
 
 	t.Run("control_char_email_id_rejected", func(t *testing.T) {
 		var hits atomic.Int32
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)
 			_, _ = w.Write([]byte(`{"id":"email-dup","last_event":"delivered"}`))
 		}))
-		t.Cleanup(srv.Close)
+		srv.StartTLS()
 
 		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
 		if _, err := client.Retrieve(t.Context(), "email\tid"); !errors.Is(err, mailworker.ErrRejected) || hits.Load() != 0 {
@@ -887,8 +888,8 @@ func TestResendRetrieveAbortIdentityAndInputValidation(t *testing.T) {
 	})
 
 	t.Run("control_char_idempotency_key_rejected", func(t *testing.T) {
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		t.Cleanup(srv.Close)
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.StartTLS()
 
 		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
 		for _, tc := range []struct {
@@ -909,10 +910,10 @@ func TestResendRetrieveAbortIdentityAndInputValidation(t *testing.T) {
 	})
 
 	t.Run("conflicting_duplicate_delivery_id_tags_rejected", func(t *testing.T) {
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(`{"id":"email-dup","last_event":"delivered","tags":[{"name":"delivery_id","value":"del-1"},{"name":"delivery_id","value":"del-other"}]}`))
 		}))
-		t.Cleanup(srv.Close)
+		srv.StartTLS()
 
 		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
 		if _, err := client.VerifyDelivery(t.Context(), "del-1", "email-dup"); !errors.Is(err, mailworker.ErrConflict) {
@@ -926,10 +927,10 @@ func TestResendRetrieveAbortIdentityAndInputValidation(t *testing.T) {
 		"unrelated_tags_only": `{"id":"email-empty","last_event":"delivered","tags":[{"name":"template","value":"invitation_v1"}]}`,
 	} {
 		t.Run(name+"_rejected", func(t *testing.T) {
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte(body))
 			}))
-			t.Cleanup(srv.Close)
+			srv.StartTLS()
 
 			client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
 			if status, err := client.VerifyDelivery(t.Context(), "del-1", "email-empty"); !errors.Is(err, mailworker.ErrConflict) || status.ID != "" {
