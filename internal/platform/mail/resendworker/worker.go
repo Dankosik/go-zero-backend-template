@@ -2,7 +2,6 @@
 package resendworker
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"time"
@@ -16,8 +15,6 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/telemetry"
 )
-
-const startupAccessTimeout = 5 * time.Second
 
 // Config configures a local-DB mail worker backed by Resend.
 type Config struct {
@@ -33,10 +30,14 @@ type Local struct {
 	PrepareTx   func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error)
 }
 
+func (l Local) valid() bool {
+	return l.CheckAccess != nil && l.PrepareTx != nil
+}
+
 // Main runs the standard jobs.Command entry point for a local mail worker.
 func (l Local) Main(owner, configFile string) {
 	var run func(context.Context, *pgxpool.Pool, Config) error
-	if l.CheckAccess != nil && l.PrepareTx != nil {
+	if l.valid() {
 		run = l.RunWithConfig
 	}
 	jobs.Command[Config]{
@@ -50,7 +51,7 @@ func (l Local) Main(owner, configFile string) {
 
 // RunWithConfig constructs the Resend adapter from cfg and starts the worker.
 func (l Local) RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
-	if l.CheckAccess == nil || l.PrepareTx == nil {
+	if !l.valid() {
 		return jobs.ErrRegistry
 	}
 	maxWorkers, err := mailworker.ResolveWorkerCount(cfg.MaxWorkers)
@@ -67,7 +68,7 @@ func (l Local) RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config
 
 // Run validates worker wiring, checks database privileges, and runs River until ctx cancels.
 func (l Local) Run(ctx context.Context, pool *pgxpool.Pool, sender mailworker.Sender, maxWorkers int, sendTimeout time.Duration) error {
-	if l.CheckAccess == nil || l.PrepareTx == nil || maxWorkers < 0 {
+	if !l.valid() {
 		return jobs.ErrRegistry
 	}
 	w := &mailworker.Worker{
@@ -76,20 +77,5 @@ func (l Local) Run(ctx context.Context, pool *pgxpool.Pool, sender mailworker.Se
 		PrepareTx:   l.PrepareTx,
 		SendTimeout: sendTimeout,
 	}
-	if err := w.ValidateWorker(); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	startup, cancel := context.WithTimeout(ctx, startupAccessTimeout)
-	err := l.CheckAccess(startup, pool)
-	if err == nil {
-		err = mailworker.CheckAccess(startup, pool)
-	}
-	cancel()
-	if err != nil {
-		return cmp.Or(ctx.Err(), err)
-	}
-	return jobs.Run(ctx, pool, mailworker.NewRegistry(w, maxWorkers))
+	return mailworker.Run(ctx, w, maxWorkers, l.CheckAccess)
 }

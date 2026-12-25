@@ -76,6 +76,8 @@ func (s Spec) Validate() error {
 
 // RecordTx inserts a unique delivery intent and its River job within tx.
 // When delivery_key already exists, it returns (false, nil) without enqueuing a duplicate job.
+// On error, roll back tx or return the error to the transaction owner. The delivery
+// row may already have been inserted when enqueuing fails.
 func RecordTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec Spec) (created bool, err error) {
 	if tx == nil || client == nil {
 		return false, ErrInvalid

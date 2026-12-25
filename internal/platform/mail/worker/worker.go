@@ -147,13 +147,14 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	if !strict.ValidUUID(job.Args.DeliveryID) {
 		return river.JobCancel(ErrPermanent)
 	}
-	loaded, err := w.loadAndPrepare(ctx, job)
-	if loaded.done || err != nil {
+	ready, err := w.loadAndPrepare(ctx, job)
+	if err != nil || ready == nil {
 		return err
 	}
-	msg, err := buildMessage(loaded.delivery, loaded.prepared)
+	deliveryID := ready.delivery.ID
+	msg, err := buildMessage(ready.delivery, ready.prepared)
 	if err != nil {
-		if persistErr := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return failTx(ctx, tx, loaded.delivery.ID, job.ID, ErrRenderFailed) }); persistErr != nil {
+		if persistErr := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return failTx(ctx, tx, deliveryID, job.ID, ErrRenderFailed) }); persistErr != nil {
 			return persistErr
 		}
 		return river.JobCancel(ErrRenderFailed)
@@ -163,16 +164,16 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	cancel()
 	if sendErr == nil {
 		if strict.CleanBounded(receipt.Provider, 64) && strict.CleanBounded(receipt.MessageID, 256) {
-			return w.markSent(ctx, job, loaded.delivery.ID, receipt)
+			return w.markSent(ctx, job, deliveryID, receipt)
 		}
 		sendErr = ErrRetryable
 	}
-	return w.handleSendError(ctx, loaded.delivery.ID, job.ID, sendErr)
+	return w.handleSendError(ctx, deliveryID, job.ID, sendErr)
 }
 
-type loadedDelivery struct {
+type readyDelivery struct {
 	delivery Delivery
-	prepResult
+	prepared Prepared
 }
 
 type deliveryRow struct {
@@ -182,8 +183,10 @@ type deliveryRow struct {
 	found    bool
 }
 
-func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.Args]) (loadedDelivery, error) {
-	var out loadedDelivery
+func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.Args]) (*readyDelivery, error) {
+	var ready *readyDelivery
+	var pendingRPC *Delivery
+	var jobErr error
 	localMode := w.PrepareTx != nil
 	err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		row, err := loadDelivery(ctx, tx, job.Args.DeliveryID, localMode)
@@ -191,65 +194,77 @@ func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.
 			return err
 		}
 		if !row.found {
-			out.jobErr = river.JobCancel(ErrPermanent)
+			jobErr = river.JobCancel(ErrPermanent)
 			return nil
 		}
-		out.delivery = row.delivery
 		if row.status != "pending" {
 			_, err = river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
-			out.done = err == nil
 			return err
 		}
 		if row.expired {
-			out.done = true
-			return cancelTx(ctx, tx, job, out.delivery.ID, "expired")
+			return cancelTx(ctx, tx, job, row.delivery.ID, "expired")
 		}
 		if !localMode {
+			pendingRPC = &row.delivery
 			return nil
 		}
 		prepCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.PrepareTimeout, defaultPrepareTimeout))
-		prep, prepErr := w.PrepareTx(prepCtx, tx, out.delivery)
+		prep, prepErr := w.PrepareTx(prepCtx, tx, row.delivery)
 		cancel()
-		out.prepResult, err = applyDecisionTx(ctx, tx, job, out.delivery.ID, classifyPrepared(prep, prepErr, false))
-		return err
+		decision, err := classifyPrepared(prep, prepErr)
+		if err != nil {
+			return err
+		}
+		if decision.action == prepProceed {
+			ready = &readyDelivery{delivery: row.delivery, prepared: prep}
+			return nil
+		}
+		var txErr error
+		jobErr, txErr = finishPreparationTx(ctx, tx, job, row.delivery.ID, decision)
+		return txErr
 	})
-	if err != nil || out.done || out.jobErr != nil || localMode {
-		return out, cmp.Or(err, out.jobErr)
+	if err != nil {
+		return nil, err
 	}
+	if pendingRPC == nil {
+		return ready, jobErr
+	}
+
 	prepCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.PrepareTimeout, defaultPrepareTimeout))
-	prep, prepErr := w.Prepare(prepCtx, out.delivery)
+	prep, prepErr := w.Prepare(prepCtx, *pendingRPC)
 	cancel()
 	if ctx.Err() == context.Canceled && errors.Is(prepErr, context.Canceled) {
-		return loadedDelivery{}, context.Canceled
+		return nil, context.Canceled
 	}
-	decision := classifyPrepared(prep, prepErr, true)
+	decision, err := classifyPrepared(prep, prepErr)
+	if err != nil {
+		decision = prepDecision{action: prepRecordRetry, reason: safeReason(err, ErrSourceUnavailable)}
+	}
 	if decision.action == prepProceed {
-		out.prepared = decision.prepared
-		return out, nil
+		return &readyDelivery{delivery: *pendingRPC, prepared: prep}, nil
 	}
 	err = postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
-		result, err := applyDecisionTx(ctx, tx, job, out.delivery.ID, decision)
-		out.prepResult = result
-		return err
+		var txErr error
+		jobErr, txErr = finishPreparationTx(ctx, tx, job, pendingRPC.ID, decision)
+		return txErr
 	})
-	return out, cmp.Or(err, out.jobErr)
+	return nil, cmp.Or(err, jobErr)
 }
 
-func applyDecisionTx(
+// finishPreparationTx reports the job outcome separately from a persistence error.
+func finishPreparationTx(
 	ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args],
 	deliveryID string, decision prepDecision,
-) (prepResult, error) {
+) (jobErr, txErr error) {
 	switch decision.action {
-	case prepProceed:
-		return prepResult{prepared: decision.prepared}, nil
 	case prepCancel:
-		return prepResult{done: true}, cancelTx(ctx, tx, job, deliveryID, decision.cancelReason)
+		return nil, cancelTx(ctx, tx, job, deliveryID, decision.cancelReason)
 	case prepFailRender:
-		return prepResult{jobErr: river.JobCancel(decision.reason)}, failTx(ctx, tx, deliveryID, job.ID, decision.reason)
+		return river.JobCancel(decision.reason), failTx(ctx, tx, deliveryID, job.ID, decision.reason)
 	case prepRecordRetry:
-		return prepResult{jobErr: decision.reason}, recordAttemptTx(ctx, tx, deliveryID, job.ID, decision.reason)
+		return decision.reason, recordAttemptTx(ctx, tx, deliveryID, job.ID, decision.reason)
 	default:
-		return prepResult{}, decision.rawErr
+		return nil, jobs.ErrRegistry
 	}
 }
 

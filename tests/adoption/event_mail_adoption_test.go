@@ -24,7 +24,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	product := []string{
 		"api", "cmd", "internal", "migrations",
 		"events/cmd", "events/api", "events/contract", "events/producer",
-		"events/worker", "events/migrations", "events/mail", "jobs/prepare",
+		"events/worker", "events/migrations", "events/mail", "jobs/intent", "jobs/prepare",
 		"rpc/api", "rpc/mailserver",
 	}
 	files := []string{

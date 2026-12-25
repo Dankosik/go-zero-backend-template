@@ -93,39 +93,27 @@ const (
 	prepCancel
 	prepFailRender
 	prepRecordRetry
-	prepReturnErr
 )
 
 type prepDecision struct {
 	action       prepAction
-	prepared     Prepared
 	cancelReason string
 	reason       reasonError
-	rawErr       error
 }
 
-type prepResult struct {
-	prepared Prepared
-	done     bool
-	jobErr   error
-}
-
-func classifyPrepared(prep Prepared, prepErr error, remote bool) prepDecision {
+func classifyPrepared(prep Prepared, prepErr error) (prepDecision, error) {
 	if prepErr != nil {
 		if errors.Is(prepErr, mailtemplate.ErrUnknown) || errors.Is(prepErr, mailtemplate.ErrInvalid) {
-			return prepDecision{action: prepFailRender, reason: ErrRenderFailed}
+			return prepDecision{action: prepFailRender, reason: ErrRenderFailed}, nil
 		}
-		if !remote {
-			return prepDecision{action: prepReturnErr, rawErr: prepErr}
-		}
-		return prepDecision{action: prepRecordRetry, reason: safeReason(prepErr, ErrSourceUnavailable)}
+		return prepDecision{}, prepErr
 	}
 	switch prep.kind {
 	case preparedRetry:
-		return prepDecision{action: prepRecordRetry, reason: safeReason(prep.retryErr, ErrRetryable)}
+		return prepDecision{action: prepRecordRetry, reason: safeReason(prep.retryErr, ErrRetryable)}, nil
 	case preparedReady:
-		return prepDecision{action: prepProceed, prepared: prep}
+		return prepDecision{action: prepProceed}, nil
 	default:
-		return prepDecision{action: prepCancel, cancelReason: prep.cancelReason}
+		return prepDecision{action: prepCancel, cancelReason: prep.cancelReason}, nil
 	}
 }

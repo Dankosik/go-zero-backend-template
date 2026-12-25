@@ -15,8 +15,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/examples/invitations/jobs/intent"
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
 	platform "example.com/backend/internal/platform/jobs"
@@ -183,6 +186,52 @@ func TestInvitationDispatch(t *testing.T) {
 	t.Run("schemaAndAccessGuards", s.testSchemaAndAccessGuards)
 	t.Run("coreDispatchOutcomesAndRetries", s.testCoreDispatchOutcomesAndRetries)
 	t.Run("renderFailureAndInvalidReply", s.testRenderFailureAndInvalidReply)
+	t.Run("prepareCallbackErrors", s.testPrepareCallbackErrors)
+}
+
+func (s *dispatchSuite) testPrepareCallbackErrors(t *testing.T) {
+	ctx := t.Context()
+	deliveryID := s.createInvitation(t, uuid.New().String(), "prepare-error@example.test")
+	var jobID int64
+	check(t, s.admin.QueryRow(ctx, "SELECT id FROM app.river_job WHERE args->>'delivery_id'=$1", deliveryID).Scan(&jobID))
+	job := &river.Job[mailenqueue.Args]{
+		JobRow: &rivertype.JobRow{ID: jobID},
+		Args:   mailenqueue.Args{DeliveryID: deliveryID},
+	}
+	sourceErr := errors.New("source callback failed")
+
+	local := &mailworker.Worker{
+		Pool:   s.pool,
+		Sender: s.client,
+		PrepareTx: func(ctx context.Context, tx pgx.Tx, d mailworker.Delivery) (mailworker.Prepared, error) {
+			_, err := tx.Exec(ctx, "UPDATE app.mail_deliveries SET last_error_code='mail_retryable' WHERE delivery_id=$1", d.ID)
+			if err != nil {
+				return mailworker.Prepared{}, err
+			}
+			return mailworker.Retry(mailworker.ErrRecipientMissing), sourceErr
+		},
+	}
+	if err := local.Work(ctx, job); !errors.Is(err, sourceErr) {
+		t.Fatalf("local Work error = %v, want %v", err, sourceErr)
+	}
+	s.assertSQL(t, `SELECT status='pending' AND attempt_count=0 AND last_error_code IS NULL
+		FROM app.mail_deliveries WHERE delivery_id=$1`, deliveryID)
+
+	remote := &mailworker.Worker{
+		Pool:   s.pool,
+		Sender: s.client,
+		Prepare: func(context.Context, mailworker.Delivery) (mailworker.Prepared, error) {
+			return mailworker.Retry(mailworker.ErrRecipientMissing), sourceErr
+		},
+	}
+	if err := remote.Work(ctx, job); !errors.Is(err, mailworker.ErrSourceUnavailable) {
+		t.Fatalf("remote Work error = %v, want %v", err, mailworker.ErrSourceUnavailable)
+	}
+	s.assertSQL(t, `SELECT status='pending' AND attempt_count=1 AND last_error_code='mail_source_unavailable'
+		AND river_job_id=$2 FROM app.mail_deliveries WHERE delivery_id=$1`, deliveryID, jobID)
+	if s.mailSrv.callsFor(deliveryID) != 0 {
+		t.Fatal("prepare error contacted provider")
+	}
 }
 
 func (s *dispatchSuite) testSchemaAndAccessGuards(t *testing.T) {
@@ -251,20 +300,15 @@ func (s *dispatchSuite) testCoreDispatchOutcomesAndRetries(t *testing.T) {
 		defer cancel()
 		_ = postgres.Rollback(cleanCtx, txDup)
 	}()
-	created, err := mailenqueue.RecordTx(ctx, txDup, inserter, mailenqueue.Spec{
-		DeliveryKey:     "invitation:" + active,
-		SourceKind:      producer.SourceKind,
-		SourceID:        active,
-		TemplateName:    producer.TemplateName,
-		TemplateVersion: producer.TemplateV1,
-		SendBy:          time.Now().UTC().Add(producer.SendWindow),
-	})
+	created, err := mailenqueue.RecordTx(ctx, txDup, inserter, intent.DeliverySpec(active, time.Now().UTC()))
 	check(t, err)
 	if created {
 		t.Fatal("duplicate delivery key created another invitation email")
 	}
 	check(t, txDup.Commit(ctx))
-	s.assertSQL(t, "SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$1", active)
+	s.assertSQL(t, `SELECT count(*)=1 AND bool_and(delivery_key='invitation:'||source_id::text
+		AND source_kind='invitation' AND template_name='invitation' AND template_version=1)
+		FROM app.mail_deliveries WHERE source_id=$1`, active)
 
 	revokedDelivery := s.createInvitation(t, revoked, "revoked@example.test")
 	expiredDelivery := s.createInvitation(t, expired, "expired@example.test")

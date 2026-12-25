@@ -29,6 +29,8 @@ const (
 var ErrConfig = errors.New("smtp_config")
 
 // Config configures the mandatory-TLS SMTP mail sender adapter.
+// ImplicitTLS selects TLS on connect with a default port of 465. Its zero value
+// requires STARTTLS and defaults to port 587. Port overrides only the port number.
 type Config struct {
 	Host                 string `json:"Host" yaml:"Host"`
 	Port                 int    `json:"Port" yaml:"Port"`

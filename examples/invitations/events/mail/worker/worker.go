@@ -1,7 +1,6 @@
 package worker
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"time"
@@ -58,7 +57,7 @@ func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 func Run(ctx context.Context, pool *pgxpool.Pool, sender mailworker.Sender,
 	source invmailv1.InvitationsMailServiceClient, maxWorkers int, prepareTimeout, sendTimeout time.Duration,
 ) error {
-	if pool == nil || source == nil || maxWorkers < 0 {
+	if source == nil {
 		return jobs.ErrRegistry
 	}
 	w := &mailworker.Worker{
@@ -70,17 +69,5 @@ func Run(ctx context.Context, pool *pgxpool.Pool, sender mailworker.Sender,
 		PrepareTimeout: prepareTimeout,
 		SendTimeout:    sendTimeout,
 	}
-	if err := w.ValidateWorker(); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err := mailworker.CheckAccess(startup, pool)
-	cancel()
-	if err != nil {
-		return cmp.Or(ctx.Err(), err)
-	}
-	return jobs.Run(ctx, pool, mailworker.NewRegistry(w, maxWorkers))
+	return mailworker.Run(ctx, w, maxWorkers, nil)
 }
