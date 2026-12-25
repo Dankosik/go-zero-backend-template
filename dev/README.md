@@ -28,7 +28,7 @@ Run `just generate http`, `just generate`, `python3 -IB dev/generate.py check` (
 
 * **Contract authors:** edit specs, regenerate, review diff, verify a clean second pass; resolve stale/unexpected files deliberately.
 * **Application authors:** own commands, handlers, logic, settings, SQL, authorization, worker registrations, and operation tests; exercise generated routes with the real handler after contract changes.
-* **Repository maintainers:** run [`check_boundaries.go`](check_boundaries.go) (imports), [`checkconfigs/main.go`](checkconfigs/main.go) (YAML/JSON), [`check_migrations.py`](check_migrations.py) (migrations/SQL), [`check_no_skip.py`](check_no_skip.py) (test results), and [`smoke_image.sh`](smoke_image.sh) (images)—see [`justfile`](../justfile).
+* **Repository maintainers:** run [`check_boundaries.go`](check_boundaries.go) (imports and test build tags), [`checkconfigs/main.go`](checkconfigs/main.go) (YAML/JSON), [`check_migrations.py`](check_migrations.py) (migrations/SQL), [`check_no_skip.py`](check_no_skip.py) (test results and platform coverage), and [`smoke_image.sh`](smoke_image.sh) (images)—see [`justfile`](../justfile).
 
 ## Updating the Go tools
 

@@ -43,5 +43,5 @@ Apply [product principles](../../AGENTS.md#product-principles) with these checks
 * Prefer go-zero conventions/extension points; document missing guarantees before duplicating framework features; keep integration policy separate from business rules.
 * Express invariants via names and tests, rationale in docs; **no comments in handwritten Go or tests** except tool directives.
 * Never hand-edit generated files; preserve editable service files and migration history; verify source contracts and [clean regeneration](../../dev/README.md#file-ownership).
-* Test at the observable layer ([verification plan](../../tests/README.md), [checks](README.md#verify-a-change)); report gaps.
+* Test once at the owning observable boundary ([test design and placement](../../tests/README.md#test-design-and-placement), [checks](README.md#verify-a-change)); report gaps.
 * Update owning docs and [ADRs](../decisions/README.md) on contract, default, or recovery changes; update `docs/roadmap.md` only with implementation evidence.
