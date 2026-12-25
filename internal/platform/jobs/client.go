@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
@@ -34,7 +35,9 @@ var (
 	errStartup = errors.New("job_startup_failed")
 )
 
-// StartupReason maps worker startup and shutdown errors to a safe low-cardinality reason token.
+// StartupReason returns safe operator-facing text for worker startup and shutdown errors.
+// For [ErrUnknownKind], it instructs operators to restore a worker with compatible
+// job decoders before retrying.
 func StartupReason(err error) string {
 	switch {
 	case errors.Is(err, ErrConfig):
@@ -192,35 +195,9 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 		}
 		softStop, drain = r.softStop, r.drain
 	}
-	workers := river.NewWorkers()
-	for _, add := range r.add {
-		if err := add(workers); err != nil {
-			return ErrRegistry
-		}
-	}
-	for _, check := range r.checks {
-		if check() != nil {
-			return ErrRegistry
-		}
-	}
-	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
-		Schema:                      "app",
-		Logger:                      slog.New(slog.DiscardHandler),
-		MaxAttempts:                 enqueue.MaxAttempts,
-		JobTimeout:                  10 * time.Second,
-		RescueStuckJobsAfter:        time.Minute,
-		SoftStopTimeout:             softStop,
-		CancelledJobRetentionPeriod: retainIndefinitely,
-		DiscardedJobRetentionPeriod: retainIndefinitely,
-		CompletedJobRetentionPeriod: 7 * 24 * time.Hour,
-		ReindexerIndexNames:         []string{},
-		FetchOnlyKnownKinds:         true,
-		Workers:                     workers,
-		Queues:                      maps.Clone(r.queues),
-		Plugins:                     []rivertype.Plugin{enqueue.TracePlugin(), attemptMiddleware()},
-	})
+	client, err := r.newClient(pool, softStop)
 	if err != nil {
-		return ErrRegistry
+		return err
 	}
 	var unknown bool
 	if err := pool.QueryRow(ctx, `SELECT EXISTS (
@@ -261,4 +238,38 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	case <-timer.C:
 		return ErrDrainTimeout
 	}
+}
+
+func (r *Registry) newClient(pool *pgxpool.Pool, softStop time.Duration) (*river.Client[pgx.Tx], error) {
+	workers := river.NewWorkers()
+	for _, add := range r.add {
+		if err := add(workers); err != nil {
+			return nil, ErrRegistry
+		}
+	}
+	for _, check := range r.checks {
+		if check() != nil {
+			return nil, ErrRegistry
+		}
+	}
+	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
+		Schema:                      "app",
+		Logger:                      slog.New(slog.DiscardHandler),
+		MaxAttempts:                 enqueue.MaxAttempts,
+		JobTimeout:                  10 * time.Second,
+		RescueStuckJobsAfter:        time.Minute,
+		SoftStopTimeout:             softStop,
+		CancelledJobRetentionPeriod: retainIndefinitely,
+		DiscardedJobRetentionPeriod: retainIndefinitely,
+		CompletedJobRetentionPeriod: 7 * 24 * time.Hour,
+		ReindexerIndexNames:         []string{},
+		FetchOnlyKnownKinds:         true,
+		Workers:                     workers,
+		Queues:                      maps.Clone(r.queues),
+		Plugins:                     []rivertype.Plugin{enqueue.TracePlugin(), attemptMiddleware()},
+	})
+	if err != nil {
+		return nil, ErrRegistry
+	}
+	return client, nil
 }

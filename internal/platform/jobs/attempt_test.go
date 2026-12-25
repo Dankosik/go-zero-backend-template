@@ -135,6 +135,7 @@ func TestAttemptMiddlewareOutcomesAndRedaction(t *testing.T) {
 			{"raw_secret", t.Context(), errors.New("raw " + secret), "job_failed", false},
 			{"context_canceled", canceled, fmt.Errorf("wait: %w", context.Canceled), context.Canceled.Error(), false},
 			{"remote_cancel_reason", remoteCtx, testReasonError("mail_retryable"), "mail_retryable", true},
+			{"remote_cancel_commit_unknown", remoteCtx, fmt.Errorf("%s: %w", secret, postgres.ErrCommitUnknown), "job_failed", true},
 			{"remote_cancel_snooze", remoteCtx, river.JobSnooze(time.Second), "job_failed", true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

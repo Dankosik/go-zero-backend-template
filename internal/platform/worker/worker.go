@@ -49,9 +49,14 @@ type Options struct {
 }
 
 // Run starts telemetry, opens and observes a PostgreSQL worker pool, optionally
-// runs CheckAccess within StartupTimeout, and invokes run(ctx, pool). On exit,
-// unless errors.Is(err, ErrDrainTimeout), it unregisters pool metrics, closes
-// the pool within a bounded deadline, and flushes telemetry.
+// runs CheckAccess within StartupTimeout, and invokes run(ctx, pool).
+//
+// The run callback must wait within its drain budget for all work using the pool to stop.
+// If the drain budget expires with work still active, run must return an error
+// matching [ErrDrainTimeout].
+//
+// On exit, Run unregisters pool metrics, closes the pool within a bounded deadline,
+// and flushes telemetry. An error matching ErrDrainTimeout skips these steps.
 func Run(ctx context.Context, opts Options, run func(context.Context, *pgxpool.Pool) error) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err

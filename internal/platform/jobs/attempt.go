@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -42,6 +43,9 @@ const (
 // ReasonError provides a low-cardinality token safe for River errors, logs, and telemetry.
 type ReasonError interface {
 	error
+	// JobReason returns a token of 1 to 64 ASCII characters. The first must be
+	// a lowercase letter or digit. Later characters may also be underscores or
+	// hyphens. Invalid tokens fall back to the attempt classifier's normal rules.
 	JobReason() string
 }
 
@@ -140,14 +144,12 @@ func classifyFailure(ctx context.Context, err error) (attemptOutcome, error) {
 		}
 		return outcomeCancelled, river.JobCancel(errFailed)
 	}
-	if reason := safeReason(err); reason != nil {
-		if remoteCancel {
-			return outcomeCancelled, river.JobCancel(reason)
-		}
-		return outcomeFailed, reason
-	}
+	reason := safeReason(err)
 	if remoteCancel {
-		return outcomeCancelled, river.JobCancel(errFailed)
+		return outcomeCancelled, river.JobCancel(cmp.Or(reason, errFailed))
+	}
+	if reason != nil {
+		return outcomeFailed, reason
 	}
 	if errors.Is(err, postgres.ErrCommitUnknown) {
 		return outcomeFailed, errCommitUnknown
