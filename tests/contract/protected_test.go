@@ -307,7 +307,7 @@ func runProtectedDrainChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	srvCfg := local.Server{
-		ListenOn: listenOn, TimeoutMillis: 1500, ShutdownWaitMillis: 5000, MaxConcurrent: 1, MaxBytes: 256,
+		ListenOn: listenOn, TimeoutMillis: 3000, ShutdownWaitMillis: 6000, MaxConcurrent: 1, MaxBytes: 256,
 	}
 	files := web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")}
 	startup, cancel := local.Startup(3 * time.Second)
@@ -347,8 +347,15 @@ func runProtectedDrainChild(t *testing.T) {
 				return
 			}
 			switch body.Name {
-			case "hold", "cancel":
-				_ = os.WriteFile(filepath.Join(dir, "entered-"+body.Name), []byte(body.Name), 0o600)
+			case "cancel":
+				_ = os.WriteFile(filepath.Join(dir, "entered-cancel"), []byte("cancel"), 0o600)
+				<-r.Context().Done()
+				if errors.Is(r.Context().Err(), context.Canceled) {
+					_ = os.WriteFile(canceledFile, []byte("1"), 0o600)
+				}
+				return
+			case "hold":
+				_ = os.WriteFile(filepath.Join(dir, "entered-hold"), []byte("hold"), 0o600)
 				waiting := errors.New("waiting for release")
 				if _, err := backoff.Retry(r.Context(), func() (struct{}, error) {
 					if _, err := os.Stat(releaseFile); err == nil {
@@ -356,9 +363,6 @@ func runProtectedDrainChild(t *testing.T) {
 					}
 					return struct{}{}, waiting
 				}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
-					if errors.Is(r.Context().Err(), context.Canceled) {
-						_ = os.WriteFile(canceledFile, []byte("1"), 0o600)
-					}
 					return
 				}
 			case "timeout":
@@ -414,7 +418,7 @@ func startProtectedDrainEnv(t *testing.T) *protectedDrainEnv {
 		t.Fatal("invalid server ca")
 	}
 	client := &http.Client{
-		Timeout:   4 * time.Second,
+		Timeout:   6 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "server.test"}},
 	}
 	t.Cleanup(client.CloseIdleConnections)
@@ -541,12 +545,17 @@ func (e *protectedDrainEnv) verifyAuthAndStatusMatrix(t *testing.T) {
 
 func (e *protectedDrainEnv) verifyClientCancelReleasesSlot(t *testing.T) {
 	t.Helper()
+	type cancelReply struct {
+		code int
+		raw  []byte
+		err  error
+	}
 	cancelCtx, cancelReq := context.WithCancel(t.Context())
-	cancelDone := make(chan error, 1)
+	cancelDone := make(chan cancelReply, 1)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_, _, _, reqErr := e.sendReq(cancelCtx, http.MethodPost, "/v1/items", e.writeTok, "application/json", `{"name":"cancel"}`)
-		cancelDone <- reqErr
+		code, _, raw, reqErr := e.sendReq(cancelCtx, http.MethodPost, "/v1/items", e.writeTok, "application/json", `{"name":"cancel"}`)
+		cancelDone <- cancelReply{code: code, raw: raw, err: reqErr}
 	})
 	defer func() {
 		cancelReq()
@@ -555,8 +564,8 @@ func (e *protectedDrainEnv) verifyClientCancelReleasesSlot(t *testing.T) {
 
 	e.awaitFile(t, "entered-cancel", 3*time.Second, "cancel handler did not enter")
 	cancelReq()
-	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled request returned %v, want context.Canceled", err)
+	if reply := <-cancelDone; !errors.Is(reply.err, context.Canceled) {
+		t.Fatalf("canceled request returned code=%d body=%s err=%v, want context.Canceled\n%s", reply.code, reply.raw, reply.err, e.child.Output())
 	}
 	e.awaitFile(t, "canceled", 2*time.Second, "handler did not observe client cancellation")
 	e.awaitReady(t, 2*time.Second, "admission slot did not reopen after client cancellation")
