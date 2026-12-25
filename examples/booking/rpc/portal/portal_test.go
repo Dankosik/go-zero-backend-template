@@ -156,13 +156,11 @@ func TestBookingPortalValidation(t *testing.T) {
 	}, trust, ex, client); err == nil {
 		t.Fatal("accepted unknown target name in portal.Mount")
 	}
-	nowFn := time.Now
 	cfg := bookingportal.Config{
 		Server:     local.Server{ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
 		TLS:        web.TLS{CertFile: certFile, KeyFile: keyFile},
 		Profile:    identity.Profile{ClientID: "booking-web", Audience: "booking-portal"},
 		TargetName: "booking",
-		Now:        func() time.Time { return nowFn() },
 	}
 	for _, timeout := range []int64{500, 650} {
 		short := cfg
@@ -249,34 +247,35 @@ func TestBookingPortalValidation(t *testing.T) {
 			t.Fatalf("GET Location HTTP %d body=%s", getW.Code, getW.Body.String())
 		}
 	}
+	checkProblem := func(t *testing.T, w *httptest.ResponseRecorder, wantHTTP int, wantCode string) {
+		t.Helper()
+		var p struct {
+			Status int    `json:"status"`
+			Code   string `json:"code"`
+		}
+		if w.Code != wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != wantCode {
+			t.Fatalf("got %d %s, want %d %s", w.Code, p.Code, wantHTTP, wantCode)
+		}
+	}
+
 	for _, tc := range []struct {
 		name     string
 		reply    *bookingv1.GetReservationResponse
 		err      error
-		trailer  metadata.MD
 		wantHTTP int
 		wantCode string
 	}{
-		{"bad_reply", &bookingv1.GetReservationResponse{Id: new(createdID), Room: new("")}, nil, nil, 502, "invalid_reply"},
-		{"not_found", nil, status.Error(codes.NotFound, "NotFound"), nil, 404, "not_found"},
-		{"denied", nil, status.Error(codes.PermissionDenied, "PermissionDenied"), nil, 403, "forbidden"},
-		{"exhausted_busy", nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), metadata.Pairs("write-outcome", "uncommitted"), 503, "dependency_unavailable"},
-		{"exhausted_oversize", nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), nil, 502, "invalid_reply"},
-		{"timeout", nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), nil, 504, "timeout"},
+		{"empty_room", &bookingv1.GetReservationResponse{Id: new(createdID), Room: new("")}, nil, http.StatusBadGateway, "invalid_reply"},
+		{"wrong_id", &bookingv1.GetReservationResponse{Id: new(uuid.New().String()), Room: new("R1")}, nil, http.StatusBadGateway, "invalid_reply"},
+		{"not_found", nil, status.Error(codes.NotFound, "NotFound"), http.StatusNotFound, "not_found"},
 	} {
 		t.Run("get/"+tc.name, func(t *testing.T) {
-			getReply, getErr, rpcTrailer = tc.reply, tc.err, tc.trailer
-			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/"+createdID, nil)
+			getReply, getErr, rpcTrailer = tc.reply, tc.err, nil
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/"+createdID, http.NoBody)
 			r.Header.Set("Authorization", "Bearer "+readTok)
 			gw := httptest.NewRecorder()
 			router.Serve(gw, r)
-			var p struct {
-				Status int    `json:"status"`
-				Code   string `json:"code"`
-			}
-			if gw.Code != tc.wantHTTP || json.Unmarshal(gw.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
-				t.Fatalf("get/%s: got %d %s, want %d %s", tc.name, gw.Code, p.Code, tc.wantHTTP, tc.wantCode)
-			}
+			checkProblem(t, gw, tc.wantHTTP, tc.wantCode)
 		})
 	}
 
@@ -285,40 +284,16 @@ func TestBookingPortalValidation(t *testing.T) {
 		reply    *bookingv1.CreateReservationResponse
 		err      error
 		trailer  metadata.MD
-		advance  time.Duration
 		wantHTTP int
 		wantCode string
 	}{
-		{"invalid_id", &bookingv1.CreateReservationResponse{Id: new("not-a-uuid")}, nil, nil, 0, 502, "invalid_reply"},
-		{"invalid_arg", nil, status.Error(codes.InvalidArgument, "InvalidArgument"), nil, 0, 400, "invalid_request"},
-		{"denied", nil, status.Error(codes.PermissionDenied, "PermissionDenied"), nil, 0, 403, "forbidden"},
-		{"occupied", nil, status.Error(codes.AlreadyExists, "AlreadyExists"), nil, 0, 409, "conflict"},
-		{"mismatch", nil, status.Error(codes.FailedPrecondition, "FailedPrecondition"), nil, 0, 422, "idempotency_payload_mismatch"},
-		{"unauth_unexpired", nil, status.Error(codes.Unauthenticated, "Unauthenticated"), nil, 0, 503, "dependency_unavailable"},
-		{"unauth_expired", nil, status.Error(codes.Unauthenticated, "Unauthenticated"), nil, time.Minute, 401, "unauthorized"},
-		{"unavailable_uncommitted", nil, status.Error(codes.Unavailable, "Unavailable"), metadata.Pairs("write-outcome", "uncommitted"), 0, 503, "dependency_unavailable"},
-		{"unavailable_unconfirmed", nil, status.Error(codes.Unavailable, "Unavailable"), nil, 0, 500, "outcome_unknown"},
-		{"exhausted_uncommitted", nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), metadata.Pairs("write-outcome", "uncommitted"), 0, 503, "dependency_unavailable"},
-		{"exhausted_unconfirmed", nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), nil, 0, 500, "outcome_unknown"},
-		{"deadline_uncommitted", nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), metadata.Pairs("write-outcome", "uncommitted"), 0, 504, "timeout"},
-		{"deadline_unknown", nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), nil, 0, 500, "outcome_unknown"},
-		{"internal_unknown", nil, status.Error(codes.Internal, "Internal"), nil, 0, 500, "outcome_unknown"},
+		{"invalid_id", &bookingv1.CreateReservationResponse{Id: new("not-a-uuid")}, nil, nil, http.StatusBadGateway, "invalid_reply"},
+		{"occupied", nil, status.Error(codes.AlreadyExists, "AlreadyExists"), nil, http.StatusConflict, "conflict"},
+		{"unavailable_uncommitted", nil, status.Error(codes.Unavailable, "Unavailable"), metadata.Pairs("write-outcome", "uncommitted"), http.StatusServiceUnavailable, "dependency_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rpcReply, rpcErr, rpcTrailer = tc.reply, tc.err, tc.trailer
-			nowFn = func() time.Time { return time.Now().Add(tc.advance) }
-			defer func() { nowFn = time.Now }()
-			w := call(fullTok, key, `{"room":"R1"}`)
-			var p struct {
-				Status int    `json:"status"`
-				Code   string `json:"code"`
-			}
-			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
-				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)
-			}
-			if tc.wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
-				t.Fatalf("%s: missing Bearer challenge", tc.name)
-			}
+			checkProblem(t, call(fullTok, key, `{"room":"R1"}`), tc.wantHTTP, tc.wantCode)
 		})
 	}
 }

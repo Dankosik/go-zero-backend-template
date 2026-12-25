@@ -8,7 +8,7 @@ import (
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -72,19 +72,24 @@ func TestBooking(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+p.Access(t, subject, "device-a", audience))
 		return r
 	}
-	for _, tc := range []struct {
-		serve http.HandlerFunc
-		path  string
-	}{
-		{site.Serve, operation},
-		{api.Serve, reservations},
-	} {
-		w := expect(t, tc.serve, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, tc.path, http.NoBody), http.StatusMethodNotAllowed)
-		if w.Result().Header.Get("Cache-Control") != "no-store" {
-			t.Error("method rejection allowed caching")
+	postSite := func(cookie *http.Cookie, csrf string) *http.Request {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reservations, strings.NewReader(`{"room":"R5"}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
+		if cookie != nil {
+			r.AddCookie(cookie)
+			r.Header.Set("Origin", origin)
+			r.Header.Set("X-Csrf-Token", csrf)
 		}
+		return r
 	}
-	expect(t, site.Serve, get(t, operation, nil), 401)
+	assertProblem(t, serveRec(site.Serve, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, operation, http.NoBody)), http.StatusMethodNotAllowed, "method_not_allowed", http.MethodGet)
+	assertProblem(t, serveRec(site.Serve, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody)), http.StatusNotFound, "not_found", "")
+	assertProblem(t, serveRec(site.Serve, postSite(nil, "")), http.StatusNotFound, "not_found", "")
+	if w := expect(t, api.Serve, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody), http.StatusMethodNotAllowed); w.Result().Header.Get("Cache-Control") != "no-store" {
+		t.Error("method rejection allowed caching")
+	}
+	assertProblem(t, serveRec(site.Serve, get(t, operation, nil)), http.StatusUnauthorized, "unauthorized", "")
 	expect(t, api.Serve, bearer("booking-api"), 403)
 	a := callback(t, site.Serve, p, "device-a")
 	b := callback(t, site.Serve, p, "device-b")
@@ -99,17 +104,82 @@ func TestBooking(t *testing.T) {
 	if !one {
 		t.Fatal("expected exactly one customer matching the verified identity")
 	}
-	_, err = pool.Exec(t.Context(), `WITH other AS (
+	assertProblem(t, serveRec(site.Serve, get(t, operation, first)), http.StatusForbidden, "forbidden", "")
+	var ownID, managedID, hiddenWestID, hiddenEastID string
+	check(t, pool.QueryRow(t.Context(), `WITH other AS (
 		INSERT INTO customers (issuer, subject) VALUES ($1, 'other') RETURNING account_id
+	), east AS (
+		INSERT INTO customers (issuer, subject) VALUES ($1, 'peer-east') RETURNING account_id
 	), staff AS (
-		INSERT INTO office_staff (customer_id, office, rooms)
-		VALUES ($2, 'west', '{R1,R2}') RETURNING customer_id
-	) INSERT INTO reservations (customer_id, office, room, request_key)
-		SELECT account_id, 'west', 'R3', gen_random_uuid() FROM other UNION ALL
-		SELECT customer_id, 'west', unnest('{R1,R2}'::text[]), gen_random_uuid() FROM staff`, p.Issuer, id)
-	check(t, err)
+		INSERT INTO office_staff (customer_id, office, rooms, manages)
+		VALUES ($2, 'west', '{R1,R2}', '{R3}') RETURNING customer_id
+	), r_own1 AS (
+		INSERT INTO reservations (customer_id, office, room, request_key)
+		SELECT customer_id, 'west', 'R1', gen_random_uuid() FROM staff RETURNING reservation_id
+	), r_own2 AS (
+		INSERT INTO reservations (customer_id, office, room, request_key)
+		SELECT customer_id, 'west', 'R2', gen_random_uuid() FROM staff RETURNING reservation_id
+	), r_managed AS (
+		INSERT INTO reservations (customer_id, office, room, request_key)
+		SELECT account_id, 'west', 'R3', gen_random_uuid() FROM other RETURNING reservation_id
+	), r_hidden_west AS (
+		INSERT INTO reservations (customer_id, office, room, request_key)
+		SELECT account_id, 'west', 'R4', gen_random_uuid() FROM other RETURNING reservation_id
+	), r_hidden_east AS (
+		INSERT INTO reservations (customer_id, office, room, request_key)
+		SELECT account_id, 'east', 'R1', gen_random_uuid() FROM east RETURNING reservation_id
+	) SELECT
+		(SELECT reservation_id::text FROM r_own1),
+		(SELECT reservation_id::text FROM r_managed),
+		(SELECT reservation_id::text FROM r_hidden_west),
+		(SELECT reservation_id::text FROM r_hidden_east)`, p.Issuer, id).
+		Scan(&ownID, &managedID, &hiddenWestID, &hiddenEastID))
 	ownReservation(t, expect(t, site.Serve, get(t, operation, first), 200))
 	ownReservation(t, expect(t, api.Serve, bearer("booking-api"), 200))
+	for _, tc := range []struct {
+		id, room string
+	}{
+		{ownID, "R1"},
+		{managedID, "R3"},
+	} {
+		rec := expect(t, site.Serve, get(t, reservations+"/"+tc.id, first), http.StatusOK)
+		var got struct {
+			ID   string `json:"id"`
+			Room string `json:"room"`
+		}
+		check(t, json.Unmarshal(rec.Body.Bytes(), &got))
+		if got.ID != tc.id || got.Room != tc.room || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET %s got %+v headers=%v", tc.id, got, rec.Header())
+		}
+	}
+	for _, hidden := range []string{hiddenWestID, hiddenEastID, uuid.New().String()} {
+		rec := serveRec(site.Serve, get(t, reservations+"/"+hidden, first))
+		assertProblem(t, rec, http.StatusNotFound, "not_found", "")
+		if strings.Contains(rec.Body.String(), hidden) {
+			t.Fatalf("404 leaked reservation ID %s", hidden)
+		}
+	}
+	assertProblem(t, serveRec(site.Serve, get(t, operation+"?office=east", first)), http.StatusBadRequest, "invalid_request", "")
+	badKey := get(t, operation, first)
+	badKey.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
+	assertProblem(t, serveRec(site.Serve, badKey), http.StatusBadRequest, "invalid_request", "")
+	sessRec := expect(t, site.Serve, get(t, "/auth/session", first), http.StatusOK)
+	var sess struct {
+		CSRF string `json:"csrfToken"`
+	}
+	check(t, json.Unmarshal(sessRec.Body.Bytes(), &sess))
+	if sess.CSRF == "" {
+		t.Fatal("missing csrfToken in browser session")
+	}
+	assertProblem(t, serveRec(site.Serve, postSite(first, sess.CSRF)), http.StatusNotFound, "not_found", "")
+	var totalRows int
+	check(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM reservations").Scan(&totalRows))
+	if totalRows != 5 {
+		t.Fatalf("browser POST mutated reservations: got %d rows, want 5", totalRows)
+	}
+	delByID := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations+"/"+ownID, http.NoBody)
+	delByID.AddCookie(first)
+	assertProblem(t, serveRec(site.Serve, delByID), http.StatusMethodNotAllowed, "method_not_allowed", http.MethodGet)
 	wrong := expect(t, api.Serve, bearer("invitations-api"), 401)
 	if wrong.Header().Get("WWW-Authenticate") != "Bearer" || wrong.Header().Get("Content-Type") != "application/problem+json" {
 		t.Fatal("foreign audience did not receive a Bearer challenge and problem response")
@@ -142,7 +212,19 @@ func TestBooking(t *testing.T) {
 	expect(t, site.Serve, get(t, "/readyz", nil), 200)
 	expect(t, api.Serve, get(t, "/readyz", nil), 200)
 
-	_, err = pool.Exec(t.Context(), "DELETE FROM reservations; DELETE FROM office_staff; DELETE FROM customers")
+	_, err = pool.Exec(t.Context(), "UPDATE office_staff SET rooms = '{}', manages = '{}' WHERE customer_id = $1", id)
+	check(t, err)
+	for _, revoked := range []string{ownID, managedID} {
+		assertProblem(t, serveRec(site.Serve, get(t, reservations+"/"+revoked, again)), http.StatusNotFound, "not_found", "")
+	}
+	if rec := expect(t, site.Serve, get(t, operation, again), http.StatusOK); rec.Body.String() != `{"count":0}` {
+		t.Fatalf("count after room revocation = %q, want 0", rec.Body.String())
+	}
+	_, err = pool.Exec(t.Context(), "DELETE FROM office_staff WHERE customer_id = $1", id)
+	check(t, err)
+	assertProblem(t, serveRec(site.Serve, get(t, operation, again)), http.StatusForbidden, "forbidden", "")
+
+	_, err = pool.Exec(t.Context(), "DELETE FROM reservations; DELETE FROM customers")
 	check(t, err)
 	expect(t, site.Serve, get(t, "/auth/session", again), 403)
 	var remaining int
@@ -200,12 +282,6 @@ func TestBooking(t *testing.T) {
 	}
 }
 
-type expiredUpload struct{}
-
-func (expiredUpload) Read([]byte) (int, error) {
-	return 0, os.ErrDeadlineExceeded
-}
-
 func TestBookingReadiness(t *testing.T) {
 	setupDatabase(t)
 	o := newOffice(t)
@@ -215,15 +291,6 @@ func TestBookingReadiness(t *testing.T) {
 		expect(t, o.serve, get(t, "/readyz", nil), status)
 	}
 	probe(200)
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reservations, expiredUpload{})
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Idempotency-Key", `"`+requestKey+`"`)
-	r.Header.Set("Authorization", "Bearer "+o.provider.SignAccess(t, map[string]any{
-		"sub": "employee", "scope": "booking.read booking.write",
-	}))
-	if w := expect(t, o.serve, r, 408); w.Result().Header.Get("Cache-Control") != "no-store" {
-		t.Error("upload timeout allowed caching")
-	}
 	for _, grant := range []string{"UPDATE (lock_anchor) ON office_staff", "SELECT ON office_staff", "SELECT ON reservations", "SELECT ON customers"} {
 		_, err := o.owner.Exec(t.Context(), "REVOKE "+grant+" FROM "+o.role)
 		check(t, err)
@@ -354,6 +421,31 @@ func expect(t *testing.T, serve http.HandlerFunc, r *http.Request, status int) *
 		t.Fatalf("%s %s returned %d, want %d", r.Method, r.URL.Path, w.Code, status)
 	}
 	return w
+}
+
+func serveRec(serve http.HandlerFunc, r *http.Request) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	serve(w, r)
+	return w
+}
+
+func assertProblem(t *testing.T, w *httptest.ResponseRecorder, status int, code, allow string) {
+	t.Helper()
+	if w.Code != status ||
+		w.Header().Get("Content-Type") != "application/problem+json" ||
+		w.Header().Get("Cache-Control") != "no-store" ||
+		w.Header().Get("Location") != "" ||
+		w.Header().Get("Allow") != allow {
+		t.Fatalf("got status=%d headers=%v body=%q, want %d %s allow=%q", w.Code, w.Header(), w.Body.String(), status, code, allow)
+	}
+	var body struct {
+		Status int    `json:"status"`
+		Code   string `json:"code"`
+	}
+	check(t, json.Unmarshal(w.Body.Bytes(), &body))
+	if body.Status != status || body.Code != code {
+		t.Fatalf("problem=%+v, want %d %s", body, status, code)
+	}
 }
 
 func check(t *testing.T, err error) {

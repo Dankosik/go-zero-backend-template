@@ -3,17 +3,30 @@
 package e2e_test
 
 import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"io"
 	"net"
 	"net/http/httptrace"
+	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/outbox/record"
+	"example.com/backend/internal/platform/outbox/relay"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -347,5 +360,235 @@ func TestMessagingShutdown(t *testing.T) {
 	log := worker.output(t)
 	if !strings.Contains(log, "orders worker failed jetstream_drain") || strings.Contains(log, "job_startup_failed") {
 		t.Fatalf("wrong relay shutdown diagnostic: %s", log)
+	}
+	l.relayDrainTimeout(t, addr)
+}
+
+func (l *lab) relayDrainTimeout(t *testing.T, addr string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	db := l.admin(t, "orders")
+	await(t, "previous orders_worker sessions to close", func() bool {
+		return verified(t, db, "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE datname='orders' AND usename='orders_worker')")
+	})
+
+	freshBroker := broker.Start(t)
+	rawPubCfg := freshBroker.Config(broker.Publisher)
+	parsedURL, err := url.Parse(rawPubCfg.URL)
+	check(t, err)
+	natsProxy := probe.StartCountingProxy(t, parsedURL.Host)
+	proxiedJS := rawPubCfg
+	proxiedJS.URL = "tls://" + natsProxy.Addr()
+
+	cfgBytes, err := json.Marshal(relay.Config{
+		Postgres:  l.pg.Config("orders_worker"),
+		JetStream: proxiedJS,
+	})
+	check(t, err)
+	cfgPath := filepath.Join(t.TempDir(), "drain-timeout.yaml")
+	check(t, os.WriteFile(cfgPath, cfgBytes, 0o600))
+
+	exe, err := os.Executable()
+	check(t, err)
+	baseEnv := make([]string, 0, len(os.Environ()))
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "PG") {
+			baseEnv = append(baseEnv, entry)
+		}
+	}
+
+	enqueueJob := func(t *testing.T) int64 {
+		t.Helper()
+		request(ctx, addr, uuid.New().String(), draftBody).expect(t, 201, "draftId")
+		var jobID int64
+		check(t, db.QueryRow(ctx, `SELECT max(id) FROM app.river_job WHERE queue='publish' AND state='available'`).Scan(&jobID))
+		return jobID
+	}
+
+	awaitFileOrExit := func(path, desc string, done <-chan struct{}, waitErr *error, kill func(), out *probe.SyncBuffer) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			select {
+			case <-done:
+				t.Fatalf("subprocess exited before %s: err=%v out=%q", desc, *waitErr, out.String())
+			default:
+			}
+			if time.Now().After(deadline) {
+				kill()
+				<-done
+				t.Fatalf("timed out waiting for %s; err=%v out=%q", desc, *waitErr, out.String())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
+	runJobID := enqueueJob(t)
+	enteredRun := filepath.Join(t.TempDir(), "entered-run")
+	returnedRun := filepath.Join(t.TempDir(), "returned-run")
+	runCmd := exec.CommandContext(ctx, exe, "-test.run=^TestRelayDrainTimeoutSubprocess$")
+	runCmd.Env = append(append([]string(nil), baseEnv...),
+		"E2E_RELAY_DRAIN_MODE=run",
+		"E2E_RELAY_DRAIN_CFG="+cfgPath,
+		"E2E_RELAY_ENTERED_FILE="+enteredRun,
+		"E2E_RELAY_RETURNED_FILE="+returnedRun,
+	)
+	stdin, err := runCmd.StdinPipe()
+	check(t, err)
+	var runOut probe.SyncBuffer
+	runCmd.Stdout = &runOut
+	runCmd.Stderr = &runOut
+	check(t, runCmd.Start())
+	runDone := make(chan struct{})
+	var runWaitErr error
+	go func() {
+		runWaitErr = runCmd.Wait()
+		close(runDone)
+	}()
+	killRun := func() {
+		_ = stdin.Close()
+		_ = runCmd.Process.Kill()
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		select {
+		case <-runDone:
+		default:
+			_ = runCmd.Process.Kill()
+			<-runDone
+		}
+	})
+
+	awaitFileOrExit(enteredRun, "blocked publish entry", runDone, &runWaitErr, killRun, &runOut)
+	_, err = io.WriteString(stdin, "stop\n")
+	check(t, err)
+	awaitFileOrExit(returnedRun, "ErrDrainTimeout return", runDone, &runWaitErr, killRun, &runOut)
+	time.Sleep(150 * time.Millisecond)
+
+	var pgOpen int
+	check(t, db.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = 'orders' AND usename = 'orders_worker'`).Scan(&pgOpen))
+	natsOpen, _ := natsProxy.Stats()
+	if pgOpen == 0 || natsOpen == 0 {
+		t.Fatalf("resources closed under active handler on ErrDrainTimeout: pgOpen=%d natsOpen=%d", pgOpen, natsOpen)
+	}
+	check(t, stdin.Close())
+	<-runDone
+	if runWaitErr != nil {
+		t.Fatalf("drain-timeout run subprocess failed: %v out=%q", runWaitErr, runOut.String())
+	}
+	_, err = db.Exec(ctx, `UPDATE app.river_job SET state='discarded', finalized_at=now() WHERE id=$1`, runJobID)
+	check(t, err)
+
+	mainJobID := enqueueJob(t)
+	enteredMain := filepath.Join(t.TempDir(), "entered-main")
+	mainCmd := exec.CommandContext(ctx, exe, "-test.run=^TestRelayDrainTimeoutSubprocess$")
+	mainCmd.Env = append(append([]string(nil), baseEnv...),
+		"E2E_RELAY_DRAIN_MODE=main",
+		"E2E_RELAY_DRAIN_CFG="+cfgPath,
+		"E2E_RELAY_ENTERED_FILE="+enteredMain,
+	)
+	var mainStderr probe.SyncBuffer
+	mainCmd.Stderr = &mainStderr
+	check(t, mainCmd.Start())
+	mainDone := make(chan struct{})
+	var mainWaitErr error
+	go func() {
+		mainWaitErr = mainCmd.Wait()
+		close(mainDone)
+	}()
+	killMain := func() {
+		_ = mainCmd.Process.Kill()
+	}
+	t.Cleanup(func() {
+		select {
+		case <-mainDone:
+		default:
+			_ = mainCmd.Process.Kill()
+			<-mainDone
+		}
+	})
+
+	awaitFileOrExit(enteredMain, "Main blocked publish entry", mainDone, &mainWaitErr, killMain, &mainStderr)
+	check(t, mainCmd.Process.Signal(syscall.SIGTERM))
+	<-mainDone
+	if mainWaitErr == nil || mainCmd.ProcessState == nil || mainCmd.ProcessState.ExitCode() != 1 ||
+		mainStderr.String() != "orders relay failed job_drain_timeout\n" {
+		t.Fatalf("Main drain timeout got err=%v state=%v stderr=%q", mainWaitErr, mainCmd.ProcessState, mainStderr.String())
+	}
+	_, err = db.Exec(ctx, `UPDATE app.river_job SET state='discarded', finalized_at=now() WHERE id=$1`, mainJobID)
+	check(t, err)
+}
+
+type draftExpiryArgs struct{}
+
+func (draftExpiryArgs) Kind() string { return "order_draft_expiry_v1" }
+
+func TestRelayDrainTimeoutSubprocess(t *testing.T) {
+	mode := os.Getenv("E2E_RELAY_DRAIN_MODE")
+	if mode == "" {
+		return
+	}
+	cfgPath := os.Getenv("E2E_RELAY_DRAIN_CFG")
+	enteredFile := os.Getenv("E2E_RELAY_ENTERED_FILE")
+	returnedFile := os.Getenv("E2E_RELAY_RETURNED_FILE")
+
+	r := relay.Runner{
+		Owner:       "orders",
+		ServiceName: "orders-relay",
+		CheckAccess: func(ctx context.Context, pool *pgxpool.Pool) error {
+			_, err := pool.Exec(ctx, "SELECT 1")
+			return err
+		},
+		Authorize: func(context.Context, *pgxpool.Pool, int64, outbox.PublishEventV1) error {
+			return nil
+		},
+		Register: func(w *relay.Worker) *jobs.Registry {
+			w.Publish = func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error) {
+				if err := os.WriteFile(enteredFile, []byte("entered\n"), 0o600); err != nil {
+					return nil, err
+				}
+				select {}
+			}
+			reg := jobs.NewRegistry()
+			reg.SetStopBudget(150*time.Millisecond, 350*time.Millisecond)
+			jobs.Register(reg, outbox.Queue, 1, w)
+			jobs.RegisterMaintenance[draftExpiryArgs](reg)
+			return reg
+		},
+	}
+
+	switch mode {
+	case "main":
+		origArgs := os.Args
+		t.Cleanup(func() { os.Args = origArgs })
+		os.Args = []string{"orders-relay", "-f", cfgPath}
+		r.Main(cfgPath)
+	case "run":
+		var cfg relay.Config
+		if err := local.LoadWithOptional(cfgPath, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		runCtx, stopRun := context.WithCancel(t.Context())
+		defer stopRun()
+		allowExit := make(chan struct{})
+		go func() {
+			buf := make([]byte, 64)
+			_, _ = os.Stdin.Read(buf)
+			stopRun()
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			close(allowExit)
+		}()
+		err := r.Run(runCtx, cfg)
+		if !errors.Is(err, jobs.ErrDrainTimeout) {
+			t.Fatalf("Run returned %v, want jobs.ErrDrainTimeout", err)
+		}
+		if err := os.WriteFile(returnedFile, []byte("returned\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		<-allowExit
 	}
 }

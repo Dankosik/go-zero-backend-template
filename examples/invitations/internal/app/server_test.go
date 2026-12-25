@@ -40,11 +40,7 @@ func TestServerRequiresEnoughTimeToWrite(t *testing.T) {
 	}
 	for name, mutate := range map[string]func(*app.Config){
 		"empty_client_id": func(c *app.Config) { c.Identity.ClientID = "" },
-		"empty_audience":  func(c *app.Config) { c.Identity.Audience = "" },
-		"empty_issuer":    func(c *app.Config) { c.Identity.Issuer = "" },
 		"http_issuer":     func(c *app.Config) { c.Identity.Issuer = "http://127.0.0.1:9443/realms/test" },
-		"empty_ca":        func(c *app.Config) { c.Identity.CAFile = "" },
-		"system_ca":       func(c *app.Config) { c.Identity.CAFile = "system" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := validConfig()

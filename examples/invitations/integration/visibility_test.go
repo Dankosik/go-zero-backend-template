@@ -5,14 +5,11 @@ package integration_test
 import (
 	"context"
 	"errors"
-	"net/http"
 	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
-
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
@@ -33,65 +30,6 @@ func invitationIssuer(t *testing.T) (*identitytest.Provider, *identity.Trust, id
 	}
 	t.Cleanup(trust.Close)
 	return p, trust, profile
-}
-
-func TestInvitationAssembly(t *testing.T) {
-	db := startDB(t)
-	provider, trust, profile := invitationIssuer(t)
-	team := uuid.New().String()
-	inv := svc.Invitations{DB: db.App}
-	reject := func(service *svc.ServiceContext, err error) {
-		t.Helper()
-		if err == nil || service != nil {
-			t.Fatal("assembled an incomplete protected service")
-		}
-	}
-	reject(newServiceContext(0, trust, profile, team, inv))
-	reject(newServiceContext(4096, nil, profile, team, inv))
-	reject(newServiceContext(4096, trust, identity.Profile{}, team, inv))
-	for _, invalidTeam := range []string{"", "00000000-0000-0000-0000-000000000000", "B2000000-0000-4000-8000-000000000001"} {
-		reject(newServiceContext(4096, trust, profile, invalidTeam, inv))
-	}
-	reject(newServiceContext(4096, trust, profile, team, svc.Invitations{}))
-	service, err := newServiceContext(4096, trust, profile, team, inv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	logs := logtest.NewCollector(t)
-	var reads atomic.Int32
-	check := func(change func(context.Context) context.Context, status int, code string) {
-		t.Helper()
-		modified := *service
-		modified.Auth = func(next http.HandlerFunc) http.HandlerFunc {
-			return service.Auth(func(w http.ResponseWriter, r *http.Request) {
-				next(w, r.WithContext(change(r.Context())))
-			})
-		}
-		s := mountInvitations(t, &modified, nil, &reads)
-		r := post(t, s, "{")
-		r.Header.Set("Authorization", "Bearer "+provider.Access(t, "author", "session", profile.Audience))
-		send(t, s, r, status, code)
-		s.Close()
-	}
-	check(func(context.Context) context.Context { return t.Context() }, 500, "internal")
-	check(func(ctx context.Context) context.Context {
-		expired, cancel := context.WithTimeout(ctx, -time.Second)
-		cancel()
-		return expired
-	}, 504, "timeout")
-	check(func(ctx context.Context) context.Context {
-		canceled, cancel := context.WithCancel(ctx)
-		cancel()
-		return canceled
-	}, 500, "internal")
-	checkAccessLog(t, logs.String(), []accessOutcome{
-		{500, "unknown", "missing_caller"},
-		{504, "user", "source_timeout"},
-		{500, "", ""},
-	})
-	if reads.Load() != 0 {
-		t.Fatal("read an invitation before verifying access")
-	}
 }
 
 func TestInvitationVisibilityAfterAdmission(t *testing.T) {

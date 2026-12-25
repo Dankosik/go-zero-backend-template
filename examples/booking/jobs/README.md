@@ -33,6 +33,5 @@ go test -count=1 -race -tags=integration -run '^TestBookingAdoption$' ./tests/ad
 
 | Test | File | Coverage |
 | --- | --- | --- |
-| `TestBookingMailDelivery` | [mail_test.go](../integration/mail_test.go) | Migrations/`verify.sql`, grant rollback, replay dedupe, room/staff/booking revocation, missing-contact retry before `send_by`, expiry, TLS lost-reply recovery. |
-| `TestBookingMailRecovery` | [mail_recovery_test.go](../integration/mail_recovery_test.go) | Restored contact, guarded reissue after expiry/rejection, changed recipient after lost reply. |
+| `TestBookingMailDelivery` | [mail_test.go](../integration/mail_test.go) | Migrations/`verify.sql`, grant rollback, replay dedupe, room/staff/booking revocation, missing-contact retry before `send_by`, `cmd/mail-recover` smoke, TLS lost-reply recovery. |
 | `TestBookingAdoption` | [booking_delivery_test.go](../../../tests/adoption/booking_delivery_test.go) | Copied API, migrator, worker over TLS with disposable PG and HTTPS mail stub. |

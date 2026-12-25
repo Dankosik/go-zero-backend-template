@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,8 +25,12 @@ import (
 	bookingsvc "example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 const (
@@ -483,4 +488,141 @@ func (o office) waitingPost(t *testing.T, holder pgx.Tx, room string, status int
 		t.Fatalf("waiting POST returned %d, want %d", w.Code, status)
 	}
 	return w
+}
+
+func TestBookingProtectedBoundary(t *testing.T) {
+	cluster := pgtest.Start(t)
+	cluster.Prepare(t, "booking", "app")
+	applied, err := migrate.Run(t.Context(), migrate.Options{
+		Owner: "booking", Roles: []string{"app"},
+		Dir: "../migrations", VerifyFile: "../verify.sql",
+		Config: cluster.Config("booking_migrator"),
+	})
+	check(t, err)
+	if applied != 2 {
+		t.Fatalf("applied %d booking migrations, want 2", applied)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, cluster.AdminDSN("booking"))
+	check(t, err)
+	defer admin.Close(context.Background())
+	appPool, err := postgres.NewPool(ctx, "booking", cluster.Config("booking_app"))
+	check(t, err)
+	defer appPool.Close()
+
+	p, trust := issuer(t)
+	_, err = admin.Exec(ctx, `WITH people AS (
+		INSERT INTO app.customers (issuer, subject)
+		SELECT $1, name FROM unnest('{employee,manager,visitor}'::text[]) name
+		RETURNING account_id, subject
+	) INSERT INTO app.office_staff (customer_id, office, rooms, manages)
+		SELECT account_id, office, rooms, manages FROM people JOIN (VALUES
+			('employee', 'west', '{R1,R2}'::text[], '{}'::text[]),
+			('manager', 'west', '{R2}', '{R1}'),
+			('visitor', 'east', '{R3}', '{R1}')
+		) grants(subject, office, rooms, manages) USING (subject)`, p.Issuer)
+	check(t, err)
+
+	dir := t.TempDir()
+	check(t, mtls.Write(dir))
+	protectedCfg := booking.ProtectedAPIConfig{
+		Server:  local.Server{ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: 4096, MaxConcurrent: 8},
+		TLS:     web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")},
+		Profile: identity.Profile{ClientID: "booking-web", Audience: "booking-api"},
+		Scope:   "booking.read",
+		Trust:   trust,
+		Pool:    appPool,
+	}
+
+	_, err = admin.Exec(ctx, "REVOKE UPDATE (lock_anchor) ON app.office_staff FROM booking_app")
+	check(t, err)
+	if _, err := booking.NewProtectedAPI(ctx, protectedCfg); !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("startup without lock_anchor grant = %v, want postgres.ErrTarget", err)
+	}
+	_, err = admin.Exec(ctx, "GRANT UPDATE (lock_anchor) ON app.office_staff TO booking_app")
+	check(t, err)
+
+	api, err := booking.NewProtectedAPI(ctx, protectedCfg)
+	check(t, err)
+	defer api.Routes.Stop()
+	server, err := rest.NewServerless(api.Routes)
+	check(t, err)
+
+	expect(t, server.Serve, get(t, "/livez", nil), http.StatusOK)
+	expect(t, server.Serve, get(t, "/readyz", nil), http.StatusOK)
+
+	for _, r := range []*http.Request{
+		httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/unknown", http.NoBody),
+		httptest.NewRequestWithContext(ctx, http.MethodDelete, reservations, http.NoBody),
+	} {
+		w := serveRec(server.Serve, r)
+		assertProblem(t, w, http.StatusUnauthorized, "unauthorized", "")
+		if w.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("%s %s missing Bearer challenge: %v", r.Method, r.URL.Path, w.Header())
+		}
+	}
+
+	readTok := func(sub string) string { return p.Access(t, sub, "dev", "booking-api") }
+	writeTok := p.SignAccess(t, map[string]any{"sub": "employee", "scope": "booking.read booking.write"})
+	postReq := func(path, body string) *http.Request {
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+writeTok)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
+		return r
+	}
+	authGet := func(sub, path string) *http.Request {
+		r := httptest.NewRequestWithContext(ctx, http.MethodGet, path, http.NoBody)
+		r.Header.Set("Authorization", "Bearer "+readTok(sub))
+		return r
+	}
+
+	assertProblem(t, serveRec(server.Serve, postReq(reservations+"?room=R2", `{"room":"R1"}`)), http.StatusBadRequest, "invalid_request", "")
+	w := expect(t, server.Serve, postReq(reservations, `{"room":"R1"}`), http.StatusCreated)
+	location := createdLocation(t, w)
+	for _, reader := range []string{"employee", "manager"} {
+		rec := expect(t, server.Serve, authGet(reader, location), http.StatusOK)
+		var got struct {
+			ID   string `json:"id"`
+			Room string `json:"room"`
+		}
+		check(t, json.Unmarshal(rec.Body.Bytes(), &got))
+		if reservations+"/"+got.ID != location || got.Room != "R1" {
+			t.Fatalf("read by %s got %+v, want %s R1", reader, got, location)
+		}
+	}
+	assertProblem(t, serveRec(server.Serve, authGet("visitor", location)), http.StatusNotFound, "not_found", "")
+	assertProblem(t, serveRec(server.Serve, authGet("employee", "/v1/does-not-exist")), http.StatusNotFound, "not_found", "")
+
+	delRes := httptest.NewRequestWithContext(ctx, http.MethodDelete, reservations, http.NoBody)
+	delRes.Header.Set("Authorization", "Bearer "+readTok("employee"))
+	assertProblem(t, serveRec(server.Serve, delRes), http.StatusMethodNotAllowed, "method_not_allowed", http.MethodPost)
+
+	postCount := httptest.NewRequestWithContext(ctx, http.MethodPost, operation, http.NoBody)
+	postCount.Header.Set("Authorization", "Bearer "+readTok("employee"))
+	assertProblem(t, serveRec(server.Serve, postCount), http.StatusMethodNotAllowed, "method_not_allowed", http.MethodGet)
+
+	for _, badBody := range []string{
+		`{"room":"R2","customer_id":"00000000-0000-4000-8000-000000000001"}`,
+		`{"room":"R2","office":"east"}`,
+		`{"room":""}`,
+	} {
+		assertProblem(t, serveRec(server.Serve, postReq(reservations, badBody)), http.StatusBadRequest, "invalid_request", "")
+	}
+	getWithBody := httptest.NewRequestWithContext(ctx, http.MethodGet, location, strings.NewReader(`{"id":"1"}`))
+	getWithBody.Header.Set("Authorization", "Bearer "+readTok("employee"))
+	getWithBody.Header.Set("Content-Type", "application/json")
+	assertProblem(t, serveRec(server.Serve, getWithBody), http.StatusBadRequest, "invalid_request", "")
+	assertProblem(t, serveRec(server.Serve, authGet("employee", operation+"?office=east")), http.StatusBadRequest, "invalid_request", "")
+	countWithKey := authGet("employee", operation)
+	countWithKey.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
+	assertProblem(t, serveRec(server.Serve, countWithKey), http.StatusBadRequest, "invalid_request", "")
+
+	var rows int
+	check(t, admin.QueryRow(ctx, "SELECT count(*) FROM app.reservations").Scan(&rows))
+	if rows != 1 {
+		t.Fatalf("got %d reservations, want 1", rows)
+	}
 }

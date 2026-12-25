@@ -51,8 +51,8 @@ go test -count=1 -race -tags=integration -run '^Test(MailMatchReadCommittedAndCo
 
 | Test | Coverage |
 | --- | --- |
-| [delivery_test.go](../integration/delivery_test.go) | Native tx writer, relay stop post-PubAck, SQL River retry advance, withheld subscriber ACK, unknown `ce-type` v2, conflicting content |
-| [event_mail_test.go](../integration/event_mail_test.go) | `Invitations` (`invitations` DB + `ServiceOnly` mTLS RPC) + `MAIL_INVITATION_CREATED` + `mail` DB/subscriber/worker/HTTPS fixture across broker outage, lost PubAck, pre-/post-commit subscriber faults, duplicate/conflicting events, owner RPC outage, pre-/post-uncertain revocation |
+| [relay_runner_test.go](../integration/relay_runner_test.go) | Outbox relay startup access, tampered-binding veto, `events/audit` subscriber delivery, and worker binary telemetry/redaction |
+| [event_mail_test.go](../integration/event_mail_test.go) | `Invitations` (`invitations` DB + `ServiceOnly` mTLS RPC) + `MAIL_INVITATION_CREATED` + `mail` DB/subscriber/worker/HTTPS fixture across owner RPC outage, pre-/post-uncertain revocation, and subscriber lifecycle |
 | [event_mail_recovery_test.go](../integration/event_mail_recovery_test.go) | `subscriber.Match` under `READ COMMITTED` races/index plans, lost final delivery (`inbox-reconcile` -> `inbox-redrive` -> `mail-worker`), concurrent delivery, purged gaps, stream recreation |
 | [publication_repair_test.go](../integration/publication_repair_test.go) | Lost confirmation, already-accepted post-lost-PubAck, concurrent stream growth, purged/recreated history, auth refusals, DB errors |
 

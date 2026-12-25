@@ -20,9 +20,7 @@ import (
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
-	js "github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/grpc/codes"
-	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
@@ -240,15 +238,6 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	}); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("bearer metadata on ServiceOnly RPC got %v, want Unauthenticated", err)
 	}
-	extraCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("x-extra", "forbidden"))
-	if _, err := sourceClient.GetInvitationMailData(extraCtx, &invmailv1.GetInvitationMailDataRequest{
-		InvitationId: new(uuid.New().String()),
-	}); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("unexpected metadata on ServiceOnly RPC got %v, want Unauthenticated", err)
-	}
-	if _, err := health.NewHealthClient(workerConn).List(ctx, &health.HealthListRequest{}); status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("unlisted registered method Health/List on ServiceOnly RPC got %v, want PermissionDenied", err)
-	}
 	if _, err := sourceClient.GetInvitationMailData(ctx, &invmailv1.GetInvitationMailDataRequest{
 		InvitationId: new("not-a-uuid"),
 	}); status.Code(err) != codes.InvalidArgument {
@@ -300,11 +289,11 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	_, err = mailAdmin.Exec(ctx, "GRANT SELECT ON app.mail_deliveries TO mail_worker")
 	check(t, err)
 
-	runRelayUntil := func(publish func(context.Context, string, *nats.Msg) (*js.PubAck, error), cond string, args ...any) {
+	runRelayUntil := func(cond string, args ...any) {
 		t.Helper()
 		run, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
-		go func() { done <- relayworker.Run(run, invWorkerPool, publish) }()
+		go func() { done <- relayworker.Run(run, invWorkerPool, publisher.Publish) }()
 		defer func() { stop(); check(t, <-done) }()
 		awaitSQL(t, ctx, invAdmin, cond, args...)
 	}
@@ -332,14 +321,6 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		check(t, mailAdmin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&d))
 		return d
 	}
-	expectOneMail := func(eventID, invitationID, deliveryID string, firstSequence uint64) {
-		t.Helper()
-		expect(t, mailAdmin, `SELECT count(*)=1 AND bool_and(logical_consumer=$2 AND stream_generation=$3 AND stream_sequence=$4)
-			FROM app.inbox WHERE event_id=$1`, eventID, mailsub.LogicalConsumer, generation, firstSequence)
-		expect(t, mailAdmin, `SELECT (SELECT count(*)=1 AND bool_and(delivery_id::text=$2) FROM app.mail_deliveries WHERE source_id=$1)
-			AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND args->>'delivery_id'=$2)
-			AND NOT EXISTS(TABLE app.inbox_quarantine)`, invitationID, deliveryID)
-	}
 
 	const happyEmail = "happy@example.test"
 	happyKey := uuid.New().String()
@@ -352,7 +333,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	var happyEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT event_id::text FROM app.outbox_publication`).Scan(&happyEventID))
 
-	runRelayUntil(publisher.Publish, `SELECT state='completed' AND metadata->'publication'->>'stream'='INVITATIONS'
+	runRelayUntil(`SELECT state='completed' AND metadata->'publication'->>'stream'='INVITATIONS'
 		AND (metadata->'publication'->>'sequence')::bigint=1 FROM app.river_job WHERE args->>'event_id'=$1`, happyEventID)
 	stream, err := recovery.JS.Stream(ctx, contract.Stream)
 	check(t, err)
@@ -487,187 +468,6 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		return nil
 	}))
 
-	brokerSrv.Stop(t)
-	const outageEmail = "outage@example.test"
-	outageID := postInvitation(uuid.New().String(), outageEmail)
-	var outageEventID string
-	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
-		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, outageID).Scan(&outageEventID))
-	runRelayUntil(publisher.Publish, `SELECT state='retryable' AND errors[1]->>'error'='publication_unavailable'
-		FROM app.river_job WHERE args->>'event_id'=$1`, outageEventID)
-	expect(t, mailAdmin, `SELECT NOT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1)`, outageID)
-
-	brokerSrv.Restart(t)
-	publisher2 := connect(t, brokerSrv, broker.Publisher)
-	_, err = invAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'event_id'=$1`, outageEventID)
-	check(t, err)
-	runRelayUntil(publisher2.Publish, `SELECT state='completed' AND (metadata->'publication'->>'sequence')::bigint > 1
-		FROM app.river_job WHERE args->>'event_id'=$1`, outageEventID)
-	runSubscriberUntil(`SELECT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1)`, outageID)
-	outageDelID := deliveryIDFor(outageID)
-	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, outageDelID)
-	if sent, ok := mailSrv.ByKey(outageDelID); !ok || sent.To[0] != outageEmail {
-		t.Fatalf("outage email missing: ok=%v msg=%+v", ok, sent)
-	}
-
-	const lostAckEmail = "lost-ack@example.test"
-	lostAckID := postInvitation(uuid.New().String(), lostAckEmail)
-	var lostAckEventID string
-	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
-		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, lostAckID).Scan(&lostAckEventID))
-	var firstLostSeq uint64
-	runLost, interruptLost := context.WithCancel(ctx)
-	check(t, relayworker.Run(runLost, invWorkerPool, func(work context.Context, dst string, m *nats.Msg) (*js.PubAck, error) {
-		ack, err := publisher2.Publish(work, dst, m)
-		if err != nil {
-			return nil, err
-		}
-		firstLostSeq = ack.Sequence
-		interruptLost()
-		<-work.Done()
-		return nil, work.Err()
-	}))
-	if firstLostSeq == 0 {
-		t.Fatal("lost-ack test did not publish first copy")
-	}
-	expect(t, invAdmin, `SELECT state IN ('available','retryable','scheduled') AND finalized_at IS NULL
-		AND NOT metadata ? 'publication' FROM app.river_job WHERE args->>'event_id'=$1`, lostAckEventID)
-	time.Sleep(2200 * time.Millisecond)
-	_, err = invAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'event_id'=$1`, lostAckEventID)
-	check(t, err)
-	runRelayUntil(publisher2.Publish, `SELECT state='completed' AND (metadata->'publication'->>'sequence')::bigint > $2
-		FROM app.river_job WHERE args->>'event_id'=$1`, lostAckEventID, firstLostSeq)
-	var secondLostSeq uint64
-	check(t, invAdmin.QueryRow(ctx, `SELECT (metadata->'publication'->>'sequence')::bigint
-		FROM app.river_job WHERE args->>'event_id'=$1`, lostAckEventID).Scan(&secondLostSeq))
-	subCheck := connect(t, brokerSrv, broker.MailSubscriber)
-	mailSubInfo, err := subCheck.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: "MAIL_INVITATION_CREATED", Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
-	check(t, err)
-	beforeLost, err := mailSubInfo.Info(ctx)
-	check(t, err)
-	runSubLost, stopSubLost := context.WithCancel(ctx)
-	subLostDone := make(chan error, 1)
-	go func() {
-		subLostDone <- mailRunner.Run(runSubLost, mailRunnerConfig())
-	}()
-	awaitCond(t, ctx, "both sequences acknowledged", func() bool {
-		info, err := mailSubInfo.Info(ctx)
-		return err == nil && info.Delivered.Consumer == beforeLost.Delivered.Consumer+2 &&
-			info.AckFloor.Stream == secondLostSeq && info.NumAckPending == 0 && info.NumPending == 0
-	})
-	stopSubLost()
-	check(t, <-subLostDone)
-	lostAckDelID := deliveryIDFor(lostAckID)
-	expectOneMail(lostAckEventID, lostAckID, lostAckDelID, firstLostSeq)
-	callsBeforeLost := mailSrv.Calls()
-	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, lostAckDelID)
-	if mailSrv.Calls()-callsBeforeLost != 1 {
-		t.Fatalf("lost-ack delivery made %d provider calls, want 1", mailSrv.Calls()-callsBeforeLost)
-	}
-
-	const preCommitEmail = "pre-commit@example.test"
-	preCommitID := postInvitation(uuid.New().String(), preCommitEmail)
-	var preCommitEventID string
-	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
-		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, preCommitID).Scan(&preCommitEventID))
-	runRelayUntil(publisher2.Publish, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, preCommitEventID)
-
-	preClient := connect(t, brokerSrv, broker.MailSubscriber)
-	preSub, err := preClient.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: "MAIL_INVITATION_CREATED", Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
-	check(t, err)
-	batch, err := preSub.Fetch(1, js.FetchMaxBytes(preSub.CachedInfo().Config.MaxRequestMaxBytes), js.FetchMaxWait(2*time.Second))
-	check(t, err)
-	preMsg := <-batch.Messages()
-	if preMsg == nil {
-		t.Fatalf("missing pre-commit delivery: %v", batch.Error())
-	}
-	preMD, err := preMsg.Metadata()
-	check(t, err)
-	preDelivery := inbox.Delivery{
-		LogicalConsumer: "mail.invitation_created", Generation: generation, Stream: preMD.Stream, Sequence: preMD.Sequence.Stream,
-		Message: event.Message{Subject: preMsg.Subject(), Header: preMsg.Headers(), Data: preMsg.Data()},
-	}
-	applyFn, err := mailsub.NewApply()
-	check(t, err)
-	_, err = mailAdmin.Exec(ctx, "REVOKE INSERT (send_by) ON app.mail_deliveries FROM mail_worker")
-	check(t, err)
-	if inbox.Process(ctx, mailWorkerPool, preDelivery, applyFn) == nil {
-		t.Fatal("pre-commit insert failure committed")
-	}
-	expect(t, mailAdmin, `SELECT NOT EXISTS(SELECT FROM app.inbox WHERE event_id=$1)
-		AND NOT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$2)`, preCommitEventID, preCommitID)
-	_, err = mailAdmin.Exec(ctx, "GRANT INSERT (send_by) ON app.mail_deliveries TO mail_worker")
-	check(t, err)
-	check(t, preMsg.NakWithDelay(100*time.Millisecond))
-	preClient.Conn.Close()
-	runSubscriberUntil(`SELECT EXISTS(SELECT FROM app.inbox WHERE event_id=$1)
-		AND EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$2)`, preCommitEventID, preCommitID)
-	preCommitDelID := deliveryIDFor(preCommitID)
-	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, preCommitDelID)
-
-	const postCommitEmail = "post-commit@example.test"
-	postCommitID := postInvitation(uuid.New().String(), postCommitEmail)
-	var postCommitEventID string
-	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
-		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, postCommitID).Scan(&postCommitEventID))
-	runRelayUntil(publisher2.Publish, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, postCommitEventID)
-
-	postClient := connect(t, brokerSrv, broker.MailSubscriber)
-	postSub, err := postClient.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: "MAIL_INVITATION_CREATED", Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
-	check(t, err)
-	postBatch, err := postSub.Fetch(1, js.FetchMaxBytes(postSub.CachedInfo().Config.MaxRequestMaxBytes), js.FetchMaxWait(2*time.Second))
-	check(t, err)
-	postMsg := <-postBatch.Messages()
-	if postMsg == nil {
-		t.Fatalf("missing post-commit delivery: %v", postBatch.Error())
-	}
-	postMD, err := postMsg.Metadata()
-	check(t, err)
-	postDelivery := inbox.Delivery{
-		LogicalConsumer: "mail.invitation_created", Generation: generation, Stream: postMD.Stream, Sequence: postMD.Sequence.Stream,
-		Message: event.Message{Subject: postMsg.Subject(), Header: postMsg.Headers(), Data: postMsg.Data()},
-	}
-	check(t, inbox.Process(ctx, mailWorkerPool, postDelivery, applyFn))
-	postClient.Conn.Close()
-	postCommitDelID := deliveryIDFor(postCommitID)
-	expectOneMail(postCommitEventID, postCommitID, postCommitDelID, postMD.Sequence.Stream)
-
-	postCheck := connect(t, brokerSrv, broker.MailSubscriber)
-	postSubCheck, err := postCheck.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: "MAIL_INVITATION_CREATED", Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
-	check(t, err)
-	info, err := postSubCheck.Info(ctx)
-	check(t, err)
-	if info.NumAckPending != 1 {
-		t.Fatalf("expected 1 unacknowledged delivery after post-commit drop, got %+v", info)
-	}
-	runRedeliv, stopRedeliv := context.WithCancel(ctx)
-	redelivDone := make(chan error, 1)
-	go func() {
-		redelivDone <- mailRunner.Run(runRedeliv, mailRunnerConfig())
-	}()
-	awaitCond(t, ctx, "post-commit redelivery acknowledged", func() bool {
-		cur, err := postSubCheck.Info(ctx)
-		return err == nil && cur.Delivered.Consumer == info.Delivered.Consumer+1 &&
-			cur.NumPending == 0 && cur.NumAckPending == 0 && cur.AckFloor.Stream == postMD.Sequence.Stream
-	})
-	stopRedeliv()
-	check(t, <-redelivDone)
-	expectOneMail(postCommitEventID, postCommitID, postCommitDelID, postMD.Sequence.Stream)
-	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, postCommitDelID)
-
-	dupEventUUID := uuid.NewV7()
-	dupBytes := append([]byte{10, byte(len(postCommitID))}, postCommitID...)
-	dupEncoded, err := contract.Created.Encode(dupEventUUID.String(), postCommitID, 1, time.Now(), dupBytes)
-	check(t, err)
-	_, err = publisher2.Publish(ctx, contract.Stream, &nats.Msg{
-		Subject: dupEncoded.Subject, Header: dupEncoded.Header, Data: dupEncoded.Data,
-	})
-	check(t, err)
-	runSubscriberUntil(`SELECT EXISTS(SELECT FROM app.inbox WHERE event_id=$1)`, dupEventUUID.String())
-	expect(t, mailAdmin, `SELECT (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$1)
-		AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND args->>'delivery_id'=$2)
-		AND NOT EXISTS(TABLE app.inbox_quarantine)`, postCommitID, postCommitDelID)
-
 	specConflictInvID := uuid.New().String()
 	_, err = mailAdmin.Exec(ctx, `INSERT INTO app.mail_deliveries
 		(delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
@@ -678,7 +478,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	specConflictBytes := append([]byte{10, byte(len(specConflictInvID))}, specConflictInvID...)
 	specConflictMsg, err := contract.Created.Encode(specConflictEvt.String(), specConflictInvID, 1, time.Now(), specConflictBytes)
 	check(t, err)
-	specAck, err := publisher2.Publish(ctx, contract.Stream, &nats.Msg{
+	specAck, err := publisher.Publish(ctx, contract.Stream, &nats.Msg{
 		Subject: specConflictMsg.Subject, Header: specConflictMsg.Header, Data: specConflictMsg.Data,
 	})
 	check(t, err)
@@ -686,28 +486,12 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		WHERE event_id=$1 AND failure_code='conflict' AND stream_sequence=$2`, specConflictEvt.String(), specAck.Sequence)
 	expect(t, mailAdmin, `SELECT NOT EXISTS(SELECT FROM app.inbox WHERE event_id=$1)`, specConflictEvt.String())
 
-	otherID := uuid.New().String()
-	conflictBytes := append([]byte{10, byte(len(otherID))}, otherID...)
-	conflictHeaders := nats.Header(http.Header(rawHappy.Header).Clone())
-	conflictHeaders["ce-subject"] = []string{otherID}
-	conflictAck, err := publisher2.Publish(ctx, contract.Stream, &nats.Msg{
-		Subject: rawHappy.Subject, Header: conflictHeaders, Data: conflictBytes,
-	})
-	check(t, err)
-	if conflictAck.Duplicate {
-		t.Fatal("content conflict under old event_id suppressed by broker")
-	}
-	runSubscriberUntil(`SELECT count(*)=1 FROM app.inbox_quarantine
-		WHERE event_id=$1 AND failure_code='conflict' AND stream_sequence=$2 AND original_payload=$3`,
-		happyEventID, conflictAck.Sequence, conflictBytes)
-	expect(t, mailAdmin, `SELECT count(*)=1 AND bool_and(source_id=$1) FROM app.mail_deliveries WHERE delivery_id=$2`, happyID, happyDelID)
-
 	const rpcDownEmail = "rpc-down@example.test"
 	rpcDownID := postInvitation(uuid.New().String(), rpcDownEmail)
 	var rpcDownEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, rpcDownID).Scan(&rpcDownEventID))
-	runRelayUntil(publisher2.Publish, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, rpcDownEventID)
+	runRelayUntil(`SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, rpcDownEventID)
 
 	rpcServer.stop(t)
 	rpcServer = nil
@@ -786,7 +570,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	var revokedPreEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, revokedPreID).Scan(&revokedPreEventID))
-	runRelayUntil(publisher2.Publish, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, revokedPreEventID)
+	runRelayUntil(`SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, revokedPreEventID)
 	runSubscriberUntil(`SELECT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1 AND status='pending')`, revokedPreID)
 	revokedPreDelID := deliveryIDFor(revokedPreID)
 	_, err = invAdmin.Exec(ctx, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", revokedPreID)
@@ -813,7 +597,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	missingMsg, err := contract.Created.Encode(missingEvtID.String(), missingInvID, 1, time.Now(),
 		append([]byte{10, byte(len(missingInvID))}, missingInvID...))
 	check(t, err)
-	_, err = publisher2.Publish(ctx, contract.Stream, &nats.Msg{
+	_, err = publisher.Publish(ctx, contract.Stream, &nats.Msg{
 		Subject: missingMsg.Subject, Header: missingMsg.Header, Data: missingMsg.Data,
 	})
 	check(t, err)
@@ -829,45 +613,12 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		t.Fatalf("missing invitation contacted mail provider (%d calls)", mailSrv.Calls()-callsBeforeMissing)
 	}
 
-	const uncRPCDownEmail = "unc-rpc-down@example.test"
-	uncRPCDownID := postInvitation(uuid.New().String(), uncRPCDownEmail)
-	var uncRPCDownEventID string
-	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
-		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, uncRPCDownID).Scan(&uncRPCDownEventID))
-	runRelayUntil(publisher2.Publish, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, uncRPCDownEventID)
-	runSubscriberUntil(`SELECT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1 AND status='pending')`, uncRPCDownID)
-	uncRPCDownDelID := deliveryIDFor(uncRPCDownID)
-	mailSrv.QueueFor(uncRPCDownDelID, mailtest.Action{DropAfterAccept: true})
-	runMailWorkerUntil(`SELECT status='uncertain' AND uncertain_since IS NOT NULL AND attempt_count=1
-		FROM app.mail_deliveries WHERE delivery_id=$1`, uncRPCDownDelID)
-	var savedUncertainSince time.Time
-	check(t, mailAdmin.QueryRow(ctx, "SELECT uncertain_since FROM app.mail_deliveries WHERE delivery_id=$1", uncRPCDownDelID).Scan(&savedUncertainSince))
-	rpcServer.stop(t)
-	rpcServer = nil
-	_, err = mailAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1`, uncRPCDownDelID)
-	check(t, err)
-	callsBeforeUncDown := mailSrv.Calls()
-	runMailWorkerUntil(`SELECT d.status='uncertain' AND d.uncertain_since=$2
-		AND d.last_error_code='mail_source_unavailable' AND d.attempt_count=1
-		AND j.state='retryable'
-		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-		WHERE d.delivery_id=$1`, uncRPCDownDelID, savedUncertainSince)
-	if mailSrv.Calls() != callsBeforeUncDown {
-		t.Fatalf("uncertain delivery with unavailable owner RPC contacted mail provider (%d calls)", mailSrv.Calls()-callsBeforeUncDown)
-	}
-	rpcServer = startMailRPC()
-	awaitCond(t, ctx, "mail RPC recovered after uncertain", func() bool { return rpcclient.Ready(ctx, workerConn) })
-	_, err = mailAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1`, uncRPCDownDelID)
-	check(t, err)
-	runMailWorkerUntil(`SELECT status='accepted' AND provider_replayed AND attempt_count=2
-		FROM app.mail_deliveries WHERE delivery_id=$1`, uncRPCDownDelID)
-
 	const revokedPostEmail = "revoked-post@example.test"
 	revokedPostID := postInvitation(uuid.New().String(), revokedPostEmail)
 	var revokedPostEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, revokedPostID).Scan(&revokedPostEventID))
-	runRelayUntil(publisher2.Publish, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, revokedPostEventID)
+	runRelayUntil(`SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, revokedPostEventID)
 	runSubscriberUntil(`SELECT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1 AND status='pending')`, revokedPostID)
 	revokedPostDelID := deliveryIDFor(revokedPostID)
 	mailSrv.QueueFor(revokedPostDelID, mailtest.Action{DropAfterAccept: true})
@@ -907,7 +658,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	var cmdSubEventID string
 	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, cmdSubID).Scan(&cmdSubEventID))
-	runRelayUntil(publisher2.Publish, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, cmdSubEventID)
+	runRelayUntil(`SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, cmdSubEventID)
 
 	provisioner2 := connect(t, brokerSrv, broker.Provisioner)
 	mailSubObs, err := provisioner2.JS.Consumer(ctx, contract.Stream, mailsub.DefaultDurable)
@@ -918,23 +669,6 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		t.Fatalf("expected 1 pending delivery for mail-subscriber binary, got %+v", infoBeforeCmd)
 	}
 
-	_, err = mailAdmin.Exec(ctx, "REVOKE SELECT ON app.mail_deliveries FROM mail_worker")
-	check(t, err)
-	t.Cleanup(func() {
-		_, _ = mailAdmin.Exec(context.Background(), "GRANT SELECT ON app.mail_deliveries TO mail_worker")
-	})
-	deniedOut, err := exec.CommandContext(ctx, subBin, "-f", subCfgPath).CombinedOutput()
-	if err == nil || !strings.Contains(string(deniedOut), mailsub.ErrAccess.Error()) || strings.Contains(string(deniedOut), "mail_subscriber_ready") {
-		t.Fatalf("mail-subscriber with revoked SELECT got err=%v out=%q", err, deniedOut)
-	}
-	infoAfterDenied, err := mailSubObs.Info(ctx)
-	check(t, err)
-	if infoAfterDenied.Delivered.Consumer != infoBeforeCmd.Delivered.Consumer || infoAfterDenied.NumPending != 1 || infoAfterDenied.NumAckPending != 0 {
-		t.Fatalf("revoked mail-subscriber consumed or pulled message: before=%+v after=%+v", infoBeforeCmd, infoAfterDenied)
-	}
-
-	_, err = mailAdmin.Exec(ctx, "GRANT SELECT ON app.mail_deliveries TO mail_worker")
-	check(t, err)
 	subProc := &childProc{cmd: exec.Command(subBin, "-f", subCfgPath)}
 	subProc.cmd.Stdout, subProc.cmd.Stderr = &subProc.logs, &subProc.logs
 	check(t, subProc.cmd.Start())

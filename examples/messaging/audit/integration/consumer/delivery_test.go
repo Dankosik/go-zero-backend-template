@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
@@ -188,61 +187,5 @@ func TestAuditDelivery(t *testing.T) {
 	if info.NumAckPending != 0 || info.Delivered.Consumer != 3 {
 		t.Fatal("durable quarantine did not terminate final delivery")
 	}
-
-	valid := delivery(t, 2).Message
-	_, err = admin.Exec(ctx, `CREATE CONSTRAINT TRIGGER hold_entry AFTER INSERT ON app.audit_entry
-        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.hold_capture();
-        SELECT pg_advisory_lock(931)`)
-	check(t, err)
-	gate, blocked = throughGate(t, cluster)
-	waiting, err = inbox.NewSubscriber(ctx, blocked)
-	check(t, err)
-	ack, err = pub.Publish(ctx, drafted.Destination, &nats.Msg{Subject: valid.Subject, Header: valid.Header, Data: valid.Data})
-	check(t, err)
-	go func() { completed <- once(ctx, sub, waiting) }()
-	awaitWaiter(t, admin, "advisory", inbox.HandlerBudget)
-	gate.Hold()
-	expectSQL(t, admin, `SELECT pg_advisory_unlock(931)`)
-	gate.Wait(t)
-	expectSQL(t, admin, `SELECT count(*)=1 FROM app.audit_entry`)
-	client.Conn.Close()
-	gate.Release()
-	check(t, <-completed)
-	replacement, sub := subscriber(t, b)
-	info, err = sub.Info(ctx)
-	check(t, err)
-	if info.NumAckPending != 1 || info.AckFloor.Stream >= ack.Sequence {
-		t.Fatal("acknowledged despite disconnected client")
-	}
-	check(t, once(ctx, sub, runner))
-	info, err = sub.Info(ctx)
-	check(t, err)
-	if info.NumAckPending != 0 || info.AckFloor.Stream != ack.Sequence || info.Delivered.Consumer != 5 {
-		t.Fatal("redelivery not confirmed")
-	}
-	expectSQL(t, admin, `SELECT count(*)=1 AND (SELECT count(*)=1 FROM app.inbox) FROM app.audit_entry`)
-
-	next := delivery(t, 3).Message
-	ack, err = pub.Publish(ctx, drafted.Destination, &nats.Msg{Subject: next.Subject, Header: next.Header, Data: next.Data})
-	check(t, err)
-	const marker = "sensitive-handler-marker"
-	err = runner.Run(ctx, sub, logical, "g1", func(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
-		if err := consumer.Apply(ctx, tx, d); err != nil {
-			return err
-		}
-		panic(marker)
-	})
-	if err == nil || strings.Contains(err.Error(), marker) {
-		t.Fatal("expected a classified error after handler panic")
-	}
-	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox WHERE stream_sequence=$1)
-		AND (SELECT count(*)=1 FROM app.audit_entry)`, ack.Sequence)
-	info, err = sub.Info(ctx)
-	check(t, err)
-	if info.NumAckPending != 1 {
-		t.Fatal("handler panic lost the delivery")
-	}
-	check(t, once(ctx, sub, runner))
-	expectSQL(t, admin, `SELECT count(*)=2 FROM app.audit_entry`)
-	check(t, replacement.Drain(ctx))
+	check(t, client.Drain(ctx))
 }

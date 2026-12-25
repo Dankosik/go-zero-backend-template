@@ -19,6 +19,7 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/repaircmd"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs/enqueue"
+	jobrepair "example.com/backend/internal/platform/jobs/repair"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
@@ -145,6 +146,8 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 			requireIneligible(t, repaircmd.Record(ctx, tx, request, reconstructed))
 		})
 	}
+	client, err := enqueue.NewInserter()
+	check(t, err)
 	t.Run("cleared confirmation", func(t *testing.T) {
 		tx, err := admin.Begin(ctx)
 		check(t, err)
@@ -157,8 +160,6 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 			t.Fatal("missed prior confirmation")
 		}
 		locked.Confirmed = false
-		client, err := enqueue.NewInserter()
-		check(t, err)
 		requireIneligible(t, locked.Retry(ctx, client, evidence))
 	})
 	t.Run("retry transaction closed", func(t *testing.T) {
@@ -167,11 +168,48 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 		locked, err := repair.Lock(ctx, tx, a.JobID)
 		check(t, err)
 		check(t, tx.Rollback(ctx))
-		client, err := enqueue.NewInserter()
-		check(t, err)
 		err = locked.Retry(ctx, client, evidence)
 		if !errors.Is(err, pgx.ErrTxClosed) || errors.Is(err, repair.ErrIneligible) {
 			t.Fatalf("want closed transaction distinct from ineligibility, got %v", err)
+		}
+	})
+	t.Run("nil_client_fails_closed", func(t *testing.T) {
+		tx, err := worker.Begin(ctx)
+		check(t, err)
+		defer func() { _ = tx.Rollback(ctx) }()
+		locked, err := repair.Lock(ctx, tx, a.JobID)
+		check(t, err)
+		err = locked.Retry(ctx, nil, evidence)
+		if !errors.Is(err, jobrepair.ErrInvalid) || errors.Is(err, repair.ErrIneligible) {
+			t.Fatalf("want jobrepair.ErrInvalid distinct from repair.ErrIneligible, got %v", err)
+		}
+	})
+	t.Run("attempt_exceeds_max_attempts_rolls_back_savepoint", func(t *testing.T) {
+		var origAttempt, origMaxAttempts int
+		check(t, admin.QueryRow(ctx, `SELECT attempt, max_attempts FROM app.river_job WHERE id=$1`, a.JobID).Scan(&origAttempt, &origMaxAttempts))
+		_, err := admin.Exec(ctx, `UPDATE app.river_job SET attempt=2, max_attempts=1 WHERE id=$1`, a.JobID)
+		check(t, err)
+		defer func() {
+			_, err := admin.Exec(ctx, `UPDATE app.river_job SET attempt=$1, max_attempts=$2 WHERE id=$3`, origAttempt, origMaxAttempts, a.JobID)
+			check(t, err)
+		}()
+		tx, err := worker.Begin(ctx)
+		check(t, err)
+		defer func() { _ = tx.Rollback(ctx) }()
+		locked, err := repair.Lock(ctx, tx, a.JobID)
+		check(t, err)
+		requireIneligible(t, locked.Retry(ctx, client, evidence))
+		var unchanged bool
+		check(t, tx.QueryRow(ctx, `SELECT state='discarded' AND finalized_at IS NOT NULL AND attempt=2 AND max_attempts=1
+			FROM app.river_job WHERE id=$1`, a.JobID).Scan(&unchanged))
+		if !unchanged {
+			t.Fatal("failed postcondition left app.river_job mutated inside caller transaction")
+		}
+		check(t, tx.Commit(ctx))
+		check(t, admin.QueryRow(ctx, `SELECT state='discarded' AND finalized_at IS NOT NULL AND attempt=2 AND max_attempts=1
+			FROM app.river_job WHERE id=$1`, a.JobID).Scan(&unchanged))
+		if !unchanged {
+			t.Fatal("committing caller transaction persisted invalid river_job retry mutation")
 		}
 	})
 }

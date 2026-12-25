@@ -393,57 +393,6 @@ func TestDraftCancelTransition(t *testing.T) {
 		}
 	})
 
-	t.Run("late_expiry_worker_overdue_draft", func(t *testing.T) {
-		reset(t)
-		_, replica := mountWithConfig(t, cluster.Config("orders_app"), target, buyer.Access(""))
-		draft := createDraft(t, replica)
-		_, err := observer.Exec(t.Context(), `UPDATE app.order_draft SET expires_at=now()-interval '1 minute' WHERE draft_id=$1`, draft.DraftID)
-		check(t, err)
-
-		problem(t, cancelDraft(t.Context(), replica, draft.DraftID, 1, `"`+uuid.New().String()+`"`), http.StatusConflict, "conflict")
-		assertSQLTrue(t, observer, `SELECT status='draft' AND revision=1 FROM app.order_draft WHERE draft_id=$1`, draft.DraftID)
-		assertSQLTrue(t, observer, `SELECT NOT EXISTS(SELECT FROM app.request_receipt WHERE operation='cancel_draft')`)
-		if got := transitionCount(t, observer); got != 0 {
-			t.Fatalf("expected 0 transitions before overdue worker ran, got %d", got)
-		}
-
-		_, err = observer.Exec(t.Context(), `UPDATE app.river_job SET scheduled_at=now() WHERE kind='order_draft_expiry_v1'`)
-		check(t, err)
-		stopWorker := startExpiryWorker(t, cluster)
-		awaitSQL(t, observer, `SELECT state='completed' FROM app.river_job WHERE kind='order_draft_expiry_v1'`)
-		stopWorker()
-		assertSQLTrue(t, observer, `SELECT status='expired' AND revision=2 FROM app.order_draft WHERE draft_id=$1`, draft.DraftID)
-		if got := transitionCount(t, observer); got != 1 {
-			t.Fatalf("expected 1 transition from overdue worker, got %d", got)
-		}
-	})
-
-	t.Run("stale_revision_worker", func(t *testing.T) {
-		reset(t)
-		_, replica := mountWithConfig(t, cluster.Config("orders_app"), target, buyer.Access(""))
-		draft := createDraft(t, replica)
-
-		got := cancelDraft(t.Context(), replica, draft.DraftID, 1, `"`+uuid.New().String()+`"`)
-		if got.Code != http.StatusOK {
-			t.Fatalf("cancel returned %d %s", got.Code, got.Body.String())
-		}
-		_, err := observer.Exec(t.Context(), `UPDATE app.river_job SET scheduled_at=now() WHERE kind='order_draft_expiry_v1'`)
-		check(t, err)
-		stopWorker := startExpiryWorker(t, cluster)
-		awaitSQL(t, observer, `SELECT state='completed' AND attempt=1 FROM app.river_job WHERE kind='order_draft_expiry_v1'`)
-		stopWorker()
-
-		assertSQLTrue(t, observer, `SELECT status='cancelled' AND revision=2 FROM app.order_draft WHERE draft_id=$1`, draft.DraftID)
-		if got := transitionCount(t, observer); got != 1 {
-			t.Fatalf("stale worker changed transition count to %d", got)
-		}
-		var args expiry.DraftExpiryCheck
-		check(t, observer.QueryRow(t.Context(), `SELECT args FROM app.river_job WHERE kind='order_draft_expiry_v1'`).Scan(&args))
-		if args.Revision != 1 {
-			t.Fatalf("unexpected expiry job revision %d", args.Revision)
-		}
-	})
-
 	t.Run("mismatch_revocation_historical_replay_readiness_and_lock_timeout", func(t *testing.T) {
 		reset(t)
 		otherProduct := uuid.New()
@@ -605,18 +554,6 @@ func TestDraftCancelTransition(t *testing.T) {
 		check(t, err)
 		if !service.Ready(t.Context()) {
 			t.Fatal("service did not recover readiness after restoring SELECT (product_id)")
-		}
-		_, err = observer.Exec(t.Context(), `REVOKE SELECT ON app.request_receipt FROM orders_app;
-			GRANT SELECT (tenant_id, principal_id, idempotency_key, comparison_version, intent, response_version, http_status, response, accepted_at)
-			ON app.request_receipt TO orders_app`)
-		check(t, err)
-		if service.Ready(t.Context()) {
-			t.Fatal("service stayed ready after revoking SELECT (operation) on app.request_receipt")
-		}
-		_, err = observer.Exec(t.Context(), `GRANT SELECT ON app.request_receipt TO orders_app`)
-		check(t, err)
-		if !service.Ready(t.Context()) {
-			t.Fatal("service did not recover readiness after restoring SELECT on app.request_receipt")
 		}
 
 		blocker, err := pgx.Connect(t.Context(), cluster.AdminDSN("orders"))

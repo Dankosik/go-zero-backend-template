@@ -33,6 +33,6 @@ go test -count=1 -race -tags=integration -run '^(TestInvitationDispatch|TestInvi
 | [TestInvitationObligations](../../../tests/adoption/invitations_delivery_test.go) | Standalone copied API/worker build, commit-loss replay, local TLS fixture |
 | [TestInvitationDispatch](../integration/recovery_test.go) | Rollback, duplicate keys, pre-/post-uncertain revocation, `send_by`/window expiry during lock waits & prep, `422`/`429`/`401`/`409`, lost replies inside/beyond window, restart with changed `From`/`ReplyTo`/server/account scope or rotated API key, zero-window escalation, crashed `Tx 1`, payload drift, `active_attempt_id` fencing, exhausted retries surviving cleanup |
 | [TestInvitationMailRecovery](../integration/mail_recovery_test.go) | `cmd/mail-recover`, read-only `VerifyDelivery`, `retry_idempotent` inside 22h, `dispatching`+`discarded` fencing, pre-commit abort, lost `COMMIT` (`ErrOutcomeUnknown`), concurrent operators, `running` workers, late confirmations |
-| [TestInboxRedriveDoesNotResumeUncertainMail](../integration/inbox_mail_boundary_test.go) | Inbox redelivery/redrive never resumes or duplicates uncertain mail |
+| [TestEventMailRecovery](../integration/event_mail_recovery_test.go) | Inbox redelivery/redrive never resumes or duplicates uncertain mail |
 
 Live Resend acceptance and receipt at an approved test address remain separate deployment checks.

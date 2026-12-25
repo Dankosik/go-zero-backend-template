@@ -227,7 +227,7 @@ Run [`payment-recover`](../../examples/payments/README.md) (`action: inspect`, r
 
 4. **Missing receipt with held reservation:** Check subscriber, stream generation, quarantine, and gaps; for confirmed publications past window, run Inventory `inbox-reconcile`, match `(event_id, consumer, generation, sequence)`, and inspect/redrive via `inbox-redrive`. Escalate gaps/conflicts.
 
-5. **Application:** Re-read both Inventory views — require exact receipt and `decision_event_id = fact_event_id`: `succeeded` → `confirmed` + `payment_settled`; `declined` → `released` + `payment_declined` (or `cancelled_before_payment` on pre-send rejection / local decline). Check [Inventory](../../examples/inventory/README.md) on disagreement ([`saga_signals_test.go`](../../examples/inventory/integration/saga_signals_test.go)).
+5. **Application:** Re-read both Inventory views — require exact receipt and `decision_event_id = fact_event_id`: `succeeded` → `confirmed` + `payment_settled`; `declined` → `released` + `payment_declined` (or `cancelled_before_payment` on pre-send rejection / local decline). Check [Inventory](../../examples/inventory/README.md) on disagreement ([`saga_test.go`](../../examples/inventory/integration/saga_test.go)).
 
 ## Least-privilege read-only SQL access
 

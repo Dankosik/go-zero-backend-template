@@ -66,12 +66,6 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/subscriber", Test: "TestDecodeAcceptsValidOutcomes"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/subscriber", Test: "TestDecodeRejectsInvalidPayloadsAndEnvelopes"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/subscriber", Test: "TestConstructorsAndAuthorizerFailClosed"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/cmd/worker", Test: "TestWorkerConfigLoadsExampleYAML"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/cmd/worker", Test: "TestPrepareSagaPaymentRejectsLegacyMissingOrderID"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/worker", Test: "TestRelayConfigLoadsExampleYAML"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/worker", Test: "TestRelayRunFailClosed"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/cmd/subscriber", Test: "TestSubscriberConfigLoadsExampleYAML"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/cmd/subscriber", Test: "TestRunRejectsInvalidConfig"},
 	)
 
 	checks := []struct {

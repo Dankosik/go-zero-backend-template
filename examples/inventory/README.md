@@ -79,6 +79,6 @@ python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=integration -ru
 | Suite | File | Coverage |
 | --- | --- | --- |
 | Core & HTTP | [reservation_test.go](integration/reservation_test.go) | Migrations/grants, last-unit contention, confirm/release, HTTP flow. |
-| Hardening & faults | [hardening_test.go](integration/hardening_test.go), [faults_test.go](integration/faults_test.go), [ownership_test.go](integration/ownership_test.go) | Savepoints on `ErrUnavailable`, concurrent `K1`/`K2`, double release, `403`-before-`422`, `404`-before-`409`, `ErrCommitUnknown`, pool ownership. |
-| Saga | [saga_test.go](integration/saga_test.go), [saga_signals_test.go](integration/saga_signals_test.go) | Cross-DB Outbox/Inbox, JetStream redelivery, original-consumer redrive, diagnostic signals. |
+| Hardening & faults | [hardening_test.go](integration/hardening_test.go), [faults_test.go](integration/faults_test.go) | Savepoints on `ErrUnavailable`, concurrent `K1`/`K2`, double release, `403`-before-`422`, `404`-before-`409`, `ErrCommitUnknown`, pool ownership. |
+| Saga | [saga_test.go](integration/saga_test.go) | Cross-DB Outbox/Inbox, JetStream redelivery, original-consumer redrive, diagnostic signals. |
 | Adoption | [inventory_adoption_test.go](../../tests/adoption/inventory_adoption_test.go), [saga_adoption_test.go](../../tests/adoption/saga_adoption_test.go) | `TestInventoryAdoption` and `TestInventoryPaymentsSagaAdoption` copied module builds/grants. |

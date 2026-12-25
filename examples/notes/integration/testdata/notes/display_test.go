@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,7 +18,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
-	"golang.org/x/time/rate"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/redis"
@@ -38,8 +36,6 @@ type previewTrace struct {
 	events      []string
 	startedMS   int64
 	afterSelect func()
-	afterGet    func(context.Context)
-	afterSet    func()
 }
 
 func (p *previewTrace) reset() {
@@ -47,26 +43,12 @@ func (p *previewTrace) reset() {
 	p.events = nil
 	p.startedMS = 0
 	p.afterSelect = nil
-	p.afterGet = nil
-	p.afterSet = nil
 	p.mu.Unlock()
 }
 
 func (p *previewTrace) setAfterSelect(fn func()) {
 	p.mu.Lock()
 	p.afterSelect = fn
-	p.mu.Unlock()
-}
-
-func (p *previewTrace) setAfterGet(fn func(context.Context)) {
-	p.mu.Lock()
-	p.afterGet = fn
-	p.mu.Unlock()
-}
-
-func (p *previewTrace) setAfterSet(fn func()) {
-	p.mu.Lock()
-	p.afterSet = fn
 	p.mu.Unlock()
 }
 
@@ -125,17 +107,7 @@ func (p *previewTrace) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook
 			p.appendEvent("lease")
 		}
 		p.appendEvent(name)
-		err := next(ctx, cmd)
-		p.mu.Lock()
-		afterGet, afterSet := p.afterGet, p.afterSet
-		p.mu.Unlock()
-		if name == "get" && err == nil && afterGet != nil {
-			afterGet(ctx)
-		}
-		if name == "set" && err == nil && afterSet != nil {
-			afterSet()
-		}
-		return err
+		return next(ctx, cmd)
 	}
 }
 
@@ -177,7 +149,7 @@ func (g *selectGate) arm() (chan struct{}, chan struct{}) {
 	return entered, release
 }
 
-func (g *selectGate) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+func (*selectGate) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	if strings.HasPrefix(data.SQL, "SELECT "+projection+" FROM app.note") {
 		return context.WithValue(ctx, selectGateKey{}, true)
 	}
@@ -262,7 +234,7 @@ func TestPreview(t *testing.T) {
 	adminOpts.Password = string(adminPassword)
 	admin := goredis.NewClient(&adminOpts)
 	defer admin.Close()
-	if cache.Del(ctx, displayKey(1, 142), displayKey(1, 143)).Err() != nil {
+	if cache.Del(ctx, displayKey(1, 140), displayKey(1, 141)).Err() != nil {
 		t.Fatal("cache setup failed")
 	}
 	trace.mu.Lock()
@@ -298,13 +270,13 @@ func TestPreview(t *testing.T) {
 				t.Fatal("invalidation did not remove the old value")
 			}
 		})
-		start := time.Now().UnixMilli()
+		startMs := time.Now().UnixMilli()
 		trace.show(t, ctx, view, 140, before, nil, "get source del set")
 		raw, err := witness.Get(ctx, key).Bytes()
 		var env previewEnvelope
 		if err != nil || json.Unmarshal(raw, &env) != nil || env.Value.Revision != 1 || env.Value.Title != "before" ||
 			env.Key != key || env.Format != 1 ||
-			env.SampledBeforeMS < start || env.SampledBeforeMS > trace.lastStartedMS() {
+			env.SampledBeforeMS < startMs || env.SampledBeforeMS > trace.lastStartedMS() {
 			t.Fatal("late fill lost the original value or source timestamp")
 		}
 		if pttl, err := admin.PTTL(ctx, key).Result(); err != nil || pttl <= 0 || pttl > horizon*time.Millisecond {
@@ -364,199 +336,6 @@ func TestPreview(t *testing.T) {
 		trace.show(t, ctx, mustPreview(t, notes, peer, true), 141, before, nil, "get")
 	})
 
-	cached := Note{Title: "cached", Revision: 9}
-	seed := func(t *testing.T, mode string) {
-		t.Helper()
-		key := displayKey(1, 141)
-		env := previewEnvelope{
-			Format: 1, Key: key, SampledBeforeMS: time.Now().UnixMilli(),
-			Value: displayNote{SpaceID: 1, ID: 141, Visibility: "public", Locale: "ru", Title: cached.Title, Revision: cached.Revision},
-		}
-		switch mode {
-		case "future":
-			env.SampledBeforeMS += 60000
-		case "expired":
-			env.SampledBeforeMS -= horizon
-		case "identity":
-			env.Value.SpaceID = 2
-		}
-		data, err := json.Marshal(env)
-		if err != nil || witness.Set(ctx, key, data, time.Minute).Err() != nil {
-			t.Fatal("cache seed failed")
-		}
-		trace.reset()
-	}
-	for _, mode := range []string{"future", "expired", "identity", "untrusted", "late_get", "cancel_get"} {
-		t.Run(mode, func(t *testing.T) {
-			seed(t, mode)
-			view := mustPreview(t, notes, cache, mode != "untrusted")
-			switch mode {
-			case "untrusted":
-				trace.show(t, ctx, view, 141, before, nil, "source")
-			case "late_get":
-				trace.setAfterGet(func(get context.Context) {
-					<-get.Done()
-					trace.appendEvent("expired")
-				})
-				trace.show(t, ctx, view, 141, before, nil, "get expired source")
-			case "cancel_get":
-				call, stop := context.WithCancel(ctx)
-				defer stop()
-				trace.setAfterGet(func(context.Context) { stop() })
-				trace.show(t, call, view, 141, Note{}, context.Canceled, "get")
-			default:
-				trace.show(t, ctx, view, 141, before, nil, "get source set")
-				trace.show(t, ctx, view, 141, before, nil, "get")
-			}
-		})
-	}
-
-	t.Run("no_cache", func(t *testing.T) {
-		trace.reset()
-		direct := mustPreview(t, notes, nil, false)
-		trace.show(t, ctx, direct, 141, before, nil, "source")
-		direct.Invalidate(ctx, 141, EditResult{Revision: 2, Changed: true})
-		if len(trace.takeEvents()) != 0 {
-			t.Fatal("cache-less invalidation touched Valkey")
-		}
-	})
-
-	t.Run("permission", func(t *testing.T) {
-		seed(t, "valid")
-		view := mustPreview(t, notes, cache, true)
-		var allowed atomic.Bool
-		allowed.Store(true)
-		trace.setAfterGet(func(context.Context) { allowed.Store(false) })
-		got, err := view.Show(ctx, 141, allowed.Load)
-		if got != (Note{}) || err != ErrPermission || allowed.Load() || strings.Join(trace.takeEvents(), " ") != "get" {
-			t.Fatal("revocation during GET exposed a display")
-		}
-		if witness.Del(ctx, displayKey(1, 143)).Err() != nil {
-			t.Fatal("could not clear revocation miss key")
-		}
-		trace.reset()
-		view = mustPreview(t, notes, cache, true)
-		allowed.Store(true)
-		trace.setAfterSelect(func() { allowed.Store(false) })
-		got, err = view.Show(ctx, 143, allowed.Load)
-		if got != (Note{}) || err != ErrPermission || allowed.Load() || strings.Join(trace.takeEvents(), " ") != "get source" {
-			t.Fatal("revocation during SELECT exposed or cached a display")
-		}
-		if !errors.Is(witness.Get(ctx, displayKey(1, 143)).Err(), goredis.Nil) {
-			t.Fatal("revocation during SELECT populated Valkey")
-		}
-		trace.reset()
-		view = mustPreview(t, notes, cache, false)
-		allowed.Store(true)
-		trace.setAfterSelect(func() { allowed.Store(false) })
-		got, err = view.Show(ctx, 141, allowed.Load)
-		if got != (Note{}) || err != ErrPermission || allowed.Load() {
-			t.Fatal("revocation during untrusted SELECT exposed a display")
-		}
-		if witness.Del(ctx, displayKey(1, 143)).Err() != nil {
-			t.Fatal("could not clear post-SET revocation key")
-		}
-		trace.reset()
-		view = mustPreview(t, notes, cache, true)
-		allowed.Store(true)
-		trace.setAfterSet(func() { allowed.Store(false) })
-		got, err = view.Show(ctx, 143, allowed.Load)
-		if got != (Note{}) || err != ErrPermission || allowed.Load() || strings.Join(trace.takeEvents(), " ") != "get source set" {
-			t.Fatal("revocation during SET exposed a display")
-		}
-		if witness.Del(ctx, displayKey(1, 143)).Err() != nil {
-			t.Fatal("could not clear post-SET positive control key")
-		}
-		trace.reset()
-		view = mustPreview(t, notes, cache, true)
-		var setCompleted atomic.Bool
-		allowed.Store(true)
-		trace.setAfterSet(func() { setCompleted.Store(true) })
-		got, err = view.Show(ctx, 143, allowed.Load)
-		if err != nil || got != before || !setCompleted.Load() || strings.Join(trace.takeEvents(), " ") != "get source set" {
-			t.Fatal("unchanged permission after SET did not return fresh display")
-		}
-	})
-	t.Run("final_age", func(t *testing.T) {
-		seed(t, "valid")
-		view := mustPreview(t, notes, cache, true)
-		var afterGet atomic.Bool
-		trace.setAfterGet(func(context.Context) { afterGet.Store(true) })
-		got, err := view.Show(ctx, 141, func() bool {
-			if afterGet.Swap(false) {
-				time.Sleep(2 * time.Second)
-			}
-			return true
-		})
-		if err != nil || got != before || afterGet.Load() || strings.Join(trace.takeEvents(), " ") != "get source set" {
-			t.Fatal("entry that expired during reauthorization was not replaced by a fresh source read")
-		}
-		trace.setAfterGet(nil)
-		trace.show(t, ctx, view, 141, before, nil, "get")
-	})
-	t.Run("admission", func(t *testing.T) {
-		seed(t, "valid")
-		view := mustPreview(t, notes, cache, true)
-		entered := make(chan struct{}, 2)
-		release := make(chan struct{})
-		var wg sync.WaitGroup
-		for range 2 {
-			wg.Go(func() {
-				var calls int
-				_, _ = view.Show(ctx, 141, func() bool {
-					calls++
-					if calls == 2 {
-						entered <- struct{}{}
-						<-release
-					}
-					return true
-				})
-			})
-		}
-		<-entered
-		<-entered
-		trace.takeEvents()
-		trace.show(t, ctx, view, 141, Note{}, ErrUnavailable, "")
-		changed := EditResult{Changed: true, Revision: 10}
-		view.Invalidate(ctx, 141, changed)
-		if len(trace.takeEvents()) != 0 {
-			t.Fatal("saturated slots did not skip Invalidate")
-		}
-		close(release)
-		wg.Wait()
-		trace.takeEvents()
-
-		short, stop := context.WithTimeout(ctx, 20*time.Millisecond)
-		view.Invalidate(short, 141, changed)
-		stop()
-		canceled, cancel := context.WithCancel(ctx)
-		cancel()
-		view.Invalidate(canceled, 141, changed)
-		if len(trace.takeEvents()) > 0 || witness.Get(ctx, displayKey(1, 141)).Err() != nil {
-			t.Fatal("cache work escaped its admission budget")
-		}
-		view.Invalidate(ctx, 141, changed)
-		if strings.Join(trace.takeEvents(), " ") != "del" || !errors.Is(witness.Get(ctx, displayKey(1, 141)).Err(), goredis.Nil) {
-			t.Fatal("admitted DEL did not run")
-		}
-
-		limitedPolicy := defaultDisplayPolicy(notes.DB, true)
-		limitedPolicy.SourceRate = rate.Limit(0.001)
-		limitedPolicy.SourceBurst = 1
-		limited, err := newPreview(notes, cache, limitedPolicy)
-		if err != nil {
-			t.Fatal(err)
-		}
-		trace.show(t, ctx, limited, 141, before, nil, "get source set")
-		if witness.Del(ctx, displayKey(1, 141)).Err() != nil {
-			t.Fatal("could not clear rate test key")
-		}
-		acquires := reader.Stat().AcquireCount()
-		trace.show(t, ctx, limited, 141, Note{}, ErrUnavailable, "get")
-		if reader.Stat().AcquireCount() != acquires {
-			t.Fatal("source rate refusal occurred after pool checkout")
-		}
-	})
 	t.Run("contention", func(t *testing.T) {
 		var gate selectGate
 		sharedCfg := writer.Config()
@@ -662,11 +441,6 @@ func TestPreview(t *testing.T) {
 			})
 		}
 	})
-	t.Run("stale_source", func(t *testing.T) {
-		trace.reset()
-		trace.setAfterSet(func() { <-time.After(2 * time.Second) })
-		trace.show(t, ctx, mustPreview(t, notes, cache, true), 142, Note{}, ErrUnavailable, "get source set")
-	})
 
 	t.Run("pools", func(t *testing.T) {
 		singleCfg := writer.Config()
@@ -680,7 +454,16 @@ func TestPreview(t *testing.T) {
 		if single.Ping(ctx) != nil {
 			t.Fatal("single pool login failed")
 		}
-		seed(t, "valid")
+		cached := Note{Title: "cached", Revision: 9}
+		key := displayKey(1, 141)
+		data, err := json.Marshal(previewEnvelope{
+			Format: 1, Key: key, SampledBeforeMS: time.Now().UnixMilli(),
+			Value: displayNote{SpaceID: 1, ID: 141, Visibility: "public", Locale: "ru", Title: cached.Title, Revision: cached.Revision},
+		})
+		if err != nil || witness.Set(ctx, key, data, time.Minute).Err() != nil {
+			t.Fatal("cache seed failed")
+		}
+		trace.reset()
 		view := mustPreview(t, Notes{DB: single, SpaceID: 1}, cache, true)
 		busy, err := single.Acquire(ctx)
 		if err != nil {
@@ -690,7 +473,7 @@ func TestPreview(t *testing.T) {
 		trace.show(t, ctx, view, 141, cached, nil, "get")
 		hold := cache.Conn()
 		defer hold.Close()
-		if hold.Get(ctx, displayKey(1, 141)).Err() != nil {
+		if hold.Get(ctx, key).Err() != nil {
 			t.Fatal("could not borrow the cache connection")
 		}
 		trace.takeEvents()

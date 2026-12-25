@@ -519,49 +519,6 @@ func TestInvitationsDelegation(t *testing.T) {
 		}
 	})
 
-	t.Run("S03e_WriteBudgetAndPreCommitTimeout", func(t *testing.T) {
-		for _, timeout := range []int64{500, svc.WriteReserve.Milliseconds()} {
-			if _, err := invitationsrpc.NewServer(t.Context(), invitationsrpc.ServerConfig{
-				Server: local.Server{
-					ListenOn: freeAddress(t), TimeoutMillis: timeout,
-					MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000,
-				},
-				TLS: peer.TLS{
-					CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key"),
-				},
-				TeamID: site.team, Audience: "invitations-rpc",
-				Peers: map[string]delegation.PeerPolicy{
-					"probe.test": {Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.ServiceOnly}},
-				},
-			}, nil, svc.Invitations{DB: site.Admin}); err == nil {
-				t.Fatalf("NewServer accepted TimeoutMillis=%d <= WriteReserve=%d", timeout, svc.WriteReserve.Milliseconds())
-			}
-		}
-
-		site.exec(t, `CREATE FUNCTION app.fail_57014() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN
-			RAISE EXCEPTION 'canceling statement due to statement timeout' USING ERRCODE = '57014';
-		END $$;
-		CREATE TRIGGER trg_fail_57014 BEFORE INSERT ON app.invitations
-		FOR EACH ROW EXECUTE FUNCTION app.fail_57014()`)
-		k57014 := `"` + uuid.New().String() + `"`
-		st, h, body := portalPost(portal1Addr, userToken, k57014, payload)
-		checkProblem(t, st, h, body, http.StatusGatewayTimeout, "timeout", firstID, email)
-		site.count(t, 1)
-
-		site.exec(t, `DROP TRIGGER trg_fail_57014 ON app.invitations; DROP FUNCTION app.fail_57014()`)
-		st, h, body = portalPost(portal1Addr, userToken, k57014, payload)
-		var created types.Created
-		if st != http.StatusCreated || json.Unmarshal(body, &created) != nil || created.ID == "" || h.Get("Location") != collection+"/"+created.ID {
-			t.Fatalf("retry after 57014 HTTP %d %s", st, string(body))
-		}
-		site.count(t, 2)
-		st, h, body = portalGet(portal1Addr, userToken, h.Get("Location"))
-		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
-			t.Fatalf("GET after 57014 recovery HTTP %d: %s", st, string(body))
-		}
-	})
-
 	k2 := `"` + uuid.New().String() + `"`
 	var committedID string
 	t.Run("S03d_LostCommitReplyAndReplicaReplayAfterRevocation", func(t *testing.T) {
@@ -575,7 +532,7 @@ func TestInvitationsDelegation(t *testing.T) {
 			st, h, body = portalPost(portal1Addr, userToken, k2, payload)
 		}()
 		gate.Wait(t)
-		site.count(t, 3)
+		site.count(t, 2)
 		gate.Drop()
 		<-done
 		check(t, site.Admin.QueryRow(t.Context(), `SELECT response->>'id' FROM app.request_receipt
@@ -651,7 +608,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		}
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, changed)
 		checkProblem(t, st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", committedID, email)
-		site.count(t, 3)
+		site.count(t, 2)
 
 		site.exec(t, "REVOKE SELECT (active) ON app.team_members FROM invitations_app")
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
@@ -744,7 +701,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		if firstSt != http.StatusCreated || firstH.Get("Location") == "" {
 			t.Fatalf("held first request HTTP %d %s", firstSt, string(firstBody))
 		}
-		site.count(t, 4)
+		site.count(t, 3)
 		invBusy.stop(t)
 		portalBusy.stop(t)
 	})

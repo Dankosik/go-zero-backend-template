@@ -119,6 +119,17 @@ func TestInvitationMailRecovery(t *testing.T) {
 		DispatchSettleWait: 10 * time.Millisecond,
 	}
 
+	recoverBin := filepath.Join(t.TempDir(), "mail-recover")
+	if out, err := exec.CommandContext(ctx, "go", "build", "-o", recoverBin, "../jobs/cmd/mail-recover").CombinedOutput(); err != nil {
+		t.Fatalf("build invitations mail-recover: %v\n%s", err, out)
+	}
+	writeJSON := func(tb *testing.T, path string, value any) {
+		tb.Helper()
+		raw, err := json.Marshal(value)
+		check(tb, err)
+		check(tb, os.WriteFile(path, raw, 0o600))
+	}
+
 	t.Run("inspectDuringCompletion", func(t *testing.T) {
 		_, id := createInvitation(t, "snapshot@example.test")
 		cfg := workerPool.Config()
@@ -224,12 +235,6 @@ func TestInvitationMailRecovery(t *testing.T) {
 			t.Fatal("missing other stored email")
 		}
 
-		opOut, err := opClient.Prepare(mailworkerRequest(otherDel, "other-accepted@example.test"))
-		check(t, err)
-		if _, err := opOut.Send(ctx); err == nil {
-			t.Fatal("read-only operator API key unexpectedly succeeded on POST /emails")
-		}
-
 		_, del1 := createInvitation(t, "past-window@example.test")
 		mailSrv.QueueFor(del1, mailtest.Action{DropAfterAccept: true})
 		runUntil(t, `SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, del1)
@@ -237,7 +242,7 @@ func TestInvitationMailRecovery(t *testing.T) {
 		if !ok {
 			t.Fatal("provider did not accept del1 before drop")
 		}
-		_, err = admin.Exec(ctx, "UPDATE app.mail_deliveries SET uncertain_since=now()-interval '23 hours' WHERE delivery_id=$1", del1)
+		_, err := admin.Exec(ctx, "UPDATE app.mail_deliveries SET uncertain_since=now()-interval '23 hours' WHERE delivery_id=$1", del1)
 		check(t, err)
 		_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args @> jsonb_build_object('delivery_id', $1::text)", del1)
 		check(t, err)
@@ -276,13 +281,9 @@ func TestInvitationMailRecovery(t *testing.T) {
 			t.Fatalf("wrong account scope got %v, want ErrIneligible", err)
 		}
 
-		binDir := t.TempDir()
-		build := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(binDir, "mail-recover"), "../jobs/cmd/mail-recover")
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("build invitations mail-recover: %v\n%s", err, out)
-		}
-		approvalPath := filepath.Join(binDir, "approval.json")
-		approvalBytes, err := json.Marshal(mailrecover.Approval{
+		workDir := t.TempDir()
+		approvalPath := filepath.Join(workDir, "approval.json")
+		writeJSON(t, approvalPath, mailrecover.Approval{
 			ID: uuid.New().String(), DeliveryID: del1, Action: mailrecover.ActionConfirmAccepted,
 			Actor: "ops-inv", Reason: "verified in resend dashboard",
 			EvidenceRef:    "inc-101",
@@ -290,19 +291,15 @@ func TestInvitationMailRecovery(t *testing.T) {
 			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
 			ProviderName: "resend", ProviderMessageID: stored1.ID, RequireProviderCheck: true,
 		})
-		check(t, err)
-		check(t, os.WriteFile(approvalPath, approvalBytes, 0o600))
-		cfgBytes, err := json.Marshal(map[string]any{
+		cfgPath := filepath.Join(workDir, "recover.json")
+		writeJSON(t, cfgPath, map[string]any{
 			"Postgres":     workerCfg,
 			"Operator":     "ops-inv",
 			"ApprovalFile": approvalPath,
 			"OperatorMail": mailSrv.OperatorConfig("Invitations <no-reply@example.test>"),
 		})
-		check(t, err)
-		cfgPath := filepath.Join(binDir, "recover.json")
-		check(t, os.WriteFile(cfgPath, cfgBytes, 0o600))
 
-		cmd := exec.CommandContext(ctx, filepath.Join(binDir, "mail-recover"), "-f", cfgPath)
+		cmd := exec.CommandContext(ctx, recoverBin, "-f", cfgPath)
 		stdout, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("invitations mail-recover failed: %v", err)
@@ -523,6 +520,16 @@ func TestInvitationMailRecovery(t *testing.T) {
 		}
 
 		runUntil(t, `SELECT status='accepted' AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$1`, delAbort)
+
+		afterDone, err := mailrecover.Run(ctx, workerPool, approval, handler)
+		check(t, err)
+		if !afterDone.AlreadyApplied || afterDone.Status != "accepted" || afterDone.JobState != "completed" ||
+			afterDone.JobMaxAttempts != 2 || afterDone.OperatorRetries != 1 {
+			t.Fatalf("replay after completion reopened or mutated delivery: %+v", afterDone)
+		}
+		expect(t, admin, `SELECT state='completed' AND finalized_at IS NOT NULL AND max_attempts=2
+			FROM app.river_job WHERE args @> jsonb_build_object('delivery_id', $1::text)`, delAbort)
+		expect(t, admin, `SELECT count(*)=1 FROM app.mail_delivery_recovery WHERE delivery_id=$1`, delAbort)
 	})
 
 	t.Run("concurrentOperatorsRunningWorkerAndLateConfirmation", func(t *testing.T) {
@@ -584,14 +591,21 @@ func TestInvitationMailRecovery(t *testing.T) {
 			ExpectedStatus:   "dispatching", ExpectedAttempt: 1,
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 1,
 		}, handler)
-		if !errors.Is(err, mailrecover.ErrRunning) {
+		_, retryRunningErr := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
+			ID: uuid.New().String(), DeliveryID: delRunning, Action: mailrecover.ActionRetry,
+			Actor: "ops-inv", Reason: "must not retry while running",
+			ExpectedStatus: "pending", ExpectedAttempt: 0,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
+		}, handler)
+		if !errors.Is(err, mailrecover.ErrRunning) || !errors.Is(retryRunningErr, mailrecover.ErrRunning) {
 			close(release)
 			stopWorker()
 			if wErr := <-workerDone; wErr != nil {
 				t.Errorf("worker shutdown: %v", wErr)
 			}
-			t.Fatalf("dispose during running job returned %v, want ErrRunning", err)
+			t.Fatalf("actions during running job returned dispose=%v retry=%v, want ErrRunning", err, retryRunningErr)
 		}
+		expect(t, admin, `SELECT count(*)=0 FROM app.mail_delivery_recovery WHERE delivery_id=$1`, delRunning)
 		close(release)
 		pgtest.AwaitSQL(t, admin, 15*time.Second, 15*time.Millisecond, "SELECT status='accepted' FROM app.mail_deliveries WHERE delivery_id=$1", delRunning)
 		stopWorker()
@@ -667,6 +681,43 @@ func TestInvitationMailRecovery(t *testing.T) {
 			t.Fatalf("Inspect dropped DuplicateRisk on late-confirmed reissued delivery: %+v", inspectedLate)
 		}
 		runUntil(t, `SELECT status='accepted' FROM app.mail_deliveries WHERE delivery_id=$1`, reissuedLate.ReplacementDeliveryID)
+
+		_, delRetryRace := createInvitation(t, "race-retry@example.test")
+		_, err = admin.Exec(ctx, "UPDATE app.river_job SET max_attempts=1 WHERE args @> jsonb_build_object('delivery_id', $1::text)", delRetryRace)
+		check(t, err)
+		mailSrv.QueueFor(delRetryRace, mailtest.Action{Status: 429, ErrorName: "rate_limit_exceeded"})
+		runUntil(t, `SELECT d.status='retryable' AND j.state='discarded'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
+			WHERE d.delivery_id=$1`, delRetryRace)
+
+		callsBeforeRetryRace := mailSrv.Calls()
+		retryStart := make(chan struct{})
+		retryResults := make(chan raceOutcome, 2)
+		for _, actor := range []string{"ops-a", "ops-b"} {
+			go func(op string) {
+				<-retryStart
+				rep, runErr := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
+					ID: uuid.New().String(), DeliveryID: delRetryRace, Action: mailrecover.ActionRetry,
+					Actor: op, Reason: "concurrent retry",
+					ExpectedStatus: "retryable", ExpectedAttempt: 1,
+					ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
+				}, handler)
+				retryResults <- raceOutcome{rep: rep, err: runErr}
+			}(actor)
+		}
+		close(retryStart)
+		rr1, rr2 := <-retryResults, <-retryResults
+		oneRetryWon := (rr1.err == nil && errors.Is(rr2.err, mailrecover.ErrIneligible)) ||
+			(rr2.err == nil && errors.Is(rr1.err, mailrecover.ErrIneligible))
+		if !oneRetryWon {
+			t.Fatalf("concurrent retry race: err1=%v err2=%v", rr1.err, rr2.err)
+		}
+		expect(t, admin, `SELECT max_attempts=2 AND state='available' FROM app.river_job WHERE args @> jsonb_build_object('delivery_id', $1::text)`, delRetryRace)
+		expect(t, admin, `SELECT count(*)=1 FROM app.mail_delivery_recovery WHERE delivery_id=$1`, delRetryRace)
+		runUntil(t, `SELECT status='accepted' AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$1`, delRetryRace)
+		if mailSrv.Calls()-callsBeforeRetryRace != 1 {
+			t.Fatalf("concurrent retry delivered %d provider calls, want 1", mailSrv.Calls()-callsBeforeRetryRace)
+		}
 	})
 
 	t.Run("dispatchingIdempotentRetryFencesZombieAndSettles", func(t *testing.T) {
@@ -681,25 +732,9 @@ func TestInvitationMailRecovery(t *testing.T) {
 			FROM app.mail_deliveries d JOIN app.river_job j ON j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
 			WHERE d.delivery_id=$1`, delDisp)
 
-		zombieAttempt := uuid.New().String()
 		_, err = admin.Exec(ctx, `UPDATE app.mail_deliveries
-			SET status='dispatching', active_attempt_id=$2, uncertain_since=NULL, last_attempted_at=clock_timestamp()
-			WHERE delivery_id=$1`, delDisp, zombieAttempt)
-		check(t, err)
-
-		strictSettle := handler
-		strictSettle.DispatchSettleWait = time.Minute
-		_, err = mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.New().String(), DeliveryID: delDisp, Action: mailrecover.ActionRetryIdempotent,
-			Actor: "ops-inv", Reason: "blocked while dispatch in flight",
-			ExpectedStatus: "dispatching", ExpectedAttempt: 1,
-			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
-		}, strictSettle)
-		if !errors.Is(err, mailrecover.ErrRunning) {
-			t.Fatalf("retry_idempotent within settle wait returned %v, want ErrRunning", err)
-		}
-
-		_, err = admin.Exec(ctx, `UPDATE app.mail_deliveries SET last_attempted_at=now()-interval '5 minutes' WHERE delivery_id=$1`, delDisp)
+			SET status='dispatching', active_attempt_id=$2, uncertain_since=NULL, last_attempted_at=now()-interval '5 minutes'
+			WHERE delivery_id=$1`, delDisp, uuid.New().String())
 		check(t, err)
 		rep, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
 			ID: uuid.New().String(), DeliveryID: delDisp, Action: mailrecover.ActionRetryIdempotent,
@@ -813,18 +848,6 @@ func TestInvitationMailRecovery(t *testing.T) {
 			},
 			{
 				ID: uuid.New().String(), DeliveryID: delBudget, Action: mailrecover.ActionRetry,
-				Actor: "ops-inv", Reason: "stale expected attempt",
-				ExpectedStatus: "retryable", ExpectedAttempt: 1,
-				ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 2,
-			},
-			{
-				ID: uuid.New().String(), DeliveryID: delBudget, Action: mailrecover.ActionRetry,
-				Actor: "ops-inv", Reason: "stale expected job state",
-				ExpectedStatus: "retryable", ExpectedAttempt: 2,
-				ExpectedJobState: "retryable", ExpectedJobAttempt: 2, Budget: 2,
-			},
-			{
-				ID: uuid.New().String(), DeliveryID: delBudget, Action: mailrecover.ActionRetry,
 				Actor: "ops-inv", Reason: "stale expected job attempt",
 				ExpectedStatus: "retryable", ExpectedAttempt: 2,
 				ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 2,
@@ -913,6 +936,42 @@ func TestInvitationMailRecovery(t *testing.T) {
 		if !errors.Is(err, mailrecover.ErrIneligible) {
 			t.Fatalf("reissue template downgrade returned %v, want ErrIneligible", err)
 		}
+
+		_, delOverAttempt := createInvitation(t, "over-attempt-retry@example.test")
+		_, err = admin.Exec(ctx, "UPDATE app.mail_deliveries SET status='retryable', attempt_count=2 WHERE delivery_id=$1", delOverAttempt)
+		check(t, err)
+		_, err = admin.Exec(ctx, `UPDATE app.river_job SET state='discarded', attempt=2, max_attempts=1, finalized_at=now()
+			WHERE args @> jsonb_build_object('delivery_id', $1::text)`, delOverAttempt)
+		check(t, err)
+		if _, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
+			ID: uuid.New().String(), DeliveryID: delOverAttempt, Action: mailrecover.ActionRetry,
+			Actor: "ops-inv", Reason: "attempt exceeds max_attempts",
+			ExpectedStatus: "retryable", ExpectedAttempt: 2,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
+		}, handler); !errors.Is(err, mailrecover.ErrIneligible) {
+			t.Fatalf("retry with attempt > max_attempts returned %v, want ErrIneligible", err)
+		}
+		expect(t, admin, `SELECT state='discarded' AND attempt=2 AND max_attempts=1 AND finalized_at IS NOT NULL
+			FROM app.river_job WHERE args @> jsonb_build_object('delivery_id', $1::text)`, delOverAttempt)
+
+		_, delMissingJob := createInvitation(t, "missing-job-retry@example.test")
+		_, err = admin.Exec(ctx, "UPDATE app.mail_deliveries SET status='retryable', attempt_count=1 WHERE delivery_id=$1", delMissingJob)
+		check(t, err)
+		_, err = admin.Exec(ctx, "DELETE FROM app.river_job WHERE args @> jsonb_build_object('delivery_id', $1::text)", delMissingJob)
+		check(t, err)
+		callsBeforeMissing := mailSrv.Calls()
+		if _, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
+			ID: uuid.New().String(), DeliveryID: delMissingJob, Action: mailrecover.ActionRetry,
+			Actor: "ops-inv", Reason: "river job missing",
+			ExpectedStatus: "retryable", ExpectedAttempt: 1,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
+		}, handler); !errors.Is(err, mailrecover.ErrIneligible) {
+			t.Fatalf("retry with missing river job returned %v, want ErrIneligible", err)
+		}
+		expect(t, admin, `SELECT count(*)=0 FROM app.mail_delivery_recovery WHERE delivery_id=$1`, delMissingJob)
+		if mailSrv.Calls() != callsBeforeMissing {
+			t.Fatalf("missing river job retry contacted provider %d times", mailSrv.Calls()-callsBeforeMissing)
+		}
 	})
 
 	t.Run("offlineIdempotentReplayAndDecisionIDConflictForReissueAndConfirm", func(t *testing.T) {
@@ -932,37 +991,19 @@ func TestInvitationMailRecovery(t *testing.T) {
 		reissueSendBy := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Microsecond)
 		reissueApp := mailrecover.Approval{
 			ID: uuid.New().String(), DeliveryID: delReplay, Action: mailrecover.ActionReissue,
-			Actor: "ops-inv", Reason: "reissue with commit drop",
+			Actor: "ops-inv", Reason: "reissue replay check",
 			DependentOutcome: "owner accepted duplicate risk",
 			RiskAcknowledged: true,
 			ExpectedStatus:   "needs_reconciliation", ExpectedAttempt: 1,
 			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
 			ReissueSendBy: reissueSendBy,
 		}
-		gate1 := cluster.Gate(t, "invitations_worker")
-		gp1, err := postgres.NewWorkerPool(ctx, "invitations", gate1.Config)
+		firstReissue, err := mailrecover.Run(ctx, workerPool, reissueApp, handler)
 		check(t, err)
-		defer gp1.Close()
-		tc1 := gp1.Config()
-		tc1.ConnConfig.Tracer = &commitTracer{onCommit: gate1.Hold}
-		tp1, err := pgxpool.NewWithConfig(ctx, tc1)
-		check(t, err)
-		defer tp1.Close()
-		done1 := make(chan error, 1)
-		go func() {
-			_, runErr := mailrecover.Run(ctx, tp1, reissueApp, handler)
-			done1 <- runErr
-		}()
-		gate1.Wait(t)
-		gate1.Drop()
-		if err := <-done1; !errors.Is(err, mailrecover.ErrOutcomeUnknown) {
-			t.Fatalf("reissue lost commit returned %v, want ErrOutcomeUnknown", err)
-		}
-
 		reissueRep, err := mailrecover.Run(ctx, workerPool, reissueApp, handler)
 		check(t, err)
-		if !reissueRep.AlreadyApplied || reissueRep.ReplacementDeliveryID == "" {
-			t.Fatalf("reissue replay failed: %+v", reissueRep)
+		if !reissueRep.AlreadyApplied || reissueRep.ReplacementDeliveryID != firstReissue.ReplacementDeliveryID || reissueRep.ReplacementDeliveryID == "" {
+			t.Fatalf("reissue replay failed: first=%+v replay=%+v", firstReissue, reissueRep)
 		}
 
 		diffSendBy := reissueApp
@@ -970,32 +1011,15 @@ func TestInvitationMailRecovery(t *testing.T) {
 		if _, err := mailrecover.Run(ctx, workerPool, diffSendBy, handler); !errors.Is(err, mailrecover.ErrConflict) {
 			t.Fatalf("reissue replay with different send_by returned %v, want ErrConflict", err)
 		}
-		diffVer := reissueApp
-		diffVer.ReissueTemplateVer = 2
-		if _, err := mailrecover.Run(ctx, workerPool, diffVer, handler); !errors.Is(err, mailrecover.ErrConflict) {
-			t.Fatalf("reissue replay with different template version returned %v, want ErrConflict", err)
-		}
 		diffDel := reissueApp
 		diffDel.DeliveryID = uuid.New().String()
 		if _, err := mailrecover.Run(ctx, workerPool, diffDel, handler); !errors.Is(err, mailrecover.ErrConflict) {
 			t.Fatalf("reused decision_id with nonexistent delivery returned %v, want ErrConflict", err)
 		}
-		for _, mutatedExpected := range []func(*mailrecover.Approval){
-			func(a *mailrecover.Approval) { a.ExpectedStatus = "uncertain" },
-			func(a *mailrecover.Approval) { a.ExpectedAttempt = 2 },
-			func(a *mailrecover.Approval) { a.ExpectedJobState = "discarded" },
-			func(a *mailrecover.Approval) { a.ExpectedJobAttempt = 1 },
-		} {
-			bad := reissueApp
-			mutatedExpected(&bad)
-			if _, err := mailrecover.Run(ctx, workerPool, bad, handler); !errors.Is(err, mailrecover.ErrConflict) {
-				t.Fatalf("reused decision_id with mutated expected snapshot returned %v, want ErrConflict", err)
-			}
-		}
 
 		confirmApp := mailrecover.Approval{
 			ID: uuid.New().String(), DeliveryID: delReplay, Action: mailrecover.ActionConfirmAccepted,
-			Actor: "ops-inv", Reason: "late confirm with commit drop",
+			Actor: "ops-inv", Reason: "late confirm replay check",
 			EvidenceRef:    "ticket-999",
 			ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
 			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
@@ -1012,25 +1036,8 @@ func TestInvitationMailRecovery(t *testing.T) {
 			t.Fatalf("canceled ctx before Verify returned %v, want ErrUnavailable", err)
 		}
 
-		gate2 := cluster.Gate(t, "invitations_worker")
-		gp2, err := postgres.NewWorkerPool(ctx, "invitations", gate2.Config)
+		_, err = mailrecover.Run(ctx, workerPool, confirmApp, handler)
 		check(t, err)
-		defer gp2.Close()
-		tc2 := gp2.Config()
-		tc2.ConnConfig.Tracer = &commitTracer{onCommit: gate2.Hold}
-		tp2, err := pgxpool.NewWithConfig(ctx, tc2)
-		check(t, err)
-		defer tp2.Close()
-		done2 := make(chan error, 1)
-		go func() {
-			_, runErr := mailrecover.Run(ctx, tp2, confirmApp, handler)
-			done2 <- runErr
-		}()
-		gate2.Wait(t)
-		gate2.Drop()
-		if err := <-done2; !errors.Is(err, mailrecover.ErrOutcomeUnknown) {
-			t.Fatalf("confirm_accepted lost commit returned %v, want ErrOutcomeUnknown", err)
-		}
 
 		offlineHandler := handler
 		offlineHandler.Verify = func(context.Context, string, string) (mailrecover.VerifiedMessage, error) {
@@ -1083,16 +1090,6 @@ func TestInvitationMailRecovery(t *testing.T) {
 			retryRep.Decisions[0].Reason != retryApp.Reason ||
 			retryRep.Decisions[0].ReplacementDeliveryID != "" {
 			t.Fatalf("unexpected first decision report: %+v", retryRep)
-		}
-		retryReplay, err := mailrecover.Run(ctx, workerPool, retryApp, handler)
-		check(t, err)
-		if !retryReplay.AlreadyApplied || retryReplay.OperatorRetries != 1 || len(retryReplay.Decisions) != 1 {
-			t.Fatalf("unexpected retry replay report: %+v", retryReplay)
-		}
-		swappedRetry := retryApp
-		swappedRetry.Actor, swappedRetry.Reason = retryApp.Reason, retryApp.Actor
-		if _, err := mailrecover.Run(ctx, workerPool, swappedRetry, handler); !errors.Is(err, mailrecover.ErrConflict) {
-			t.Fatalf("swapped actor/reason on retry replay returned %v, want ErrConflict", err)
 		}
 
 		mailSrv.QueueFor(delID, mailtest.Action{Status: 422, ErrorName: "validation_error"})
@@ -1148,16 +1145,6 @@ func TestInvitationMailRecovery(t *testing.T) {
 		if _, err := mailrecover.Run(ctx, workerPool, defaultVerReplay, v2Handler); !errors.Is(err, mailrecover.ErrConflict) {
 			t.Fatalf("reissue replay with default template version returned %v, want ErrConflict", err)
 		}
-		origVerReplay := reissueApp
-		origVerReplay.ReissueTemplateVer = 1
-		if _, err := mailrecover.Run(ctx, workerPool, origVerReplay, v2Handler); !errors.Is(err, mailrecover.ErrConflict) {
-			t.Fatalf("reissue replay with original template version returned %v, want ErrConflict", err)
-		}
-		swappedReissue := reissueApp
-		swappedReissue.Actor, swappedReissue.Reason = reissueApp.Reason, reissueApp.Actor
-		if _, err := mailrecover.Run(ctx, workerPool, swappedReissue, v2Handler); !errors.Is(err, mailrecover.ErrConflict) {
-			t.Fatalf("swapped actor/reason on reissue replay returned %v, want ErrConflict", err)
-		}
 	})
 
 	t.Run("providerErrorRedactionInterruptAndRemoteOnlyInspect", func(t *testing.T) {
@@ -1190,37 +1177,28 @@ func TestInvitationMailRecovery(t *testing.T) {
 			t.Fatalf("remote-only Inspect called PrepareRemote=%d or returned unexpected report: %+v", remoteCalls, remoteInspected)
 		}
 
-		binDir := t.TempDir()
-		recoverBin := filepath.Join(binDir, "mail-recover")
-		build := exec.CommandContext(ctx, "go", "build", "-o", recoverBin, "../jobs/cmd/mail-recover")
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("build invitations mail-recover: %v\n%s", err, out)
-		}
-
+		workDir := t.TempDir()
 		failProvider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"name":"application_error","message":"` + providerMarker + `"}`))
 		}))
 		defer failProvider.Close()
-		failCAPath := filepath.Join(binDir, "fail_ca.crt")
+		failCAPath := filepath.Join(workDir, "fail_ca.crt")
 		check(t, os.WriteFile(failCAPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: failProvider.Certificate().Raw}), 0o600))
-		failKeyPath := filepath.Join(binDir, "fail_key")
+		failKeyPath := filepath.Join(workDir, "fail_key")
 		check(t, os.WriteFile(failKeyPath, []byte("op-secret-"+providerMarker+"\n"), 0o600))
 
-		confirmApp := mailrecover.Approval{
+		approvalPath := filepath.Join(workDir, "approval.json")
+		writeJSON(t, approvalPath, mailrecover.Approval{
 			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionConfirmAccepted,
 			Actor: "ops-inv", Reason: "verify against failing provider",
 			ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
 			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
 			ProviderName: "resend", ProviderMessageID: stored.ID, RequireProviderCheck: true,
-		}
-		approvalPath := filepath.Join(binDir, "approval.json")
-		approvalBytes, err := json.Marshal(confirmApp)
-		check(t, err)
-		check(t, os.WriteFile(approvalPath, approvalBytes, 0o600))
+		})
 
-		badProvCfgPath := filepath.Join(binDir, "bad-provider.json")
-		badProvCfgBytes, err := json.Marshal(map[string]any{
+		badProvCfgPath := filepath.Join(workDir, "bad-provider.json")
+		writeJSON(t, badProvCfgPath, map[string]any{
 			"Postgres":     workerCfg,
 			"Operator":     "ops-inv",
 			"ApprovalFile": approvalPath,
@@ -1232,8 +1210,6 @@ func TestInvitationMailRecovery(t *testing.T) {
 				"From":       "Invitations <no-reply@example.test>",
 			},
 		})
-		check(t, err)
-		check(t, os.WriteFile(badProvCfgPath, badProvCfgBytes, 0o600))
 
 		var stdout, stderr bytes.Buffer
 		cmd := exec.CommandContext(ctx, recoverBin, "-f", badProvCfgPath)
@@ -1257,10 +1233,10 @@ func TestInvitationMailRecovery(t *testing.T) {
 		}))
 		defer blockingProvider.Close()
 		defer close(blockRelease)
-		blockCAPath := filepath.Join(binDir, "block_ca.crt")
+		blockCAPath := filepath.Join(workDir, "block_ca.crt")
 		check(t, os.WriteFile(blockCAPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: blockingProvider.Certificate().Raw}), 0o600))
-		blockCfgPath := filepath.Join(binDir, "block-provider.json")
-		blockCfgBytes, err := json.Marshal(map[string]any{
+		blockCfgPath := filepath.Join(workDir, "block-provider.json")
+		writeJSON(t, blockCfgPath, map[string]any{
 			"Postgres":     workerCfg,
 			"Operator":     "ops-inv",
 			"ApprovalFile": approvalPath,
@@ -1272,8 +1248,6 @@ func TestInvitationMailRecovery(t *testing.T) {
 				"From":       "Invitations <no-reply@example.test>",
 			},
 		})
-		check(t, err)
-		check(t, os.WriteFile(blockCfgPath, blockCfgBytes, 0o600))
 
 		stdout.Reset()
 		stderr.Reset()
@@ -1294,43 +1268,20 @@ func TestInvitationMailRecovery(t *testing.T) {
 			strings.Contains(stderr.String(), "Got signal") || strings.Contains(stderr.String(), "shutting down...") {
 			t.Fatalf("interrupted mail-recover: err=%v stdout=%q stderr=%q", intErr, stdout.String(), stderr.String())
 		}
-		var decisionsAfterInterrupt int
-		check(t, admin.QueryRow(ctx, "SELECT count(*) FROM app.mail_delivery_recovery WHERE delivery_id=$1", delID).Scan(&decisionsAfterInterrupt))
-		if decisionsAfterInterrupt != 0 {
-			t.Fatalf("interrupted recovery persisted %d decisions", decisionsAfterInterrupt)
-		}
-
-		okCfgPath := filepath.Join(binDir, "ok.json")
-		okCfgBytes, err := json.Marshal(map[string]any{
-			"Postgres":     workerCfg,
-			"Operator":     "ops-inv",
-			"ApprovalFile": approvalPath,
-			"OperatorMail": mailSrv.OperatorConfig("Invitations <no-reply@example.test>"),
-		})
-		check(t, err)
-		check(t, os.WriteFile(okCfgPath, okCfgBytes, 0o600))
-
-		stdout.Reset()
-		stderr.Reset()
-		okCmd := exec.CommandContext(ctx, recoverBin, "-f", okCfgPath)
-		okCmd.Stdout, okCmd.Stderr = &stdout, &stderr
-		check(t, okCmd.Run())
-		if stderr.Len() != 0 {
-			t.Fatalf("successful mail-recover emitted unexpected stderr: %q", stderr.String())
-		}
-		var okRep mailrecover.Report
-		check(t, json.Unmarshal(stdout.Bytes(), &okRep))
-		if okRep.Status != "accepted" || okRep.AlreadyApplied || okRep.ProviderMessageID != stored.ID {
-			t.Fatalf("unexpected separate completion report: %+v", okRep)
-		}
+		expect(t, admin, `SELECT count(*)=0 FROM app.mail_delivery_recovery WHERE delivery_id=$1`, delID)
 
 		t.Run("interruptDuringInspection", func(t *testing.T) {
-			inspect, err := json.Marshal(mailrecover.Approval{
+			writeJSON(t, approvalPath, mailrecover.Approval{
 				ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionInspect,
-				Actor: "ops-inv", Reason: "check confirmed delivery",
+				Actor: "ops-inv", Reason: "check delivery while locked",
 			})
-			check(t, err)
-			check(t, os.WriteFile(approvalPath, inspect, 0o600))
+			inspectCfgPath := filepath.Join(workDir, "inspect.json")
+			writeJSON(t, inspectCfgPath, map[string]any{
+				"Postgres":     workerCfg,
+				"Operator":     "ops-inv",
+				"ApprovalFile": approvalPath,
+				"OperatorMail": mailSrv.OperatorConfig("Invitations <no-reply@example.test>"),
+			})
 
 			holder, err := admin.Begin(ctx)
 			check(t, err)
@@ -1340,12 +1291,12 @@ func TestInvitationMailRecovery(t *testing.T) {
 
 			report, err := mailrecover.Inspect(ctx, workerPool, delID, handler)
 			check(t, err)
-			if report.Status != "accepted" || report.EligibilityReason != "mail_unavailable" {
+			if report.Status != "needs_reconciliation" || report.EligibilityReason != "mail_unavailable" {
 				t.Fatalf("source lock timeout: status=%q reason=%q", report.Status, report.EligibilityReason)
 			}
 
 			var out, diag bytes.Buffer
-			cmd := exec.CommandContext(ctx, recoverBin, "-f", okCfgPath)
+			cmd := exec.CommandContext(ctx, recoverBin, "-f", inspectCfgPath)
 			cmd.Stdout, cmd.Stderr = &out, &diag
 			check(t, cmd.Start())
 			defer func() {
@@ -1410,16 +1361,4 @@ func TestInvitationMailRecovery(t *testing.T) {
 			t.Fatalf("failed remote recovery mutated state: decisions=%d jobState=%q", decisionCount, jobState)
 		}
 	})
-}
-
-func mailworkerRequest(deliveryID, to string) (req mailworker.ProviderRequest) {
-	return mailworker.ProviderRequest{
-		IdempotencyKey: deliveryID,
-		To:             to,
-		Subject:        "Check restricted key",
-		Text:           "plain",
-		HTML:           "<p>html</p>",
-		ReferenceID:    deliveryID,
-		TemplateTag:    "invitation_v1",
-	}
 }

@@ -49,8 +49,7 @@ go test -count=1 -race -tags=integration -run '^TestBookingAdoption$' ./tests/ad
 
 | Test | File | Coverage |
 | --- | --- | --- |
-| `TestBooking`, `TestBookingReadiness` | [booking_test.go](integration/booking_test.go) | Table-locked concurrent login -> 1 UUID, count isolation, `invitations-api` token rejection, clock refresh, logout/old cookie, re-login; grant loss/recovery. |
-| `TestBookingAuthorization`, `TestBookingContention` | [authorization_test.go](integration/authorization_test.go) | Room constraints & isolation (separate pool): `Employee`, `Manager`, `Replay` (R1 revoked/restored, R2 valid, token renewed, recovery w/o `INSERT`); Repeatable Read pool selecting Read Committed under lock contention. |
-| `TestBookingBaseMigration`, `TestBookingProtectedAPI` | [mail_test.go](integration/mail_test.go) | Base migration + `verify.sql` pre-jobs; TLS startup grant checks & `401` on unauth `404`/`405`. |
-| `TestBookingBrowserReadOnlyContract`, `TestBookingProtectedHTTPBoundary` | [http_test.go](integration/http_test.go) | `site.New` read-only role (`POST` -> `404`, 0 writes); TLS 1.3 Bearer reads/writes/revocations, `404`/`405`, JSON spoofing, media-type & size rejections. |
+| `TestBooking`, `TestBookingReadiness` | [booking_test.go](integration/booking_test.go) | Table-locked concurrent login -> 1 UUID, count isolation, read-only browser role (`POST` -> `404`, 0 writes), `invitations-api` token rejection, clock refresh, logout/old cookie, re-login; grant loss/recovery. |
+| `TestBookingAuthorization`, `TestBookingContention`, `TestBookingProtectedBoundary` | [authorization_test.go](integration/authorization_test.go) | Room constraints & isolation (separate pool): `Employee`, `Manager`, `Replay` (R1 revoked/restored, R2 valid, token renewed, recovery w/o `INSERT`); Repeatable Read pool selecting Read Committed under lock contention; TLS 1.3 protected API boundary, `00002_grants.sql`, `401` on unauth `404`/`405`, JSON spoofing. |
+| `TestBookingMailDelivery`, `TestBookingHTTPAndRPCMailDelivery` | [mail_test.go](integration/mail_test.go) | Booking 3-branch mail source, `cmd/mail-recover` smoke, HTTP/RPC cross-transport mail delivery. |
 | `TestBookingAdoption` | [booking_delivery_test.go](../../tests/adoption/booking_delivery_test.go) | Independent module build/run of copied base and mail binaries. |

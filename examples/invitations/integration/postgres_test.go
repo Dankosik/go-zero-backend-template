@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -63,7 +65,7 @@ func (tr *invitationTrace) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, q pgx
 func TestInvitationsDatabase(t *testing.T) {
 	site := newSite(t)
 	logs := logtest.NewCollector(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	base := site.App
 	cfg := base.Config()
@@ -468,5 +470,364 @@ func TestInvitationsDatabase(t *testing.T) {
 		if !found {
 			t.Errorf("missing pool diagnostic %+v", want)
 		}
+	}
+
+	t.Run("ownership", func(t *testing.T) {
+		newSingleSlot := func(t *testing.T, cfg postgres.Config, tr pgx.QueryTracer) *pgxpool.Pool {
+			t.Helper()
+			cfg.MaxConns = 1
+			basePool, err := postgres.NewPool(ctx, "invitations", cfg)
+			check(t, err)
+			pCfg := basePool.Config()
+			basePool.Close()
+			pCfg.ConnConfig.Tracer = tr
+			pool, err := pgxpool.NewWithConfig(ctx, pCfg)
+			check(t, err)
+			t.Cleanup(pool.Close)
+			return pool
+		}
+		seedMember := func(t *testing.T) svc.Actor {
+			t.Helper()
+			a := svc.Actor{TenantID: uuid.New().String(), PrincipalID: uuid.New().String()}
+			_, err := site.Admin.Exec(ctx, `INSERT INTO app.team_members (team_id, account_id, active, can_invite, can_read_invitations)
+				VALUES ($1, $2, true, true, true)`, a.TenantID, a.PrincipalID)
+			check(t, err)
+			return a
+		}
+
+		t.Run("lookupPanicReleasesSlot", func(t *testing.T) {
+			member := seedMember(t)
+			tr := &ownershipTracer{}
+			cfg := site.Cluster.Config("invitations_app")
+			cfg.MaxConns = 1
+			basePool, err := postgres.NewPool(ctx, "invitations", cfg)
+			check(t, err)
+			pCfg := basePool.Config()
+			basePool.Close()
+			pCfg.ConnConfig.Tracer = tr
+			pool, err := pgxpool.NewWithConfig(ctx, pCfg)
+			check(t, err)
+
+			invOwn := svc.Invitations{DB: pool}
+			key := uuid.New().String()
+			_, _, err = invOwn.Create(ctx, member, key, "panic-release@example.test")
+			check(t, err)
+
+			tr.mu.Lock()
+			tr.panicOnLookup = true
+			tr.mu.Unlock()
+			var caught any
+			func() {
+				defer func() { caught = recover() }()
+				_, _, _ = invOwn.Create(ctx, member, key, "panic-release@example.test")
+			}()
+			if caught == nil {
+				pool.Close()
+				t.Fatal("expected tracer-induced panic during lookup")
+			}
+			if leaked := pool.Stat().AcquiredConns(); leaked != 0 {
+				t.Fatalf("lookup panic leaked %d pool connections", leaked)
+			}
+			follow, out, err := invOwn.Create(ctx, member, uuid.New().String(), "after-panic@example.test")
+			if err != nil || follow.ID == "" || out != idempotency.OutcomeCreated {
+				t.Fatalf("follow-up Create after lookup panic failed: (%+v, %q, %v)", follow, out, err)
+			}
+			closed := make(chan struct{})
+			go func() {
+				pool.Close()
+				close(closed)
+			}()
+			select {
+			case <-closed:
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("pool.Close hung after lookup panic")
+			}
+		})
+
+		t.Run("singleAcquireHandoffAndContention", func(t *testing.T) {
+			member := seedMember(t)
+			pool := newSingleSlot(t, site.Cluster.Config("invitations_app"), nil)
+			invOwn := svc.Invitations{DB: pool}
+			before := pool.Stat().AcquireCount()
+			got, out, err := invOwn.Create(ctx, member, uuid.New().String(), "single-acq@example.test")
+			check(t, err)
+			if got.ID == "" || out != idempotency.OutcomeCreated {
+				t.Fatalf("unexpected fresh Create result: (%+v, %q)", got, out)
+			}
+			if delta := pool.Stat().AcquireCount() - before; delta != 1 {
+				t.Fatalf("fresh Create acquired %d times, want 1", delta)
+			}
+
+			hold, release := context.WithCancel(ctx)
+			defer release()
+			var stealDone chan error
+			var contended *pgxpool.Pool
+			tr := &ownershipTracer{
+				onLookupMiss: func() {
+					stealDone = make(chan error, 1)
+					go func() {
+						c, err := contended.Acquire(ctx)
+						if err == nil {
+							<-hold.Done()
+							c.Release()
+						}
+						stealDone <- err
+					}()
+				},
+			}
+			contended = newSingleSlot(t, site.Cluster.Config("invitations_app"), tr)
+			got2, out2, err2 := (svc.Invitations{DB: contended}).Create(ctx, member, uuid.New().String(), "handoff-contended@example.test")
+			release()
+			if stealDone == nil {
+				t.Fatalf("Create returned before the lookup miss hook ran: %v", err2)
+			}
+			check(t, <-stealDone)
+			if err2 != nil || got2.ID == "" || out2 != idempotency.OutcomeCreated || contended.Stat().AcquireCount() != 2 || contended.Stat().AcquiredConns() != 0 {
+				t.Fatalf("contended Create failed: (%+v, %q, %v) acquires=%d leaked=%d", got2, out2, err2, contended.Stat().AcquireCount(), contended.Stat().AcquiredConns())
+			}
+		})
+
+		t.Run("busyCancelAbortAndLostCommit", func(t *testing.T) {
+			member := seedMember(t)
+			pool := newSingleSlot(t, site.Cluster.Config("invitations_app"), nil)
+			invOwn := svc.Invitations{DB: pool}
+
+			held, err := pool.Acquire(ctx)
+			check(t, err)
+			busyKey := uuid.New().String()
+			busyRef := idempotency.Scope{TenantID: member.TenantID, PrincipalID: member.PrincipalID, Operation: string(svc.CreateInvitation), Key: busyKey}.Ref()
+			beforeBusy := logs.String()
+			_, _, busyErr := invOwn.Create(ctx, member, busyKey, "busy@example.test")
+			if !errors.Is(busyErr, svc.ErrDependencyUnavailable) || errors.Is(busyErr, svc.ErrDependencyTimeout) {
+				held.Release()
+				t.Fatalf("busy pool returned %v, want ErrDependencyUnavailable only", busyErr)
+			}
+			var busyFound bool
+			for line := range strings.Lines(strings.TrimPrefix(logs.String(), beforeBusy)) {
+				var ev struct {
+					Content string `json:"content"`
+					Phase   string `json:"phase"`
+					Outcome string `json:"outcome"`
+					Cause   string `json:"cause"`
+					OpRef   string `json:"op_ref"`
+				}
+				if json.Unmarshal([]byte(line), &ev) == nil && ev.Content == "invitations postgres" && ev.OpRef == busyRef &&
+					ev.Phase == "acquire" && ev.Outcome == "unavailable" && ev.Cause == "deadline" {
+					busyFound = true
+					break
+				}
+			}
+			if !busyFound {
+				held.Release()
+				t.Fatalf("missing busy pool acquire/unavailable/deadline event for %s", busyRef)
+			}
+
+			cancelCtx, stopCancel := context.WithCancel(ctx)
+			time.AfterFunc(15*time.Millisecond, stopCancel)
+			_, _, cancelErr := invOwn.Create(cancelCtx, member, uuid.New().String(), "cancel@example.test")
+			stopCancel()
+			held.Release()
+			if !errors.Is(cancelErr, context.Canceled) || pool.Stat().AcquiredConns() != 0 {
+				t.Fatalf("canceled acquire returned %v acquired=%d", cancelErr, pool.Stat().AcquiredConns())
+			}
+
+			_, err = site.Admin.Exec(ctx, `CREATE FUNCTION app.b1_inv_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					IF NEW.email = 'sql-fail@example.test' THEN
+						RAISE EXCEPTION 'synthetic sql lock failure' USING ERRCODE = '55P03';
+					END IF;
+					IF NEW.email = 'commit-abort@example.test' THEN
+						RAISE EXCEPTION 'synthetic commit abort' USING ERRCODE = '40001';
+					END IF;
+					RETURN NEW;
+				END; $$;
+				CREATE TRIGGER b1_inv_sql BEFORE INSERT ON app.invitations FOR EACH ROW
+					WHEN (NEW.email = 'sql-fail@example.test') EXECUTE FUNCTION app.b1_inv_fault();
+				CREATE CONSTRAINT TRIGGER b1_inv_abort AFTER INSERT ON app.invitations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+					WHEN (NEW.email = 'commit-abort@example.test') EXECUTE FUNCTION app.b1_inv_fault()`)
+			check(t, err)
+			t.Cleanup(func() {
+				_, _ = site.Admin.Exec(context.Background(), `DROP TRIGGER IF EXISTS b1_inv_sql ON app.invitations;
+					DROP TRIGGER IF EXISTS b1_inv_abort ON app.invitations;
+					DROP FUNCTION IF EXISTS app.b1_inv_fault()`)
+			})
+
+			sqlKey := uuid.New().String()
+			if _, _, err := invOwn.Create(ctx, member, sqlKey, "sql-fail@example.test"); !errors.Is(err, svc.ErrDependencyUnavailable) {
+				t.Fatalf("SQL 55P03 returned %v, want ErrDependencyUnavailable", err)
+			}
+			abortKey := uuid.New().String()
+			if _, _, err := invOwn.Create(ctx, member, abortKey, "commit-abort@example.test"); !errors.Is(err, postgres.ErrCommitAborted) {
+				t.Fatalf("commit 40001 returned %v, want ErrCommitAborted", err)
+			}
+			var leakedRows int
+			check(t, site.Admin.QueryRow(ctx, `SELECT count(*) FROM app.request_receipt WHERE idempotency_key IN ($1,$2)`, sqlKey, abortKey).Scan(&leakedRows))
+			if leakedRows != 0 || pool.Stat().AcquiredConns() != 0 {
+				t.Fatalf("aborted writes left rows=%d acquired=%d", leakedRows, pool.Stat().AcquiredConns())
+			}
+			_, err = site.Admin.Exec(ctx, `DROP TRIGGER b1_inv_abort ON app.invitations`)
+			check(t, err)
+			retried, out, err := invOwn.Create(ctx, member, abortKey, "commit-abort@example.test")
+			if err != nil || retried.ID == "" || out != idempotency.OutcomeCreated {
+				t.Fatalf("retry after confirmed abort failed: (%+v, %q, %v)", retried, out, err)
+			}
+
+			gate := site.Cluster.Gate(t, "invitations_app")
+			defer gate.Drop()
+			gatedPool := newSingleSlot(t, gate.Config, &ownershipTracer{commitHook: gate.Hold})
+			lostKey := uuid.New().String()
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := (svc.Invitations{DB: gatedPool}).Create(ctx, member, lostKey, "lost-commit@example.test")
+				done <- err
+			}()
+			gate.Wait(t)
+			var committedID string
+			check(t, site.Admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, lostKey).Scan(&committedID))
+			gate.Drop()
+			if err := <-done; !errors.Is(err, postgres.ErrCommitUnknown) {
+				t.Fatalf("lost commit returned %v, want ErrCommitUnknown", err)
+			}
+			waitInvPoolIdle(t, gatedPool)
+			recovered, recOut, err := invOwn.Create(ctx, member, lostKey, "lost-commit@example.test")
+			if err != nil || recovered.ID != committedID || recOut != idempotency.OutcomeReplayed {
+				t.Fatalf("replay after lost commit got (%+v, %q, %v), want id=%s replayed", recovered, recOut, err, committedID)
+			}
+		})
+
+		t.Run("revocationBetweenLookupAndWrite", func(t *testing.T) {
+			member := seedMember(t)
+			revoked := make(chan struct{})
+			tr := &ownershipTracer{
+				onLookupMiss: func() {
+					_, err := site.Admin.Exec(ctx, `UPDATE app.team_members SET can_invite=false WHERE team_id=$1 AND account_id=$2`,
+						member.TenantID, member.PrincipalID)
+					if err == nil {
+						close(revoked)
+					}
+				},
+			}
+			pool := newSingleSlot(t, site.Cluster.Config("invitations_app"), tr)
+			got, _, err := (svc.Invitations{DB: pool}).Create(ctx, member, uuid.New().String(), "revoked-between@example.test")
+			select {
+			case <-revoked:
+			default:
+				t.Fatal("revocation hook between lookup and write did not run")
+			}
+			if !errors.Is(err, svc.ErrForbidden) || got.ID != "" {
+				t.Fatalf("revoked write returned (%+v, %v), want ErrForbidden", got, err)
+			}
+			var rows int
+			check(t, site.Admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM app.invitations WHERE team_id=$1) + (SELECT count(*) FROM app.request_receipt WHERE tenant_id=$1)`, member.TenantID).Scan(&rows))
+			if rows != 0 || pool.Stat().AcquiredConns() != 0 {
+				t.Fatalf("revoked write left rows=%d acquired=%d", rows, pool.Stat().AcquiredConns())
+			}
+		})
+
+		t.Run("afterConnectTargetAndClosedPool", func(t *testing.T) {
+			member := seedMember(t)
+			cfg := site.Cluster.Config("invitations_app")
+			cfg.MaxConns = 1
+			basePool, err := postgres.NewPool(ctx, "invitations", cfg)
+			check(t, err)
+			pCfg := basePool.Config()
+			basePool.Close()
+			pCfg.AfterConnect = func(context.Context, *pgx.Conn) error { return postgres.ErrTarget }
+			targetPool, err := pgxpool.NewWithConfig(ctx, pCfg)
+			check(t, err)
+			defer targetPool.Close()
+
+			_, _, targetErr := (svc.Invitations{DB: targetPool}).Create(ctx, member, uuid.New().String(), "target-fail@example.test")
+			if !errors.Is(targetErr, svc.ErrDependencyUnavailable) || svc.OperationOutcome(targetErr) != "unavailable" {
+				t.Fatalf("AfterConnect ErrTarget returned (%v, outcome=%q), want ErrDependencyUnavailable/unavailable", targetErr, svc.OperationOutcome(targetErr))
+			}
+
+			closedPool := newSingleSlot(t, site.Cluster.Config("invitations_app"), nil)
+			closedPool.Close()
+			_, _, closedErr := (svc.Invitations{DB: closedPool}).Create(ctx, member, uuid.New().String(), "closed-pool@example.test")
+			if !errors.Is(closedErr, svc.ErrDependencyUnavailable) || svc.OperationOutcome(closedErr) != "unavailable" {
+				t.Fatalf("closed pool Create returned (%v, outcome=%q), want ErrDependencyUnavailable/unavailable", closedErr, svc.OperationOutcome(closedErr))
+			}
+		})
+
+		t.Run("acquireDiagnosticPanicReleasesSlot", func(t *testing.T) {
+			cfg := site.Cluster.Config("invitations_app")
+			cfg.MaxConns = 1
+			pool, err := postgres.NewPool(ctx, "invitations", cfg)
+			check(t, err)
+			observer := postgres.Observer{Pool: pool, Message: "invitations postgres"}
+			var caught any
+			func() {
+				defer logx.SetWriter(logx.Reset())
+				logx.SetWriter(logx.NewWriter(panickingLogWriter{}))
+				defer func() { caught = recover() }()
+				conn, err := observer.Acquire(ctx, time.Second, 0)
+				check(t, err)
+				conn.Release()
+			}()
+			if got := pool.Stat().AcquiredConns(); got != 0 {
+				t.Fatalf("acquire diagnostic panic leaked %d connections", got)
+			}
+			defer pool.Close()
+			if caught != "synthetic_log_panic" {
+				t.Fatalf("unexpected panic from acquire diagnostic: %v", caught)
+			}
+			check(t, pool.Ping(ctx))
+		})
+	})
+}
+
+type panickingLogWriter struct{}
+
+func (panickingLogWriter) Write([]byte) (int, error) {
+	panic("synthetic_log_panic")
+}
+
+type ownershipTracer struct {
+	mu            sync.Mutex
+	onLookupMiss  func()
+	panicOnLookup bool
+	commitHook    func()
+	missFired     bool
+}
+
+func (tr *ownershipTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.EqualFold(q.SQL, "commit") {
+		tr.mu.Lock()
+		fn := tr.commitHook
+		tr.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	}
+	return ctx
+}
+
+func (tr *ownershipTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, q pgx.TraceQueryEndData) {
+	if q.Err != nil || !q.CommandTag.Select() {
+		return
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.panicOnLookup && q.CommandTag.RowsAffected() == 1 {
+		tr.panicOnLookup = false
+		panic("synthetic_tracer_lookup_panic")
+	}
+	if q.CommandTag.RowsAffected() == 0 && tr.onLookupMiss != nil && !tr.missFired {
+		tr.missFired = true
+		fn := tr.onLookupMiss
+		tr.onLookupMiss = nil
+		fn()
+	}
+}
+
+func waitInvPoolIdle(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for pool.Stat().AcquiredConns() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := pool.Stat().AcquiredConns(); got != 0 {
+		t.Fatalf("pool leaked %d acquired connections", got)
 	}
 }

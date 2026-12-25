@@ -61,12 +61,11 @@ func TestCloseClients(t *testing.T) {
 			t.Fatalf("close returned while the database lease was active (success=%t)", err == nil)
 		default:
 		}
-		next, err := pool.Acquire(ctx)
-		if err != nil {
-			return struct{}{}, nil
+		if next, acquireErr := pool.Acquire(ctx); acquireErr == nil {
+			next.Release()
+			return struct{}{}, pending
 		}
-		next.Release()
-		return struct{}{}, pending
+		return struct{}{}, nil
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Millisecond)), backoff.WithMaxElapsedTime(0))
 	if err != nil || ctx.Err() != nil {
 		t.Fatal("database pool did not close admission")
