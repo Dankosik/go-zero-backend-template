@@ -56,6 +56,7 @@ func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
 	if err := server.Serve(ctx); err != nil {
 		return err
 	}
+	svcCtx.Preview.Wait()
 	slog.Info("notes shutdown", slog.String("phase", "users_done"))
 	return nil
 }

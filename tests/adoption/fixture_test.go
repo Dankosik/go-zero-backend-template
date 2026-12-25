@@ -47,7 +47,6 @@ type notesYAMLConfig struct {
 	MaxBytes        int64                `yaml:"MaxBytes"`
 	Postgres        *servicePostgresYAML `yaml:"Postgres,omitempty"`
 	Cache           *notesCacheYAML      `yaml:"Cache,omitempty"`
-	TrustedClock    bool                 `yaml:"TrustedClock,omitempty"`
 	ImmutableSource bool                 `yaml:"ImmutableSource,omitempty"`
 }
 
@@ -106,7 +105,6 @@ func (l *lab) configure(t *testing.T, c composition) {
 	}
 	if !c.Cache {
 		cfg.Cache = nil
-		cfg.TrustedClock = false
 	}
 	l.configPath = l.scratch + "/notes.yaml"
 	writeNotesConfig(t, l.configPath, cfg)

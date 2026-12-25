@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/redis/go-redis/v9"
+	goredis "github.com/redis/go-redis/v9"
 
-	display "example.com/backend/internal/platform/redis"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/redis"
+	local "example.com/backend/internal/platform/runtime"
 )
 
 func TestCloseClients(t *testing.T) {
@@ -23,10 +23,10 @@ func TestCloseClients(t *testing.T) {
 	}
 	invalid := c
 	cacheConfig := *c.Cache
-	cacheConfig.User = c.Postgres.User
+	cacheConfig.User = "Invalid Role"
 	invalid.Cache = &cacheConfig
-	if partial, err := NewServiceContext(invalid, 1, 7, func() bool { return true }); !errors.Is(err, display.ErrConfig) || partial != nil {
-		t.Fatal("expected cache setup to reject the database login")
+	if partial, err := NewServiceContext(invalid, 1, 7, func() bool { return true }); !errors.Is(err, redis.ErrConfig) || partial != nil {
+		t.Fatal("expected cache setup to reject an invalid cache role")
 	}
 	s, err := NewServiceContext(c, 1, 7, func() bool { return true })
 	if err != nil {
@@ -56,7 +56,7 @@ func TestCloseClients(t *testing.T) {
 		t.Fatal("cache setup failure left an open application connection")
 	}
 	const key = "local:notes:display:closing"
-	if err := cache.Get(ctx, key).Err(); !errors.Is(err, redis.Nil) {
+	if err := cache.Get(ctx, key).Err(); !errors.Is(err, goredis.Nil) {
 		t.Fatal("expected an authenticated miss before close")
 	}
 	lease, err := pool.Acquire(ctx)
@@ -87,7 +87,7 @@ func TestCloseClients(t *testing.T) {
 	if err != nil || ctx.Err() != nil {
 		t.Fatal("database pool did not close admission")
 	}
-	if err := cache.Get(ctx, key).Err(); !errors.Is(err, redis.ErrClosed) {
+	if err := cache.Get(ctx, key).Err(); !errors.Is(err, goredis.ErrClosed) {
 		t.Fatal("cache client still usable after pool admission closed")
 	}
 	var alive bool

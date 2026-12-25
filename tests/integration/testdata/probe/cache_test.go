@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/x509"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net"
@@ -36,7 +35,7 @@ func cacheConfig() cache.Config {
 
 func openCache(t *testing.T, cfg cache.Config) *redis.Client {
 	t.Helper()
-	c, err := cache.NewClient("notes", cfg)
+	c, err := cache.NewClient(cfg)
 	if err != nil {
 		t.Fatal("cache configuration rejected")
 	}
@@ -204,7 +203,7 @@ func TestDisplay(t *testing.T) {
 		t.Fatal("missing cached display")
 	}
 	ttl, err := op.PTTL(ctx, key(1)).Result()
-	if err != nil || ttl <= 0 || ttl > 1949*time.Millisecond {
+	if err != nil || ttl <= 0 || ttl > 2*time.Second {
 		t.Fatal("missing bounded fill")
 	}
 	execSQL(t, observer, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
@@ -218,8 +217,7 @@ func TestDisplay(t *testing.T) {
 	if reads(t, observer) != 1 {
 		t.Fatal("cache hit entered SQL")
 	}
-	stale := fmt.Sprintf(`{"format":1,"key":%q,"sampled_before_ms":%d,"value":{"id":1,"space_id":1,"visibility":"public","locale":"ru","revision":1,"title":"wrong"}}`, key(1), time.Now().UnixMilli()-1949)
-	for _, value := range []string{"", probe.Marker, stale} {
+	for _, value := range []string{"", probe.Marker, `{"id":1,"title":"","revision":0}`, `{"id":99,"title":"wrong","revision":1}`, `{"id":1,"title":"wrong","revision":1,"extra":true}`} {
 		if op.Set(ctx, key(1), value, time.Minute).Err() != nil {
 			t.Fatal("fixture SET failed")
 		}
@@ -230,9 +228,8 @@ func TestDisplay(t *testing.T) {
 		}
 		request(ctx, replica, display, item(1)).expect(t, 200, representation(1))
 		if reads(t, observer) != before+1 {
-			t.Fatal("invalid or stale entry was not repaired into a warm cache hit")
+			t.Fatal("invalid entry was not repaired into a warm cache hit")
 		}
-		time.Sleep(55 * time.Millisecond)
 	}
 	body := change(1, 1, 100, "revised")
 	request(ctx, replica, rename, body).expect(t, 200, `{"revision":2}`)
@@ -283,8 +280,7 @@ func TestRevoked(t *testing.T) {
 	}
 	resp.Body.Close()
 	op := operator(t)
-	dto := fmt.Sprintf(`{"format":1,"key":%q,"sampled_before_ms":%d,"value":{"id":1,"space_id":1,"visibility":"public","locale":"ru","revision":2,"title":"revised"}}`, key(1), time.Now().UnixMilli())
-	if op.Set(t.Context(), key(1), dto, time.Minute).Err() != nil {
+	if op.Set(t.Context(), key(1), `{"id":1,"title":"revised","revision":2}`, time.Minute).Err() != nil {
 		t.Fatal("missing warm denial control")
 	}
 	request(t.Context(), api, display, item(1)).expect(t, 403, "forbidden")
@@ -298,6 +294,10 @@ func TestCacheWriteFailure(t *testing.T) {
 	old, err := op.Get(ctx, key(75)).Result()
 	if err != nil {
 		t.Fatal("missing initial fill")
+	}
+	pttl, err := op.PTTL(ctx, key(75)).Result()
+	if err != nil || pttl <= 0 || pttl > 2*time.Second {
+		t.Fatal("initial fill lacked bounded TTL")
 	}
 	if op.Do(ctx, "ACL", "SETUSER", "notes_display", "-del", "-set").Err() != nil {
 		t.Fatal("could not withhold cache writes")
@@ -315,19 +315,10 @@ func TestCacheWriteFailure(t *testing.T) {
 	if got, err := op.Get(ctx, key(75)).Result(); err != nil || got != old {
 		t.Fatal("expected a retained old snapshot after denied DEL")
 	}
-	if ok, err := op.Expire(ctx, key(75), time.Minute).Result(); err != nil || !ok {
-		t.Fatal("could not retain old entry for the age test")
-	}
-	var record struct {
-		Sample int64 `json:"sampled_before_ms"`
-	}
-	if json.Unmarshal([]byte(old), &record) != nil || record.Sample <= 0 {
-		t.Fatal("expected original sample")
-	}
-	time.Sleep(time.Until(time.UnixMilli(record.Sample + 1949)))
+	time.Sleep(pttl + 50*time.Millisecond)
 	request(ctx, api, display, item(75)).expect(t, 200, `{"title":"owner","revision":2}`)
-	if value, err := op.Get(ctx, key(75)).Result(); err != nil || value != old {
-		t.Fatal("expected denied SET")
+	if exists, err := op.Exists(ctx, key(75)).Result(); err != nil || exists != 0 {
+		t.Fatal("expected denied SET after TTL expiry")
 	}
 	request(ctx, replica, rename, req).expect(t, 200, `{"revision":2}`)
 	entries, err := op.Do(ctx, "ACL", "LOG", 10).Slice()

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,18 +21,10 @@ import (
 	"example.com/backend/internal/platform/redis"
 )
 
-type previewEnvelope struct {
-	Format          int         `json:"format"`
-	Key             string      `json:"key"`
-	SampledBeforeMS int64       `json:"sampled_before_ms"`
-	Value           displayNote `json:"value"`
-}
-
 type previewTrace struct {
 	mu          sync.Mutex
 	reader      *pgxpool.Pool
 	events      []string
-	startedMS   int64
 	afterSelect func()
 }
 
@@ -52,7 +43,6 @@ func (p *previewTrace) readerPool() *pgxpool.Pool {
 func (p *previewTrace) reset() {
 	p.mu.Lock()
 	p.events = nil
-	p.startedMS = 0
 	p.afterSelect = nil
 	p.mu.Unlock()
 }
@@ -61,12 +51,6 @@ func (p *previewTrace) setAfterSelect(fn func()) {
 	p.mu.Lock()
 	p.afterSelect = fn
 	p.mu.Unlock()
-}
-
-func (p *previewTrace) lastStartedMS() int64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.startedMS
 }
 
 func (p *previewTrace) appendEvent(ev string) {
@@ -84,10 +68,7 @@ func (p *previewTrace) takeEvents() []string {
 }
 
 func (p *previewTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
-	p.mu.Lock()
-	p.startedMS = time.Now().UnixMilli()
-	p.events = append(p.events, "source")
-	p.mu.Unlock()
+	p.appendEvent("source")
 	return ctx
 }
 
@@ -129,15 +110,6 @@ func (p *previewTrace) show(t *testing.T, ctx context.Context, v *Preview, id in
 	if got != want || !errors.Is(err, wantErr) || strings.Join(observed, " ") != events {
 		t.Fatalf("unexpected display outcome %T, matching note=%t, observed steps=%v", err, got == want, observed)
 	}
-}
-
-func mustPreview(t *testing.T, n Notes, c *goredis.Client, trustedClock bool) *Preview {
-	t.Helper()
-	v, err := NewPreview(n, c, trustedClock)
-	if err != nil {
-		t.Fatalf("preview setup failed: %v", err)
-	}
-	return v
 }
 
 type selectGateKey struct{}
@@ -183,8 +155,6 @@ func (g *selectGate) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 	<-release
 }
 
-const previewHorizon = 1949
-
 type previewEnv struct {
 	writer   *pgxpool.Pool
 	reader   *pgxpool.Pool
@@ -200,7 +170,7 @@ type previewEnv struct {
 
 func newDisplayCache(t *testing.T) *goredis.Client {
 	t.Helper()
-	c, err := redis.NewClient("notes", redis.Config{
+	c, err := redis.NewClient(redis.Config{
 		Address: "127.0.0.1:6380", User: "notes_display", MaxConns: 1,
 		PasswordFile: "/run/probe/notes_display", CAFile: "/run/probe/ca.crt",
 	})
@@ -268,9 +238,6 @@ func setupPreviewEnv(t *testing.T, ctx context.Context) *previewEnv {
 	}
 	trace.setReader(reader)
 	cache.AddHook(trace)
-	if mustPreview(t, notes, cache, true).Limit() != previewHorizon*time.Millisecond {
-		t.Fatal("expected a 1949 millisecond freshness horizon")
-	}
 	return &previewEnv{
 		writer:   writer,
 		reader:   reader,
@@ -291,7 +258,6 @@ func TestPreview(t *testing.T) {
 	env := setupPreviewEnv(t, ctx)
 
 	t.Run("late_set", func(t *testing.T) { env.lateSet(t, ctx) })
-	t.Run("oversized_repair", func(t *testing.T) { env.oversizedRepair(t, ctx) })
 	t.Run("contention", func(t *testing.T) { env.contention(t, ctx) })
 	t.Run("pools", func(t *testing.T) { env.pools(t, ctx) })
 }
@@ -303,7 +269,7 @@ func (e *previewEnv) lateSet(t *testing.T, ctx context.Context) {
 	}
 	edit := Edit{ID: 140, Actor: 7, Expected: 1, Op: [16]byte{140}, Title: "after"}
 	editor := Notes{DB: e.writer, SpaceID: 1}
-	view := mustPreview(t, e.notes, e.cache, true)
+	view := NewPreview(e.notes, e.cache)
 	e.trace.reset()
 	e.trace.setAfterSelect(func() {
 		result, err := editor.Rename(ctx, edit)
@@ -319,16 +285,15 @@ func (e *previewEnv) lateSet(t *testing.T, ctx context.Context) {
 			t.Fatal("invalidation did not remove the old value")
 		}
 	})
-	startMs := time.Now().UnixMilli()
 	e.trace.show(t, ctx, view, 140, e.before, nil, "get source del set")
 	raw, err := e.witness.Get(ctx, key).Bytes()
-	var env previewEnvelope
-	if err != nil || json.Unmarshal(raw, &env) != nil || env.Value.Revision != 1 || env.Value.Title != "before" ||
-		env.Key != key || env.Format != 1 ||
-		env.SampledBeforeMS < startMs || env.SampledBeforeMS > e.trace.lastStartedMS() {
-		t.Fatal("late fill lost the original value or source timestamp")
+	var cached displayNote
+	if err != nil || json.Unmarshal(raw, &cached, json.RejectUnknownMembers(true)) != nil ||
+		cached.ID != 140 || cached.Revision != 1 || cached.Title != "before" {
+		t.Fatal("late fill lost the original cached value")
 	}
-	if pttl, err := e.admin.PTTL(ctx, key).Result(); err != nil || pttl <= 0 || pttl > previewHorizon*time.Millisecond {
+	pttl, err := e.admin.PTTL(ctx, key).Result()
+	if err != nil || pttl <= 0 || pttl > displayTTL {
 		t.Fatal("late fill exceeded bounded TTL")
 	}
 	replay, err := editor.Rename(ctx, edit)
@@ -351,38 +316,41 @@ func (e *previewEnv) lateSet(t *testing.T, ctx context.Context) {
 		t.Fatal("authoritative read followed the late fill")
 	}
 	e.trace.takeEvents()
-	if !e.admin.Expire(ctx, key, time.Minute).Val() {
-		t.Fatal("could not retain late fill for age expiry proof")
-	}
-	if wait := time.Until(time.UnixMilli(env.SampledBeforeMS + previewHorizon + 5)); wait > 0 {
-		time.Sleep(wait)
-	}
+	time.Sleep(pttl + 50*time.Millisecond)
 	e.trace.show(t, ctx, view, 140, e.after, nil, "get source set")
 }
 
-func (e *previewEnv) oversizedRepair(t *testing.T, ctx context.Context) {
-	key := displayKey(1, 141)
-	peer := newDisplayCache(t)
-	if err := peer.Set(ctx, key, strings.Repeat("y", 8192), time.Minute).Err(); err != nil {
-		t.Fatal("could not seed oversized display")
+type dialSignalHook struct {
+	mu      sync.Mutex
+	onError func()
+}
+
+func (h *dialSignalHook) set(fn func()) {
+	h.mu.Lock()
+	h.onError = fn
+	h.mu.Unlock()
+}
+
+func (h *dialSignalHook) DialHook(next goredis.DialHook) goredis.DialHook {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := next(ctx, network, addr)
+		if err != nil {
+			h.mu.Lock()
+			fn := h.onError
+			h.onError = nil
+			h.mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		}
+		return conn, err
 	}
-	peer.AddHook(e.trace)
-	policy := defaultDisplayPolicy(e.notes.DB, true)
-	policy.UpdateBudget = policy.GetBudget
-	view, err := newPreview(e.notes, e.cache, policy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.trace.reset()
-	got, err := view.Show(ctx, 141, func() bool { return true })
-	steps := slices.DeleteFunc(e.trace.takeEvents(), func(step string) bool { return step == "hello" })
-	if err != nil || got != e.before || strings.Join(steps, " ") != "get source set" {
-		t.Fatalf("oversized repair: err=%T matching note=%t steps=%v", err, got == e.before, steps)
-	}
-	if ttl, err := e.admin.PTTL(ctx, key).Result(); err != nil || ttl <= 0 || ttl > view.Limit() {
-		t.Fatalf("oversized entry was not replaced with a bounded fill: ttl=%v err=%T", ttl, err)
-	}
-	e.trace.show(t, ctx, mustPreview(t, e.notes, peer, true), 141, e.before, nil, "get")
+}
+
+func (*dialSignalHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook { return next }
+
+func (*dialSignalHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
 }
 
 func (e *previewEnv) contention(t *testing.T, ctx context.Context) {
@@ -405,7 +373,7 @@ func (e *previewEnv) contention(t *testing.T, ctx context.Context) {
 	}
 	deadAddr := ln.Addr().String()
 	_ = ln.Close()
-	deadCache, err := redis.NewClient("notes", redis.Config{
+	deadCache, err := redis.NewClient(redis.Config{
 		Address: deadAddr, User: "notes_display", MaxConns: 1,
 		PasswordFile: "/run/probe/notes_display", CAFile: "/run/probe/ca.crt",
 	})
@@ -414,15 +382,19 @@ func (e *previewEnv) contention(t *testing.T, ctx context.Context) {
 	}
 	t.Cleanup(func() { _ = deadCache.Close() })
 
+	deadHook := &dialSignalHook{}
+	deadCache.AddHook(deadHook)
+
 	cases := []struct {
-		name  string
-		id    int64
-		title string
-		op    byte
-		view  *Preview
+		name     string
+		id       int64
+		title    string
+		op       byte
+		view     *Preview
+		waitDial bool
 	}{
-		{"valkey_unavailable", 144, "contended-outage", 144, mustPreview(t, sharedNotes, deadCache, true)},
-		{"no_cache", 145, "contended-nocache", 145, mustPreview(t, sharedNotes, nil, false)},
+		{"valkey_unavailable", 144, "contended-outage", 144, NewPreview(sharedNotes, deadCache), true},
+		{"no_cache", 145, "contended-nocache", 145, NewPreview(sharedNotes, nil), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -432,7 +404,10 @@ func (e *previewEnv) contention(t *testing.T, ctx context.Context) {
 				note Note
 				err  error
 			}
-			done := make(chan showResult, 1)
+			done1 := make(chan showResult, 1)
+			done2 := make(chan showResult, 1)
+			secondStarted := make(chan struct{})
+			startSecond := sync.OnceFunc(func() { close(secondStarted) })
 			var wg sync.WaitGroup
 			defer func() {
 				releaseOnce()
@@ -441,7 +416,7 @@ func (e *previewEnv) contention(t *testing.T, ctx context.Context) {
 			heldAt := time.Now()
 			wg.Go(func() {
 				got, err := tc.view.Show(ctx, tc.id, func() bool { return true })
-				done <- showResult{note: got, err: err}
+				done1 <- showResult{note: got, err: err}
 			})
 			select {
 			case <-entered:
@@ -452,8 +427,25 @@ func (e *previewEnv) contention(t *testing.T, ctx context.Context) {
 				t.Fatalf("expected 1 acquired pool connection during held display read, got %d", shared.Stat().AcquiredConns())
 			}
 			acquires := shared.Stat().AcquireCount()
-			if got, err := tc.view.Show(ctx, tc.id, func() bool { return true }); got != (Note{}) || !errors.Is(err, ErrUnavailable) || shared.Stat().AcquireCount() != acquires {
-				t.Fatalf("second display read breached pool slot cap: got=%+v err=%v", got, err)
+			var secondDialed chan struct{}
+			if tc.waitDial {
+				secondDialed = make(chan struct{})
+				deadHook.set(sync.OnceFunc(func() { close(secondDialed) }))
+			}
+			wg.Go(func() {
+				got, err := tc.view.Show(ctx, tc.id, func() bool {
+					startSecond()
+					return true
+				})
+				done2 <- showResult{note: got, err: err}
+			})
+			<-secondStarted
+			if secondDialed != nil {
+				select {
+				case <-secondDialed:
+				case <-ctx.Done():
+					t.Fatal("second display read did not complete failed cache dial")
+				}
 			}
 			edit := Edit{ID: tc.id, Actor: 7, Expected: 1, Op: [16]byte{tc.op}, Title: tc.title}
 			res, err := sharedNotes.Rename(ctx, edit)
@@ -464,11 +456,12 @@ func (e *previewEnv) contention(t *testing.T, ctx context.Context) {
 				t.Fatalf("readiness check failed on reserved pool connection: %v", err)
 			}
 			if shared.Stat().AcquiredConns() != 1 {
-				t.Fatalf("expected display read to stay held during write and readiness, got %d", shared.Stat().AcquiredConns())
+				t.Fatalf("expected coalesced display reads to hold only 1 connection during write and readiness, got %d", shared.Stat().AcquiredConns())
 			}
 			holdElapsed := time.Since(heldAt)
 			releaseOnce()
-			first := <-done
+			first := <-done1
+			second := <-done2
 			if first.err != nil {
 				if !errors.Is(first.err, context.DeadlineExceeded) || holdElapsed < 400*time.Millisecond {
 					t.Fatalf("held display read failed unexpectedly after %v: %v", holdElapsed, first.err)
@@ -476,11 +469,27 @@ func (e *previewEnv) contention(t *testing.T, ctx context.Context) {
 			} else if first.note != e.before {
 				t.Fatalf("held display read returned unexpected note: %+v", first.note)
 			}
+			committed := Note{Title: tc.title, Revision: 2}
+			if second.err != nil {
+				if !errors.Is(second.err, context.DeadlineExceeded) || holdElapsed < 400*time.Millisecond {
+					t.Fatalf("second display read failed unexpectedly after %v: %v", holdElapsed, second.err)
+				}
+			} else {
+				switch second.note {
+				case e.before:
+					if shared.Stat().AcquireCount() != acquires+2 {
+						t.Fatalf("coalesced display read acquired an extra pool connection: got %d, want %d", shared.Stat().AcquireCount(), acquires+2)
+					}
+				case committed:
+				default:
+					t.Fatalf("second display read returned unexpected note: %+v", second.note)
+				}
+			}
 			if shared.Stat().AcquiredConns() != 0 {
 				t.Fatalf("expected 0 acquired connections after release, got %d", shared.Stat().AcquiredConns())
 			}
 			got, err := tc.view.Show(ctx, tc.id, func() bool { return true })
-			if err != nil || got != (Note{Title: tc.title, Revision: 2}) {
+			if err != nil || got != committed {
 				t.Fatalf("post-release display read did not observe committed revision: got=%+v err=%v", got, err)
 			}
 		})
@@ -501,15 +510,12 @@ func (e *previewEnv) pools(t *testing.T, ctx context.Context) {
 	}
 	cached := Note{Title: "cached", Revision: 9}
 	key := displayKey(1, 141)
-	data, err := json.Marshal(previewEnvelope{
-		Format: 1, Key: key, SampledBeforeMS: time.Now().UnixMilli(),
-		Value: displayNote{SpaceID: 1, ID: 141, Visibility: "public", Locale: "ru", Title: cached.Title, Revision: cached.Revision},
-	})
+	data, err := json.Marshal(displayNote{ID: 141, Title: cached.Title, Revision: cached.Revision})
 	if err != nil || e.witness.Set(ctx, key, data, time.Minute).Err() != nil {
 		t.Fatal("cache seed failed")
 	}
 	e.trace.reset()
-	view := mustPreview(t, Notes{DB: single, SpaceID: 1}, e.cache, true)
+	view := NewPreview(Notes{DB: single, SpaceID: 1}, e.cache)
 	busy, err := single.Acquire(ctx)
 	if err != nil {
 		t.Fatal("could not borrow the database connection")

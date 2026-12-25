@@ -16,4 +16,3 @@ Cache:
   PasswordFile: /run/notes/cache
   CAFile: /run/notes/ca.crt
   MaxConns: 2
-TrustedClock: true

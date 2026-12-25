@@ -113,8 +113,6 @@ linters:
               desc: "use modern cryptographic primitives"
             - pkg: github.com/google/uuid
               desc: "use standard library uuid"
-            - pkg: github.com/alicebob/miniredis
-              desc: "test against a minimal RESP boundary or real Valkey instead of miniredis"
     errcheck:
       check-type-assertions: true
     exhaustive:

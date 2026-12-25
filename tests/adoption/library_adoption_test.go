@@ -68,7 +68,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 	if wholeLibrary {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform"), os.DirFS(filepath.Join(root, "internal", "platform"))))
 	} else {
-		for _, pkg := range []string{"endpoint", "runtime", "web"} {
+		for _, pkg := range []string{"endpoint", "runtime", "strictyaml", "web"} {
 			check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 		}
 	}
@@ -95,7 +95,6 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 			"github.com/riverqueue/",
 			"github.com/nats-io/",
 			"github.com/redis/go-redis/v9",
-			"github.com/alicebob/miniredis/",
 			"golang.org/x/oauth2",
 		)
 	}
@@ -123,7 +122,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/providerhttp", Test: "TestParseHTTPSBaseURLAndNewClientValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/recovery", Test: "TestLoadOneConfiguration"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/regfile", Test: "TestReadAcceptsRegularFilesAndSymlinks"},
-			adoptiontest.RequiredTest{Package: module + "/internal/platform/redis/display", Test: "TestConfigValidationAndZeroValue"},
+			adoptiontest.RequiredTest{Package: module + "/internal/platform/redis", Test: "TestNewClientRejectsInvalidConfig"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/telemetry", Test: "TestConfigValidation"},
 		)
 	}
@@ -189,6 +188,7 @@ func assertStandaloneExecutedTests(t *testing.T, full, selected *adoptedStandalo
 		return rel == "internal/platform/endpoint" ||
 			rel == "internal/platform/runtime" ||
 			strings.HasPrefix(rel, "internal/platform/runtime/") ||
+			rel == "internal/platform/strictyaml" ||
 			rel == "internal/platform/web" ||
 			strings.HasPrefix(rel, standaloneProductApp+"/")
 	}
@@ -230,7 +230,6 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 		"github.com/riverqueue/",
 		"github.com/nats-io/",
 		"github.com/redis/go-redis/v9",
-		"github.com/alicebob/miniredis/",
 		"golang.org/x/oauth2",
 	}
 	unusedPlatform := []string{

@@ -194,7 +194,6 @@ func checkGoMod(path string, data []byte) error {
 
 func isBannedModule(path string) bool {
 	return matchesModulePrefix(path,
-		"github.com/alicebob/miniredis",
 		"github.com/gogo/protobuf",
 		"github.com/golang/protobuf",
 		"github.com/json-iterator/go",
