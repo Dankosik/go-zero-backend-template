@@ -9,7 +9,6 @@ paths:
       summary: Record a confirmed value for the signed-in employee
       security:
         - browserSession: []
-          csrfToken: []
       requestBody:
         required: true
         content:
@@ -47,10 +46,6 @@ components:
       type: apiKey
       in: cookie
       name: __Host-session
-    csrfToken:
-      type: apiKey
-      in: header
-      name: X-Csrf-Token
   responses:
     Problem:
       description: RFC 9457 problem details

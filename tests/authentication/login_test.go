@@ -16,14 +16,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"uuid"
 
+	identity "example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/tests/fixtures/oidc"
+	identitytest "example.com/backend/tests/fixtures/oidc"
 )
 
-func testCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
+	f := s.setup(t)
 	expect(t, f.api, get("/auth/login?return_to=https://outside.invalid"), 400)
 	cases := []struct {
 		name         string
@@ -92,8 +92,8 @@ func testCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 		},
 		{
 			name: "expired",
-			mutateCall: func(t *testing.T, f *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
-				f.exec(t, "UPDATE identity_attempts SET expires_at=clock_timestamp()-interval '1 second'")
+			mutateCall: func(_ *testing.T, f *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				f.idp.Advance(2 * time.Minute)
 				return cb, b
 			},
 			wantStatus:   http.StatusBadRequest,
@@ -172,8 +172,8 @@ func testCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 	}
 }
 
-func testNewLoginSupersedesOutstandingBrowserAttempt(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testNewLoginSupersedesOutstandingBrowserAttempt(t *testing.T) {
+	f := s.setup(t)
 	f.exec(t, "INSERT INTO employees VALUES (gen_random_uuid(),$1,'other')", f.idp.Issuer)
 	location, old := begin(t, f.api)
 	stale := f.idp.Authorize(t, location, "other", "old-tab")
@@ -181,48 +181,14 @@ func testNewLoginSupersedesOutstandingBrowserAttempt(t *testing.T) {
 	current := f.idp.Authorize(t, location, "employee", "current")
 	expect(t, f.api, get(stale, active), 400)
 	w := expect(t, f.api, get(current, active), 303)
-	expect(t, f.replica(t), get(stale, old), 400)
 	if f.idp.Exchanges() != 1 {
 		t.Fatal("superseded attempt consumed a code")
 	}
-	csrf(t, f.api, cookie(t, w, http.SameSiteStrictMode))
+	checkSession(t, f.api, cookie(t, w, http.SameSiteStrictMode))
 }
 
-func testNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
-	f := setup(t)
-	pausedAPI, started, unblock := pausedLookupHandler(t, f, uuid.New())
-	location, binding := begin(t, f.api)
-	stale := f.idp.Authorize(t, location, "other", "old-tab")
-	var (
-		wg        sync.WaitGroup
-		staleResp *httptest.ResponseRecorder
-	)
-	wg.Go(func() {
-		staleResp = send(pausedAPI, get(stale, binding))
-	})
-	defer func() {
-		unblock()
-		wg.Wait()
-	}()
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("older callback did not reach account lookup")
-	}
-	location, latest := begin(t, f.api, binding)
-	callback := f.idp.Authorize(t, location, "employee", "new-tab")
-	current := cookie(t, expect(t, f.api, get(callback, latest), 303), http.SameSiteStrictMode)
-	unblock()
-	wg.Wait()
-	if staleResp.Code != 400 || staleResp.Header().Get("Set-Cookie") != "" {
-		t.Fatalf("superseded callback returned %d and could replace the new browser session", staleResp.Code)
-	}
-	f.count(t, "SELECT count(*) FROM identity_sessions", 1)
-	csrf(t, f.api, current)
-}
-
-func testConcurrentCallbacksConsumeCodeOnceAcrossReplicas(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testConcurrentCallbacksConsumeCodeOnceAcrossReplicas(t *testing.T) {
+	f := s.setup(t)
 	peer := f.replica(t)
 	location, binding := begin(t, f.api)
 	callback := f.idp.Authorize(t, location, "employee", "device-a")
@@ -242,23 +208,20 @@ func testConcurrentCallbacksConsumeCodeOnceAcrossReplicas(t *testing.T) {
 	if first.Code == 400 {
 		first, second = second, first
 	}
-	if first.Code != 303 || second.Code != 400 || f.idp.Exchanges() != 1 {
-		t.Fatalf("concurrent callbacks returned %d and %d after %d exchanges", first.Code, second.Code, f.idp.Exchanges())
+	if first.Code != 303 || second.Code != 400 {
+		t.Fatalf("concurrent callbacks returned %d and %d", first.Code, second.Code)
 	}
 	c := cookie(t, first, http.SameSiteStrictMode)
 	expect(t, peer, get(callback, binding), 400)
-	if f.idp.Exchanges() != 1 {
-		t.Fatal("sent a consumed code twice")
-	}
 	f.count(t, "SELECT count(*) FROM identity_sessions", 1)
-	csrf(t, peer, c)
+	checkSession(t, peer, c)
 }
 
-func testStaleTabCannotReplaceNewSession(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testStaleTabCannotReplaceNewSession(t *testing.T) {
+	f := s.setup(t)
 	f.exec(t, "INSERT INTO employees VALUES (gen_random_uuid(),$1,'other')", f.idp.Issuer)
 	original := f.login(t, "initial")
-	location, old := begin(t, f.api, original)
+	location, _ := begin(t, f.api, original)
 	stale := f.idp.Authorize(t, location, "other", "old-tab")
 	current := f.login(t, "current", original)
 	if current.Value == original.Value {
@@ -266,78 +229,90 @@ func testStaleTabCannotReplaceNewSession(t *testing.T) {
 	}
 	expect(t, f.api, get(session, original), 401)
 	expect(t, f.api, get(stale, current), 400)
-	expect(t, f.api, get(stale, old), 400)
 	f.count(t, "SELECT count(*) FROM identity_sessions", 1)
-	csrf(t, f.replica(t), current)
+	checkSession(t, f.replica(t), current)
 }
 
-func testSessionRechecksEmployeeMapping(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testSessionRechecksEmployeeMapping(t *testing.T) {
+	f := s.setup(t)
 	c := f.login(t, "device-a")
-	token := csrf(t, f.api, c)
+	checkSession(t, f.api, c)
 	f.exec(t, "UPDATE employees SET account_id=gen_random_uuid()")
 	expect(t, f.api, get(session, c), 403)
-	expect(t, f.api, post(confirm, c, token, `{"value":5}`), 403)
+	expect(t, f.api, post(confirm, c, `{"value":5}`), 403)
 	f.exec(t, "DELETE FROM employees")
 	expect(t, f.api, get(session, c), 403)
 	f.count(t, "SELECT count(*) FROM confirmations", 0)
 	f.count(t, "SELECT count(*) FROM employees", 0)
 }
 
-func testBrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testCrossOriginProtectionAndUnambiguousCredentials(t *testing.T) {
+	f := s.setup(t)
 	expect(t, f.api, get(session), 401)
 	const body = `{"value":5}`
-	expect(t, f.api, post(confirm, nil, "", body), 401)
+	expect(t, f.api, post(confirm, nil, body), 401)
 	c := f.login(t, "device-a")
-	token := csrf(t, f.api, c)
 	peer := f.replica(t)
-	if csrf(t, peer, c) != token {
-		t.Fatal("session changed between replicas")
-	}
+	checkSession(t, peer, c)
 	other := f.login(t, "device-b")
-	otherToken := csrf(t, peer, other)
+	checkSession(t, peer, other)
+
 	for _, path := range []string{confirm, logout, sso} {
-		for _, bad := range []string{"missing", "null", "foreign", "duplicate", "cross-site"} {
+		for _, bad := range []string{"missing-both", "null", "foreign", "http-downgrade", "duplicate-origin", "cross-site", "same-site", "duplicate-sfs"} {
 			t.Run(path+"/"+bad, func(t *testing.T) {
-				r := post(path, c, "", "")
+				r := post(path, c, "")
 				if path == confirm {
-					r = post(path, c, token, body)
+					r = post(path, c, body)
 				}
 				switch bad {
-				case "missing":
+				case "missing-both":
 					r.Header.Del("Origin")
+					r.Header.Del("Sec-Fetch-Site")
 				case "null":
 					r.Header.Set("Origin", "null")
 				case "foreign":
 					r.Header.Set("Origin", origin+".invalid")
-				case "duplicate":
+				case "http-downgrade":
+					r.Header.Set("Origin", strings.Replace(origin, "https://", "http://", 1))
+					r.Header.Del("Sec-Fetch-Site")
+				case "duplicate-origin":
 					r.Header.Add("Origin", origin)
 				case "cross-site":
 					r.Header.Set("Sec-Fetch-Site", "cross-site")
+				case "same-site":
+					r.Header.Set("Sec-Fetch-Site", "same-site")
+					r.Header.Del("Origin")
+				case "duplicate-sfs":
+					r.Header.Add("Sec-Fetch-Site", "same-origin")
 				}
 				expect(t, peer, r, 403)
 			})
 		}
 	}
-	for _, r := range []*http.Request{get(session, c), post(confirm, c, token, body)} {
+
+	for _, r := range []*http.Request{get(session, c), post(confirm, c, body)} {
 		r.Header.Set("Authorization", "Bearer "+f.idp.Latest().Access)
 		expect(t, peer, r, 401)
 	}
 	expect(t, peer, get(session, c, c), 401)
-	r := post(confirm, c, token, body)
-	r.AddCookie(other)
-	expect(t, peer, r, 401)
-	expect(t, peer, post(confirm, c, "", body), 403)
-	expect(t, peer, post(confirm, c, otherToken, body), 403)
-	r = post(confirm, c, token, body)
-	r.Header.Add("X-Csrf-Token", token)
-	expect(t, peer, r, 403)
+	dupCookie := post(confirm, c, body)
+	dupCookie.AddCookie(other)
+	expect(t, peer, dupCookie, 401)
+
 	for _, invalid := range []string{`{"value":5,"accountId":"spoof"}`, `{"value":null}`, `{}`} {
-		expect(t, peer, post(confirm, c, token, invalid), 400)
+		expect(t, peer, post(confirm, c, invalid), 400)
 	}
 	f.count(t, "SELECT count(*) FROM confirmations", 0)
-	w := expect(t, peer, post(confirm, c, token, body), 200)
+
+	// Origin alone (legacy browser without Sec-Fetch-Site) is allowed when matching cfg.Origin.
+	originOnly := post(confirm, c, body)
+	originOnly.Header.Del("Sec-Fetch-Site")
+	expect(t, peer, originOnly, 200)
+
+	// Sec-Fetch-Site: same-origin alone (without Origin) is allowed.
+	sfsOnly := post(confirm, c, body)
+	sfsOnly.Header.Del("Origin")
+	w := expect(t, peer, sfsOnly, 200)
 	var result struct {
 		Account string `json:"accountId"`
 		Value   int    `json:"value"`
@@ -345,12 +320,12 @@ func testBrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF(t *testi
 	if json.Unmarshal(w.Body.Bytes(), &result, json.RejectUnknownMembers(true)) != nil || result.Account != account || result.Value != 5 {
 		t.Fatal("unexpected confirmation response")
 	}
-	f.count(t, "SELECT count(*) FROM confirmations WHERE value=5 AND account_id='"+account+"'", 1)
+	f.count(t, "SELECT count(*) FROM confirmations WHERE value=5 AND account_id='"+account+"'", 2)
 }
 
-func testCallbackReturns503OnProviderOrAccountLookupOutage(t *testing.T) {
+func (s authSuite) testCallbackReturns503OnProviderOrAccountLookupOutage(t *testing.T) {
 	t.Run("provider-outage", func(t *testing.T) {
-		f := setup(t)
+		f := s.setup(t)
 		location, binding := begin(t, f.api)
 		callback := f.idp.Authorize(t, location, "employee", "device-a")
 		f.idp.Down(true)
@@ -359,7 +334,7 @@ func testCallbackReturns503OnProviderOrAccountLookupOutage(t *testing.T) {
 		f.count(t, "SELECT count(*) FROM identity_sessions", 0)
 	})
 	t.Run("accounts-outage", func(t *testing.T) {
-		f := setup(t)
+		f := s.setup(t)
 		location, binding := begin(t, f.api)
 		callback := f.idp.Authorize(t, location, "employee", "device-a")
 		f.exec(t, "ALTER TABLE employees RENAME TO employees_offline")
@@ -373,17 +348,19 @@ func testCallbackReturns503OnProviderOrAccountLookupOutage(t *testing.T) {
 	})
 }
 
-func testBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
+	f := s.setup(t)
 	c := f.login(t, "device-a")
-	token := csrf(t, f.api, c)
 	srv := httptest.NewTestServer(t, f.api)
 	srv.Start()
 	client := srv.Client()
 
-	f.idp.Down(true)
-	defer f.idp.Down(false)
-	f.idp.Advance(2 * time.Minute)
+	f.exec(t, "ALTER TABLE identity_sessions RENAME TO sessions_offline")
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = f.pool.Exec(cleanCtx, "ALTER TABLE IF EXISTS sessions_offline RENAME TO identity_sessions")
+	})
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+confirm, strings.NewReader(`{"value":5}`))
 	if err != nil {
@@ -392,7 +369,6 @@ func testBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Csrf-Token", token)
 	req.AddCookie(c)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -427,8 +403,8 @@ func testBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
 	}
 }
 
-func testBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext(t *testing.T) {
+	f := s.setup(t)
 	c := f.login(t, "device-a")
 	logs := captureLogs(t)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -443,11 +419,10 @@ func testBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext(t *testi
 	}
 }
 
-func testCallbackRejectsNonBearerTokenType(t *testing.T) {
-	pool := identitytest.Pool(t)
+func (s authSuite) testCallbackRejectsNonBearerTokenType(t *testing.T) {
+	pool := identitytest.Pool(t, s.dsn)
 	identitytest.Apply(t, pool,
 		"internal/platform/identity/browser/schema.sql",
-		"internal/platform/identity/browser/attempts.sql",
 		"examples/browser-confirm/migrations/00001_browser_confirm.sql")
 	idp := identitytest.New(t, "invitations-web", "invitations-api", "invitations.write")
 	var tokenType atomic.Pointer[string]
@@ -478,9 +453,9 @@ func testCallbackRejectsNonBearerTokenType(t *testing.T) {
 	f := &fixture{pool: pool, idp: idp, cfg: browser.Config{
 		Origin: origin, ClientID: "invitations-web", Audience: "invitations-api",
 		Scope: "invitations.write", ClientSecret: identitytest.Secret, Now: idp.Now,
-		Keys: map[string][]byte{"v1": bytes.Repeat([]byte{2}, 32)}, ActiveKey: "v1",
+		CookieKey:  bytes.Repeat([]byte{2}, 32),
 		AttemptTTL: time.Minute, IdleTTL: 15 * time.Minute, AbsoluteTTL: time.Hour,
-		RefreshTimeout: time.Second, RefreshBefore: 10 * time.Second,
+		TokenTimeout: time.Second,
 	}}
 	f.exec(t, "INSERT INTO employees(account_id,issuer,subject) VALUES ($1,$2,'employee')", account, idp.Issuer)
 	f.api = f.replica(t)
@@ -494,5 +469,62 @@ func testCallbackRejectsNonBearerTokenType(t *testing.T) {
 	loc, binding = begin(t, f.api)
 	cb = f.idp.Authorize(t, loc, "employee", "device-a")
 	w := expect(t, f.api, get(cb, binding), http.StatusSeeOther)
-	csrf(t, f.api, cookie(t, w, http.SameSiteStrictMode))
+	checkSession(t, f.api, cookie(t, w, http.SameSiteStrictMode))
+}
+
+func (s authSuite) testNonKeycloakOIDCDiscoveryMultiAlgAndClockSkew(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		basePath string
+		setKey   func(testing.TB, *identitytest.Provider)
+	}{
+		{"es256_tenant_v2", "/tenant/v2", func(t testing.TB, p *identitytest.Provider) { t.Helper(); p.UseECDSAKey(t) }},
+		{"eddsa_root_path", "", func(t testing.TB, p *identitytest.Provider) { t.Helper(); p.UseEdDSAKey(t) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idp := identitytest.NewAt(t, tc.basePath, "invitations-web", "invitations-api", "invitations.write")
+			tc.setKey(t, idp)
+			f := s.setupProvider(t, idp)
+			c := f.login(t, "device-a")
+			checkSession(t, f.api, c)
+			expect(t, f.api, post(confirm, c, `{"value":7}`), http.StatusOK)
+			trust := f.trust(t, func(cfg *identity.Config) { cfg.ClockSkew = 20 * time.Second })
+			skewed := idp.SignAccess(t, map[string]any{
+				"sub": "employee", "exp": idp.Now().Add(-15 * time.Second).Unix(),
+			})
+			if _, err := trust.Access(t.Context(), skewed, identity.Profile{ClientID: "invitations-web", Audience: "invitations-api"}); err != nil {
+				t.Fatalf("token within 20s ClockSkew rejected: %v", err)
+			}
+			expired := idp.SignAccess(t, map[string]any{
+				"sub": "employee", "exp": idp.Now().Add(-25 * time.Second).Unix(),
+			})
+			if _, err := trust.Access(t.Context(), expired, identity.Profile{ClientID: "invitations-web", Audience: "invitations-api"}); err == nil {
+				t.Fatal("token beyond 20s ClockSkew accepted")
+			}
+		})
+	}
+}
+
+func (s authSuite) testCookieKeyRotationAcrossReplicas(t *testing.T) {
+	f := s.setup(t)
+	k1 := bytes.Repeat([]byte{1}, 32)
+	k2 := bytes.Repeat([]byte{2}, 32)
+
+	loc, binding := begin(t, f.api)
+	cb := f.idp.Authorize(t, loc, "employee", "device-a")
+
+	// Replica with new primary key k2 and fallback k1 accepts in-flight k1 cookie.
+	f.cfg.CookieKey = k2
+	f.cfg.CookieKeys = [][]byte{k1}
+	rotated := f.replica(t)
+	w := expect(t, rotated, get(cb, binding), http.StatusSeeOther)
+	checkSession(t, rotated, cookie(t, w, http.SameSiteStrictMode))
+
+	// Replica with k1 retired rejects cookies sealed under k1.
+	locOld, bindingOld := begin(t, f.api)
+	cbOld := f.idp.Authorize(t, locOld, "employee", "device-b")
+	f.cfg.CookieKey = k2
+	f.cfg.CookieKeys = nil
+	retired := f.replica(t)
+	expect(t, retired, get(cbOld, bindingOld), http.StatusBadRequest)
 }

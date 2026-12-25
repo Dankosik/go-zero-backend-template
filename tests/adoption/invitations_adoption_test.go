@@ -67,7 +67,8 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 		l.compile(t, dir, path, "build", commands+"/"+binary)
 		info := adoptiontest.Binary(t, path)
 		if info.Has("github.com/riverqueue/") != (profile != "") ||
-			info.Has("github.com/nats-io/") || info.Has("golang.org/x/oauth2") ||
+			info.Has("github.com/nats-io/") ||
+			(binary == "migrate" && info.Has("golang.org/x/oauth2")) ||
 			info.Has("github.com/pressly/goose/v3") != (binary == "migrate") {
 			t.Fatalf("unexpected runtime dependencies for %s", binary)
 		}

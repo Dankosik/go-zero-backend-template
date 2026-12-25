@@ -2,22 +2,15 @@ package invitationsrpc_test
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
 	"encoding/json/v2"
-	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
 	"uuid"
 
-	"github.com/MicahParks/jwkset"
-	"github.com/golang-jwt/jwt/v5"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -27,8 +20,10 @@ import (
 	invitationsrpc "example.com/backend/examples/invitations/rpc"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
 	"example.com/backend/internal/platform/delegation"
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/runtime"
+	identity "example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/identity/bearer/bearertest"
+	"example.com/backend/internal/platform/peer/peertest"
+	local "example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -77,64 +72,29 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		}
 	})
 
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	jwk, err := jwkset.NewJWKFromKey(&priv.PublicKey, jwkset.JWKOptions{
-		Metadata: jwkset.JWKMetadataOptions{KID: "k1", USE: "sig", ALG: "RS256"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var issuerURL string
-	sign := func(claims jwt.MapClaims) string {
-		t.Helper()
-		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-		tok.Header["typ"] = "at+jwt"
-		tok.Header["kid"] = "k1"
-		raw, err := tok.SignedString(priv)
+	iss := bearertest.NewIssuer(t)
+	iss.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		nowSec := iss.Clock.Load()
+		tok, err := iss.SignToken(map[string]any{
+			"iss": iss.URL, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
+			"sub": "admin", "sid": "s1", "jti": uuid.New().String(),
+			"scope": r.PostForm.Get("scope"), "iat": nowSec, "exp": nowSec + 30,
+		})
 		if err != nil {
-			t.Fatal(err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
 		}
-		return raw
-	}
-	oidcSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/realms/test/protocol/openid-connect/certs":
-			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
-		case "/realms/test/protocol/openid-connect/token":
-			if err := r.ParseForm(); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			nowSec := time.Now().Unix()
-			_ = json.MarshalWrite(w, map[string]any{
-				"access_token": sign(jwt.MapClaims{
-					"iss": issuerURL, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
-					"sub": "admin", "sid": "s1", "jti": uuid.New().String(),
-					"scope": r.PostForm.Get("scope"), "iat": nowSec, "exp": nowSec + 30,
-				}),
-				"token_type":        "Bearer",
-				"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	oidcSrv.StartTLS()
-	issuerURL = oidcSrv.URL + "/realms/test"
-
-	roots := x509.NewCertPool()
-	roots.AddCert(oidcSrv.Certificate())
-	trust, err := identity.NewTrust(identity.Config{
-		Issuer: issuerURL, Roots: roots,
-		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 16 << 10,
+		_ = json.MarshalWrite(w, map[string]any{
+			"access_token":      tok,
+			"token_type":        "Bearer",
+			"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+		})
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer trust.Close()
+	trust := iss.Trust(t)
 
 	ex, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
 		ClientID: "portal-api", ClientSecret: "portal-secret", Timeout: time.Second, MaxBytes: 8192,
@@ -144,19 +104,8 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir := t.TempDir()
-	certFile, keyFile := dir+"/s.pem", dir+"/s.key"
-	tlsCert := oidcSrv.TLS.Certificates[0]
-	pkcs8, err := x509.MarshalPKCS8PrivateKey(tlsCert.PrivateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsCert.Certificate[0]}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	tlsFiles := peertest.TLSFiles(peertest.WriteStandardPKI(t, time.Now()), "server")
+	certFile, keyFile := tlsFiles.CertFile, tlsFiles.KeyFile
 
 	var (
 		rpcErr     error
@@ -215,14 +164,14 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	nowSec := time.Now().Unix()
-	fullTok := sign(jwt.MapClaims{
-		"iss": issuerURL, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
+	nowSec := iss.Clock.Load()
+	fullTok := iss.Sign(t, map[string]any{
+		"iss": iss.URL, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
 		"sub": "admin", "sid": "s1", "jti": uuid.New().String(),
 		"scope": "invitations.get invitations.create", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
-	readTok := sign(jwt.MapClaims{
-		"iss": issuerURL, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
+	readTok := iss.Sign(t, map[string]any{
+		"iss": iss.URL, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
 		"sub": "admin", "sid": "s1", "jti": uuid.New().String(),
 		"scope": "invitations.get", "iat": nowSec - 5, "exp": nowSec + 120,
 	})

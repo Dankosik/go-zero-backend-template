@@ -95,7 +95,7 @@ func TestURLHost(t *testing.T) {
 		"https://[::1]/path",
 		"https://[2001:db8::1]:8443/path",
 		"https://localhost/path",
-		"https://auth.example.test/realms/demo",
+		"https://auth.example.test/tenant/demo",
 		"https://peer-2.internal:8443/path",
 	} {
 		u, err := url.Parse(raw)

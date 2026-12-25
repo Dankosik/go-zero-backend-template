@@ -209,9 +209,9 @@ func serveBookingPortalChild(t *testing.T) {
 
 func newBookingDelegationEnv(t *testing.T) *bookingDelegationEnv {
 	t.Helper()
-	setupDatabase(t)
+	dsn := setupDatabase(t)
 	ctx := t.Context()
-	owner := identitytest.Pool(t)
+	owner := identitytest.Pool(t, dsn)
 	identitytest.Apply(t, owner, "examples/booking/migrations/00001_booking.sql")
 
 	provider := identitytest.New(t, "booking-web", "booking-portal", "booking.read booking.write")
@@ -260,7 +260,7 @@ func newBookingDelegationEnv(t *testing.T) *bookingDelegationEnv {
 		"TEST_BKG_ROLE=booking",
 		"TEST_BKG_LISTEN="+rpcAddr,
 		"TEST_BKG_DIR="+dir,
-		"TEST_BKG_DSN="+os.Getenv("P15_DATABASE_URL"),
+		"TEST_BKG_DSN="+dsn,
 		"TEST_BKG_SCHEMA="+schema,
 		"TEST_BKG_DB_ROLE="+role,
 		"TEST_BKG_ISSUER="+provider.Issuer,

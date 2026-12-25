@@ -11,7 +11,8 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 
-	"example.com/backend/internal/platform/identity/bearer"
+	identity "example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/identity/browser"
 )
 
 type realmKeys struct {
@@ -38,7 +39,7 @@ func pollUntil(t *testing.T, timeout time.Duration, label string, checkFn func(c
 	}
 }
 
-func (k *realm) rotation(t *testing.T, browser *browserDriver, apps []*replica, first *pair, logout string, expires time.Time) {
+func (k *realm) rotation(t *testing.T, drv *browserDriver, apps []*replica, first *pair, logout string, expires time.Time) {
 	var keys realmKeys
 	k.api(t, "GET", "/p15/keys", nil, &keys)
 	oldKid := keys.Active["RS256"]
@@ -54,10 +55,10 @@ func (k *realm) rotation(t *testing.T, browser *browserDriver, apps []*replica, 
 	nonce := *k.nonce.Load()
 	known := func(app *replica, want error) {
 		t.Helper()
-		_, idErr := app.trust.VerifyLoginID(t.Context(), first.ID, identity.IDBinding{
+		_, idErr := browser.VerifyLoginID(t.Context(), app.trust, first.ID, browser.IDBinding{
 			ClientID: clientA, Nonce: nonce, AccessToken: first.Access,
 		})
-		_, logoutErr := app.trust.VerifyLogout(t.Context(), logout, clientA)
+		_, logoutErr := browser.VerifyLogout(t.Context(), app.trust, logout, clientA)
 		if !errors.Is(idErr, want) || !errors.Is(logoutErr, want) {
 			t.Fatalf("unexpected ID or logout trust after rotation (want %v)", want)
 		}
@@ -79,7 +80,7 @@ func (k *realm) rotation(t *testing.T, browser *browserDriver, apps []*replica, 
 	pollUntil(t, 3*time.Second, "replica 1 JWKS refresh after key addition", func(ctx context.Context) bool {
 		return apps[1].trust.Ready(ctx) == nil && k.jwksFetches.Load() > beforeFetches
 	})
-	browser.silentLogin(t, 0)
+	drv.silentLogin(t, 0)
 	next := k.tokens.Load()
 	k.outage.Store(true)
 	apps[0].bearer(t, next.Access, 503)

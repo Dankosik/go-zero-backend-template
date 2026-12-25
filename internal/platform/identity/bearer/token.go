@@ -2,15 +2,16 @@ package identity
 
 import (
 	"context"
-	"errors"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"math"
 	"strings"
 	"time"
-
-	"github.com/golang-jwt/jwt/v5"
 )
 
+// Access verifies a direct RFC 9068 Bearer access token (typ == "at+jwt") against p.
 func (t *Trust) Access(ctx context.Context, raw string, p Profile) (Access, error) {
-	if t == nil || t.ctx == nil || t.parser == nil {
+	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
 		return Access{}, ErrUnavailable
 	}
 	if p.Validate() != nil {
@@ -19,8 +20,10 @@ func (t *Trust) Access(ctx context.Context, raw string, p Profile) (Access, erro
 	return t.access(ctx, raw, p.ClientID, p.Audience, false)
 }
 
+// DelegatedAccess verifies an RFC 8693 / RFC 9068 delegated access token against p,
+// requiring both a non-empty sid and azp == p.DelegatorClientID.
 func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProfile) (Access, error) {
-	if t == nil || t.ctx == nil || t.parser == nil {
+	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
 		return Access{}, ErrUnavailable
 	}
 	if p.Validate() != nil {
@@ -30,43 +33,152 @@ func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProf
 }
 
 func (t *Trust) access(ctx context.Context, raw, clientID, audience string, delegated bool) (Access, error) {
-	tok, err := t.parse(ctx, raw, "at+jwt", audience)
+	hdr, err := parseJWSHeader(raw, t.allowedAlgs)
+	if err != nil {
+		return Access{}, ErrInvalid
+	}
+	typ, _ := hdr.ExtraHeaders["typ"].(string)
+	if typ != "at+jwt" {
+		return Access{}, ErrInvalid
+	}
+	payload, err := t.verifySignedPayload(ctx, raw, hdr)
 	if err != nil {
 		return Access{}, err
 	}
-	c := tok.claims
-	sub, _ := c["sub"].(string)
-	id, _ := c["jti"].(string)
-	sid, _ := c["sid"].(string)
-	_, hasSID := c["sid"]
-	if !validName(sub) || !validName(id) || c["client_id"] != clientID {
+	var claims map[string]jsontext.Value
+	if err := json.Unmarshal(payload, &claims); err != nil {
 		return Access{}, ErrInvalid
 	}
-	if delegated {
-		azp, _ := c["azp"].(string)
-		if !validName(sid) || azp != clientID {
-			return Access{}, ErrInvalid
-		}
-	} else if !azpMatches(c, clientID) || (hasSID && !validName(sid)) {
+	iss, ok := stringClaim(claims, "iss")
+	if !ok || iss != t.cfg.Issuer || !exactAudience(claims, audience) {
 		return Access{}, ErrInvalid
 	}
-	scope, ok := parseScopes(c)
+	now := t.cfg.Now()
+	skew := t.cfg.ClockSkew
+	exp, ok := timeClaim(claims, "exp")
 	if !ok {
 		return Access{}, ErrInvalid
 	}
-	if tok.expired {
+	iat, ok := timeClaim(claims, "iat")
+	if !ok || iat.Unix() <= 0 || now.Add(skew).Before(iat) {
+		return Access{}, ErrInvalid
+	}
+	if _, hasNBF := claims["nbf"]; hasNBF {
+		nbf, ok := timeClaim(claims, "nbf")
+		if !ok || now.Add(skew).Before(nbf) {
+			return Access{}, ErrInvalid
+		}
+	}
+	sub, ok := stringClaim(claims, "sub")
+	if !ok || !validName(sub) {
+		return Access{}, ErrInvalid
+	}
+	jti, ok := stringClaim(claims, "jti")
+	if !ok || !validName(jti) {
+		return Access{}, ErrInvalid
+	}
+	cid, ok := stringClaim(claims, "client_id")
+	if !ok || cid != clientID {
+		return Access{}, ErrInvalid
+	}
+	sid, hasSID := optionalStringClaim(claims, "sid")
+	if hasSID && !validName(sid) {
+		return Access{}, ErrInvalid
+	}
+	azp, hasAZP := optionalStringClaim(claims, "azp")
+	if delegated {
+		if !hasSID || !hasAZP || azp != clientID {
+			return Access{}, ErrInvalid
+		}
+	} else if _, rawHasAZP := claims["azp"]; rawHasAZP && (!hasAZP || azp != clientID) {
+		return Access{}, ErrInvalid
+	} else if _, rawHasSID := claims["sid"]; rawHasSID && !hasSID {
+		return Access{}, ErrInvalid
+	}
+	scope, ok := parseScopes(claims)
+	if !ok {
+		return Access{}, ErrInvalid
+	}
+	if !now.Before(exp.Add(skew)) {
 		return Access{}, ErrExpired
 	}
-	return Access{Issuer: t.cfg.Issuer, Subject: sub, ClientID: clientID, SID: sid, Scope: scope, ExpiresAt: tok.expiresAt}, nil
+	return Access{
+		Issuer:    t.cfg.Issuer,
+		Subject:   sub,
+		ClientID:  clientID,
+		SID:       sid,
+		Scope:     scope,
+		ExpiresAt: exp,
+	}, nil
 }
 
-func parseScopes(c jwt.MapClaims) (string, bool) {
-	raw, present := c["scope"]
+func stringClaim(claims map[string]jsontext.Value, key string) (string, bool) {
+	raw, present := claims[key]
+	if !present || raw.Kind() != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func optionalStringClaim(claims map[string]jsontext.Value, key string) (string, bool) {
+	raw, present := claims[key]
+	if !present {
+		return "", false
+	}
+	if raw.Kind() != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func exactAudience(claims map[string]jsontext.Value, want string) bool {
+	raw, present := claims["aud"]
+	if !present {
+		return false
+	}
+	switch raw.Kind() {
+	case '"':
+		var s string
+		return json.Unmarshal(raw, &s) == nil && s == want
+	case '[':
+		var list []string
+		return json.Unmarshal(raw, &list) == nil && len(list) == 1 && list[0] == want
+	default:
+		return false
+	}
+}
+
+func timeClaim(claims map[string]jsontext.Value, key string) (time.Time, bool) {
+	raw, present := claims[key]
+	if !present || raw.Kind() != '0' {
+		return time.Time{}, false
+	}
+	var n float64
+	if err := json.Unmarshal(raw, &n); err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		return time.Time{}, false
+	}
+	sec, frac := math.Modf(n)
+	return time.Unix(int64(sec), int64(math.Round(frac*1e9))), true
+}
+
+func parseScopes(claims map[string]jsontext.Value) (string, bool) {
+	raw, present := claims["scope"]
 	if !present {
 		return "", true
 	}
-	scope, ok := raw.(string)
-	if !ok {
+	if raw.Kind() != '"' {
+		return "", false
+	}
+	var scope string
+	if err := json.Unmarshal(raw, &scope); err != nil {
 		return "", false
 	}
 	for s := range strings.SplitSeq(scope, " ") {
@@ -75,53 +187,4 @@ func parseScopes(c jwt.MapClaims) (string, bool) {
 		}
 	}
 	return scope, true
-}
-
-type parsedToken struct {
-	claims    jwt.MapClaims
-	expiresAt time.Time
-	expired   bool
-}
-
-func (t *Trust) parse(ctx context.Context, raw, typ, audience string) (parsedToken, error) {
-	if t == nil || t.ctx == nil || t.parser == nil {
-		return parsedToken{}, ErrUnavailable
-	}
-	if !validName(typ) || !validName(audience) {
-		return parsedToken{}, ErrInvalid
-	}
-	c := jwt.MapClaims{}
-	if _, err := t.parser.ParseWithClaims(raw, c, func(token *jwt.Token) (any, error) {
-		return t.key(ctx, token, typ)
-	}); err != nil {
-		switch {
-		case errors.Is(err, context.Canceled):
-			return parsedToken{}, context.Canceled
-		case errors.Is(err, context.DeadlineExceeded):
-			return parsedToken{}, context.DeadlineExceeded
-		case errors.Is(err, ErrRefreshLimited):
-			return parsedToken{}, ErrRefreshLimited
-		case errors.Is(err, ErrUnavailable):
-			return parsedToken{}, ErrUnavailable
-		default:
-			return parsedToken{}, ErrInvalid
-		}
-	}
-	now := t.cfg.Now()
-	aud, audErr := c.GetAudience()
-	exp, expErr := c.GetExpirationTime()
-	iat, iatErr := c.GetIssuedAt()
-	nbf, nbfErr := c.GetNotBefore()
-	if audErr != nil || len(aud) != 1 || aud[0] != audience || c["iss"] != t.cfg.Issuer ||
-		expErr != nil || exp == nil ||
-		iatErr != nil || iat == nil || iat.Unix() <= 0 || now.Before(iat.Time) ||
-		nbfErr != nil || (nbf != nil && now.Before(nbf.Time)) {
-		return parsedToken{}, ErrInvalid
-	}
-	return parsedToken{claims: c, expiresAt: exp.Time, expired: !now.Before(exp.Time)}, nil
-}
-
-func azpMatches(c jwt.MapClaims, client string) bool {
-	azp, present := c["azp"]
-	return !present || azp == client
 }

@@ -11,7 +11,6 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/golang-jwt/jwt/v5"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -48,7 +47,7 @@ func TestBookingPortalValidation(t *testing.T) {
 			return
 		}
 		nowSec := iss.Clock.Load()
-		tok, err := iss.SignToken(jwt.MapClaims{
+		tok, err := iss.SignToken(map[string]any{
 			"iss": iss.URL, "aud": "booking-rpc", "client_id": "booking-portal", "azp": "booking-portal",
 			"sub": "employee", "sid": "s1", "jti": uuid.New().String(),
 			"scope": r.PostForm.Get("scope"), "iat": nowSec, "exp": nowSec + 30,
@@ -147,12 +146,12 @@ func TestBookingPortalValidation(t *testing.T) {
 	}
 
 	nowSec := iss.Clock.Load()
-	fullTok := iss.Sign(t, jwt.MapClaims{
+	fullTok := iss.Sign(t, map[string]any{
 		"iss": iss.URL, "aud": "booking-portal", "client_id": "booking-web", "azp": "booking-web",
 		"sub": "employee", "sid": "s1", "jti": uuid.New().String(),
 		"scope": "booking.read booking.write", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
-	readTok := iss.Sign(t, jwt.MapClaims{
+	readTok := iss.Sign(t, map[string]any{
 		"iss": iss.URL, "aud": "booking-portal", "client_id": "booking-web", "azp": "booking-web",
 		"sub": "employee", "sid": "s1", "jti": uuid.New().String(),
 		"scope": "booking.read", "iat": nowSec - 5, "exp": nowSec + 120,

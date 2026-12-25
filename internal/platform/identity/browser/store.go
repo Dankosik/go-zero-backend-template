@@ -12,30 +12,23 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/backend/internal/platform/identity/bearer"
+	identity "example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 )
 
-const pruneBatch = 1000
+const (
+	pruneBatch    = 1000
+	activeSession = `idle_until > clock_timestamp() AND absolute_until > clock_timestamp()`
+	readyQuery    = `SELECT NOT pg_is_in_recovery()
+		AND NOT current_setting('transaction_read_only')::boolean
+		AND has_table_privilege('identity_sessions', 'SELECT')
+		AND has_table_privilege('identity_sessions', 'INSERT')
+		AND has_table_privilege('identity_sessions', 'UPDATE')
+		AND has_table_privilege('identity_sessions', 'DELETE')
+		AND NOT EXISTS (SELECT cookie_hash, account_id, issuer, client_id, subject, sid, idle_until, absolute_until FROM identity_sessions WHERE false)`
+)
 
-const sessionFields = `account_id, subject, sid, key_id, version, sealed, refreshing_until IS NOT NULL`
-
-const activeSession = `idle_until > clock_timestamp() AND absolute_until > clock_timestamp()
-	AND (refreshing_until IS NULL OR refreshing_until > clock_timestamp())`
-
-const readyQuery = `SELECT NOT pg_is_in_recovery()
-	AND NOT current_setting('transaction_read_only')::boolean
-	AND has_table_privilege('identity_sessions', 'SELECT')
-	AND has_table_privilege('identity_sessions', 'INSERT')
-	AND has_table_privilege('identity_sessions', 'UPDATE')
-	AND has_table_privilege('identity_sessions', 'DELETE')
-	AND has_table_privilege('identity_attempts', 'SELECT')
-	AND has_table_privilege('identity_attempts', 'INSERT')
-	AND has_table_privilege('identity_attempts', 'UPDATE')
-	AND has_table_privilege('identity_attempts', 'DELETE')
-	AND NOT EXISTS (SELECT cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until, version, refreshing_until FROM identity_sessions WHERE false)
-	AND NOT EXISTS (SELECT state_hash, binding_hash, issuer, client_id, origin, signing_out, previous, verifier, nonce, claimed, expires_at FROM identity_attempts WHERE false)`
-
+// Ready reports whether pool can read and mutate the identity_sessions schema on a primary node.
 func Ready(ctx context.Context, pool *pgxpool.Pool) bool {
 	if pool == nil {
 		return false
@@ -45,12 +38,14 @@ func Ready(ctx context.Context, pool *pgxpool.Pool) bool {
 	return err == nil && ok
 }
 
-func prevLock(issuer, clientID string, sessionHash []byte) (hi, lo int32) {
-	h := sha256.New()
-	h.Write([]byte("prev\x00" + issuer + "\x00" + clientID + "\x00"))
-	h.Write(sessionHash)
-	sum := h.Sum(nil)
-	return int32(binary.BigEndian.Uint32(sum[:4])), int32(binary.BigEndian.Uint32(sum[4:8])) //nolint:gosec // G115: bit-preserving advisory lock key
+type sessionRow struct {
+	account uuid.UUID
+	subject string
+}
+
+func cookieHash(cookie string) []byte {
+	sum := sha256.Sum256([]byte(cookie))
+	return sum[:]
 }
 
 func sidLock(issuer, clientID, sid string) int64 {
@@ -58,56 +53,26 @@ func sidLock(issuer, clientID, sid string) int64 {
 	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // G115: bit-preserving advisory lock key
 }
 
-func scanSession(r pgx.Row, dst *session) ([]byte, bool, error) {
-	var sealed []byte
-	var pending bool
-	err := r.Scan(&dst.Account, &dst.Subject, &dst.SID, &dst.KeyID, &dst.Version, &sealed, &pending)
-	return sealed, pending, err
-}
-
-func (s *Server) create(ctx context.Context, a attempt, account uuid.UUID, id identity.Principal, pair tokens) (string, error) {
+func (s *Server) createSession(ctx context.Context, previous []byte, account uuid.UUID, id Principal) (string, error) {
 	cookie := rand.Text()
-	row := s.session(cookie)
-	row.Account, row.Subject, row.SID = account, id.Subject, id.SID
-	row.KeyID, row.Version = s.cfg.ActiveKey, 1
-	sealed, err := s.seal(row, pair)
-	if err != nil {
-		return "", err
-	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return "", dbErr(ctx)
 	}
 	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	if len(a.previousSessionHash) > 0 {
-		k1, k2 := prevLock(row.Issuer, row.ClientID, a.previousSessionHash)
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, k1, k2); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, sidLock(id.Issuer, s.cfg.ClientID, id.SID)); err != nil {
+		return "", dbErr(ctx)
+	}
+	if len(previous) > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3`,
+			previous, id.Issuer, s.cfg.ClientID); err != nil {
 			return "", dbErr(ctx)
 		}
 	}
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, sidLock(row.Issuer, row.ClientID, row.SID)); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO identity_sessions (cookie_hash, account_id, issuer, client_id, subject, sid, idle_until, absolute_until)
+		VALUES ($1, $2, $3, $4, $5, $6, statement_timestamp()+$7::interval, statement_timestamp()+$8::interval)`,
+		cookieHash(cookie), account, id.Issuer, s.cfg.ClientID, id.Subject, id.SID, s.cfg.IdleTTL, s.cfg.AbsoluteTTL); err != nil {
 		return "", dbErr(ctx)
-	}
-	tag, err := tx.Exec(ctx, `WITH consumed AS (
-			DELETE FROM identity_attempts
-			WHERE state_hash=$12 AND claimed AND NOT signing_out AND expires_at>clock_timestamp()
-			RETURNING 1
-		), superseded AS (
-			DELETE FROM identity_attempts
-			WHERE $1::bytea IS NOT NULL AND previous=$1 AND issuer=$4 AND client_id=$5 AND state_hash<>$12 AND EXISTS (SELECT FROM consumed)
-		), previous AS (
-			DELETE FROM identity_sessions
-			WHERE cookie_hash=$1 AND issuer=$4 AND client_id=$5 AND EXISTS (SELECT FROM consumed)
-		)
-		INSERT INTO identity_sessions (cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until)
-		SELECT $2, $3, $4, $5, $6, $7, $8, $9, statement_timestamp()+$10::interval, statement_timestamp()+$11::interval
-		WHERE EXISTS (SELECT FROM consumed)`,
-		a.previousSessionHash, row.Hash, account, row.Issuer, row.ClientID, id.Subject, id.SID, row.KeyID, sealed, s.cfg.IdleTTL, s.cfg.AbsoluteTTL, cookieHash(a.state))
-	if err != nil {
-		return "", dbErr(ctx)
-	}
-	if tag.RowsAffected() == 0 {
-		return "", identity.ErrInvalid
 	}
 	if err := postgres.Commit(ctx, tx); err != nil {
 		return "", dbErr(ctx)
@@ -115,104 +80,41 @@ func (s *Server) create(ctx context.Context, a attempt, account uuid.UUID, id id
 	return cookie, nil
 }
 
-func (s *Server) read(ctx context.Context, hash []byte) (session, tokens, error) {
-	row := s.sessionByHash(hash)
-	sealed, pending, err := scanSession(s.pool.QueryRow(ctx, `SELECT `+sessionFields+` FROM identity_sessions
-		WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3 AND `+activeSession, row.Hash, row.Issuer, row.ClientID), &row)
+func (s *Server) loadSession(ctx context.Context, cookie string, touch bool) (sessionRow, error) {
+	var row sessionRow
+	var err error
+	if touch {
+		err = s.pool.QueryRow(ctx, `UPDATE identity_sessions
+			SET idle_until=LEAST(absolute_until, clock_timestamp()+$4::interval)
+			WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3 AND `+activeSession+`
+			RETURNING account_id, subject`,
+			cookieHash(cookie), s.trust.Issuer(), s.cfg.ClientID, s.cfg.IdleTTL).Scan(&row.account, &row.subject)
+	} else {
+		err = s.pool.QueryRow(ctx, `SELECT account_id, subject FROM identity_sessions
+			WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3 AND `+activeSession,
+			cookieHash(cookie), s.trust.Issuer(), s.cfg.ClientID).Scan(&row.account, &row.subject)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		return session{}, tokens{}, identity.ErrInvalid
+		return sessionRow{}, identity.ErrInvalid
 	}
 	if err != nil {
-		return session{}, tokens{}, dbErr(ctx)
+		return sessionRow{}, dbErr(ctx)
 	}
-	if pending {
-		return session{}, tokens{}, identity.ErrUnavailable
-	}
-	pair, err := s.open(row, sealed)
-	return row, pair, err
+	return row, nil
 }
 
-type deletedSession struct {
-	row     session
-	sealed  []byte
-	pending bool
-	found   bool
-}
-
-func (s *Server) deleteSession(ctx context.Context, cookie, priorBinding string) (deletedSession, error) {
-	var bindingHash []byte
-	if priorBinding != "" {
-		bindingHash = cookieHash(priorBinding)
-	}
+func (s *Server) deleteSession(ctx context.Context, cookie string) error {
 	if cookie == "" {
-		if bindingHash != nil {
-			if _, err := s.pool.Exec(ctx, `DELETE FROM identity_attempts WHERE binding_hash=$1`, bindingHash); err != nil {
-				return deletedSession{}, dbErr(ctx)
-			}
-		}
-		return deletedSession{}, nil
+		return nil
 	}
-	row := s.session(cookie)
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return deletedSession{}, dbErr(ctx)
+	if _, err := s.pool.Exec(ctx, `DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3`,
+		cookieHash(cookie), s.trust.Issuer(), s.cfg.ClientID); err != nil {
+		return dbErr(ctx)
 	}
-	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	k1, k2 := prevLock(row.Issuer, row.ClientID, row.Hash)
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, k1, k2); err != nil {
-		return deletedSession{}, dbErr(ctx)
-	}
-	if _, err := tx.Exec(ctx, `WITH target AS (
-			SELECT state_hash FROM identity_attempts
-			WHERE (previous=$1 AND issuer=$2 AND client_id=$3)
-			   OR ($4::bytea IS NOT NULL AND binding_hash=$4)
-			ORDER BY state_hash
-			FOR UPDATE
-		)
-		DELETE FROM identity_attempts USING target
-		WHERE identity_attempts.state_hash=target.state_hash`,
-		row.Hash, row.Issuer, row.ClientID, bindingHash); err != nil {
-		return deletedSession{}, dbErr(ctx)
-	}
-	res := deletedSession{row: row}
-	res.sealed, res.pending, err = scanSession(tx.QueryRow(ctx,
-		`DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3 RETURNING `+sessionFields,
-		row.Hash, row.Issuer, row.ClientID), &res.row)
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = nil
-	} else if err == nil {
-		res.found = true
-	}
-	if err != nil {
-		return deletedSession{}, dbErr(ctx)
-	}
-	if err := postgres.Commit(ctx, tx); err != nil {
-		return deletedSession{}, dbErr(ctx)
-	}
-	return res, nil
+	return nil
 }
 
-type revocation struct {
-	refresh     string
-	unavailable bool
-}
-
-func (s *Server) revoke(ctx context.Context, cookie, priorBinding string) (revocation, error) {
-	deleted, err := s.deleteSession(ctx, cookie, priorBinding)
-	if err != nil || !deleted.found {
-		return revocation{}, err
-	}
-	if deleted.pending {
-		return revocation{unavailable: true}, nil
-	}
-	pair, err := s.open(deleted.row, deleted.sealed)
-	if err != nil || pair.Refresh == "" {
-		return revocation{unavailable: true}, nil //nolint:nilerr // unreadable vault state triggers unavailable revocation
-	}
-	return revocation{refresh: pair.Refresh}, nil
-}
-
-func (s *Server) revokeSID(ctx context.Context, id identity.Principal) error {
+func (s *Server) revokeSID(ctx context.Context, id Principal) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return dbErr(ctx)
@@ -240,31 +142,29 @@ func (s *Server) revokeSID(ctx context.Context, id identity.Principal) error {
 	return nil
 }
 
-func pruneBatched(ctx context.Context, pool *pgxpool.Pool, label, query string) error {
+// PruneSessions deletes expired identity_sessions rows in bounded batches.
+func PruneSessions(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
-		return fmt.Errorf("%s: pool is nil: %w", label, identity.ErrUnavailable)
+		return fmt.Errorf("prune identity sessions: pool is nil: %w", identity.ErrUnavailable)
 	}
+	const query = `WITH batch AS (
+			SELECT cookie_hash FROM identity_sessions
+			WHERE NOT (` + activeSession + `)
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		DELETE FROM identity_sessions USING batch
+		WHERE identity_sessions.cookie_hash=batch.cookie_hash`
 	for {
 		tag, err := pool.Exec(ctx, query, pruneBatch)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			return fmt.Errorf("%s: %w", label, identity.ErrUnavailable)
+			return fmt.Errorf("prune identity sessions: %w", identity.ErrUnavailable)
 		}
 		if tag.RowsAffected() < pruneBatch {
 			return nil
 		}
 	}
-}
-
-func PruneSessions(ctx context.Context, pool *pgxpool.Pool) error {
-	return pruneBatched(ctx, pool, "prune identity sessions", `WITH batch AS (
-			SELECT cookie_hash FROM identity_sessions
-			WHERE NOT (`+activeSession+`)
-			LIMIT $1
-			FOR UPDATE SKIP LOCKED
-		)
-		DELETE FROM identity_sessions USING batch
-		WHERE identity_sessions.cookie_hash=batch.cookie_hash`)
 }

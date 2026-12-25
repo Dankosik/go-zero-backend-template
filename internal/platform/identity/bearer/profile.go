@@ -7,11 +7,13 @@ import (
 	"unicode"
 )
 
+// Profile identifies the expected client and audience for direct API Bearer access tokens.
 type Profile struct {
 	ClientID string `yaml:"ClientID"`
 	Audience string `yaml:"Audience"`
 }
 
+// Validate checks that ClientID and Audience are non-empty canonical identifiers.
 func (p Profile) Validate() error {
 	if !validName(p.ClientID) || !validName(p.Audience) {
 		return fmt.Errorf("identity client and audience are required: %w", ErrConfig)
@@ -19,11 +21,14 @@ func (p Profile) Validate() error {
 	return nil
 }
 
+// DelegatedProfile identifies the expected delegating client and downstream audience
+// for RFC 8693 delegated access tokens.
 type DelegatedProfile struct {
 	DelegatorClientID string `yaml:"DelegatorClientID"`
 	Audience          string `yaml:"Audience"`
 }
 
+// Validate checks that DelegatorClientID and Audience are non-empty canonical identifiers.
 func (p DelegatedProfile) Validate() error {
 	if !validName(p.DelegatorClientID) || !validName(p.Audience) {
 		return fmt.Errorf("delegated identity client and audience are required: %w", ErrConfig)
@@ -35,6 +40,7 @@ func validName(s string) bool {
 	return s != "" && strings.TrimSpace(s) == s && strings.IndexFunc(s, unicode.IsControl) == -1
 }
 
+// Access holds the verified identity and scopes extracted from a Bearer access token.
 type Access struct {
 	Issuer    string
 	Subject   string
@@ -44,6 +50,7 @@ type Access struct {
 	ExpiresAt time.Time
 }
 
+// ValidScope reports whether scope is a single valid RFC 6749 scope token.
 func ValidScope(scope string) bool {
 	for _, ch := range scope {
 		if ch < '!' || ch > '~' || ch == '"' || ch == '\\' {
@@ -53,6 +60,7 @@ func ValidScope(scope string) bool {
 	return scope != ""
 }
 
+// HasScope reports whether scope is present as an exact space-delimited entry in a.Scope.
 func (a Access) HasScope(scope string) bool {
 	for s := range strings.SplitSeq(a.Scope, " ") {
 		if scope != "" && s == scope {

@@ -51,7 +51,7 @@ func TestBookingAdoption(t *testing.T) {
 	rewriteProduct(t, dir, bookingMove)
 
 	run(t, dir, "go", "mod", "tidy")
-	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2")
+	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/")
 	run(t, dir, "go", "mod", "verify")
 	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./..."},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + bookingProductApp, Test: "TestCountHandlerFailsClosedAndSkips503OnCancel"},
@@ -65,13 +65,14 @@ func TestBookingAdoption(t *testing.T) {
 		{
 			name:       "booking-api-base",
 			pkg:        "./" + bookingProductApp + "/cmd/api",
-			forbidMods: []string{"github.com/riverqueue/", "github.com/nats-io/", "github.com/pressly/goose/v3", "golang.org/x/oauth2"},
+			forbidMods: []string{"github.com/riverqueue/", "github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbidPkgs: []string{"example.org/acme/internal/platform/identity/browser", "example.org/acme/internal/platform/delegation"},
 		},
 		{
 			name:       "booking-migrate-base",
 			pkg:        "./" + bookingProductApp + "/cmd/migrate",
 			reqMods:    []string{"github.com/pressly/goose/v3"},
-			forbidMods: []string{"github.com/riverqueue/"},
+			forbidMods: []string{"github.com/riverqueue/", "golang.org/x/oauth2"},
 		},
 	})
 	baseAPI := filepath.Join(bin, "booking-api-base")

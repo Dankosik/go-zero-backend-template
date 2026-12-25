@@ -27,7 +27,21 @@ func TestProviderPKCEJWKSAndTokenExchange(t *testing.T) {
 		Timeout: 5 * time.Second,
 	}
 
-	jwksResp, err := client.Get(p.Issuer + "/protocol/openid-connect/certs")
+	discResp, err := client.Get(p.Issuer + "/.well-known/openid-configuration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = discResp.Body.Close() }()
+	var disc struct {
+		Issuer string `json:"issuer"`
+		JWKS   string `json:"jwks_uri"`
+		Token  string `json:"token_endpoint"`
+	}
+	if err := json.UnmarshalRead(discResp.Body, &disc); err != nil || disc.Issuer != p.Issuer || disc.JWKS != p.JWKSURL() || disc.Token != p.TokenURL() {
+		t.Fatalf("unexpected discovery: err=%v disc=%+v", err, disc)
+	}
+
+	jwksResp, err := client.Get(p.JWKSURL())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +103,7 @@ func TestProviderPKCEJWKSAndTokenExchange(t *testing.T) {
 		t.Fatalf("code exchange status = %d, want 200", tokResp.StatusCode)
 	}
 	var tokens identitytest.Tokens
-	if err := json.UnmarshalRead(tokResp.Body, &tokens); err != nil || tokens.Access == "" || tokens.Refresh == "" || tokens.ID == "" {
+	if err := json.UnmarshalRead(tokResp.Body, &tokens); err != nil || tokens.Access == "" || tokens.ID == "" {
 		t.Fatalf("unexpected tokens: err=%v tokens=%+v", err, tokens)
 	}
 

@@ -10,9 +10,9 @@ import (
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
-func setupDatabase(t *testing.T) {
+func setupDatabase(t *testing.T) string {
 	t.Helper()
-	t.Setenv("P15_DATABASE_URL", pgtest.Start(t).AdminDSN("postgres"))
+	return pgtest.Start(t).AdminDSN("postgres")
 }
 
 func cleanupContext(t *testing.T) (context.Context, context.CancelFunc) {

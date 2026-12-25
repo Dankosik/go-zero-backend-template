@@ -4,6 +4,7 @@ package keycloak_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -21,15 +22,14 @@ import (
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/backend/examples/browser-confirm"
-	"example.com/backend/internal/platform/identity/bearer"
+	browserconfirm "example.com/backend/examples/browser-confirm"
+	identity "example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/tests/fixtures/oidc"
+	local "example.com/backend/internal/platform/runtime"
+	identitytest "example.com/backend/tests/fixtures/oidc"
 )
 
 const (
-	before           = 10 * time.Second
 	snapshotInterval = 50 * time.Millisecond
 	snapshotAge      = time.Second
 )
@@ -96,8 +96,8 @@ func (c *replicaCluster) mount(t *testing.T, k *realm, db *pgxpool.Pool, key []b
 	}
 	cfg := browser.Config{
 		ClientID: clientA, Audience: "invitations-api", Scope: "read", ClientSecret: k.secret[clientA], Origin: k.origin,
-		ActiveKey: "current", Keys: map[string][]byte{"current": key}, IdleTTL: time.Minute, AbsoluteTTL: 5 * time.Minute,
-		AttemptTTL: time.Minute, RefreshBefore: before, RefreshTimeout: 1800 * time.Millisecond,
+		CookieKey: key, IdleTTL: time.Minute, AbsoluteTTL: 5 * time.Minute,
+		AttemptTTL: time.Minute, TokenTimeout: 1800 * time.Millisecond,
 	}
 	localCfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 32, MaxBytes: 4096}
 	server, err := browserconfirm.New(localCfg, cfg, trust, pool)
@@ -196,12 +196,13 @@ func waitUntil(t *testing.T, deadline time.Time) {
 }
 
 func TestKeycloak(t *testing.T) {
-	if os.Getenv("P15_DATABASE_URL") == "" {
-		t.Fatal("set P15_DATABASE_URL for a disposable database")
+	dsn := cmp.Or(os.Getenv("KEYCLOAK_DATABASE_URL"), os.Getenv("DATABASE_URL"))
+	if dsn == "" {
+		t.Fatal("set KEYCLOAK_DATABASE_URL or DATABASE_URL for a disposable database")
 	}
-	pool := identitytest.Pool(t)
+	pool := identitytest.Pool(t, dsn)
 	const sql = "internal/platform/identity/browser/"
-	identitytest.Apply(t, pool, sql+"schema.sql", sql+"attempts.sql", "examples/browser-confirm/migrations/00001_browser_confirm.sql")
+	identitytest.Apply(t, pool, sql+"schema.sql", "examples/browser-confirm/migrations/00001_browser_confirm.sql")
 
 	cluster := &replicaCluster{}
 
@@ -224,9 +225,9 @@ func TestKeycloak(t *testing.T) {
 	cluster.setSlot(1, cluster.mount(t, k, pool, env.key))
 	env.browser = openBrowser(t, k, env.account.String())
 
-	first, local, other := env.testLoginRestartAndRefresh(t)
+	first, local, other := env.testLoginAndRestart(t)
 	env.testLocalAndSSOLogout(t, first, local, other)
-	fresh, logoutToken, expires := env.testBackchannelRevocationDuringRefresh(t)
+	fresh, logoutToken, expires := env.testBackchannelRevocation(t)
 	k.rotation(t, env.browser, cluster.all(), fresh, logoutToken, expires)
 }
 
@@ -262,7 +263,7 @@ func (e *journeyEnv) serveMux(w http.ResponseWriter, r *http.Request) {
 	e.cluster.current().ServeHTTP(w, r)
 }
 
-func (e *journeyEnv) testLoginRestartAndRefresh(t *testing.T) (string, *pair, *pair) {
+func (e *journeyEnv) testLoginAndRestart(t *testing.T) (string, *pair, *pair) {
 	t.Helper()
 	e.browser.anonymous(t, 0)
 	first := e.browser.login(t, 0)
@@ -272,7 +273,7 @@ func (e *journeyEnv) testLoginRestartAndRefresh(t *testing.T) (string, *pair, *p
 	if !e.crossSite.Load() {
 		t.Fatal("expected cross-site form return")
 	}
-	initial := e.k.tokens.Load()
+	local := e.k.tokens.Load()
 	e.browser.confirmWrite(t, 0)
 	e.cluster.setActive(1)
 	e.cluster.slot(0).close()
@@ -281,12 +282,6 @@ func (e *journeyEnv) testLoginRestartAndRefresh(t *testing.T) (string, *pair, *p
 	e.cluster.setSlot(0, restarted)
 	if restarted.session(first) != 200 {
 		t.Fatal("session lost during restart")
-	}
-	waitUntil(t, e.access(t, initial).ExpiresAt.Add(-before))
-	e.browser.confirmWrite(t, 0)
-	local := e.k.tokens.Load()
-	if local.Refresh == initial.Refresh || local.Refresh == "" {
-		t.Fatal("no refresh rotation")
 	}
 	other := e.k.other(t, e.browser, true)
 	b, err := restarted.trust.Access(t.Context(), other.Access, identity.Profile{ClientID: clientB, Audience: "other-api"})
@@ -304,11 +299,9 @@ func (e *journeyEnv) testLocalAndSSOLogout(t *testing.T, first string, local, ot
 	r0 := e.cluster.slot(0)
 	e.browser.localLogout(t, 0)
 	e.denied(t, first)
-	e.k.refresh(t, clientA, local, false)
 	e.k.refresh(t, clientB, other, true)
 	r0.bearer(t, local.Access, 204)
 	e.k.other(t, e.browser, true)
-	t.Log("Local logout denied the old cookie and refresh. Second client refreshed, prompt=none succeeded and the JWT was still valid.")
 
 	interrupted := e.browser.silentLogin(t, 0)
 	if interrupted == first {
@@ -328,7 +321,7 @@ func (e *journeyEnv) testLocalAndSSOLogout(t *testing.T, first string, local, ot
 	e.k.other(t, e.browser, false)
 	r0.bearer(t, current.Access, 204)
 
-	waitUntil(t, e.access(t, current).ExpiresAt)
+	waitUntil(t, e.access(t, current).ExpiresAt.Add(r0.trust.ClockSkew()))
 	pollCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	pending := errors.New("waiting for access token expiry")
@@ -341,10 +334,9 @@ func (e *journeyEnv) testLocalAndSSOLogout(t *testing.T, first string, local, ot
 	if err != nil {
 		t.Fatal("expired access token still accepted after expiry")
 	}
-	t.Log("Confirmed SSO logout ended both refresh grants and prompt=none. Previously issued access worked until expiry.")
 }
 
-func (e *journeyEnv) testBackchannelRevocationDuringRefresh(t *testing.T) (*pair, string, time.Time) {
+func (e *journeyEnv) testBackchannelRevocation(t *testing.T) (*pair, string, time.Time) {
 	t.Helper()
 	e.cluster.setActive(0)
 	a := e.browser.login(t, 0)
@@ -358,46 +350,13 @@ func (e *journeyEnv) testBackchannelRevocationDuringRefresh(t *testing.T) (*pair
 		t.Fatal("devices shared a Keycloak session")
 	}
 	e.notification.Store(nil)
-	waitUntil(t, issuedA.ExpiresAt.Add(-before))
-
-	gate := &pause{received: make(chan struct{}), release: make(chan struct{})}
-	e.k.hold.Store(gate)
-	unblock := sync.OnceFunc(func() { close(gate.release) })
-	result := make(chan int, 1)
 	r0 := e.cluster.slot(0)
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		defer close(result)
-		result <- r0.session(a)
-	})
-	func() {
-		defer func() {
-			unblock()
-			wg.Wait()
-			if status, ok := <-result; ok && status != 401 {
-				t.Errorf("late refresh returned HTTP %d", status)
-			}
-		}()
-		select {
-		case <-gate.received:
-		case status := <-result:
-			t.Fatalf("no successful refresh to hold: HTTP %d", status)
-		}
-		delayed := e.k.tokens.Load()
-		if delayed.Refresh == original.Refresh || delayed.Refresh == "" || e.access(t, delayed).SID != issuedA.SID {
-			t.Fatal("wrong refresh result in flight")
-		}
-		e.k.api(t, "DELETE", "/p15/sessions/"+issuedA.SID, nil, nil)
-		if err := e.notificationErr.Load(); err != nil {
-			t.Fatalf("backchannel notification error: %v", *err)
-		}
-		if e.notification.Load() == nil {
-			t.Fatal("missing back-channel logout")
-		}
-		e.denied(t, a)
-	}()
-	if gate.aborted.Load() {
-		t.Fatal("refresh canceled before release")
+	e.k.api(t, "DELETE", "/p15/sessions/"+issuedA.SID, nil, nil)
+	if err := e.notificationErr.Load(); err != nil {
+		t.Fatalf("backchannel notification error: %v", *err)
+	}
+	if e.notification.Load() == nil {
+		t.Fatal("missing back-channel logout")
 	}
 	e.denied(t, a)
 	e.browser.confirmWrite(t, 1)
@@ -420,9 +379,8 @@ func (e *journeyEnv) testBackchannelRevocationDuringRefresh(t *testing.T) (*pair
 	e.browser.confirmWrite(t, 1)
 	var count int
 	check(t, e.pool.QueryRow(t.Context(), "SELECT count(*) FROM confirmations WHERE account_id=$1 AND value=5", e.account).Scan(&count))
-	if count != 8 {
-		t.Fatalf("got %d committed writes, want 8", count)
+	if count != 7 {
+		t.Fatalf("got %d committed writes, want 7", count)
 	}
-	t.Log("An administrator revoked device A during successful refresh. Device B and the new login survived a delayed repeat.")
 	return fresh, logoutToken, freshAccess.ExpiresAt
 }

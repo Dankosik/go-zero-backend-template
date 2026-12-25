@@ -1,16 +1,23 @@
+// Package browser provides a lean in-process OIDC BFF for browser sessions backed by
+// PostgreSQL, AEAD-sealed PKCE cookies, and Go stdlib cross-origin protection.
 package browser
 
 import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json/v2"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"uuid"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,96 +26,125 @@ import (
 	"golang.org/x/oauth2"
 
 	"example.com/backend/internal/platform/endpoint"
-	"example.com/backend/internal/platform/identity/bearer"
+	identity "example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/web"
 )
 
+const (
+	authCookie          = "__Host-authorization"
+	defaultTokenTimeout = 5 * time.Second
+)
+
+// ErrForbidden reports that the account callback or required product scope denied access.
 var ErrForbidden = errors.New("account or scope denied")
 
+// AccountQuery identifies an OIDC subject during login provisioning or active session checks.
 type AccountQuery struct {
 	Issuer    string
 	Subject   string
 	Provision bool
 }
 
+// Accounts maps an OIDC subject to a product account UUID.
 type Accounts func(ctx context.Context, q AccountQuery) (uuid.UUID, error)
 
+// Config configures the browser BFF Server.
 type Config struct {
-	Origin         string
-	ClientID       string
-	Audience       string
-	ClientSecret   string
-	Scope          string
-	ActiveKey      string
-	Keys           map[string][]byte
-	Now            func() time.Time
-	IdleTTL        time.Duration
-	AbsoluteTTL    time.Duration
-	AttemptTTL     time.Duration
-	RefreshBefore  time.Duration
-	RefreshTimeout time.Duration
+	Origin       string
+	ClientID     string
+	Audience     string
+	ClientSecret string
+	Scope        string
+	CookieKey    []byte
+	CookieKeys   [][]byte
+	Now          func() time.Time
+	IdleTTL      time.Duration
+	AbsoluteTTL  time.Duration
+	AttemptTTL   time.Duration
+	TokenTimeout time.Duration
 }
 
+// LogValue redacts Config to protect client secrets and cookie encryption keys in logs.
 func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
+// Server handles OIDC browser login, sessions, CSRF protection, and logout routes.
+// Its zero value fails closed with HTTP 503.
 type Server struct {
-	cfg      Config
-	trust    *identity.Trust
-	pool     *pgxpool.Pool
-	accounts Accounts
-	oauth    oauth2.Config
-	aeads    map[string]cipher.AEAD
-	client   *http.Client
+	cfg          Config
+	trust        *identity.Trust
+	pool         *pgxpool.Pool
+	accounts     Accounts
+	clientSecret string
+	aeads        []cipher.AEAD
+	aad          []byte
+	csrf         *http.CrossOriginProtection
+	client       *http.Client
 }
 
 func (Server) String() string        { return "[redacted]" }
 func (Server) GoString() string      { return "browser.Server{[redacted]}" }
 func (*Server) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
+// New validates cfg and constructs a browser BFF Server bound to trust and pool.
 func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Accounts) (*Server, error) {
-	if trust == nil || trust.Issuer() == "" {
-		return nil, errors.New("browser auth requires an initialized issuer trust source")
+	if trust == nil || trust.Issuer() == "" || pool == nil || accounts == nil {
+		return nil, errors.New("browser auth requires trust, pool, and account resolver")
 	}
-	if pool == nil {
-		return nil, errors.New("browser auth requires a PostgreSQL pool")
+	if !validName(cfg.ClientID) || !validOrigin(cfg.Origin) || strings.TrimSpace(cfg.ClientSecret) == "" {
+		return nil, errors.New("browser auth requires valid client ID, canonical HTTPS origin, and client secret")
 	}
-	if accounts == nil {
-		return nil, errors.New("browser auth requires an account resolver")
+	if cfg.Audience != "" || cfg.Scope != "" {
+		if err := (identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience}).Validate(); err != nil {
+			return nil, err
+		}
+		if !identity.ValidScope(cfg.Scope) || cfg.Scope == "offline_access" || cfg.Scope == "openid" {
+			return nil, errors.New("browser auth requires one product scope other than openid or offline_access")
+		}
 	}
-	profile := identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience}
-	if err := profile.Validate(); err != nil {
+	if cfg.AttemptTTL <= 0 || cfg.IdleTTL <= 0 || cfg.AbsoluteTTL < cfg.IdleTTL || cfg.TokenTimeout < 0 {
+		return nil, errors.New("browser auth requires valid positive TTLs and non-negative token timeout")
+	}
+	if cfg.TokenTimeout == 0 {
+		cfg.TokenTimeout = defaultTokenTimeout
+	}
+	aeads, err := buildAEADs(cfg.CookieKey, cfg.CookieKeys)
+	if err != nil {
 		return nil, err
 	}
-	if !validOrigin(cfg.Origin) {
-		return nil, errors.New("browser auth requires a canonical HTTPS origin")
+	csrf := http.NewCrossOriginProtection()
+	if err := csrf.AddTrustedOrigin(cfg.Origin); err != nil {
+		return nil, err
 	}
-	if strings.TrimSpace(cfg.ClientSecret) == "" {
-		return nil, errors.New("browser auth requires a non-empty client secret")
+	csrf.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reject(w, r, "csrf", http.StatusForbidden)
+	}))
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
-	if !identity.ValidScope(cfg.Scope) || cfg.Scope == "offline_access" || cfg.Scope == "openid" {
-		return nil, errors.New("browser auth requires one product scope other than openid or offline_access")
+	secret := cfg.ClientSecret
+	cfg.ClientSecret, cfg.CookieKey, cfg.CookieKeys = "", nil, nil
+	client := trust.Client()
+	client.Timeout = 0
+	return &Server{
+		cfg: cfg, trust: trust, pool: pool, accounts: accounts,
+		clientSecret: secret, aeads: aeads, csrf: csrf, client: client,
+		aad: []byte(trust.Issuer() + "\x00" + cfg.ClientID + "\x00" + cfg.Origin),
+	}, nil
+}
+
+func buildAEADs(primary []byte, extras [][]byte) ([]cipher.AEAD, error) {
+	keys := make([][]byte, 0, len(extras)+1)
+	if len(primary) > 0 {
+		keys = append(keys, primary)
 	}
-	if cfg.AttemptTTL <= 0 {
-		return nil, errors.New("browser attempt TTL must be positive")
+	keys = append(keys, extras...)
+	if len(keys) == 0 {
+		return nil, errors.New("browser auth requires at least one 32-byte cookie key")
 	}
-	if cfg.IdleTTL <= 0 {
-		return nil, errors.New("browser idle TTL must be positive")
-	}
-	if cfg.AbsoluteTTL < cfg.IdleTTL {
-		return nil, errors.New("browser absolute TTL must be at least the idle TTL")
-	}
-	if cfg.RefreshTimeout <= 0 {
-		return nil, errors.New("browser refresh timeout must be positive")
-	}
-	if cfg.RefreshBefore < 0 {
-		return nil, errors.New("browser refresh lead time must not be negative")
-	}
-	if cfg.Keys[cfg.ActiveKey] == nil {
-		return nil, errors.New("missing active session key")
-	}
-	aeads := make(map[string]cipher.AEAD, len(cfg.Keys))
-	for version, key := range cfg.Keys {
-		if strings.TrimSpace(version) == "" || len(key) != 32 {
-			return nil, errors.New("expected a version and a 32-byte session key")
+	aeads := make([]cipher.AEAD, 0, len(keys))
+	for _, key := range keys {
+		if len(key) != 32 {
+			return nil, errors.New("browser cookie key must be 32 bytes")
 		}
 		block, err := aes.NewCipher(key)
 		if err != nil {
@@ -118,29 +154,97 @@ func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Account
 		if err != nil {
 			return nil, err
 		}
-		aeads[version] = aead
+		aeads = append(aeads, aead)
 	}
-	cfg.Keys = nil
-	if cfg.Now == nil {
-		cfg.Now = time.Now
+	return aeads, nil
+}
+
+type authState struct {
+	State      string `json:"s"`
+	Verifier   string `json:"v,omitempty"`
+	Nonce      string `json:"n,omitempty"`
+	Origin     string `json:"o"`
+	SigningOut bool   `json:"out,omitempty"`
+	ExpiresAt  int64  `json:"exp"`
+	Previous   []byte `json:"prev,omitempty"`
+}
+
+func (s *Server) sealState(w http.ResponseWriter, st authState) error {
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return err
 	}
-	client := trust.Client()
-	client.Timeout = 0
-	base := trust.Issuer() + "/protocol/openid-connect/"
-	oauthCfg := oauth2.Config{
-		ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret,
-		RedirectURL: cfg.Origin + callbackPath,
-		Scopes:      []string{"openid", cfg.Scope},
+	ct := s.aeads[0].Seal(nil, nil, raw, s.aad) //nolint:gosec // G407: NewGCMWithRandomNonce requires nil nonce and generates a random nonce per Seal
+	maxAge := max(1, int(math.Ceil(s.cfg.AttemptTTL.Seconds())))
+	http.SetCookie(w, &http.Cookie{
+		Name: authCookie, Value: base64.RawURLEncoding.EncodeToString(ct),
+		Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: maxAge,
+	})
+	return nil
+}
+
+func (s *Server) openState(r *http.Request, state string, signingOut bool) (authState, bool) {
+	cookies := r.CookiesNamed(authCookie)
+	if len(cookies) != 1 || cookies[0].Value == "" || state == "" {
+		return authState{}, false
+	}
+	ct, err := base64.RawURLEncoding.DecodeString(cookies[0].Value)
+	if err != nil {
+		return authState{}, false
+	}
+	var plain []byte
+	for _, aead := range s.aeads {
+		if plain, err = aead.Open(nil, nil, ct, s.aad); err == nil {
+			break
+		}
+	}
+	var st authState
+	if plain == nil || json.Unmarshal(plain, &st) != nil {
+		return authState{}, false
+	}
+	if st.SigningOut != signingOut || st.Origin != s.cfg.Origin ||
+		!s.cfg.Now().Before(time.Unix(0, st.ExpiresAt)) ||
+		subtle.ConstantTimeCompare([]byte(state), []byte(st.State)) != 1 {
+		return authState{}, false
+	}
+	return st, true
+}
+
+func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request, action string) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	sfs, orig := r.Header.Values("Sec-Fetch-Site"), r.Header.Values("Origin")
+	if len(sfs) > 1 || len(orig) > 1 || (len(sfs) == 0 && len(orig) == 0) ||
+		(len(orig) == 1 && orig[0] != s.cfg.Origin) ||
+		(len(sfs) == 1 && sfs[0] != "same-origin" && sfs[0] != "none") {
+		reject(w, r, action, http.StatusForbidden)
+		return false
+	}
+	allowed := false
+	s.csrf.Handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		allowed = true
+	})).ServeHTTP(w, r)
+	return allowed
+}
+
+func (s *Server) oauthConfig(ep identity.Endpoints) oauth2.Config {
+	scopes := []string{"openid"}
+	if s.cfg.Scope != "" {
+		scopes = append(scopes, s.cfg.Scope)
+	}
+	return oauth2.Config{
+		ClientID:     s.cfg.ClientID,
+		ClientSecret: s.clientSecret,
+		RedirectURL:  s.cfg.Origin + callbackPath,
+		Scopes:       scopes,
 		Endpoint: oauth2.Endpoint{
-			AuthURL: base + "auth", TokenURL: base + "token", AuthStyle: oauth2.AuthStyleInHeader,
+			AuthURL:   ep.AuthURL,
+			TokenURL:  ep.TokenURL,
+			AuthStyle: oauth2.AuthStyleInHeader,
 		},
 	}
-	cfg.ClientSecret = ""
-	return &Server{
-		cfg: cfg, trust: trust, pool: pool, accounts: accounts,
-		aeads: aeads, client: client,
-		oauth: oauthCfg,
-	}, nil
 }
 
 func validOrigin(raw string) bool {
@@ -157,8 +261,10 @@ func validOrigin(raw string) bool {
 	return true
 }
 
-func (s *Server) oauthContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, oauth2.HTTPClient, s.client)
+func validName(s string) bool {
+	return s != "" && strings.TrimSpace(s) == s && !strings.ContainsFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r)
+	})
 }
 
 func record(ctx context.Context, action, outcome string) {
@@ -176,4 +282,19 @@ func dbErr(ctx context.Context) error {
 		return ctxErr
 	}
 	return identity.ErrUnavailable
+}
+
+func reject(w http.ResponseWriter, r *http.Request, action string, code int) {
+	web.CloseUnread(w, r)
+	switch code {
+	case http.StatusServiceUnavailable:
+		record(r.Context(), action, "unavailable")
+		web.DependencyUnavailable(w)
+	case http.StatusRequestTimeout:
+		record(r.Context(), action, "timeout")
+		web.Problem(w, code)
+	default:
+		record(r.Context(), action, "denied")
+		web.Problem(w, code)
+	}
 }
