@@ -159,6 +159,18 @@ func TestPreviewWithoutCache(t *testing.T) {
 	view.Invalidate(t.Context(), 1, EditResult{Revision: 2, Changed: true})
 }
 
+func TestZeroPreviewUsesImmutableNotes(t *testing.T) {
+	var view Preview
+	allow := func() bool { return true }
+	got, err := view.Show(t.Context(), 1, allow)
+	if err != nil || got != (Note{Title: "local", Revision: 1}) {
+		t.Fatalf("zero Preview.Show = (%+v, %v), want immutable note", got, err)
+	}
+	if _, err := view.Show(t.Context(), 2, allow); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("zero Preview.Show on missing note = %v, want ErrNotFound", err)
+	}
+}
+
 func TestPreviewCacheAside(t *testing.T) {
 	client, hook := newHookedRedis(t)
 	var loads atomic.Int32

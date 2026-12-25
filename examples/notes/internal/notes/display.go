@@ -116,7 +116,12 @@ func (p *Preview) waitForSharedLoad(ctx context.Context, key string, id int64, d
 		sharedCtx := context.WithoutCancel(ctx)
 		loadCtx, cancel := context.WithTimeout(sharedCtx, sourceTimeout)
 		defer cancel()
-		loaded, err := p.load(loadCtx, id)
+		load := p.load
+		if load == nil {
+			// A zero Preview uses the immutable notes source.
+			load = (Notes{}).Get
+		}
+		loaded, err := load(loadCtx, id)
 		if err != nil {
 			return Note{}, err
 		}
