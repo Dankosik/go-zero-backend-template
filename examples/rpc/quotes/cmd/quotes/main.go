@@ -52,7 +52,7 @@ func run(file string) (err error) {
 		return err
 	}
 	mux := http.NewServeMux()
-	handler.RegisterHandlers(mux, ctx)
+	handler.Mount(mux, ctx)
 	s, err := web.New(c.Server(), mux, web.WithReady(ctx.Ready))
 	if err != nil {
 		return errors.Join(err, ctx.Close())

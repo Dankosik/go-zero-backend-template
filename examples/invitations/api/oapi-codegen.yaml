@@ -1,0 +1,13 @@
+package: api
+output: ../internal/api/api.gen.go
+generate:
+  std-http-server: true
+  models: true
+  embedded-spec: false
+output-options:
+  name-normalizer: ToCamelCaseWithInitialisms
+  type-mapping:
+    string:
+      formats:
+        email:
+          type: string

@@ -12,8 +12,8 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"example.com/backend/examples/booking/internal/api"
 	"example.com/backend/examples/booking/internal/svc"
-	"example.com/backend/examples/booking/internal/types"
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/idempotency"
@@ -84,7 +84,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		var req types.CreateReservationRequest
+		var req api.CreateReservationRequest
 		if !web.Decode(w, r, limit, &req) {
 			return
 		}
@@ -123,7 +123,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			web.Problem(w, http.StatusBadGateway)
 			return
 		}
-		web.JSON(w, http.StatusCreated, types.Created{ID: reply.GetId()}, "/v1/reservations/"+reply.GetId())
+		web.JSON(w, http.StatusCreated, api.Created{ID: reply.GetId()}, "/v1/reservations/"+reply.GetId())
 	}
 }
 
@@ -172,6 +172,6 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 			web.Problem(w, http.StatusBadGateway)
 			return
 		}
-		web.JSON(w, http.StatusOK, types.Reservation{ID: reply.GetId(), Room: reply.GetRoom()}, "")
+		web.JSON(w, http.StatusOK, api.Reservation{ID: reply.GetId(), Room: reply.GetRoom()}, "")
 	}
 }

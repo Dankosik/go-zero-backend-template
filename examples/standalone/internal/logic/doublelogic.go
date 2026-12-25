@@ -4,8 +4,8 @@ import (
 	"context"
 	"net/http"
 
+	"example.com/backend/examples/standalone/internal/api"
 	"example.com/backend/examples/standalone/internal/svc"
-	"example.com/backend/examples/standalone/internal/types"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -15,10 +15,10 @@ func NewDoubleLogic(ctx context.Context, s *svc.ServiceContext) *DoubleLogic {
 	return &DoubleLogic{}
 }
 
-func (*DoubleLogic) Double(req *types.DoubleRequest) (*types.DoubleResponse, error) {
+func (*DoubleLogic) Double(req *api.DoubleRequest) (*api.DoubleResponse, error) {
 	if req.Value == nil {
 		return nil, web.StatusError(http.StatusBadRequest)
 	}
 
-	return &types.DoubleResponse{Result: int64(*req.Value) * 2}, nil
+	return &api.DoubleResponse{Result: int64(*req.Value) * 2}, nil
 }

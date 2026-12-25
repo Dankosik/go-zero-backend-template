@@ -26,7 +26,7 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 
 	dir := l.checkout
 	service := dir + "/" + productService
-	invitationBindings(t, service)
+	invitationBindings(t, l.root, service)
 	if profile == "events" {
 		run(t, service+"/events", "buf", "generate", "api/events")
 	}
@@ -81,7 +81,7 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 func (l *lab) copyInvitations(t *testing.T, profile string) {
 	t.Helper()
 	platform := []string{"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency", "identity/bearer"}
-	product := []string{"cmd", "internal", "migrations"}
+	product := []string{"api", "cmd", "internal", "migrations"}
 	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/verify.sql"}
 	switch profile {
 	case "jobs":
@@ -104,7 +104,7 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	rewriteProduct(t, l.checkout)
 }
 
-func invitationBindings(t *testing.T, service string) {
+func invitationBindings(t *testing.T, root, service string) {
 	t.Helper()
 	write(t, service+"/internal/svc/email.go", []byte(`package svc
 
@@ -116,12 +116,21 @@ func CanInviteEmail(email string) bool {
 		(!strings.Contains(local, "+") || strings.HasSuffix(local, "+invite"))
 }
 `))
-	typesFile := service + "/internal/types/types.go"
-	const request = "type CreateInvitationRequest struct {"
-	original := read(t, typesFile)
-	if bytes.Count(original, []byte(request)) != 1 {
-		t.Fatal("expected one creation request in the Invitations types")
+	specFile := service + "/api/openapi.yaml"
+	const emailField = "        email:\n          type: string\n          format: email\n          x-go-type: '*string'"
+	original := read(t, specFile)
+	if bytes.Count(original, []byte(emailField)) != 1 {
+		t.Fatal("expected one email field in the Invitations OpenAPI request")
 	}
-	updated := bytes.Replace(original, []byte(request), []byte(request+"\n\tSource *string `json:\"source,omitempty\"`"), 1)
-	write(t, typesFile, updated)
+	updated := bytes.Replace(original, []byte(emailField), []byte(emailField+"\n        source:\n          type: string"), 1)
+	write(t, specFile, updated)
+	run(t, service+"/api", oapiCodegenBin(root), "-config", "oapi-codegen.yaml", "openapi.yaml")
+}
+
+func oapiCodegenBin(root string) string {
+	pinned := filepath.Join(root, ".tools", "bin", "oapi-codegen")
+	if info, err := os.Stat(pinned); err == nil && !info.IsDir() {
+		return pinned
+	}
+	return "oapi-codegen"
 }

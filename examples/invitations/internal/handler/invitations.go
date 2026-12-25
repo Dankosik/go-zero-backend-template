@@ -5,9 +5,10 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"uuid"
 
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
@@ -18,75 +19,126 @@ import (
 
 const maxInvitationBytes = 4096
 
-func CreateInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
-	limit := min(s.MaxBytes, maxInvitationBytes)
-	return func(w http.ResponseWriter, r *http.Request) {
-		actor, err := s.Authorize(r.Context(), svc.CreateInvitation)
-		if err != nil {
-			problem(r.Context(), w, err)
-			return
-		}
-		key, err := idempotency.Key(r.Header)
-		if err != nil {
-			web.Problem(w, http.StatusBadRequest)
-			return
-		}
-		opRef := idempotency.Scope{
-			TenantID: actor.TenantID, PrincipalID: actor.PrincipalID,
-			Operation: string(svc.CreateInvitation), Key: key,
-		}.Ref()
-		ctx := local.WithOperationRef(r.Context(), opRef)
-		var req types.CreateInvitationRequest
-		if !web.Decode(w, r, limit, &req) {
-			return
-		}
-		if req.Email == nil || !strict.ValidBareEmail(*req.Email) {
-			web.Problem(w, http.StatusBadRequest)
-			return
-		}
-		if !svc.CanInviteEmail(*req.Email) {
-			slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(local.OutcomeDenied)))
-			web.Problem(w, http.StatusForbidden)
-			return
-		}
+type actorCtxKey struct{}
 
-		created, outcome, err := s.Create(ctx, actor, key, *req.Email)
-		if err != nil {
-			slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(svc.OperationOutcome(err))))
-			problem(ctx, w, err)
-			return
-		}
-		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(outcome)))
-		web.JSON(w, http.StatusCreated, created, "/v1/invitations/"+created.ID)
-	}
+type server struct {
+	svc   *svc.ServiceContext
+	limit int64
 }
 
-func GetInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		actor, err := s.Authorize(r.Context(), svc.GetInvitation)
-		if err != nil {
-			problem(r.Context(), w, err)
-			return
-		}
-		if !web.NoBody(w, r) {
-			return
-		}
-		id := r.PathValue("id")
-		if !strict.ValidUUID(id) || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
-			web.Problem(w, http.StatusBadRequest)
-			return
-		}
+type authorizedMux struct {
+	*http.ServeMux
+	s *svc.ServiceContext
+}
 
-		invitation, err := s.Get(r.Context(), actor, id)
-		if errors.Is(err, svc.ErrForbidden) {
-			err = svc.ErrNotFound
-		}
+func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
+	srv := &server{svc: s, limit: min(s.MaxBytes, maxInvitationBytes)}
+	api.HandlerWithOptions(srv, api.StdHTTPServerOptions{
+		BaseRouter: authorizedMux{ServeMux: mux, s: s},
+		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			web.Problem(w, http.StatusBadRequest)
+		},
+	})
+}
+
+func (m authorizedMux) HandleFunc(pattern string, next func(http.ResponseWriter, *http.Request)) {
+	var action svc.Action
+	switch pattern {
+	case http.MethodPost + " /v1/invitations":
+		action = svc.CreateInvitation
+	case http.MethodGet + " /v1/invitations/{id}":
+		action = svc.GetInvitation
+	default:
+		m.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			web.Problem(w, http.StatusInternalServerError)
+		}))
+		return
+	}
+	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor, err := m.s.Authorize(r.Context(), action)
 		if err != nil {
 			problem(r.Context(), w, err)
 			return
 		}
-		web.JSON(w, http.StatusOK, invitation, "")
+		next(w, r.WithContext(context.WithValue(r.Context(), actorCtxKey{}, actor)))
+	})
+	if m.s.Auth != nil {
+		h = m.s.Auth(h)
 	}
+	m.Handle(pattern, h)
+}
+
+func (s *server) actor(ctx context.Context, action svc.Action) (svc.Actor, error) {
+	if actor, ok := ctx.Value(actorCtxKey{}).(svc.Actor); ok {
+		return actor, nil
+	}
+	return s.svc.Authorize(ctx, action)
+}
+
+func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.CreateInvitationParams) {
+	actor, err := s.actor(r.Context(), svc.CreateInvitation)
+	if err != nil {
+		problem(r.Context(), w, err)
+		return
+	}
+	key, err := idempotency.Key(r.Header)
+	if err != nil {
+		web.Problem(w, http.StatusBadRequest)
+		return
+	}
+	opRef := idempotency.Scope{
+		TenantID: actor.TenantID, PrincipalID: actor.PrincipalID,
+		Operation: string(svc.CreateInvitation), Key: key,
+	}.Ref()
+	ctx := local.WithOperationRef(r.Context(), opRef)
+	var req api.CreateInvitationRequest
+	if !web.Decode(w, r, s.limit, &req) {
+		return
+	}
+	if req.Email == nil || !strict.ValidBareEmail(*req.Email) {
+		web.Problem(w, http.StatusBadRequest)
+		return
+	}
+	if !svc.CanInviteEmail(*req.Email) {
+		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(local.OutcomeDenied)))
+		web.Problem(w, http.StatusForbidden)
+		return
+	}
+
+	created, outcome, err := s.svc.Create(ctx, actor, key, *req.Email)
+	if err != nil {
+		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(svc.OperationOutcome(err))))
+		problem(ctx, w, err)
+		return
+	}
+	slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(outcome)))
+	web.JSON(w, http.StatusCreated, created, "/v1/invitations/"+created.ID)
+}
+
+func (s *server) GetInvitation(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+	actor, err := s.actor(r.Context(), svc.GetInvitation)
+	if err != nil {
+		problem(r.Context(), w, err)
+		return
+	}
+	if !web.NoBody(w, r) {
+		return
+	}
+	rawID := r.PathValue("id")
+	if id == uuid.Nil() || id.String() != rawID || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
+		web.Problem(w, http.StatusBadRequest)
+		return
+	}
+
+	invitation, err := s.svc.Get(r.Context(), actor, rawID)
+	if errors.Is(err, svc.ErrForbidden) {
+		err = svc.ErrNotFound
+	}
+	if err != nil {
+		problem(r.Context(), w, err)
+		return
+	}
+	web.JSON(w, http.StatusOK, invitation, "")
 }
 
 func problem(ctx context.Context, w http.ResponseWriter, err error) {

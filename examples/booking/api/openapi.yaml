@@ -1,0 +1,207 @@
+openapi: 3.0.3
+info:
+  title: Booking API
+  version: 1.0.0
+paths:
+  /v1/reservations/count:
+    get:
+      operationId: countReservations
+      summary: Count reservations in the caller's office
+      security:
+        - bearerAuth:
+            - booking.read
+      responses:
+        '200':
+          description: Reservation count
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationCount'
+        '400':
+          $ref: '#/components/responses/Problem'
+        '401':
+          $ref: '#/components/responses/Problem'
+        '403':
+          $ref: '#/components/responses/Problem'
+        '405':
+          $ref: '#/components/responses/Problem'
+        '500':
+          $ref: '#/components/responses/Problem'
+        '503':
+          $ref: '#/components/responses/Problem'
+        '504':
+          $ref: '#/components/responses/Problem'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/reservations:
+    post:
+      operationId: createReservation
+      summary: Create a room reservation idempotently
+      security:
+        - bearerAuth:
+            - booking.read
+            - booking.write
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateReservationRequest'
+      responses:
+        '201':
+          description: Reservation created
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Created'
+        '400':
+          $ref: '#/components/responses/Problem'
+        '401':
+          $ref: '#/components/responses/Problem'
+        '403':
+          $ref: '#/components/responses/Problem'
+        '405':
+          $ref: '#/components/responses/Problem'
+        '409':
+          $ref: '#/components/responses/Problem'
+        '413':
+          $ref: '#/components/responses/Problem'
+        '415':
+          $ref: '#/components/responses/Problem'
+        '422':
+          $ref: '#/components/responses/Problem'
+        '500':
+          $ref: '#/components/responses/Problem'
+        '503':
+          $ref: '#/components/responses/Problem'
+        '504':
+          $ref: '#/components/responses/Problem'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/reservations/{id}:
+    get:
+      operationId: getReservation
+      summary: Read a reservation by identifier
+      security:
+        - bearerAuth:
+            - booking.read
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+            x-go-type: uuid.UUID
+            x-go-type-import:
+              path: uuid
+      responses:
+        '200':
+          description: Reservation details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '400':
+          $ref: '#/components/responses/Problem'
+        '401':
+          $ref: '#/components/responses/Problem'
+        '403':
+          $ref: '#/components/responses/Problem'
+        '404':
+          $ref: '#/components/responses/Problem'
+        '405':
+          $ref: '#/components/responses/Problem'
+        '500':
+          $ref: '#/components/responses/Problem'
+        '503':
+          $ref: '#/components/responses/Problem'
+        '504':
+          $ref: '#/components/responses/Problem'
+        default:
+          $ref: '#/components/responses/Problem'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Quoted RFC 8941 structured string containing a nonzero UUID
+      schema:
+        type: string
+  responses:
+    Problem:
+      description: RFC 9457 problem details
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    CreateReservationRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - room
+      properties:
+        room:
+          type: string
+          minLength: 1
+    Created:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+      properties:
+        id:
+          type: string
+          format: uuid
+          x-go-type: string
+    Reservation:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - room
+      properties:
+        id:
+          type: string
+          format: uuid
+          x-go-type: string
+        room:
+          type: string
+    ReservationCount:
+      type: object
+      additionalProperties: false
+      required:
+        - count
+      properties:
+        count:
+          type: integer
+          format: int64
+    Problem:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - code
+        - title
+      properties:
+        status:
+          type: integer
+          format: int32
+        code:
+          type: string
+        title:
+          type: string

@@ -16,7 +16,7 @@ import (
 func TestConfirmFailsClosedWithoutSessionMiddleware(t *testing.T) {
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 1, MaxBytes: 256, TimeoutMillis: 1000}
 	mux := http.NewServeMux()
-	handler.RegisterHandlers(mux, &svc.ServiceContext{MaxBytes: c.MaxBytes})
+	handler.Mount(mux, &svc.ServiceContext{MaxBytes: c.MaxBytes})
 	server, err := web.New(c.Server(), mux)
 	if err != nil {
 		t.Fatal(err)

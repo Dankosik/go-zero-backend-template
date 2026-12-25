@@ -9,8 +9,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/idempotency"
@@ -73,7 +73,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		var req types.CreateInvitationRequest
+		var req api.CreateInvitationRequest
 		if !web.Decode(w, r, limit, &req) {
 			return
 		}
@@ -108,7 +108,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			web.Problem(w, http.StatusBadGateway)
 			return
 		}
-		web.JSON(w, http.StatusCreated, types.Created{ID: reply.GetId()}, "/v1/invitations/"+reply.GetId())
+		web.JSON(w, http.StatusCreated, api.Created{ID: reply.GetId()}, "/v1/invitations/"+reply.GetId())
 	}
 }
 
@@ -157,6 +157,6 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 			web.Problem(w, http.StatusBadGateway)
 			return
 		}
-		web.JSON(w, http.StatusOK, types.Invitation{ID: reply.GetId(), Email: reply.GetEmail()}, "")
+		web.JSON(w, http.StatusOK, api.Invitation{ID: reply.GetId(), Email: reply.GetEmail()}, "")
 	}
 }

@@ -34,8 +34,8 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	invitationsrpc "example.com/backend/examples/invitations/rpc"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
 	"example.com/backend/internal/platform/delegation"
@@ -481,7 +481,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		if st != http.StatusCreated || h.Get("Cache-Control") != "no-store" {
 			t.Fatalf("S03a HTTP %d: %s", st, string(body))
 		}
-		var created types.Created
+		var created api.Created
 		check(t, json.Unmarshal(body, &created))
 		location := h.Get("Location")
 		if created.ID == "" || location != collection+"/"+created.ID {
@@ -492,7 +492,7 @@ func TestInvitationsDelegation(t *testing.T) {
 
 		for _, tok := range []string{userToken, readOnlyToken} {
 			st, h, body = portalGet(portal1Addr, tok, location)
-			var got types.Invitation
+			var got api.Invitation
 			if st != http.StatusOK || h.Get("Cache-Control") != "no-store" ||
 				json.Unmarshal(body, &got) != nil || got.ID != firstID || got.Email != email {
 				t.Fatalf("GET Location HTTP %d %s", st, string(body))
@@ -634,12 +634,12 @@ func TestInvitationsDelegation(t *testing.T) {
 			checkProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
 		}
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
-		var recovered types.Created
+		var recovered api.Created
 		if st != http.StatusCreated || json.Unmarshal(body, &recovered) != nil || recovered.ID != committedID || h.Get("Location") != collection+"/"+committedID {
 			t.Fatalf("replica recovery returned HTTP %d %s (loc=%q), want %s", st, string(body), h.Get("Location"), committedID)
 		}
 		st, h, body = portalGet(portal2Addr, renewedToken, h.Get("Location"))
-		var gotRecovered types.Invitation
+		var gotRecovered api.Invitation
 		if st != http.StatusOK || json.Unmarshal(body, &gotRecovered) != nil || gotRecovered.ID != committedID || gotRecovered.Email != email {
 			t.Fatalf("replica GET Location HTTP %d %s", st, string(body))
 		}

@@ -8,7 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/backend/examples/invitations/internal/types"
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
@@ -40,16 +40,16 @@ func CheckInvitations(ctx context.Context, db *pgxpool.Pool) error {
 	return nil
 }
 
-func (inv Invitations) Get(parent context.Context, actor Actor, id string) (types.Invitation, error) {
+func (inv Invitations) Get(parent context.Context, actor Actor, id string) (api.Invitation, error) {
 	if !actor.valid() {
-		return types.Invitation{}, ErrForbidden
+		return api.Invitation{}, ErrForbidden
 	}
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
 	db := inv.db()
 	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
-		return types.Invitation{}, err
+		return api.Invitation{}, err
 	}
 	defer conn.Release()
 	start := time.Now()
@@ -57,12 +57,12 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (type
 	conn.Release()
 	if err = db.Observe(ctx, "read", start, err); err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return types.Invitation{}, ErrNotFound
+			return api.Invitation{}, ErrNotFound
 		}
-		return types.Invitation{}, sourceError(ctx, err)
+		return api.Invitation{}, sourceError(ctx, err)
 	}
 	if !rec.member.CanReadInvitation(actor, rec.target) {
-		return types.Invitation{}, ErrForbidden
+		return api.Invitation{}, ErrForbidden
 	}
 	return rec.invitation, nil
 }
@@ -93,7 +93,7 @@ func (inv Invitations) MailSource(parent context.Context, id string) (MailSource
 }
 
 type invitationRecord struct {
-	invitation types.Invitation
+	invitation api.Invitation
 	member     Membership
 	target     InvitationAccess
 }

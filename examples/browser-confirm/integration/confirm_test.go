@@ -184,7 +184,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 				t.Cleanup(handlerPool.Close)
 			}
 			mux := http.NewServeMux()
-			handler.RegisterHandlers(mux, &svc.ServiceContext{Pool: handlerPool, MaxBytes: c.MaxBytes})
+			handler.Mount(mux, &svc.ServiceContext{Pool: handlerPool, MaxBytes: c.MaxBytes})
 			server, err = web.New(c.Server(), authSrv.Handler(mux),
 				web.WithNoStore(),
 				web.WithReady(func(ctx context.Context) bool {

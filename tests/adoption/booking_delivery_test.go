@@ -262,7 +262,7 @@ func copyBookingBase(t *testing.T, root, dir string) {
 	for _, file := range []string{"booking.go", "booking_unit_test.go", "verify.sql"} {
 		write(t, filepath.Join(dst, file), read(t, filepath.Join(src, file)))
 	}
-	for _, sub := range []string{"cmd", "migrations", "internal/app", "internal/handler", "internal/svc", "internal/types"} {
+	for _, sub := range []string{"api", "cmd", "migrations", "internal/api", "internal/app", "internal/handler", "internal/svc"} {
 		check(t, os.CopyFS(filepath.Join(dst, sub), os.DirFS(filepath.Join(src, sub))))
 	}
 }

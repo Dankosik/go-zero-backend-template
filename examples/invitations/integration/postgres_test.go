@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -88,7 +89,8 @@ func TestInvitationsDatabase(t *testing.T) {
 	if err := base.QueryRow(ctx, "SELECT count(*) FROM app.invitations").Scan(&initial); err != nil {
 		t.Fatal("observer failed")
 	}
-	create := handler.CreateInvitationHandler(&svc.ServiceContext{
+	create := http.NewServeMux()
+	handler.Mount(create, &svc.ServiceContext{
 		MaxBytes: 4096, Create: inv.Create,
 		Authorize: func(context.Context, svc.Action) (svc.Actor, error) { return actor, nil },
 	})

@@ -11,13 +11,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/backend/examples/invitations/internal/types"
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
-func receipt(created types.Created, email string) (idempotency.Receipt, error) {
+func receipt(created api.Created, email string) (idempotency.Receipt, error) {
 	intent, err := json.Marshal(email)
 	if err != nil {
 		return idempotency.Receipt{}, err
@@ -31,31 +31,31 @@ func receipt(created types.Created, email string) (idempotency.Receipt, error) {
 	}, nil
 }
 
-func (Invitations) lookup(ctx context.Context, db postgres.Observer, conn *pgxpool.Conn, actor Actor, scope idempotency.Scope, email string) (types.Created, bool, error) {
+func (Invitations) lookup(ctx context.Context, db postgres.Observer, conn *pgxpool.Conn, actor Actor, scope idempotency.Scope, email string) (api.Created, bool, error) {
 	start := time.Now()
 	saved, err := idempotency.Lookup(ctx, conn, scope)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return types.Created{}, false, nil
+		return api.Created{}, false, nil
 	}
-	var result types.Created
+	var result api.Created
 	if err == nil {
 		result, err = replay(ctx, conn, actor, saved, email)
 	}
 	conn.Release()
 	if err := db.Observe(ctx, "replay", start, err); err != nil {
-		return types.Created{}, false, err
+		return api.Created{}, false, err
 	}
 	return result, true, nil
 }
 
-func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, email string) (types.Created, error) {
-	var created types.Created
+func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, email string) (api.Created, error) {
+	var created api.Created
 	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusCreated ||
 		json.Unmarshal(saved.Response, &created, json.RejectUnknownMembers(true)) != nil || !strict.ValidUUID(created.ID) {
-		return types.Created{}, idempotency.ErrUnresolved
+		return api.Created{}, idempotency.ErrUnresolved
 	}
 	if err := AuthorizeReplay(ctx, db, actor, created.ID); err != nil {
-		return types.Created{}, err
+		return api.Created{}, err
 	}
 	_, err := saved.Match(func(version int, intent jsontext.Value) (bool, error) {
 		var original string
@@ -65,7 +65,7 @@ func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved i
 		return original == email, nil
 	})
 	if err != nil {
-		return types.Created{}, err
+		return api.Created{}, err
 	}
 	return created, nil
 }

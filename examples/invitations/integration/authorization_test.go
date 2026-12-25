@@ -20,8 +20,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	invapi "example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
@@ -100,7 +100,7 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 		t.Fatal(err)
 	}
 	create := service.Create
-	service.Create = func(ctx context.Context, actor svc.Actor, key, email string) (types.Created, idempotency.Outcome, error) {
+	service.Create = func(ctx context.Context, actor svc.Actor, key, email string) (invapi.Created, idempotency.Outcome, error) {
 		api.attempts.Add(1)
 		result, outcome, err := create(ctx, actor, key, email)
 		if err == nil && api.afterCommit != nil {
@@ -179,7 +179,7 @@ func TestProtectedInvitation(t *testing.T) {
 	checkRead := func(r *http.Request) {
 		t.Helper()
 		res := send(t, api.Server, r, 200, "")
-		var current types.Invitation
+		var current invapi.Invitation
 		if json.Unmarshal(res.body, &current) != nil || current.ID != id || current.Email != email {
 			t.Fatal("authorized read lost the invitation")
 		}
@@ -554,7 +554,7 @@ func TestInvitationWinner(t *testing.T) {
 				unequal(403, "forbidden").hides(t, id)
 			} else {
 				res := equal(201, "")
-				var got types.Created
+				var got invapi.Created
 				if json.Unmarshal(res.body, &got) != nil || got.ID != id || res.header.Get("Location") != collection+"/"+id {
 					t.Fatal("contender did not recover the winner")
 				}

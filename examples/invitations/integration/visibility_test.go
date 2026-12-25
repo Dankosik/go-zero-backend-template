@@ -11,8 +11,8 @@ import (
 	"time"
 	"uuid"
 
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/tests/fixtures/oidc"
 )
@@ -57,12 +57,12 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 	revoke := make(chan string, 1)
 	var lookups atomic.Int32
 	get := service.Get
-	service.Get = func(ctx context.Context, who svc.Actor, id string) (types.Invitation, error) {
+	service.Get = func(ctx context.Context, who svc.Actor, id string) (api.Invitation, error) {
 		lookups.Add(1)
 		select {
 		case sql := <-revoke:
 			if _, err := db.Admin.Exec(ctx, sql); err != nil {
-				return types.Invitation{}, err
+				return api.Invitation{}, err
 			}
 		default:
 		}

@@ -24,12 +24,12 @@ func TestDelegationAdoption(t *testing.T) {
 		check(t, os.CopyFS(dir+"/internal/platform/"+pkg, os.DirFS(root+"/internal/platform/"+pkg)))
 	}
 	for _, tree := range []string{
+		"examples/invitations/internal/api",
 		"examples/invitations/internal/svc",
-		"examples/invitations/internal/types",
 		"examples/invitations/migrations",
 		"examples/invitations/rpc",
+		"examples/booking/internal/api",
 		"examples/booking/internal/svc",
-		"examples/booking/internal/types",
 		"examples/booking/migrations",
 		"examples/booking/rpc",
 	} {
@@ -77,7 +77,7 @@ func TestDelegationAdoption(t *testing.T) {
 		}
 	}
 	bookingRPCDeps := run(t, dir, "go", "list", "-deps", "./examples/booking/rpc")
-	for _, forbidden := range []string{"examples/booking/internal/types", "examples/booking/rpc/portal"} {
+	for _, forbidden := range []string{"examples/booking/internal/api", "examples/booking/rpc/portal"} {
 		if strings.Contains(bookingRPCDeps, forbidden) {
 			t.Fatalf("booking RPC server pulled HTTP portal dependency %q", forbidden)
 		}

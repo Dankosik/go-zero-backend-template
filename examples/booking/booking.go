@@ -53,7 +53,7 @@ func NewAPI(cfg APIConfig) (*web.Server, error) {
 	}
 	accessSQL, afterReserve := deliveryHooks(cfg.Delivery)
 	mux := http.NewServeMux()
-	handler.RegisterHandlers(mux, newServiceContext(cfg.Pool, cfg.Config.MaxBytes, afterReserve))
+	handler.Mount(mux, newServiceContext(cfg.Pool, cfg.Config.MaxBytes, afterReserve))
 	return web.New(cfg.Config.Server(), auth(mux), web.WithNoStore(), web.WithReady(func(ctx context.Context) bool {
 		return cfg.Trust.Ready(ctx) == nil && svc.CheckReservationAccess(ctx, cfg.Pool, accessSQL) == nil
 	}))
@@ -81,7 +81,7 @@ func NewProtectedAPI(ctx context.Context, cfg ProtectedAPIConfig) (*web.Server, 
 		return nil, err
 	}
 	mux := http.NewServeMux()
-	handler.RegisterHandlers(mux, newServiceContext(cfg.Pool, cfg.Server.MaxBytes, afterReserve))
+	handler.Mount(mux, newServiceContext(cfg.Pool, cfg.Server.MaxBytes, afterReserve))
 	return web.New(
 		cfg.Server,
 		mux,

@@ -186,7 +186,7 @@ func Mount(startup context.Context, c Config, trust *identity.Trust, invitations
 		return nil, err
 	}
 	mux := http.NewServeMux()
-	handler.RegisterHandlers(mux, service)
+	handler.Mount(mux, service)
 	return web.New(
 		c.Server,
 		mux,

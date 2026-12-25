@@ -8,7 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/backend/examples/invitations/internal/types"
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
@@ -104,13 +104,13 @@ func (inv Invitations) checkAccess(ctx context.Context) error {
 }
 
 type createResult struct {
-	created types.Created
+	created api.Created
 	outcome idempotency.Outcome
 }
 
-func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (types.Created, idempotency.Outcome, error) {
+func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (api.Created, idempotency.Outcome, error) {
 	if !actor.valid() {
-		return types.Created{}, "", ErrForbidden
+		return api.Created{}, "", ErrForbidden
 	}
 	scope := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(CreateInvitation), Key: key}
 	if correlation.OperationRef(parent) == "" {
@@ -124,13 +124,13 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 	db := inv.db()
 	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
-		return types.Created{}, "", err
+		return api.Created{}, "", err
 	}
 	defer conn.Release()
 
 	if saved, found, err := inv.lookup(work, db, conn, actor, scope, email); err != nil || found {
 		if err != nil {
-			return types.Created{}, "", err
+			return api.Created{}, "", err
 		}
 		return saved, idempotency.OutcomeReplayed, nil
 	}
@@ -138,7 +138,7 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 		return inv.save(ctx, db, tx, actor, scope, email)
 	})
 	if err != nil {
-		return types.Created{}, "", err
+		return api.Created{}, "", err
 	}
 	return result.created, result.outcome, nil
 }
@@ -147,7 +147,7 @@ func (inv Invitations) save(ctx context.Context, db postgres.Observer, tx pgx.Tx
 	if err := RecheckCreateTx(ctx, tx, actor); err != nil {
 		return createResult{}, false, err
 	}
-	created := types.Created{ID: uuid.New().String()}
+	created := api.Created{ID: uuid.New().String()}
 	candidate, err := receipt(created, email)
 	if err != nil {
 		return createResult{}, false, err

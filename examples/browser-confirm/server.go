@@ -23,7 +23,7 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 		return nil, err
 	}
 	mux := http.NewServeMux()
-	handler.RegisterHandlers(mux, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes})
+	handler.Mount(mux, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes})
 	return web.New(c.Server(), auth.Handler(mux),
 		web.WithNoStore(),
 		web.WithReady(func(ctx context.Context) bool {

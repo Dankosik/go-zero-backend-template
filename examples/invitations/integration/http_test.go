@@ -15,9 +15,9 @@ import (
 	"testing"
 	"uuid"
 
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
@@ -45,7 +45,7 @@ func mountInvitations(t *testing.T, service *svc.ServiceContext, ready func(cont
 	t.Helper()
 	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: service.MaxBytes, TimeoutMillis: 2000}
 	mux := http.NewServeMux()
-	handler.RegisterHandlers(mux, service)
+	handler.Mount(mux, service)
 	opts := []web.Option{web.WithNoStore()}
 	if ready != nil {
 		opts = append(opts, web.WithReady(ready))
@@ -157,7 +157,7 @@ func problemTitle(status int, code string) string {
 func create(t *testing.T, s *httptest.Server, r *http.Request) string {
 	t.Helper()
 	res := send(t, s, r, 201, "")
-	var created types.Created
+	var created api.Created
 	if err := json.Unmarshal(res.body, &created, json.RejectUnknownMembers(true)); err != nil {
 		t.Fatal(err)
 	}

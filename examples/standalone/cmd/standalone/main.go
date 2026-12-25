@@ -50,7 +50,7 @@ func run(file string) error {
 	ctx := svc.NewServiceContext(c)
 
 	mux := http.NewServeMux()
-	handler.RegisterHandlers(mux, ctx)
+	handler.Mount(mux, ctx)
 	s, err := web.New(c.Server(), mux)
 	if err != nil {
 		return err

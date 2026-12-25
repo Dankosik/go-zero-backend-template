@@ -25,7 +25,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 		"inbox/consume", "inbox/runner", "inbox/reconcile", "inbox/redrive", "jetstream", "jobs", "mail", "providerhttp", "recovery", "peer",
 	}
 	product := []string{
-		"cmd", "internal", "migrations",
+		"api", "cmd", "internal", "migrations",
 		"events/cmd", "events/api", "events/contract", "events/producer", "events/repair",
 		"events/worker", "events/migrations", "events/mail", "jobs/prepare",
 		"rpc/api", "rpc/mailserver",
@@ -49,7 +49,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	rewriteProduct(t, dir)
 
 	service := filepath.Join(dir, productService)
-	invitationBindings(t, service)
+	invitationBindings(t, root, service)
 	run(t, filepath.Join(service, "events"), "buf", "generate", "api/events")
 	run(t, filepath.Join(service, "rpc"), "buf", "generate", "api/proto")
 	run(t, dir, "go", "mod", "tidy")
