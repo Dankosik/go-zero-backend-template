@@ -1,13 +1,13 @@
 # Go Backend Platform Template
 
-A Go backend factory built from deep, standard production bricks. Products copy the full platform source and own it directly—wiring only the capabilities each executable needs across a single service or independent services without a web framework, central SDK, or template release coupling.
+A Go backend factory combining independent standard production bricks with a thin, opinionated assembly chassis built strictly on Go stdlib and mature libraries. Products copy the full platform source once and own it directly—wiring only the capabilities each executable needs across a single service or independent services without umbrella frameworks, custom engines, or template release coupling.
 
 ## Core principles
 
-* **Deep standard bricks:** Package repeatable technical pipelines (hardened HTTP and gRPC serving, auth wiring, database pools, durable jobs, messaging, observability, redaction) once inside the platform while keeping every public seam on standard Go types so business code stays plain Go.
-* **Stdlib and mature libraries first:** Build on Go stdlib, standard contract generators (OpenAPI and Protobuf), official OpenTelemetry instrumentation, and official SDKs for common external providers; add thin platform glue only for concrete production invariants.
+* **Two-layer platform (standard bricks + thin assembly chassis):** Package each technical capability once as an independent, fail-closed Layer 1 brick, and compose common process lifecycles and reliable workflows into a thin Layer 2 micro-framework—keeping every business-facing seam on standard Go types with a direct escape hatch to Layer 1.
+* **Stdlib and mature libraries first:** Build on Go stdlib, standard contract generators (OpenAPI and Protobuf), official OpenTelemetry instrumentation, and official SDKs for common external providers; never build custom routers, ORMs, DI containers, or protocol engines.
 * **High rigor without absurdity:** Bound waits and concurrency, serialize concurrent writes, survive restarts, classify uncertain commits explicitly, and redact secrets at the source—revisiting local constraints whenever enforcing them requires heavy workarounds around standard libraries.
-* **Source ownership:** Adopting products copy the platform library once and wire packages through ordinary Go imports; no custom project generator, umbrella framework, or compatibility burden on the template.
+* **Source ownership:** Adopting products copy the platform library once and wire packages through ordinary Go imports; no umbrella framework, hidden code magic, or compatibility burden on the template.
 
 ## Repository layout
 
