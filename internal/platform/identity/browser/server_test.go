@@ -76,8 +76,8 @@ func TestClosedByDefault(t *testing.T) {
 	} {
 		bad := cfg
 		invalid(&bad)
-		if _, err := browser.New(bad, trust, pool, accounts); err == nil {
-			t.Errorf("accepted invalid configuration: %+v", bad)
+		if _, err := browser.New(bad, trust, pool, accounts); !errors.Is(err, identity.ErrConfig) {
+			t.Errorf("accepted or misclassified invalid configuration %+v: got %v, want identity.ErrConfig", bad, err)
 		}
 	}
 	for _, tc := range []struct {
@@ -91,8 +91,8 @@ func TestClosedByDefault(t *testing.T) {
 		{"nil_pool", trust, nil, accounts},
 		{"nil_accounts", trust, pool, nil},
 	} {
-		if _, err := browser.New(cfg, tc.trust, tc.pool, tc.accounts); err == nil {
-			t.Errorf("New(%s) unexpectedly succeeded", tc.name)
+		if _, err := browser.New(cfg, tc.trust, tc.pool, tc.accounts); !errors.Is(err, identity.ErrConfig) {
+			t.Errorf("New(%s) = %v, want identity.ErrConfig", tc.name, err)
 		}
 	}
 	for _, validOrigin := range []string{

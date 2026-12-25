@@ -116,18 +116,17 @@ func NewExchanger(trust *identity.Trust, cfg ExchangerConfig) (*Exchanger, error
 	targets := make(map[string]Target, len(cfg.Targets))
 	for name, target := range cfg.Targets {
 		if strings.TrimSpace(name) == "" || strings.TrimSpace(name) != name {
-			return nil, fmt.Errorf("delegation target name must be non-empty: %w", identity.ErrConfig)
+			return nil, fmt.Errorf("delegation target name %q must be non-empty and trimmed: %w", name, identity.ErrConfig)
 		}
 		if err := (identity.DelegatedProfile{DelegatorClientID: cfg.ClientID, Audience: target.Audience}).Validate(); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("delegation target %q: %w", name, err)
 		}
 		if target.AudienceScope != "" && !validDelegationScope(target.AudienceScope) {
-			return nil, fmt.Errorf("invalid delegation audience scope: %w", identity.ErrConfig)
+			return nil, fmt.Errorf("delegation target %q has invalid audience scope: %w", name, identity.ErrConfig)
 		}
 		targets[name] = target
 	}
-	client := trust.Client()
-	client.Timeout = 0
+	client := trust.Client(0)
 	creds := url.QueryEscape(cfg.ClientID) + ":" + url.QueryEscape(cfg.ClientSecret)
 	return &Exchanger{
 		trust:      trust,
@@ -330,17 +329,14 @@ func normalizeScopes(in []string) ([]string, bool) {
 }
 
 func validName(s string) bool {
-	if s == "" || strings.TrimSpace(s) != s {
-		return false
-	}
-	return !strings.ContainsFunc(s, func(r rune) bool {
+	return s != "" && !strings.ContainsFunc(s, func(r rune) bool {
 		return unicode.IsControl(r) || unicode.IsSpace(r)
 	})
 }
 
 func consistentDelegation(subject, delegated identity.Access, requiredScopes []string) bool {
 	if delegated.Subject != subject.Subject ||
-		!validName(subject.SID) || delegated.SID != subject.SID ||
+		delegated.SID != subject.SID ||
 		delegated.ExpiresAt.After(subject.ExpiresAt) {
 		return false
 	}
@@ -349,11 +345,9 @@ func consistentDelegation(subject, delegated identity.Access, requiredScopes []s
 			return false
 		}
 	}
-	if delegated.Scope != "" {
-		for s := range strings.SplitSeq(delegated.Scope, " ") {
-			if !slices.Contains(requiredScopes, s) || !subject.HasScope(s) {
-				return false
-			}
+	for s := range strings.SplitSeq(delegated.Scope, " ") {
+		if !slices.Contains(requiredScopes, s) {
+			return false
 		}
 	}
 	return true
@@ -372,7 +366,7 @@ func classifyExchangeTransportError(parent, call context.Context) error {
 }
 
 func classifyExchangeStatus(ctx context.Context, status int, body []byte) error {
-	if status >= 500 || status == http.StatusTooManyRequests || status == http.StatusUnauthorized {
+	if status != http.StatusBadRequest && status != http.StatusForbidden {
 		recordExchange(ctx, "unavailable")
 		return identity.ErrUnavailable
 	}
@@ -387,12 +381,8 @@ func classifyExchangeStatus(ctx context.Context, status int, body []byte) error 
 		recordExchange(ctx, "invalid_grant")
 		return identity.ErrInvalid
 	}
-	if status == http.StatusBadRequest || status == http.StatusForbidden {
-		recordExchange(ctx, "rejected")
-		return ErrExchangeDenied
-	}
-	recordExchange(ctx, "unavailable")
-	return identity.ErrUnavailable
+	recordExchange(ctx, "rejected")
+	return ErrExchangeDenied
 }
 
 func recordExchange(ctx context.Context, outcome string) {

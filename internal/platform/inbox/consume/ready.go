@@ -54,9 +54,22 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool, query string) error {
 	return nil
 }
 
+// CheckInboxAccess verifies that pool holds the required privileges on app.inbox
+// and app.inbox_quarantine.
+func CheckInboxAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	return CheckAccess(ctx, pool, accessSQL)
+}
+
+// NewSubscriber verifies inbox privileges on pool and returns a ready Subscriber.
 func NewSubscriber(ctx context.Context, pool *pgxpool.Pool) (*Subscriber, error) {
-	if err := CheckAccess(ctx, pool, accessSQL); err != nil {
+	if err := CheckInboxAccess(ctx, pool); err != nil {
 		return nil, err
 	}
 	return &Subscriber{pool: pool}, nil
+}
+
+// NewSubscriberFromPool returns a Subscriber backed by pool without re-running
+// CheckInboxAccess. Callers must verify privileges with CheckInboxAccess during startup.
+func NewSubscriberFromPool(pool *pgxpool.Pool) *Subscriber {
+	return &Subscriber{pool: pool}
 }

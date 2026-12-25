@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -122,7 +123,14 @@ func planRun(ctx context.Context, shard string, args []string, module string) (s
 		return shardPlan{}, err
 	}
 	plan, err := resolveShard(shard, module, integrationPackages(module, base, integ), func(pkg string) ([]string, error) {
-		return listPackageTests(ctx, "./"+pkg)
+		info, ok := integ[module+"/"+pkg]
+		if !ok {
+			return nil, fmt.Errorf("missing integration package metadata for %s", pkg)
+		}
+		files := make([]string, 0, len(info.TestGoFiles)+len(info.XTestGoFiles))
+		files = append(files, info.TestGoFiles...)
+		files = append(files, info.XTestGoFiles...)
+		return extractTestFuncs(info.Dir, files)
 	})
 	if err != nil {
 		return shardPlan{}, err
@@ -179,23 +187,6 @@ func listPackages(ctx context.Context, extra ...string) (map[string]listedPkg, e
 	}
 }
 
-func listPackageTests(ctx context.Context, pkg string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "go", "list", "-tags=integration", "-json=Dir,TestGoFiles,XTestGoFiles", pkg) //nolint:gosec // G204: fixed go list query for internal shard package
-	cmd.Stderr = os.Stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("go list %s: %w", pkg, err)
-	}
-	var info listedPkg
-	if err := json.Unmarshal(out, &info); err != nil {
-		return nil, fmt.Errorf("decode go list %s: %w", pkg, err)
-	}
-	files := make([]string, 0, len(info.TestGoFiles)+len(info.XTestGoFiles))
-	files = append(files, info.TestGoFiles...)
-	files = append(files, info.XTestGoFiles...)
-	return extractTestFuncs(info.Dir, files)
-}
-
 func extractTestFuncs(dir string, filenames []string) ([]string, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -208,11 +199,11 @@ func extractTestFuncs(dir string, filenames []string) ([]string, error) {
 	for _, name := range filenames {
 		src, err := root.ReadFile(name)
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", name, err)
+			return nil, fmt.Errorf("read in %s: %w", dir, err)
 		}
-		f, err := parser.ParseFile(fset, name, src, 0)
+		f, err := parser.ParseFile(fset, filepath.Join(dir, name), src, 0)
 		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", name, err)
+			return nil, fmt.Errorf("parse %s: %w", filepath.Join(dir, name), err)
 		}
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
@@ -466,7 +457,7 @@ func requiredPackagesForArgs(args []string, module string, base map[string]liste
 				(pkg.hasTests() || !strings.HasSuffix(path.Base(rel), "test")) {
 				req[rel] = struct{}{}
 			}
-			if rel == "dev" || strings.HasPrefix(rel, "dev/") {
+			if strings.HasPrefix(rel, "dev/") {
 				req[rel] = struct{}{}
 			}
 		}

@@ -142,13 +142,13 @@ func TestRunLifecycleAndDrainTimeoutLeakGuard(t *testing.T) {
 	t.Run("rejects_invalid_telemetry_and_postgres_config", func(t *testing.T) {
 		badTel := opts
 		badTel.Telemetry = &telemetry.Config{Enabled: true, Endpoint: "bad"}
-		if err := worker.Run(t.Context(), badTel, func(context.Context, *pgxpool.Pool) error { return nil }); !errors.Is(err, telemetry.ErrConfig) {
-			t.Fatalf("invalid telemetry = %v, want telemetry.ErrConfig", err)
+		if err := worker.Run(t.Context(), badTel, func(context.Context, *pgxpool.Pool) error { return nil }); !errors.Is(err, worker.ErrConfig) || !errors.Is(err, telemetry.ErrConfig) {
+			t.Fatalf("invalid telemetry = %v, want worker.ErrConfig + telemetry.ErrConfig", err)
 		}
 		badPG := opts
 		badPG.Postgres = postgres.Config{}
-		if err := worker.Run(t.Context(), badPG, func(context.Context, *pgxpool.Pool) error { return nil }); !errors.Is(err, postgres.ErrConfig) {
-			t.Fatalf("invalid postgres = %v, want postgres.ErrConfig", err)
+		if err := worker.Run(t.Context(), badPG, func(context.Context, *pgxpool.Pool) error { return nil }); !errors.Is(err, worker.ErrConfig) || !errors.Is(err, postgres.ErrConfig) {
+			t.Fatalf("invalid postgres = %v, want worker.ErrConfig + postgres.ErrConfig", err)
 		}
 	})
 }

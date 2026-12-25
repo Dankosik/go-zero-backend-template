@@ -1,4 +1,5 @@
-package migrate
+// Package jobsmigrate applies and validates River's PostgreSQL schema migrations.
+package jobsmigrate
 
 import (
 	"cmp"
@@ -13,8 +14,6 @@ import (
 	"example.com/backend/internal/platform/postgres/migrate"
 )
 
-type River struct{}
-
 func migrator(pool *pgxpool.Pool) (*rivermigrate.Migrator[pgx.Tx], error) {
 	return rivermigrate.New(riverpgxv5.New(pool), &rivermigrate.Config{
 		Line:   "main",
@@ -23,7 +22,9 @@ func migrator(pool *pgxpool.Pool) (*rivermigrate.Migrator[pgx.Tx], error) {
 	})
 }
 
-func (River) Apply(ctx context.Context, pool *pgxpool.Pool) error {
+// Apply runs River's schema migrations up and validates the resulting schema in app.
+// Pass Apply directly to migrate.Options.River.
+func Apply(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

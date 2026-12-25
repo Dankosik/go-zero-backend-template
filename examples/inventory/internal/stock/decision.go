@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
@@ -21,11 +20,11 @@ func (s Store) Release(parent context.Context, actor Actor, req DecisionRequest)
 	return s.decide(parent, actor, OutcomeReleased, req)
 }
 
-func ConfirmTx(ctx context.Context, tx pgx.Tx, actor Actor, req DecisionRequest, authorize Authorizer) (Decision, bool, error) {
+func ConfirmTx(ctx context.Context, tx pgx.Tx, actor Actor, req DecisionRequest, authorize Authorizer) (dec Decision, changed bool, err error) {
 	return decideTx(ctx, tx, actor, OutcomeConfirmed, req, authorize)
 }
 
-func ReleaseTx(ctx context.Context, tx pgx.Tx, actor Actor, req DecisionRequest, authorize Authorizer) (Decision, bool, error) {
+func ReleaseTx(ctx context.Context, tx pgx.Tx, actor Actor, req DecisionRequest, authorize Authorizer) (dec Decision, changed bool, err error) {
 	return decideTx(ctx, tx, actor, OutcomeReleased, req, authorize)
 }
 
@@ -64,11 +63,14 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 		}
 	}()
 
-	saved, found, err := s.lookupDecision(work, db, conn, actor, outcome, req)
-	if err != nil {
-		return Decision{}, err
-	}
-	if found {
+	start := time.Now()
+	saved, found, err := readDecision(work, conn, actor, outcome, req, s.Authorize)
+	if err != nil || found {
+		conn.Release()
+		conn = nil
+		if err := db.Observe(work, "replay", start, err); err != nil {
+			return Decision{}, err
+		}
 		return saved, nil
 	}
 	writeConn := conn
@@ -147,19 +149,6 @@ func decideTx(ctx context.Context, tx pgx.Tx, actor Actor, outcome Outcome, req 
 	return saved, false, err
 }
 
-func (s Store) lookupDecision(ctx context.Context, db postgres.Observer, conn *pgxpool.Conn, actor Actor, outcome Outcome, req DecisionRequest) (Decision, bool, error) {
-	start := time.Now()
-	saved, found, err := readDecision(ctx, conn, actor, outcome, req, s.Authorize)
-	if err == nil && !found {
-		return Decision{}, false, nil
-	}
-	conn.Release()
-	if err := db.Observe(ctx, "replay", start, err); err != nil {
-		return Decision{}, false, err
-	}
-	return saved, true, nil
-}
-
 func lookupDecisionByKey(ctx context.Context, db idempotency.RowQuerier, actor Actor, outcome Outcome, action Action, req DecisionRequest, authorize Authorizer) (Decision, bool, error) {
 	var savedRes Reservation
 	var savedReason, savedEvidence string
@@ -222,6 +211,9 @@ func readDecision(ctx context.Context, db idempotency.RowQuerier, actor Actor, o
 	if err != nil {
 		return Decision{}, false, err
 	}
+	// Under READ COMMITTED, a concurrent request with the same idempotency key may
+	// have committed the decision between the initial key lookup and this reservation
+	// query. Re-check by key before reporting an already-closed reservation conflict.
 	if target.State != StateReserved {
 		if err := authorize(ctx, db, actor, action, Reservation{}); err != nil {
 			return Decision{}, false, err
@@ -246,9 +238,6 @@ func readDecision(ctx context.Context, db idempotency.RowQuerier, actor Actor, o
 }
 
 func matchClosedReservation(target Reservation) error {
-	if target.DecidedAt == nil {
-		return idempotency.ErrUnresolved
-	}
 	switch target.State {
 	case StateConfirmed:
 		return ErrAlreadyConfirmed

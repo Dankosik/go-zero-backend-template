@@ -349,7 +349,7 @@ func assertNoTemplateReferences(t *testing.T, dir string) {
 			return nil
 		}
 		raw := string(read(t, path))
-		for _, bad := range []string{"example.com/backend", "tests/fixtures/", "dev/check_boundaries"} {
+		for _, bad := range []string{"example.com/backend", "tests/fixtures/", "dev/checkboundaries", "dev/check_boundaries"} {
 			if strings.Contains(raw, bad) {
 				t.Fatalf("adopted product file %s retained template reference %q", path, bad)
 			}

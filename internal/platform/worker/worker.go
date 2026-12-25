@@ -46,14 +46,12 @@ type Options struct {
 	Telemetry      *telemetry.Config
 	StartupTimeout time.Duration
 	CheckAccess    func(context.Context, *pgxpool.Pool) error
-	SkipCleanup    func(error) bool
 }
 
 // Run starts telemetry, opens and observes a PostgreSQL worker pool, optionally
 // runs CheckAccess within StartupTimeout, and invokes run(ctx, pool). On exit,
-// unless SkipCleanup(err) is true (defaulting to errors.Is(err, ErrDrainTimeout)),
-// it unregisters pool metrics, closes the pool within a bounded deadline, and
-// flushes telemetry.
+// unless errors.Is(err, ErrDrainTimeout), it unregisters pool metrics, closes
+// the pool within a bounded deadline, and flushes telemetry.
 func Run(ctx context.Context, opts Options, run func(context.Context, *pgxpool.Pool) error) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -61,12 +59,8 @@ func Run(ctx context.Context, opts Options, run func(context.Context, *pgxpool.P
 	if run == nil {
 		return ErrConfig
 	}
-	skip := opts.SkipCleanup
-	if skip == nil {
-		skip = func(e error) bool { return errors.Is(e, ErrDrainTimeout) }
-	}
 	ifDrained := func(fn func()) {
-		if !skip(err) {
+		if !errors.Is(err, ErrDrainTimeout) {
 			fn()
 		}
 	}
@@ -79,6 +73,9 @@ func Run(ctx context.Context, opts Options, run func(context.Context, *pgxpool.P
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
+		}
+		if errors.Is(err, telemetry.ErrConfig) {
+			return fmt.Errorf("%w: %w", ErrConfig, err)
 		}
 		return err
 	}
@@ -94,6 +91,9 @@ func Run(ctx context.Context, opts Options, run func(context.Context, *pgxpool.P
 	defer cancelStartup()
 	pool, err := postgres.NewWorkerPool(startup, opts.Owner, opts.Postgres)
 	if err != nil {
+		if errors.Is(err, postgres.ErrConfig) {
+			return fmt.Errorf("%w: %w", ErrConfig, err)
+		}
 		return classifyStartupError(ctx, startup, err)
 	}
 	defer ifDrained(func() {

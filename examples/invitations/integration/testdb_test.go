@@ -30,7 +30,7 @@ import (
 	invmail "example.com/backend/examples/invitations/events/mail"
 	invjobs "example.com/backend/examples/invitations/jobs"
 	"example.com/backend/internal/platform/jetstream"
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
+	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -255,7 +255,7 @@ func provisionDelivery(t *testing.T, cluster *pgtest.Cluster, variant string) {
 		t.Fatalf("unknown invitations delivery variant %q", variant)
 	}
 	_, err := migrate.Run(t.Context(), migrate.Options{
-		Owner: "invitations", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
+		Owner: "invitations", Roles: []string{"app", "worker"}, River: jobsmigrate.Apply,
 		Migrations: invitations.MigrationsFS, ExtraMigrations: []fs.FS{extraFS},
 		VerifySQL: invitations.VerifySQL, ExtraVerifySQL: []string{extraVerify},
 		Config: cluster.Config("invitations_migrator"),
@@ -267,7 +267,7 @@ func provisionMailDB(t *testing.T, cluster *pgtest.Cluster) {
 	t.Helper()
 	cluster.Prepare(t, "mail", "worker")
 	_, err := migrate.Run(t.Context(), migrate.Options{
-		Owner: "mail", Roles: []string{"worker"}, River: jobsmigrate.River{},
+		Owner: "mail", Roles: []string{"worker"}, River: jobsmigrate.Apply,
 		Migrations: invmail.MigrationsFS, VerifySQL: invmail.VerifySQL,
 		Config: cluster.Config("mail_migrator"),
 	})

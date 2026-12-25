@@ -13,9 +13,7 @@ import (
 	"example.com/backend/internal/platform/postgres/migrate"
 )
 
-type stubRiver struct{}
-
-func (stubRiver) Apply(context.Context, *pgxpool.Pool) error { return nil }
+func noopRiver(context.Context, *pgxpool.Pool) error { return nil }
 
 func TestMigrationRoles(t *testing.T) {
 	baseFS := fstest.MapFS{
@@ -29,7 +27,7 @@ func TestMigrationRoles(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		roles     []string
-		river     migrate.RiverHook
+		river     func(context.Context, *pgxpool.Pool) error
 		fs        fstest.MapFS
 		wantErr   bool
 		wantFiles []string
@@ -37,10 +35,10 @@ func TestMigrationRoles(t *testing.T) {
 		{"app_only", []string{"app"}, nil, baseFS, false, []string{"00001_init.sql"}},
 		{"worker_only", []string{"worker"}, nil, baseFS, false, []string{"00001_init.sql"}},
 		{"app_and_worker", []string{"app", "worker"}, nil, baseFS, false, []string{"00001_init.sql"}},
-		{"worker_with_river", []string{"worker"}, stubRiver{}, riverFS, false, []string{"00001_init.sql", "00002_river.sql"}},
-		{"app_and_worker_with_river", []string{"app", "worker"}, stubRiver{}, riverFS, false, []string{"00001_init.sql", "00002_river.sql"}},
-		{"app_only_with_river_rejected", []string{"app"}, stubRiver{}, riverFS, true, nil},
-		{"river_without_river_sql_rejected", []string{"worker"}, stubRiver{}, baseFS, true, nil},
+		{"worker_with_river", []string{"worker"}, noopRiver, riverFS, false, []string{"00001_init.sql", "00002_river.sql"}},
+		{"app_and_worker_with_river", []string{"app", "worker"}, noopRiver, riverFS, false, []string{"00001_init.sql", "00002_river.sql"}},
+		{"app_only_with_river_rejected", []string{"app"}, noopRiver, riverFS, true, nil},
+		{"river_without_river_sql_rejected", []string{"worker"}, noopRiver, baseFS, true, nil},
 		{"empty_roles_rejected", nil, nil, baseFS, true, nil},
 		{"reversed_roles_rejected", []string{"worker", "app"}, nil, baseFS, true, nil},
 		{"unknown_role_rejected", []string{"admin"}, nil, baseFS, true, nil},

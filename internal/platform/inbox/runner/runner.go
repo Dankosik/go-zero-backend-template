@@ -6,10 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -67,12 +64,26 @@ type Subscriber struct {
 
 // Main runs the subscriber CLI process until signaled or failed.
 func (s Subscriber) Main(defaultConfig string) {
-	slog.SetDefault(local.NewLogger(os.Stdout))
-	var args []string
-	if len(os.Args) > 1 {
-		args = os.Args[1:]
-	}
-	os.Exit(s.runMain(defaultConfig, args, os.Stderr))
+	worker.Main(func(ctx context.Context, args []string, stderr io.Writer) int {
+		noticeDone := make(chan struct{})
+		stopNotice := context.AfterFunc(ctx, func() {
+			defer close(noticeDone)
+			slog.Info(s.stoppingEvent())
+		})
+		waitNotice := func() {
+			if !stopNotice() {
+				<-noticeDone
+			}
+		}
+		defer waitNotice()
+		return s.execute(ctx, execEnv{
+			waitStopNotice: waitNotice,
+			defaultConfig:  defaultConfig,
+			args:           args,
+			run:            s.Run,
+			stderr:         stderr,
+		})
+	})
 }
 
 // Run validates s and cfg, connects PostgreSQL and JetStream, and consumes until ctx ends.
@@ -94,7 +105,6 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 	if apply == nil {
 		return ErrConfig
 	}
-	var subRunner *inbox.Subscriber
 	err = worker.Run(ctx, worker.Options{
 		Owner:          s.Owner,
 		ServiceName:    s.ServiceName,
@@ -102,14 +112,12 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 		Telemetry:      cfg.Telemetry,
 		StartupTimeout: startupTimeout,
 		CheckAccess: func(startup context.Context, pool *pgxpool.Pool) error {
-			var subErr error
-			subRunner, subErr = inbox.NewSubscriber(startup, pool)
-			if subErr != nil {
-				return subErr
+			if err := inbox.CheckInboxAccess(startup, pool); err != nil {
+				return err
 			}
 			return s.CheckAccess(startup, pool)
 		},
-	}, func(runCtx context.Context, _ *pgxpool.Pool) (runErr error) {
+	}, func(runCtx context.Context, pool *pgxpool.Pool) (runErr error) {
 		startup, cancel := context.WithTimeout(runCtx, startupTimeout)
 		defer cancel()
 		client, err := jetstream.Open(startup, cfg.JetStream)
@@ -117,12 +125,10 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 			return classifyStartupError(runCtx, startup, err)
 		}
 		defer func() {
-			if !errors.Is(runErr, worker.ErrDrainTimeout) {
-				drain, done := context.WithTimeout(context.WithoutCancel(runCtx), drainTimeout)
-				defer done()
-				if client.Drain(drain) != nil {
-					runErr = errors.Join(runErr, jetstream.ErrDrain)
-				}
+			drain, done := context.WithTimeout(context.WithoutCancel(runCtx), drainTimeout)
+			defer done()
+			if client.Drain(drain) != nil {
+				runErr = errors.Join(runErr, jetstream.ErrDrain)
 			}
 		}()
 		consumer, err := client.Bind(startup, jetstream.ConsumerSpec{
@@ -139,7 +145,7 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 			return err
 		}
 		slog.InfoContext(runCtx, s.readyEvent())
-		return subRunner.Run(runCtx, consumer, cfg.LogicalConsumer, cfg.Generation, apply)
+		return inbox.NewSubscriberFromPool(pool).Run(runCtx, consumer, cfg.LogicalConsumer, cfg.Generation, apply)
 	})
 	if errors.Is(err, worker.ErrStartup) {
 		return errStartup
@@ -151,9 +157,8 @@ func classifyStartupError(ctx, startup context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if errors.Is(err, ErrConfig) || errors.Is(err, postgres.ErrConfig) ||
-		errors.Is(err, jetstream.ErrConfig) || errors.Is(err, telemetry.ErrConfig) ||
-		errors.Is(err, ErrAccess) || errors.Is(err, jetstream.ErrConsumer) ||
+	if errors.Is(err, jetstream.ErrConfig) ||
+		errors.Is(err, jetstream.ErrConsumer) ||
 		errors.Is(err, jetstream.ErrUnavailable) {
 		return err
 	}
@@ -165,8 +170,7 @@ func classifyStartupError(ctx, startup context.Context, err error) error {
 
 func (s Subscriber) reason(err error) string {
 	switch {
-	case errors.Is(err, ErrConfig), errors.Is(err, postgres.ErrConfig),
-		errors.Is(err, jetstream.ErrConfig), errors.Is(err, telemetry.ErrConfig):
+	case errors.Is(err, ErrConfig), errors.Is(err, worker.ErrConfig), errors.Is(err, jetstream.ErrConfig):
 		return ErrConfig.Error()
 	case errors.Is(err, ErrAccess):
 		return ErrAccess.Error()
@@ -193,29 +197,6 @@ type execEnv struct {
 	args           []string
 	run            func(context.Context, Config) error
 	stderr         io.Writer
-}
-
-func (s Subscriber) runMain(defaultConfig string, args []string, stderr io.Writer) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	noticeDone := make(chan struct{})
-	stopNotice := context.AfterFunc(ctx, func() {
-		defer close(noticeDone)
-		slog.Info(s.stoppingEvent())
-	})
-	waitNotice := func() {
-		if !stopNotice() {
-			<-noticeDone
-		}
-	}
-	defer waitNotice()
-	return s.execute(ctx, execEnv{
-		waitStopNotice: waitNotice,
-		defaultConfig:  defaultConfig,
-		args:           args,
-		run:            s.Run,
-		stderr:         stderr,
-	})
 }
 
 func (s Subscriber) fail(stderr io.Writer, err error) int {

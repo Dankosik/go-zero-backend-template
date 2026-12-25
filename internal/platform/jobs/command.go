@@ -61,7 +61,7 @@ func (c Command[C]) execute(ctx context.Context, args []string, stderr io.Writer
 		err = c.serve(ctx, file)
 	}
 	return worker.ReportFailure(stderr, c.Owner+" jobs", err, func(e error) string {
-		if errors.Is(e, ErrConfig) || errors.Is(e, postgres.ErrConfig) || errors.Is(e, telemetry.ErrConfig) {
+		if errors.Is(e, ErrConfig) || errors.Is(e, worker.ErrConfig) {
 			return ErrConfig.Error()
 		}
 		return StartupReason(e)

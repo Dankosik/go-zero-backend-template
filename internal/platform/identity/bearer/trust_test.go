@@ -132,10 +132,6 @@ func TestDiscoveryArbitraryIssuerPathsAndJWKSOverride(t *testing.T) {
 			if ep.JWKSURL != iss.JWKSURL || ep.TokenURL != iss.TokenURL || ep.EndSessionURL != iss.EndSessionURL || ep.AuthURL == "" {
 				t.Fatalf("unexpected discovered endpoints for %q: %+v", basePath, ep)
 			}
-			provider, err := trust.Provider(t.Context())
-			if err != nil || provider == nil {
-				t.Fatalf("Provider(%q) = (%v, %v)", basePath, provider, err)
-			}
 			access, err := trust.Access(t.Context(), iss.Sign(t, iss.Claims("at+jwt")), identity.Profile{ClientID: "web", Audience: "api"})
 			if err != nil || access.Issuer != iss.URL || access.Subject != "user" {
 				t.Fatalf("Access(%q) = (%+v, %v)", basePath, access, err)
@@ -382,7 +378,7 @@ func TestTrustFreezesTheConfiguredRoots(t *testing.T) {
 	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("untrusted source = %v", err)
 	}
-	if resp, err := trust.Client().Get(iss.JWKSURL); err == nil {
+	if resp, err := trust.Client(time.Second).Get(iss.JWKSURL); err == nil {
 		resp.Body.Close()
 		t.Fatal("client accepted trust added after setup")
 	}
@@ -527,7 +523,7 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 		{"nil", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if resp, err := tc.trust.Client().Get(srv.URL); !errors.Is(err, identity.ErrUnavailable) || hits.Load() != 0 {
+			if resp, err := tc.trust.Client(time.Second).Get(srv.URL); !errors.Is(err, identity.ErrUnavailable) || hits.Load() != 0 {
 				if resp != nil {
 					_ = resp.Body.Close()
 				}
@@ -539,9 +535,6 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 			}
 			if _, err := tc.trust.Endpoints(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("Endpoints() = %v, want ErrUnavailable", err)
-			}
-			if _, err := tc.trust.Provider(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
-				t.Fatalf("Provider() = %v, want ErrUnavailable", err)
 			}
 			if err := tc.trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("Ready() = %v, want ErrUnavailable", err)
@@ -560,12 +553,18 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 
 	iss := bearertest.NewIssuer(t)
 	trust := iss.Trust(t)
-	clientBeforeClose := trust.Client()
+	clientBeforeClose := trust.Client(0)
 	if _, mutable := clientBeforeClose.Transport.(*http.Transport); mutable {
 		t.Fatal("Trust.Client() exposed mutable *http.Transport")
 	}
+	if clientBeforeClose.Timeout != 0 {
+		t.Fatalf("Trust.Client(0).Timeout = %v, want 0", clientBeforeClose.Timeout)
+	}
+	if c := trust.Client(2 * time.Second); c.Timeout != 2*time.Second {
+		t.Fatalf("Trust.Client(2s).Timeout = %v, want 2s", c.Timeout)
+	}
 	trust.Close()
-	for name, client := range map[string]*http.Client{"existing": clientBeforeClose, "fresh": trust.Client()} {
+	for name, client := range map[string]*http.Client{"existing": clientBeforeClose, "fresh": trust.Client(time.Second)} {
 		if resp, err := client.Get(iss.JWKSURL); !errors.Is(err, identity.ErrUnavailable) {
 			if resp != nil {
 				_ = resp.Body.Close()
@@ -600,7 +599,7 @@ func TestTrustRequiresTLS13(t *testing.T) {
 	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("Ready() on TLS 1.2 = %v, want ErrUnavailable", err)
 	}
-	if resp, err := trust.Client().Get(trust.Issuer() + "/jwks"); err == nil {
+	if resp, err := trust.Client(time.Second).Get(trust.Issuer() + "/jwks"); err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("Client() accepted TLS 1.2")
 	}

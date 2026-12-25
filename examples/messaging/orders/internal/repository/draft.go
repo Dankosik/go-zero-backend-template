@@ -100,23 +100,24 @@ func mapDraftCommit(err error) postgres.Result {
 	return postgres.Result{Outcome: "outcome_unknown", Cause: cause, Err: errors.Join(ErrUnknown, err)}
 }
 
-func (s Store) Lookup(ctx context.Context, req Request) (Response, error) {
+func (s Store) Lookup(ctx context.Context, req Request) (Response, bool, error) {
 	readCtx, cancel := correlation.OperationContext(ctx, draftReadTimeout)
 	defer cancel()
 	conn, err := s.draftDB().Acquire(readCtx, draftAcquireTimeout, draftSlowAcquireThreshold)
 	if err != nil {
-		return Response{}, err
+		return Response{}, false, err
 	}
 	defer conn.Release()
 	resp, err := lookup(readCtx, conn, req)
 	if err == nil {
 		idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeReplayed)
-		return resp, nil
+		return resp, true, nil
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		recordCreateDraftOutcome(ctx, err)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Response{}, false, nil
 	}
-	return Response{}, err
+	recordCreateDraftOutcome(ctx, err)
+	return Response{}, false, err
 }
 
 func lookup(ctx context.Context, db idempotency.RowQuerier, req Request) (Response, error) {

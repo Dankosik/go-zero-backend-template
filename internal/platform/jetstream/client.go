@@ -21,6 +21,9 @@ import (
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
+// Config configures a mutually authenticated TLS JetStream client.
+// URL must use the tls:// scheme with a canonical host:port, CAFile/CertFile/KeyFile
+// must be regular files, and InboxPrefix must match ^_INBOX\.[a-zA-Z0-9_-]+$.
 type Config struct {
 	URL         string `json:"URL" yaml:"URL"`
 	CAFile      string `json:"CAFile" yaml:"CAFile"`
@@ -29,6 +32,8 @@ type Config struct {
 	InboxPrefix string `json:"InboxPrefix" yaml:"InboxPrefix"`
 }
 
+// Client owns a connected NATS connection and JetStream context.
+// Call Drain during graceful shutdown to flush in-flight operations.
 type Client struct {
 	Conn *nats.Conn
 	JS   js.JetStream
@@ -129,6 +134,10 @@ func openError(parent, startup context.Context, cause error) error {
 	return nil
 }
 
+// startupDialer adapts nats.CustomDialer (whose Dial method takes no context)
+// so initial connect respects Open's startup context and closes any in-flight
+// socket on cancellation, then switches to bounded background dials once
+// Open succeeds and enables reconnects.
 type startupDialer struct {
 	mu        sync.Mutex
 	reconnect bool

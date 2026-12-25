@@ -14,17 +14,8 @@ import (
 	"example.com/backend/internal/platform/postgres"
 )
 
-func validConsumer(consumer js.Consumer) bool {
-	if consumer == nil {
-		return false
-	}
-	info := consumer.CachedInfo()
-	return info != nil && info.Config.MaxDeliver >= 1 &&
-		info.Config.MaxRequestMaxBytes > 0 && info.Config.MaxRequestExpires > 0
-}
-
 func (s *Store) Run(ctx context.Context, consumer js.Consumer, logical, generation string) error {
-	if s == nil || s.pool == nil || s.inserter == nil || !validConsumer(consumer) ||
+	if s == nil || s.pool == nil || s.inserter == nil || !inbox.ValidConsumer(consumer) ||
 		!inbox.ValidSubscriptionName(logical) || !inbox.ValidSubscriptionName(generation) {
 		return inbox.ErrConfig
 	}

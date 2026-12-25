@@ -29,6 +29,7 @@ import (
 	"example.com/backend/internal/platform/postgres/postgrestest"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
+	"example.com/backend/internal/platform/worker"
 )
 
 func noopCheckAccess(context.Context, *pgxpool.Pool) error { return nil }
@@ -388,9 +389,8 @@ func TestExecuteFlagsRedactionAndReasonPrecedence(t *testing.T) {
 			{"drain_timeout", jobs.ErrDrainTimeout, 1, "orders worker failed job_drain_timeout\n"},
 			{"registry_over_drain", errors.Join(jobs.ErrRegistry, broker.ErrDrain), 1, "orders worker failed job_registry_invalid\n"},
 			{"jobs_config", jobs.ErrConfig, 1, "orders worker failed worker_config_invalid\n"},
-			{"postgres_config", postgres.ErrConfig, 1, "orders worker failed worker_config_invalid\n"},
+			{"worker_config", worker.ErrConfig, 1, "orders worker failed worker_config_invalid\n"},
 			{"jetstream_config", broker.ErrConfig, 1, "orders worker failed worker_config_invalid\n"},
-			{"telemetry_config", telemetry.ErrConfig, 1, "orders worker failed worker_config_invalid\n"},
 			{"access_over_drain", errors.Join(jobs.ErrAccess, broker.ErrDrain), 1, "orders worker failed job_access_check_failed\n"},
 			{"unknown_kind_over_drain", errors.Join(jobs.ErrUnknownKind, broker.ErrDrain), 1, "orders worker failed job_kind_unregistered, restore a worker with compatible job decoders before retrying\n"},
 			{"unavailable_over_drain", errors.Join(broker.ErrUnavailable, broker.ErrDrain), 1, "orders worker failed jetstream_unavailable\n"},

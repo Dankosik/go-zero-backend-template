@@ -275,13 +275,13 @@ func TestRequiredPackagesForArgs(t *testing.T) {
 		mod + "/internal/platform/web":           {ImportPath: mod + "/internal/platform/web", TestGoFiles: []string{"web_test.go"}},
 		mod + "/internal/platform/peer/peertest": {ImportPath: mod + "/internal/platform/peer/peertest"},
 		mod + "/internal/platform/jobs/jobstest": {ImportPath: mod + "/internal/platform/jobs/jobstest", XTestGoFiles: []string{"jobstest_test.go"}},
-		mod + "/dev":                             {ImportPath: mod + "/dev", TestGoFiles: []string{"check_boundaries_test.go"}},
+		mod + "/dev/checkboundaries":             {ImportPath: mod + "/dev/checkboundaries", TestGoFiles: []string{"main_test.go"}},
 		mod + "/dev/checknoskip":                 {ImportPath: mod + "/dev/checknoskip", TestGoFiles: []string{"main_test.go"}},
 	}
 
 	unit := requiredPackagesForArgs([]string{"-race", "-count=1", "./..."}, mod, base)
 	wantUnit := []string{
-		"dev",
+		"dev/checkboundaries",
 		"dev/checknoskip",
 		"examples/invitations/internal/svc",
 		"internal/platform/jobs/jobstest",

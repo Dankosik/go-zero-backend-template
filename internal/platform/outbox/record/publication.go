@@ -56,10 +56,6 @@ func New(destination string, msg event.Message) (PublishEventV1, error) {
 	if err != nil {
 		return PublishEventV1{}, ErrInvalid
 	}
-	return newWithIdentity(destination, msg, id)
-}
-
-func newWithIdentity(destination string, msg event.Message, id event.Identity) (PublishEventV1, error) {
 	if !validDestination(destination) || !producerHeaders(msg.Header, id.ID) {
 		return PublishEventV1{}, ErrInvalid
 	}
@@ -98,6 +94,10 @@ func producerHeaders(h map[string][]string, id string) bool {
 	return len(h["ce-id"]) == 1 && h["ce-id"][0] == id
 }
 
+// Binding returns the deterministic SHA-256 digest of pub excluding ApprovedTraceparent.
+// The encoding/json/v2 options pin canonical formatting (including v1-compatible escaping,
+// nil-as-null, and AllowInvalidUTF8 so non-UTF8 inputs cannot cause Marshal errors) so
+// digests remain byte-stable across Go toolchain upgrades.
 func (pub PublishEventV1) Binding() [32]byte {
 	canonical := pub
 	canonical.ApprovedTraceparent = ""
@@ -115,15 +115,15 @@ func (pub PublishEventV1) Binding() [32]byte {
 }
 
 func (pub PublishEventV1) Message() (event.Message, error) {
-	msg, _, err := pub.message(event.Parse, true)
+	msg, _, err := pub.message(event.Parse)
 	return msg, err
 }
 
 func (pub PublishEventV1) BoundMessage(binding event.Binding) (event.Message, event.Identity, error) {
-	return pub.message(binding.Parse, true)
+	return pub.message(binding.Parse)
 }
 
-func (pub PublishEventV1) message(parse func(event.Message) (event.Identity, error), cloneHeaders bool) (event.Message, event.Identity, error) {
+func (pub PublishEventV1) message(parse func(event.Message) (event.Identity, error)) (event.Message, event.Identity, error) {
 	if pub.EnvelopeVersion != 1 || !validDestination(pub.Destination) {
 		return event.Message{}, event.Identity{}, ErrInvalid
 	}
@@ -136,10 +136,7 @@ func (pub PublishEventV1) message(parse func(event.Message) (event.Identity, err
 		if strings.EqualFold(key, "traceparent") {
 			return event.Message{}, event.Identity{}, ErrInvalid
 		}
-		if cloneHeaders {
-			values = slices.Clone(values)
-		}
-		headers[key] = values
+		headers[key] = slices.Clone(values)
 	}
 	if pub.ApprovedTraceparent != "" {
 		headers["traceparent"] = []string{pub.ApprovedTraceparent}
@@ -153,32 +150,16 @@ func (pub PublishEventV1) message(parse func(event.Message) (event.Identity, err
 }
 
 func Record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], destination string, msg event.Message) (Recording, error) {
-	id, err := event.Parse(msg)
-	if err != nil {
-		return Recording{}, ErrInvalid
-	}
-	return recordWithIdentity(ctx, tx, client, destination, msg, id)
-}
-
-func recordWithIdentity(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], destination string, msg event.Message, id event.Identity) (Recording, error) {
-	pub, err := newWithIdentity(destination, msg, id)
+	pub, err := New(destination, msg)
 	if err != nil {
 		return Recording{}, err
 	}
 	if pub.ApprovedTraceparent == "" {
 		pub.ApprovedTraceparent = correlation.Traceparent(ctx)
 	}
-	jobID, err := insert(ctx, tx, client, pub)
+	result, err := client.InsertTx(ctx, tx, pub, nil)
 	if err != nil {
 		return Recording{}, err
 	}
-	return Recording{EventID: pub.EventID, JobID: jobID, Binding: pub.Binding()}, nil
-}
-
-func insert(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], pub PublishEventV1) (int64, error) {
-	result, err := client.InsertTx(ctx, tx, pub, nil)
-	if err != nil {
-		return 0, err
-	}
-	return result.Job.ID, nil
+	return Recording{EventID: pub.EventID, JobID: result.Job.ID, Binding: pub.Binding()}, nil
 }

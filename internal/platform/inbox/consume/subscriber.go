@@ -27,16 +27,27 @@ func ValidSubscriptionName(name string) bool {
 	return name != "" && strings.TrimSpace(name) == name
 }
 
+// ValidConsumer reports whether consumer carries cached JetStream configuration
+// meeting the inbox pull-loop bounds (MaxDeliver >= 1, positive MaxRequestMaxBytes,
+// and MaxRequestExpires >= 1s).
+func ValidConsumer(consumer js.Consumer) bool {
+	if consumer == nil {
+		return false
+	}
+	info := consumer.CachedInfo()
+	return info != nil && info.Config.MaxDeliver >= 1 &&
+		info.Config.MaxRequestMaxBytes > 0 && info.Config.MaxRequestExpires >= time.Second
+}
+
 // Run consumes deliveries sequentially from consumer using native Consumer.Messages
 // until ctx is canceled or an unrecoverable subscription error occurs.
 func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, apply Apply) error {
-	if s == nil || s.pool == nil || consumer == nil || apply == nil ||
+	if s == nil || s.pool == nil || !ValidConsumer(consumer) || apply == nil ||
 		!ValidSubscriptionName(logicalConsumer) || !ValidSubscriptionName(generation) {
 		return ErrConfig
 	}
 	info := consumer.CachedInfo()
-	if info == nil || info.Config.MaxDeliver < 1 ||
-		info.Config.MaxRequestMaxBytes <= 0 || info.Config.MaxRequestExpires < time.Second {
+	if info == nil || info.Config.MaxDeliver < 1 {
 		return ErrConfig
 	}
 	if ctx.Err() != nil {
@@ -108,9 +119,15 @@ func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg
 			failure = errors.New("inbox delivery interrupted")
 		}
 	}()
-	slog.InfoContext(ctx, "inbox_received")
+	log := slog.Default().With(
+		slog.String("logical_consumer", d.LogicalConsumer),
+		slog.String("stream", d.Stream),
+		slog.Uint64("sequence", d.Sequence),
+		slog.Uint64("attempt", attempt),
+	)
+	log.InfoContext(ctx, "inbox_received")
 	if retry {
-		slog.InfoContext(ctx, "inbox_redelivery")
+		log.InfoContext(ctx, "inbox_redelivery")
 	}
 	work, stop := context.WithTimeout(ctx, HandlerBudget-ackReserve)
 	defer stop()
@@ -118,24 +135,25 @@ func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg
 	switch {
 	case err == nil:
 		if msg.DoubleAck(ctx) != nil {
-			slog.ErrorContext(ctx, "inbox_ack_uncertain")
+			log.ErrorContext(ctx, "inbox_ack_uncertain")
 			return nil
 		}
-		slog.InfoContext(ctx, "inbox_acknowledged")
+		log.InfoContext(ctx, "inbox_acknowledged")
 	case errors.Is(err, ErrUncertain):
-		slog.ErrorContext(ctx, "inbox_uncertain")
+		log.ErrorContext(ctx, "inbox_uncertain")
 	case errors.Is(err, ErrQuarantined):
 		if msg.Term() != nil {
-			slog.ErrorContext(ctx, "inbox_term_uncertain")
+			log.ErrorContext(ctx, "inbox_term_uncertain")
 			return nil
 		}
-		slog.InfoContext(ctx, "inbox_terminated")
+		log.InfoContext(ctx, "inbox_terminated")
 	default:
-		if msg.NakWithDelay(retryDelay(cfg, attempt)) != nil {
-			slog.ErrorContext(ctx, "inbox_retry_uncertain")
+		delay := retryDelay(cfg, attempt)
+		if msg.NakWithDelay(delay) != nil {
+			log.ErrorContext(ctx, "inbox_retry_uncertain", slog.Duration("retry_delay", delay))
 			return nil
 		}
-		slog.InfoContext(ctx, "inbox_retry")
+		log.InfoContext(ctx, "inbox_retry", slog.Duration("retry_delay", delay))
 	}
 	return nil
 }

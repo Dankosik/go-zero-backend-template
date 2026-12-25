@@ -258,7 +258,7 @@ func (s *eventMailSuite) deliveryIDFor(t *testing.T, invID string) string {
 func (s *eventMailSuite) runRelayUntil(t *testing.T, cond string, args ...any) {
 	t.Helper()
 	done, errFn, stopRun := startBackground(t, t.Context(), func(runCtx context.Context) error {
-		return relayworker.Run(runCtx, s.invWorkerPool, s.publisher.Publish)
+		return relayworker.Relay().RunWithPublisher(runCtx, s.invWorkerPool, s.publisher.Publish)
 	})
 	awaitSQLOrDone(t, t.Context(), s.invAdmin, done, errFn, 15*time.Second, 25*time.Millisecond, cond, args...)
 	check(t, stopRun())

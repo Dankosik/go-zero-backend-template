@@ -33,7 +33,7 @@ import (
 	"example.com/backend/internal/platform/inbox/runner"
 	"example.com/backend/internal/platform/jetstream"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
+	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -52,7 +52,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	_, err := migrate.Run(ctx, migrate.Options{
 		Owner:      "payments",
 		Roles:      []string{"app", "worker"},
-		River:      jobsmigrate.River{},
+		River:      jobsmigrate.Apply,
 		Migrations: payments.MigrationsFS,
 		VerifySQL:  payments.VerifySQL,
 		Config:     cluster.Config("payments_migrator"),
@@ -303,7 +303,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 			var sends atomic.Int32
 			var payloadMismatch atomic.Bool
 			relayDone, relayErr, stopRelay := startBackground(t, subCtx, func(runCtx context.Context) error {
-				return payrelay.Run(runCtx, payWorkerPool, func(workCtx context.Context, dst string, m *nats.Msg) (*js.PubAck, error) {
+				return payrelay.Relay().RunWithPublisher(runCtx, payWorkerPool, func(workCtx context.Context, dst string, m *nats.Msg) (*js.PubAck, error) {
 					if dst != original.Destination || m.Subject != wantMsg.Subject || m.Header.Get(js.MsgIDHeader) != eventID || !bytes.Equal(m.Data, wantMsg.Data) {
 						payloadMismatch.Store(true)
 						return nil, outbox.ErrInvalid
@@ -386,7 +386,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 			var firstSeq uint64
 			firstCtx, interruptFirst := context.WithCancel(subCtx)
 			defer interruptFirst()
-			check(t, payrelay.Run(firstCtx, payWorkerPool, func(workCtx context.Context, dst string, m *nats.Msg) (*js.PubAck, error) {
+			check(t, payrelay.Relay().RunWithPublisher(firstCtx, payWorkerPool, func(workCtx context.Context, dst string, m *nats.Msg) (*js.PubAck, error) {
 				ack, err := pubClient.Publish(workCtx, dst, m)
 				if err != nil {
 					return nil, err

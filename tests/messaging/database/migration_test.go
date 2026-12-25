@@ -17,7 +17,7 @@ import (
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
+	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
@@ -290,7 +290,7 @@ func populated(t *testing.T) {
 	stage2 := migrate.Options{
 		Owner: "orders",
 		Roles: []string{"app", "worker"},
-		River: jobsmigrate.River{},
+		River: jobsmigrate.Apply,
 		Migrations: fstest.MapFS{
 			"00001_initial.sql": &fstest.MapFile{Data: mig1},
 			"00002_river.sql":   &fstest.MapFile{Data: riverSQL},

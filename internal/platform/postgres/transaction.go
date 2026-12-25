@@ -38,9 +38,16 @@ type writeConn interface {
 	Release()
 }
 
+// Write executes save inside a READ COMMITTED transaction on conn with pool-configured
+// local lock and statement timeouts, reserving commitReserve from op's deadline for Commit.
+//
+// Write takes unconditional ownership of conn and always releases it before returning.
+// When save returns changed == true and err == nil, Write commits the transaction;
+// when save returns changed == false and err == nil (for example, an idempotent replay),
+// Write rolls back the transaction cleanly and returns value.
 func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Duration,
 	obs Observer,
-	save func(context.Context, pgx.Tx) (T, bool, error),
+	save func(ctx context.Context, tx pgx.Tx) (value T, changed bool, err error),
 ) (result T, err error) {
 	if conn == nil {
 		return result, ErrTarget

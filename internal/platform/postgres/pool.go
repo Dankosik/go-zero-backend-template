@@ -22,6 +22,11 @@ import (
 	"example.com/backend/internal/platform/tlsroots"
 )
 
+// Config configures a fail-closed PostgreSQL connection pool.
+//
+// Pool constructors require ctx to carry a deadline, reject ambient PG* environment
+// variables, and require CAFile to be an explicit PEM regular file path (never "system").
+// Zero timeout fields select platform defaults; out-of-range values fail with ErrConfig.
 type Config struct {
 	Address                     string `json:"Address" yaml:"Address"`
 	Database                    string `json:"Database" yaml:"Database"`
@@ -305,9 +310,6 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 		return nil, ErrConfig
 	}
 	conn.TLSConfig.RootCAs = roots
-	if conn.TLSConfig.RootCAs == nil {
-		return nil, ErrConfig
-	}
 	password, err := secretfile.Read(cfg.PasswordFile)
 	if err != nil {
 		return nil, ErrConfig

@@ -19,7 +19,6 @@ import (
 
 	resendapi "github.com/resend/resend-go/v4"
 
-	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/secretfile"
@@ -29,14 +28,16 @@ import (
 const (
 	providerName     = "resend"
 	defaultBaseURL   = "https://api.resend.com"
-	defaultTimeout   = 5 * time.Second
-	minTimeoutMillis = 100
-	maxTimeoutMillis = 7000
 	maxResponseBytes = 64 << 10
 	maxRetryAfter    = time.Hour
 )
 
-var errResponseTooLarge = errors.New("resend response exceeded size cap")
+var (
+	// ErrConfig reports invalid Resend endpoint, sender, timeout, credential, or TLS configuration.
+	ErrConfig = errors.New("resend_config")
+
+	errResponseTooLarge = errors.New("resend response exceeded size cap")
+)
 
 // Config configures the Resend mail sender adapter.
 type Config struct {
@@ -59,7 +60,7 @@ func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // Timeout returns the effective HTTP request timeout.
 func (c Config) Timeout() time.Duration {
-	return cmp.Or(time.Duration(c.RequestTimeoutMillis)*time.Millisecond, defaultTimeout)
+	return cmp.Or(time.Duration(c.RequestTimeoutMillis)*time.Millisecond, mailworker.DefaultSendTimeout)
 }
 
 // Client sends transactional emails through Resend using Idempotency-Key deduplication.
@@ -84,23 +85,23 @@ func (*Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 func New(cfg Config) (*Client, error) {
 	baseURL, err := parseBaseURL(cmp.Or(cfg.BaseURL, defaultBaseURL))
 	if err != nil {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
 	if !validSender(cfg.From) || (cfg.ReplyTo != "" && !validSender(cfg.ReplyTo)) {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
-	if cfg.RequestTimeoutMillis != 0 && (cfg.RequestTimeoutMillis < minTimeoutMillis || cfg.RequestTimeoutMillis > maxTimeoutMillis) {
-		return nil, jobs.ErrConfig
+	timeout, ok := mailworker.ResolveSendTimeoutMillis(cfg.RequestTimeoutMillis)
+	if !ok {
+		return nil, ErrConfig
 	}
 	apiKey, err := secretfile.Read(cfg.APIKeyFile)
 	if err != nil || !strict.CleanText(apiKey) {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
 	roots, err := tlsroots.Load(cmp.Or(cfg.CAFile, "system"))
 	if err != nil {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
-	timeout := cfg.Timeout()
 	baseTransport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext,
@@ -188,6 +189,8 @@ type hardenedTransport struct {
 
 func (t *hardenedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
+	// Clear GetBody so net/http.Transport never implicitly replays POST requests
+	// carrying Idempotency-Key on stale keep-alive resets; River owns all retries.
 	clone.GetBody = nil
 	resp, err := t.base.RoundTrip(clone)
 	if err != nil {
@@ -261,11 +264,11 @@ func parseRetryAfter(raw string) time.Duration {
 
 func parseBaseURL(raw string) (*url.URL, error) {
 	if raw == "" || !strict.CleanText(raw) {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + "/"
 	return u, nil

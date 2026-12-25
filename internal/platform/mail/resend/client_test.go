@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/mail/resend"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 )
@@ -91,8 +90,8 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := valid
 			tc.mutate(&cfg)
-			if _, err := resend.New(cfg); !errors.Is(err, jobs.ErrConfig) {
-				t.Fatalf("New(%s) = %v, want jobs.ErrConfig", tc.name, err)
+			if _, err := resend.New(cfg); !errors.Is(err, resend.ErrConfig) {
+				t.Fatalf("New(%s) = %v, want resend.ErrConfig", tc.name, err)
 			}
 		})
 	}

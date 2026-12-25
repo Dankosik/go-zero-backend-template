@@ -58,7 +58,7 @@ lint-go:
 lint: lint-static lint-go
 
 boundaries:
-    go run ./dev/check_boundaries.go
+    go run ./dev/checkboundaries
 
 check-migrations:
     #!/usr/bin/env bash

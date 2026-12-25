@@ -27,7 +27,7 @@ import (
 	"example.com/backend/examples/payments/internal/svc"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
+	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
@@ -38,7 +38,7 @@ import (
 type stubGateway struct {
 	mu          sync.Mutex
 	chargeFn    func(payworker.ChargeRequest) (payworker.ChargeResult, error)
-	statusFn    func(string) (payworker.ChargeResult, error)
+	statusFn    func(string) (payworker.ChargeResult, bool, error)
 	chargeCalls map[string]int
 	statusCalls map[string]int
 }
@@ -58,7 +58,7 @@ func (g *stubGateway) Charge(_ context.Context, req payworker.ChargeRequest) (pa
 	return fn(req)
 }
 
-func (g *stubGateway) Status(_ context.Context, key string) (payworker.ChargeResult, error) {
+func (g *stubGateway) Status(_ context.Context, key string) (payworker.ChargeResult, bool, error) {
 	g.mu.Lock()
 	g.statusCalls[key]++
 	fn := g.statusFn
@@ -80,7 +80,7 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	_, err := migrate.Run(ctx, migrate.Options{
 		Owner:      "payments",
 		Roles:      []string{"app", "worker"},
-		River:      jobsmigrate.River{},
+		River:      jobsmigrate.Apply,
 		Migrations: payments.MigrationsFS,
 		VerifySQL:  payments.VerifySQL,
 		Config:     cluster.Config("payments_migrator"),
@@ -175,13 +175,13 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 			}, nil
 		}
 	}
-	gw.statusFn = func(key string) (payworker.ChargeResult, error) {
+	gw.statusFn = func(key string) (payworker.ChargeResult, bool, error) {
 		gwMu.Lock()
 		defer gwMu.Unlock()
 		if res, ok := settledAtGW[key]; ok {
-			return res, nil
+			return res, true, nil
 		}
-		return payworker.ChargeResult{Status: payworker.StatusPending}, nil
+		return payworker.ChargeResult{}, false, nil
 	}
 
 	onSettled, err := outcome.NewOnSettledTx()

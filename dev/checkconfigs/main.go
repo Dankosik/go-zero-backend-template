@@ -38,7 +38,7 @@ func run(ctx context.Context) error {
 	for _, path := range files {
 		data, err := root.ReadFile(path)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			errs = append(errs, err)
 			continue
 		}
 		switch strings.ToLower(filepath.Ext(path)) {

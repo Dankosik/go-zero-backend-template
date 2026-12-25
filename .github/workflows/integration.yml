@@ -211,7 +211,7 @@ jobs:
         run: |-
           set -euo pipefail
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...
-          go build -o /dev/null ./dev/check_boundaries.go
+          go build -o /dev/null ./dev/checkboundaries
           go build -o /dev/null ./dev/checkconfigs
           go build -o /dev/null ./dev/checknoskip
           go build -o /dev/null ./dev/generate

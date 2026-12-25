@@ -30,11 +30,13 @@ const (
 	UniqueViolation
 )
 
-func Classify(ctx context.Context, err error) (Kind, string) {
+// Classify maps ctx/err to a coarse PostgreSQL failure Kind and a redacted low-cardinality
+// cause string (such as a SQLSTATE code or "deadline"/"connection"/"trust").
+func Classify(ctx context.Context, err error) (kind Kind, cause string) {
 	if interrupted := ctx.Err(); interrupted != nil {
 		err = interrupted
 	}
-	kind, cause := classifyError(err)
+	kind, cause = classifyError(err)
 	if _, ok := errors.AsType[poolAcquireError](err); ok {
 		return Unavailable, cause
 	}
@@ -120,6 +122,9 @@ func TechnicalOutcome(ctx context.Context, err error) (kind Kind, outcome, cause
 	}
 }
 
+// Acquire borrows a connection from o.Pool bounded by maxWait.
+// Acquire emits an "acquire" observation on error or whenever elapsed >= slowThreshold;
+// passing slowThreshold <= 0 emits an observation on every successful acquire.
 func (o Observer) Acquire(ctx context.Context, maxWait, slowThreshold time.Duration) (*pgxpool.Conn, error) {
 	start := time.Now()
 	conn, err := acquire(ctx, o.Pool, maxWait)
@@ -188,48 +193,30 @@ func (o Observer) classify(ctx context.Context, err error) Result {
 }
 
 func (o Observer) emit(ctx context.Context, phase string, elapsed time.Duration, outcome, cause string) {
-	observe(ctx, o.Pool, observation{
-		Message: o.Message,
-		Phase:   phase,
-		Elapsed: elapsed,
-		Outcome: outcome,
-		Cause:   cause,
-	})
-}
-
-type observation struct {
-	Message string
-	Phase   string
-	Elapsed time.Duration
-	Outcome string
-	Cause   string
-}
-
-func observe(ctx context.Context, pool *pgxpool.Pool, obs observation) {
-	if pool == nil || obs.Message == "" {
+	if o.Pool == nil || o.Message == "" {
 		return
 	}
-	stat := pool.Stat()
+	stat := o.Pool.Stat()
 	meter := otel.GetMeterProvider().Meter(dbScopeName)
 	operations, _ := meter.Int64Counter("db_operations_total")
 	duration, _ := meter.Float64Histogram("db_operation_duration_seconds",
 		metric.WithExplicitBucketBoundaries(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
 	attrs := []attribute.KeyValue{
-		attribute.String("db.phase", obs.Phase),
-		attribute.String("db.outcome", obs.Outcome),
-		attribute.String("db.cause", obs.Cause),
+		attribute.String("db.phase", phase),
+		attribute.String("db.outcome", outcome),
+		attribute.String("db.cause", cause),
 	}
 	operations.Add(ctx, 1, metric.WithAttributes(attrs...))
-	duration.Record(ctx, obs.Elapsed.Seconds(), metric.WithAttributes(attrs...))
-	if obs.Phase == "commit" {
+	duration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attrs...))
+	if phase == "commit" {
 		commitOutcome, _ := meter.Int64Counter("db_commit_outcomes_total")
-		commitOutcome.Add(ctx, 1, metric.WithAttributes(attribute.String("db.outcome", obs.Outcome)))
+		commitOutcome.Add(ctx, 1, metric.WithAttributes(attribute.String("db.outcome", outcome)))
 	}
-	slog.InfoContext(ctx, obs.Message,
-		slog.String("phase", obs.Phase),
-		slog.String("outcome", obs.Outcome),
-		slog.String("cause", obs.Cause),
-		slog.Duration("duration", obs.Elapsed),
+	slog.InfoContext(ctx, o.Message,
+		slog.String("phase", phase),
+		slog.String("outcome", outcome),
+		slog.String("cause", cause),
+		slog.Duration("duration", elapsed),
 		slog.Int("acquired", int(stat.AcquiredConns())),
 		slog.Int("idle", int(stat.IdleConns())),
 		slog.Int("constructing", int(stat.ConstructingConns())),
@@ -239,7 +226,9 @@ func observe(ctx context.Context, pool *pgxpool.Pool, obs observation) {
 	)
 }
 
-func ObservePool(pool *pgxpool.Pool, role string) func() {
+// ObservePool registers OTel observable pool-connection gauges and wait counters for pool
+// labeled by role and returns an unregister callback that must be invoked before closing pool.
+func ObservePool(pool *pgxpool.Pool, role string) (unregister func()) {
 	if pool == nil || role == "" {
 		return func() {}
 	}

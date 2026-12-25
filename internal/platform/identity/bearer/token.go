@@ -33,7 +33,7 @@ func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProf
 }
 
 func (t *Trust) access(ctx context.Context, raw, clientID, audience string, delegated bool) (Access, error) {
-	hdr, err := parseJWSHeader(raw, t.allowedAlgs)
+	jws, hdr, err := parseJWS(raw, t.allowedAlgs)
 	if err != nil {
 		return Access{}, ErrInvalid
 	}
@@ -41,7 +41,7 @@ func (t *Trust) access(ctx context.Context, raw, clientID, audience string, dele
 	if typ != "at+jwt" {
 		return Access{}, ErrInvalid
 	}
-	payload, err := t.verifySignedPayload(ctx, raw, hdr)
+	payload, err := t.verifySignedPayload(ctx, jws, hdr)
 	if err != nil {
 		return Access{}, err
 	}
@@ -81,19 +81,19 @@ func (t *Trust) access(ctx context.Context, raw, clientID, audience string, dele
 	if !ok || cid != clientID {
 		return Access{}, ErrInvalid
 	}
-	sid, hasSID := optionalStringClaim(claims, "sid")
-	if hasSID && !validName(sid) {
-		return Access{}, ErrInvalid
-	}
-	azp, hasAZP := optionalStringClaim(claims, "azp")
-	if delegated {
-		if !hasSID || !hasAZP || azp != clientID {
+	var sid string
+	if _, present := claims["sid"]; present || delegated {
+		var ok bool
+		sid, ok = stringClaim(claims, "sid")
+		if !ok || !validName(sid) {
 			return Access{}, ErrInvalid
 		}
-	} else if _, rawHasAZP := claims["azp"]; rawHasAZP && (!hasAZP || azp != clientID) {
-		return Access{}, ErrInvalid
-	} else if _, rawHasSID := claims["sid"]; rawHasSID && !hasSID {
-		return Access{}, ErrInvalid
+	}
+	if _, present := claims["azp"]; present || delegated {
+		azp, ok := stringClaim(claims, "azp")
+		if !ok || azp != clientID {
+			return Access{}, ErrInvalid
+		}
 	}
 	scope, ok := parseScopes(claims)
 	if !ok {
@@ -115,21 +115,6 @@ func (t *Trust) access(ctx context.Context, raw, clientID, audience string, dele
 func stringClaim(claims map[string]jsontext.Value, key string) (string, bool) {
 	raw, present := claims[key]
 	if !present || raw.Kind() != '"' {
-		return "", false
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return "", false
-	}
-	return s, true
-}
-
-func optionalStringClaim(claims map[string]jsontext.Value, key string) (string, bool) {
-	raw, present := claims[key]
-	if !present {
-		return "", false
-	}
-	if raw.Kind() != '"' {
 		return "", false
 	}
 	var s string

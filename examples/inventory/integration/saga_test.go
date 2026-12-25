@@ -42,7 +42,7 @@ import (
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
+	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/broker"
@@ -117,14 +117,14 @@ func (g *sagaGateway) Charge(_ context.Context, req payworker.ChargeRequest) (pa
 	return res, nil
 }
 
-func (g *sagaGateway) Status(_ context.Context, key string) (payworker.ChargeResult, error) {
+func (g *sagaGateway) Status(_ context.Context, key string) (payworker.ChargeResult, bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.statuses[key]++
 	if res, ok := g.settled[key]; ok {
-		return res, nil
+		return res, true, nil
 	}
-	return payworker.ChargeResult{Status: payworker.StatusPending}, nil
+	return payworker.ChargeResult{}, false, nil
 }
 
 func startSagaProc(t *testing.T, bin string, args ...string) *probe.Process {
@@ -189,7 +189,7 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 	if _, err := migrate.Run(ctx, migrate.Options{
 		Owner:      "payments",
 		Roles:      []string{"app", "worker"},
-		River:      jobsmigrate.River{},
+		River:      jobsmigrate.Apply,
 		Migrations: payments.MigrationsFS,
 		VerifySQL:  payments.VerifySQL,
 		Config:     cluster.Config("payments_migrator"),

@@ -1,4 +1,4 @@
-package browser_test
+package identity_test
 
 import (
 	"crypto/sha256"
@@ -11,7 +11,6 @@ import (
 
 	identity "example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/bearer/bearertest"
-	"example.com/backend/internal/platform/identity/browser"
 )
 
 func TestVerifyLoginIDBindsNonceAtHashAndAlgorithms(t *testing.T) {
@@ -48,7 +47,7 @@ func TestVerifyLoginIDBindsNonceAtHashAndAlgorithms(t *testing.T) {
 			c := iss.Claims("JWT")
 			c["azp"] = "web"
 			c["at_hash"] = tc.atHash
-			id, err := browser.VerifyLoginID(t.Context(), trust, tc.key.Sign(t, tc.typ, c), browser.IDBinding{
+			id, err := trust.VerifyLoginID(t.Context(), tc.key.Sign(t, tc.typ, c), identity.IDBinding{
 				ClientID: "web", Nonce: "nonce", AccessToken: "access",
 			})
 			if err != nil || id.Subject != "user" || id.SID != "session" || id.Issuer != iss.URL {
@@ -62,10 +61,10 @@ func TestVerifyLoginIDBindsNonceAtHashAndAlgorithms(t *testing.T) {
 	c["at_hash"] = sha256AtHash("access")
 	check := func(nonce, access string, want error) {
 		t.Helper()
-		id, err := browser.VerifyLoginID(t.Context(), trust, rsaKey.Sign(t, "JWT", c), browser.IDBinding{
+		id, err := trust.VerifyLoginID(t.Context(), rsaKey.Sign(t, "JWT", c), identity.IDBinding{
 			ClientID: "web", Nonce: nonce, AccessToken: access,
 		})
-		if !errors.Is(err, want) || (want == nil && id.Subject != "user") || (want != nil && id != (browser.Principal{})) {
+		if !errors.Is(err, want) || (want == nil && id.Subject != "user") || (want != nil && id != (identity.Principal{})) {
 			t.Fatalf("VerifyLoginID = (%+v, %v), want %v", id, err, want)
 		}
 	}
@@ -77,7 +76,7 @@ func TestVerifyLoginIDBindsNonceAtHashAndAlgorithms(t *testing.T) {
 	for _, badHash := range []any{nil, "", 123} {
 		bad := iss.Claims("JWT")
 		bad["at_hash"] = badHash
-		if _, err := browser.VerifyLoginID(t.Context(), trust, rsaKey.Sign(t, "JWT", bad), browser.IDBinding{
+		if _, err := trust.VerifyLoginID(t.Context(), rsaKey.Sign(t, "JWT", bad), identity.IDBinding{
 			ClientID: "web", Nonce: "nonce", AccessToken: "access",
 		}); !errors.Is(err, identity.ErrInvalid) {
 			t.Fatalf("at_hash=%v returned %v, want ErrInvalid", badHash, err)
@@ -85,7 +84,7 @@ func TestVerifyLoginIDBindsNonceAtHashAndAlgorithms(t *testing.T) {
 	}
 	emptyNonce := iss.Claims("JWT")
 	emptyNonce["nonce"] = ""
-	if _, err := browser.VerifyLoginID(t.Context(), trust, rsaKey.Sign(t, "JWT", emptyNonce), browser.IDBinding{
+	if _, err := trust.VerifyLoginID(t.Context(), rsaKey.Sign(t, "JWT", emptyNonce), identity.IDBinding{
 		ClientID: "web", Nonce: "", AccessToken: "access",
 	}); !errors.Is(err, identity.ErrInvalid) {
 		t.Fatalf("empty nonce returned %v, want ErrInvalid", err)
@@ -107,14 +106,14 @@ func TestVerifyLoginIDAndLogoutRejectMisdirectedOrUnverifiedTokens(t *testing.T)
 			t.Parallel()
 			reject := func(raw string) {
 				t.Helper()
-				var id browser.Principal
+				var id identity.Principal
 				var err error
 				if typ == "JWT" {
-					id, err = browser.VerifyLoginID(t.Context(), trust, raw, browser.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"})
+					id, err = trust.VerifyLoginID(t.Context(), raw, identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"})
 				} else {
-					id, err = browser.VerifyLogout(t.Context(), trust, raw, "web")
+					id, err = trust.VerifyLogout(t.Context(), raw, "web")
 				}
-				if !errors.Is(err, identity.ErrInvalid) || id != (browser.Principal{}) {
+				if !errors.Is(err, identity.ErrInvalid) || id != (identity.Principal{}) {
 					t.Fatalf("expected ErrInvalid, got (%+v, %v)", id, err)
 				}
 			}
@@ -163,7 +162,7 @@ func TestVerifyLogoutRequiresEventAndSessionAndForbidsNonce(t *testing.T) {
 	trust := iss.Trust(t)
 	check := func(c map[string]any, want error) {
 		t.Helper()
-		id, err := browser.VerifyLogout(t.Context(), trust, key.Sign(t, "logout+jwt", c), "web")
+		id, err := trust.VerifyLogout(t.Context(), key.Sign(t, "logout+jwt", c), "web")
 		if !errors.Is(err, want) {
 			t.Fatalf("logout = %v, want %v", err, want)
 		}
@@ -202,20 +201,20 @@ func TestVerifyPreservesUnavailableOnJWKSOutageAndZeroTrust(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
 	trust := iss.Trust(t)
-	if _, err := browser.VerifyLoginID(t.Context(), trust, key.Sign(t, "JWT", iss.Claims("JWT")), browser.IDBinding{
+	if _, err := trust.VerifyLoginID(t.Context(), key.Sign(t, "JWT", iss.Claims("JWT")), identity.IDBinding{
 		ClientID: "web", Nonce: "nonce", AccessToken: "access",
 	}); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("VerifyLoginID during JWKS outage = %v, want ErrUnavailable", err)
 	}
-	if _, err := browser.VerifyLogout(t.Context(), trust, key.Sign(t, "logout+jwt", iss.Claims("logout+jwt")), "web"); !errors.Is(err, identity.ErrUnavailable) {
+	if _, err := trust.VerifyLogout(t.Context(), key.Sign(t, "logout+jwt", iss.Claims("logout+jwt")), "web"); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("VerifyLogout during JWKS outage = %v, want ErrUnavailable", err)
 	}
 	var zero identity.Trust
 	for _, tr := range []*identity.Trust{nil, &zero} {
-		if _, err := browser.VerifyLoginID(t.Context(), tr, "a.b.c", browser.IDBinding{ClientID: "web", Nonce: "nonce"}); !errors.Is(err, identity.ErrUnavailable) {
+		if _, err := tr.VerifyLoginID(t.Context(), "a.b.c", identity.IDBinding{ClientID: "web", Nonce: "nonce"}); !errors.Is(err, identity.ErrUnavailable) {
 			t.Fatalf("VerifyLoginID(uninit) = %v, want ErrUnavailable", err)
 		}
-		if _, err := browser.VerifyLogout(t.Context(), tr, "a.b.c", "web"); !errors.Is(err, identity.ErrUnavailable) {
+		if _, err := tr.VerifyLogout(t.Context(), "a.b.c", "web"); !errors.Is(err, identity.ErrUnavailable) {
 			t.Fatalf("VerifyLogout(uninit) = %v, want ErrUnavailable", err)
 		}
 	}

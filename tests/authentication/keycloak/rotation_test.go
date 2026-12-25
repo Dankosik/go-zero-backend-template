@@ -12,7 +12,6 @@ import (
 	"github.com/cenkalti/backoff/v7"
 
 	identity "example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/identity/browser"
 )
 
 type realmKeys struct {
@@ -55,10 +54,10 @@ func (k *realm) rotation(t *testing.T, drv *browserDriver, apps []*replica, firs
 	nonce := *k.nonce.Load()
 	known := func(app *replica, want error) {
 		t.Helper()
-		_, idErr := browser.VerifyLoginID(t.Context(), app.trust, first.ID, browser.IDBinding{
+		_, idErr := app.trust.VerifyLoginID(t.Context(), first.ID, identity.IDBinding{
 			ClientID: clientA, Nonce: nonce, AccessToken: first.Access,
 		})
-		_, logoutErr := browser.VerifyLogout(t.Context(), app.trust, logout, clientA)
+		_, logoutErr := app.trust.VerifyLogout(t.Context(), logout, clientA)
 		if !errors.Is(idErr, want) || !errors.Is(logoutErr, want) {
 			t.Fatalf("unexpected ID or logout trust after rotation (want %v)", want)
 		}

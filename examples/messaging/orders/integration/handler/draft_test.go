@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
-	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -509,8 +508,8 @@ func TestOrdersReplay(t *testing.T) {
 		{TenantID: uuid.New().String(), PrincipalID: "20000000-0000-4000-8000-000000000001"},
 	} {
 		scope.Key, scope.Intent = strings.Trim(key, `"`), draft.Intent
-		if _, err := service.Drafts.Store.Lookup(ctx, scope); !errors.Is(err, pgx.ErrNoRows) {
-			t.Fatalf("expected a replay miss for a different buyer scope, got %v", err)
+		if _, found, err := service.Drafts.Store.Lookup(ctx, scope); err != nil || found {
+			t.Fatalf("expected a replay miss for a different buyer scope, got found=%v err=%v", found, err)
 		}
 		other, err := service.Drafts.Store.Save(ctx, scope)
 		check(t, err)

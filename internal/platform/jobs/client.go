@@ -406,8 +406,6 @@ func classifyFailure(ctx context.Context, err error) (attemptOutcome, error) {
 		return outcomeInterrupted, context.Canceled
 	}
 	switch kind, _ := postgres.Classify(context.WithoutCancel(ctx), err); kind {
-	case postgres.Target:
-		return outcomeFailed, errTargetRejected
 	case postgres.Unavailable:
 		return outcomeFailed, errDBUnavailable
 	case postgres.Timeout:

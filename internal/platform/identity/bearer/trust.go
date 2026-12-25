@@ -48,6 +48,11 @@ var (
 )
 
 // TrustSource configures an OIDC/OAuth2 trust anchor from external service configuration.
+//
+// When JWKSURL is set, OIDC discovery is skipped and only JWKSURL is populated in Endpoints
+// (so browser login/logout and token exchange require discovery via an empty JWKSURL).
+// A zero ClockSkewMillis defaults to 30s; an empty AllowedAlgs enables all safe asymmetric
+// algorithms (RS256/384/512, PS256/384/512, ES256/384/512, EdDSA).
 type TrustSource struct {
 	Issuer          string   `json:"Issuer" yaml:"Issuer"`
 	CAFile          string   `json:"CAFile" yaml:"CAFile"`
@@ -87,7 +92,7 @@ func OpenTrust(src TrustSource) (*Trust, error) {
 	}
 	roots, err := tlsroots.Load(src.CAFile)
 	if err != nil {
-		return nil, fmt.Errorf("load identity CA file: %w", ErrConfig)
+		return nil, fmt.Errorf("load identity CA file: %s: %w", err.Error(), ErrConfig)
 	}
 	return NewTrust(Config{
 		Issuer:          src.Issuer,
@@ -113,6 +118,11 @@ type Endpoints struct {
 }
 
 // Config configures a Trust verifier directly with parsed TLS roots and operational bounds.
+//
+// When JWKSURL is non-empty, OIDC discovery is disabled and only JWKSURL is populated in Endpoints.
+// A zero ClockSkew defaults to 30s (leeway applied to exp, nbf, and iat).
+// An empty AllowedAlgs enables all supported asymmetric algorithms (RS*, PS*, ES*, EdDSA).
+// A nil Now defaults to time.Now.
 type Config struct {
 	Issuer          string
 	Roots           *x509.CertPool
@@ -141,13 +151,11 @@ type Trust struct {
 	mu              sync.Mutex
 	discoverPending chan struct{}
 	discovered      bool
-	provider        *oidc.Provider
 	endpoints       Endpoints
 	discoverErr     error
 
 	pending     chan struct{}
-	keySet      *oidc.RemoteKeySet
-	keyAlgs     map[string]string
+	keys        map[string]jose.JSONWebKey
 	validUntil  time.Time
 	nextAttempt time.Time
 	failed      bool
@@ -157,8 +165,7 @@ type Trust struct {
 func (*Trust) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 type keySnapshot struct {
-	keySet     *oidc.RemoteKeySet
-	keyAlgs    map[string]string
+	keys       map[string]jose.JSONWebKey
 	refreshErr error
 }
 
@@ -272,13 +279,13 @@ func (b *cancelBody) Close() error {
 	return err
 }
 
-type readOnlyTransport struct {
+type trustTransport struct {
 	ctx      context.Context //nolint:containedctx // Trust lifecycle context checked during RoundTrip
 	base     *http.Transport
 	maxBytes int64
 }
 
-func (t readOnlyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+func (t trustTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if t.ctx.Err() != nil {
 		return nil, ErrUnavailable
 	}
@@ -343,7 +350,7 @@ func (b *boundedBody) Close() error { return b.rc.Close() }
 
 func (t *Trust) boundedClient() *http.Client {
 	client := t.client
-	client.Transport = readOnlyTransport{ctx: t.ctx, base: t.transport, maxBytes: t.cfg.MaxBytes}
+	client.Transport = trustTransport{ctx: t.ctx, base: t.transport, maxBytes: t.cfg.MaxBytes}
 	return &client
 }
 
@@ -363,14 +370,6 @@ func (t *Trust) ClockSkew() time.Duration {
 	return t.cfg.ClockSkew
 }
 
-// AllowedAlgs returns a copy of the configured asymmetric JWS signing algorithms.
-func (t *Trust) AllowedAlgs() []string {
-	if t == nil {
-		return nil
-	}
-	return slices.Clone(t.allowedStrings)
-}
-
 // Now returns the current time from the configured clock.
 func (t *Trust) Now() time.Time {
 	if t == nil || t.cfg.Now == nil {
@@ -381,7 +380,8 @@ func (t *Trust) Now() time.Time {
 
 // Client returns a hardened *http.Client using the frozen TLS roots, disabled redirects,
 // and Trust lifecycle cancellation. Its Transport cannot be mutated by callers.
-func (t *Trust) Client() *http.Client {
+// Pass timeout <= 0 to defer deadlines to per-request contexts.
+func (t *Trust) Client(timeout time.Duration) *http.Client {
 	if t == nil || t.ctx == nil || t.ctx.Err() != nil {
 		return &http.Client{
 			Transport:     closedTransport{},
@@ -389,7 +389,8 @@ func (t *Trust) Client() *http.Client {
 		}
 	}
 	client := t.client
-	client.Transport = readOnlyTransport{ctx: t.ctx, base: t.transport}
+	client.Timeout = max(0, timeout)
+	client.Transport = trustTransport{ctx: t.ctx, base: t.transport}
 	return &client
 }
 
@@ -415,51 +416,23 @@ func (t *Trust) Close() {
 
 // Endpoints returns the discovered OIDC/OAuth2 endpoints, running OIDC discovery lazily on first call.
 func (t *Trust) Endpoints(ctx context.Context) (Endpoints, error) {
-	_, ep, err := t.ensureDiscovered(ctx)
-	if err != nil {
-		return Endpoints{}, err
-	}
-	return ep, nil
+	return t.ensureDiscovered(ctx)
 }
 
-// Provider returns the discovered go-oidc Provider, running OIDC discovery lazily on first call.
-func (t *Trust) Provider(ctx context.Context) (*oidc.Provider, error) {
-	p, ep, err := t.ensureDiscovered(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if p != nil {
-		return p, nil
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.ctx.Err() != nil {
-		return nil, ErrUnavailable
-	}
-	if t.provider == nil {
-		t.provider = (&oidc.ProviderConfig{
-			IssuerURL:  t.cfg.Issuer,
-			JWKSURL:    ep.JWKSURL,
-			Algorithms: t.allowedStrings,
-		}).NewProvider(oidc.ClientContext(context.WithoutCancel(ctx), t.boundedClient()))
-	}
-	return t.provider, nil
-}
-
-func (t *Trust) ensureDiscovered(ctx context.Context) (*oidc.Provider, Endpoints, error) {
+func (t *Trust) ensureDiscovered(ctx context.Context) (Endpoints, error) {
 	if t == nil || t.ctx == nil {
-		return nil, Endpoints{}, ErrUnavailable
+		return Endpoints{}, ErrUnavailable
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.ctx.Err() != nil {
-		return nil, Endpoints{}, ErrUnavailable
+		return Endpoints{}, ErrUnavailable
 	}
 	if t.discovered {
-		return t.provider, t.endpoints, nil
+		return t.endpoints, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, Endpoints{}, err
+		return Endpoints{}, err
 	}
 	if t.discoverPending == nil {
 		t.discoverPending = make(chan struct{})
@@ -473,23 +446,22 @@ func (t *Trust) ensureDiscovered(ctx context.Context) (*oidc.Provider, Endpoints
 	}
 	t.mu.Lock()
 	if t.ctx.Err() != nil {
-		return nil, Endpoints{}, ErrUnavailable
+		return Endpoints{}, ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, Endpoints{}, err
+		return Endpoints{}, err
 	}
 	if t.discovered {
-		return t.provider, t.endpoints, nil
+		return t.endpoints, nil
 	}
-	return nil, Endpoints{}, t.discoverErr
+	return Endpoints{}, t.discoverErr
 }
 
 func (t *Trust) runDiscovery(ctx context.Context) {
-	provider, ep, err := t.fetchDiscovery(ctx)
+	ep, err := t.fetchDiscovery(ctx)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err == nil {
-		t.provider = provider
 		t.endpoints = ep
 		t.discovered = true
 		t.discoverErr = nil
@@ -500,10 +472,10 @@ func (t *Trust) runDiscovery(ctx context.Context) {
 	t.discoverPending = nil
 }
 
-func (t *Trust) fetchDiscovery(ctx context.Context) (*oidc.Provider, Endpoints, error) {
+func (t *Trust) fetchDiscovery(ctx context.Context) (Endpoints, error) {
 	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, t.boundedClient()), t.cfg.Issuer)
 	if err != nil {
-		return nil, Endpoints{}, ErrUnavailable
+		return Endpoints{}, ErrUnavailable
 	}
 	var meta struct {
 		JWKSURL         string `json:"jwks_uri"`
@@ -512,7 +484,7 @@ func (t *Trust) fetchDiscovery(ctx context.Context) (*oidc.Provider, Endpoints, 
 		AuthResponseISS bool   `json:"authorization_response_iss_parameter_supported"`
 	}
 	if err := provider.Claims(&meta); err != nil {
-		return nil, Endpoints{}, ErrUnavailable
+		return Endpoints{}, ErrUnavailable
 	}
 	ep := provider.Endpoint()
 	endpoints := Endpoints{
@@ -524,20 +496,20 @@ func (t *Trust) fetchDiscovery(ctx context.Context) (*oidc.Provider, Endpoints, 
 		AuthResponseISS: meta.AuthResponseISS,
 	}
 	if !validHTTPSURL(endpoints.JWKSURL) {
-		return nil, Endpoints{}, ErrUnavailable
+		return Endpoints{}, ErrUnavailable
 	}
 	for _, optional := range []string{endpoints.AuthURL, endpoints.TokenURL, endpoints.EndSessionURL, endpoints.RevocationURL} {
 		if optional != "" && !validHTTPSURL(optional) {
-			return nil, Endpoints{}, ErrUnavailable
+			return Endpoints{}, ErrUnavailable
 		}
 	}
-	return provider, endpoints, nil
+	return endpoints, nil
 }
 
 // Ready ensures OIDC discovery and JWKS keys are warm and within MaxAge.
 func (t *Trust) Ready(ctx context.Context) error {
 	snap := t.snapshot(ctx)
-	if snap.keySet != nil {
+	if len(snap.keys) > 0 {
 		return nil
 	}
 	return snap.refreshErr
@@ -574,31 +546,28 @@ func (t *Trust) snapshot(ctx context.Context) keySnapshot {
 	if err := ctx.Err(); err != nil {
 		return keySnapshot{refreshErr: err}
 	}
-	keySet := t.keySet
-	keyAlgs := t.keyAlgs
+	keys := t.keys
 	if !t.cfg.Now().Before(t.validUntil) {
-		keySet = nil
-		keyAlgs = nil
+		keys = nil
 	}
 	if pending == nil && t.failed {
-		return keySnapshot{keySet: keySet, keyAlgs: keyAlgs, refreshErr: ErrRefreshLimited}
+		return keySnapshot{keys: keys, refreshErr: ErrRefreshLimited}
 	}
-	if t.failed || keySet == nil {
-		return keySnapshot{keySet: keySet, keyAlgs: keyAlgs, refreshErr: ErrUnavailable}
+	if t.failed || len(keys) == 0 {
+		return keySnapshot{keys: keys, refreshErr: ErrUnavailable}
 	}
-	return keySnapshot{keySet: keySet, keyAlgs: keyAlgs}
+	return keySnapshot{keys: keys}
 }
 
 func (t *Trust) refresh(ctx context.Context) {
-	keySet, keyAlgs, err := t.fetchKeySet(ctx)
+	keys, err := t.fetchKeys(ctx)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.cfg.Now()
 	t.nextAttempt = now.Add(t.cfg.RefreshInterval)
 	t.failed = err != nil
 	if err == nil {
-		t.keySet = keySet
-		t.keyAlgs = keyAlgs
+		t.keys = keys
 		t.validUntil = now.Add(t.cfg.MaxAge)
 	}
 	close(t.pending)

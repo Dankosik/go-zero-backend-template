@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/mail/smtp"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 )
@@ -259,8 +258,8 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := valid
 			tc.mutate(&cfg)
-			if _, err := smtp.New(cfg); !errors.Is(err, jobs.ErrConfig) {
-				t.Fatalf("New(%s) = %v, want jobs.ErrConfig", tc.name, err)
+			if _, err := smtp.New(cfg); !errors.Is(err, smtp.ErrConfig) {
+				t.Fatalf("New(%s) = %v, want smtp.ErrConfig", tc.name, err)
 			}
 		})
 	}

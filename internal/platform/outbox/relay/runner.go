@@ -236,8 +236,7 @@ func reason(err error) string {
 		return jobs.ErrDrainTimeout.Error()
 	case errors.Is(err, jobs.ErrRegistry):
 		return jobs.ErrRegistry.Error()
-	case errors.Is(err, jobs.ErrConfig), errors.Is(err, postgres.ErrConfig),
-		errors.Is(err, broker.ErrConfig), errors.Is(err, telemetry.ErrConfig):
+	case errors.Is(err, jobs.ErrConfig), errors.Is(err, worker.ErrConfig), errors.Is(err, broker.ErrConfig):
 		return jobs.ErrConfig.Error()
 	case errors.Is(err, jobs.ErrAccess):
 		return jobs.ErrAccess.Error()

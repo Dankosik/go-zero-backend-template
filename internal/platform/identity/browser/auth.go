@@ -160,7 +160,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.sealState(w, authState{
 		State: state, Verifier: verifier, Nonce: nonce, Origin: s.cfg.Origin,
-		ExpiresAt: s.cfg.Now().Add(s.cfg.AttemptTTL).UnixNano(), Previous: prev,
+		ExpiresAt: s.cfg.Now().Add(s.cfg.AttemptTTL).UnixNano(), PreviousHash: prev,
 	}); err != nil {
 		reject(w, r, "login", http.StatusServiceUnavailable)
 		return
@@ -219,7 +219,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "exchange", http.StatusBadRequest)
 		return
 	}
-	id, err := VerifyLoginID(ctx, s.trust, idToken, IDBinding{
+	id, err := s.trust.VerifyLoginID(ctx, idToken, identity.IDBinding{
 		ClientID: s.cfg.ClientID, Nonce: st.Nonce, AccessToken: token.AccessToken,
 	})
 	if err != nil {
@@ -246,7 +246,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		rejectErr(w, r, "account", err, http.StatusForbidden)
 		return
 	}
-	cookie, err := s.createSession(ctx, st.Previous, account, id)
+	cookie, err := s.createSession(ctx, st.PreviousHash, account, id)
 	if err != nil {
 		rejectErr(w, r, "callback", err, http.StatusBadRequest)
 		return
@@ -357,7 +357,7 @@ func (s *Server) backchannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	id, err := VerifyLogout(ctx, s.trust, r.PostForm.Get("logout_token"), s.cfg.ClientID)
+	id, err := s.trust.VerifyLogout(ctx, r.PostForm.Get("logout_token"), s.cfg.ClientID)
 	if err == nil {
 		err = s.revokeSID(ctx, id)
 	}

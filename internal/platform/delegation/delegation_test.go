@@ -263,7 +263,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 			if id, _ := peer.Identity(ctx); id == "portal.test" {
 				c, ok := delegation.Caller(ctx)
-				if !ok || c.Peer != "portal.test" || c.Delegator != "portal.test" || c.ClientID != "portal-api" || c.Access.Subject != "user-1" || !c.Access.HasScope("items.write") {
+				if !ok || c.Peer != "portal.test" || c.Access.ClientID != "portal-api" || c.Access.Subject != "user-1" || !c.Access.HasScope("items.write") {
 					return nil, status.Error(codes.Internal, "missing verified delegation")
 				}
 			}

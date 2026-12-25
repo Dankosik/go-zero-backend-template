@@ -4,6 +4,8 @@ package resendworker
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -62,6 +64,9 @@ func (l Local) RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config
 	}
 	sender, err := resend.New(cfg.Mail)
 	if err != nil {
+		if errors.Is(err, resend.ErrConfig) {
+			return fmt.Errorf("%w: %w", jobs.ErrConfig, err)
+		}
 		return err
 	}
 	defer sender.CloseIdleConnections()

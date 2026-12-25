@@ -39,7 +39,7 @@ import (
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/jobs"
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
+	"example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
@@ -184,7 +184,7 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "booking", "app,worker")
 	applied, err := migrate.Run(t.Context(), migrate.Options{
-		Owner: "booking", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
+		Owner: "booking", Roles: []string{"app", "worker"}, River: jobsmigrate.Apply,
 		Migrations: bookingschema.MigrationsFS, ExtraMigrations: []fs.FS{bookingjobs.MigrationsFS},
 		VerifySQL: bookingschema.VerifySQL, ExtraVerifySQL: []string{bookingjobs.VerifySQL},
 		Config: cluster.Config("booking_migrator"),

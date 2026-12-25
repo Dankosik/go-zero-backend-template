@@ -24,7 +24,6 @@ import (
 type ChargeStatus string
 
 const (
-	StatusPending    ChargeStatus = "pending"
 	StatusProcessing ChargeStatus = "processing"
 	StatusSucceeded  ChargeStatus = "succeeded"
 	StatusDeclined   ChargeStatus = "declined"
@@ -57,6 +56,10 @@ type ChargeRequest struct {
 }
 
 // ChargeResult reports a gateway charge or status-inquiry outcome.
+//
+// Required fields by Status:
+//   - StatusSucceeded, StatusProcessing: non-empty valid ProviderName and ProviderChargeID.
+//   - StatusDeclined: non-empty valid ProviderName, ProviderChargeID, and DeclineCode.
 type ChargeResult struct {
 	Status           ChargeStatus
 	ProviderName     string
@@ -66,9 +69,12 @@ type ChargeResult struct {
 
 // Gateway is the payment-provider boundary used by Worker.
 // Status lets Worker inquire by IdempotencyKey before ever retrying an uncertain Charge.
+// Status must return found == false, err == nil only when the gateway confirms no charge
+// exists for idempotencyKey (making it safe to issue Charge); uncertain or unreachable
+// inquiries must return a non-nil err.
 type Gateway interface {
 	Charge(ctx context.Context, req ChargeRequest) (ChargeResult, error)
-	Status(ctx context.Context, idempotencyKey string) (ChargeResult, error)
+	Status(ctx context.Context, idempotencyKey string) (res ChargeResult, found bool, err error)
 }
 
 // Outcome is passed to OnSettledTx inside the atomic settlement transaction.
@@ -193,19 +199,19 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 	// Inquiry-before-retry: once a charge may have reached the gateway, inquire before retrying Charge.
 	if row.status == "uncertain" || row.status == string(StatusProcessing) {
 		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
-		res, inqErr := w.Gateway.Status(callCtx, row.id)
+		res, exists, inqErr := w.Gateway.Status(callCtx, row.id)
 		cancel()
 		if inqErr != nil {
-			if err := w.recordError(ctx, row.id, job.ID, true, string(payenqueue.ErrUnconfirmed)); err != nil {
+			if err := w.recordAttempt(ctx, row.id, job.ID, true, string(payenqueue.ErrUnconfirmed)); err != nil {
 				return err
 			}
 			return payenqueue.ErrUnconfirmed
 		}
-		if res.Status != StatusPending {
-			return w.applyResult(ctx, job, row, res, EvidenceProviderInquiry, true)
+		if exists {
+			return w.applyResult(ctx, job, row, res, EvidenceProviderInquiry)
 		}
 		// Confirmed absent at gateway: record inquiry and fall through to pre-send / Charge.
-		if err := w.recordError(ctx, row.id, job.ID, true, ""); err != nil {
+		if err := w.recordAttempt(ctx, row.id, job.ID, true, ""); err != nil {
 			return err
 		}
 	}
@@ -232,41 +238,33 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 	})
 	cancel()
 	if chargeErr != nil {
-		if err := w.recordError(ctx, row.id, job.ID, false, string(payenqueue.ErrUnconfirmed)); err != nil {
+		if err := w.recordAttempt(ctx, row.id, job.ID, false, string(payenqueue.ErrUnconfirmed)); err != nil {
 			return err
 		}
 		return payenqueue.ErrUnconfirmed
 	}
-	return w.applyResult(ctx, job, row, res, EvidenceProviderDirect, false)
+	return w.applyResult(ctx, job, row, res, EvidenceProviderDirect)
 }
 
-func (w *Worker) applyResult(ctx context.Context, job *river.Job[payenqueue.Args], row paymentRow, res ChargeResult, evidence string, inquired bool) error {
+func (w *Worker) applyResult(ctx context.Context, job *river.Job[payenqueue.Args], row paymentRow, res ChargeResult, evidence string) error {
+	if !ValidProviderName(res.ProviderName) || !strict.CleanBounded(res.ProviderChargeID, MaxProviderChargeIDBytes) {
+		return payenqueue.ErrInvalidReply
+	}
+	inquired := evidence == EvidenceProviderInquiry
 	switch res.Status {
-	case StatusSucceeded:
-		if !ValidProviderName(res.ProviderName) || !strict.CleanBounded(res.ProviderChargeID, MaxProviderChargeIDBytes) {
-			return payenqueue.ErrInvalidReply
-		}
-		if inquired {
-			if err := w.recordError(ctx, row.id, job.ID, true, ""); err != nil {
-				return err
-			}
-		}
-		return w.settleTx(ctx, job, row, res, evidence)
 	case StatusDeclined:
-		if !ValidProviderName(res.ProviderName) || !strict.CleanBounded(res.ProviderChargeID, MaxProviderChargeIDBytes) ||
-			!strict.CleanBounded(res.DeclineCode, MaxDeclineCodeBytes) {
+		if !strict.CleanBounded(res.DeclineCode, MaxDeclineCodeBytes) {
 			return payenqueue.ErrInvalidReply
 		}
+		fallthrough
+	case StatusSucceeded:
 		if inquired {
-			if err := w.recordError(ctx, row.id, job.ID, true, ""); err != nil {
+			if err := w.recordAttempt(ctx, row.id, job.ID, true, ""); err != nil {
 				return err
 			}
 		}
 		return w.settleTx(ctx, job, row, res, evidence)
 	case StatusProcessing:
-		if !ValidProviderName(res.ProviderName) || !strict.CleanBounded(res.ProviderChargeID, MaxProviderChargeIDBytes) {
-			return payenqueue.ErrInvalidReply
-		}
 		if err := w.markProcessing(ctx, row.id, job.ID, res, inquired); err != nil {
 			return err
 		}
@@ -364,7 +362,7 @@ func (w *Worker) markProcessing(ctx context.Context, id string, jobID int64, res
 	})
 }
 
-func (w *Worker) recordError(ctx context.Context, id string, jobID int64, inquired bool, code string) error {
+func (w *Worker) recordAttempt(ctx context.Context, id string, jobID int64, inquired bool, code string) error {
 	inc := int64(0)
 	if inquired {
 		inc = 1
@@ -412,7 +410,7 @@ func (DemoGateway) Charge(_ context.Context, req ChargeRequest) (ChargeResult, e
 	}, nil
 }
 
-// Status reports pending for unknown charges in the stateless demo gateway.
-func (DemoGateway) Status(_ context.Context, _ string) (ChargeResult, error) {
-	return ChargeResult{Status: StatusPending}, nil
+// Status reports not-found for unknown charges in the stateless demo gateway.
+func (DemoGateway) Status(_ context.Context, _ string) (ChargeResult, bool, error) {
+	return ChargeResult{}, false, nil
 }

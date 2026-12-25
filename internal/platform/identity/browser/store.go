@@ -53,7 +53,7 @@ func sidLock(issuer, clientID, sid string) int64 {
 	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // G115: bit-preserving advisory lock key
 }
 
-func (s *Server) createSession(ctx context.Context, previous []byte, account uuid.UUID, id Principal) (string, error) {
+func (s *Server) createSession(ctx context.Context, previousHash []byte, account uuid.UUID, id identity.Principal) (string, error) {
 	cookie := rand.Text()
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -63,9 +63,9 @@ func (s *Server) createSession(ctx context.Context, previous []byte, account uui
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, sidLock(id.Issuer, s.cfg.ClientID, id.SID)); err != nil {
 		return "", dbErr(ctx)
 	}
-	if len(previous) > 0 {
+	if len(previousHash) > 0 {
 		if _, err := tx.Exec(ctx, `DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3`,
-			previous, id.Issuer, s.cfg.ClientID); err != nil {
+			previousHash, id.Issuer, s.cfg.ClientID); err != nil {
 			return "", dbErr(ctx)
 		}
 	}
@@ -114,7 +114,7 @@ func (s *Server) deleteSession(ctx context.Context, cookie string) error {
 	return nil
 }
 
-func (s *Server) revokeSID(ctx context.Context, id Principal) error {
+func (s *Server) revokeSID(ctx context.Context, id identity.Principal) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return dbErr(ctx)

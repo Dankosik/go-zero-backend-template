@@ -1,14 +1,17 @@
 package migrate
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -31,6 +34,12 @@ var (
 	fileName          = regexp.MustCompile(`^([0-9]{5})_[a-z][a-z0-9_]*\.sql$`)
 )
 
+// Options configures a PostgreSQL schema migration run or CLI entrypoint.
+//
+// Roles must be one of the exact ordered slices ["app"], ["worker"], or ["app", "worker"].
+// When River is non-nil, Roles must include "worker" and the merged migration sources must
+// contain a *_river.sql file. VerifySQL and ExtraVerifySQL must each be a single SQL query
+// returning exactly one row with boolean true.
 type Options struct {
 	Owner           string
 	Roles           []string
@@ -39,17 +48,13 @@ type Options struct {
 	VerifySQL       string
 	ExtraVerifySQL  []string
 	Config          postgres.Config
-	River           RiverHook
+	River           func(context.Context, *pgxpool.Pool) error
 }
 
 type Plan struct {
 	Roles []string `json:"roles"`
 	River bool     `json:"river,omitzero"`
 	Files []string `json:"files,omitzero"`
-}
-
-type RiverHook interface {
-	Apply(context.Context, *pgxpool.Pool) error
 }
 
 func (o Options) Plan() (Plan, error) {
@@ -71,6 +76,10 @@ func (o Options) Plan() (Plan, error) {
 	}, nil
 }
 
+// Main runs the migrator CLI entrypoint.
+// With "--plan", it prints the JSON migration Plan to stdout without connecting.
+// With no arguments, it overwrites Config from DATA_ADDRESS, DATA_PASSWORD_FILE,
+// DATA_CA_FILE, Owner, and Owner+"_migrator", then runs Run under a 35s watchdog.
 func (o Options) Main() {
 	opts := o
 	if len(os.Args) == 2 && os.Args[1] == "--plan" {
@@ -162,7 +171,7 @@ func Run(ctx context.Context, o Options) (applied int, err error) {
 		return 0, err
 	}
 	if o.River != nil {
-		if err := o.River.Apply(ctx, pool); err != nil {
+		if err := o.River(ctx, pool); err != nil {
 			return 0, err
 		}
 	}
@@ -300,3 +309,91 @@ func unwrapMigrationsDir(fsys fs.FS) (fs.FS, error) {
 	}
 	return fsys, nil
 }
+
+type source struct {
+	Version int64
+	Name    string
+	SHA256  string
+	Data    []byte
+}
+
+func failure(ctx context.Context, kind error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return kind
+}
+
+func lockSession(ctx context.Context, db *sql.DB, locker lock.SessionLocker) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	lockErr := locker.SessionLock(ctx, conn)
+	closeErr := conn.Close()
+	if lockErr != nil {
+		return failure(ctx, errSession)
+	}
+	if closeErr != nil {
+		return failure(ctx, errSession)
+	}
+	return nil
+}
+
+func unlockSession(ctx context.Context, db *sql.DB, locker lock.SessionLocker) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	conn, err := db.Conn(cleanup)
+	if err != nil {
+		return errSession
+	}
+	unlockErr := locker.SessionUnlock(cleanup, conn)
+	closeErr := conn.Close()
+	if unlockErr != nil || closeErr != nil {
+		return failure(cleanup, errSession)
+	}
+	return nil
+}
+
+type sourceFS []source
+
+func newSourceFS(sources []source) sourceFS { return sourceFS(sources) }
+
+func (f sourceFS) Glob(pattern string) ([]string, error) {
+	var matches []string
+	for _, s := range f {
+		ok, err := path.Match(pattern, s.Name)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			matches = append(matches, s.Name)
+		}
+	}
+	return matches, nil
+}
+
+func (f sourceFS) Open(name string) (fs.File, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	for _, s := range f {
+		if s.Name == name {
+			return &sourceFile{Reader: bytes.NewReader(s.Data), name: s.Name}, nil
+		}
+	}
+	return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+}
+
+type sourceFile struct {
+	*bytes.Reader
+	name string
+}
+
+func (f *sourceFile) Stat() (fs.FileInfo, error) { return f, nil }
+func (*sourceFile) Close() error                 { return nil }
+func (f *sourceFile) Name() string               { return f.name }
+func (*sourceFile) Mode() fs.FileMode            { return 0o444 }
+func (*sourceFile) ModTime() time.Time           { return time.Time{} }
+func (*sourceFile) IsDir() bool                  { return false }
+func (*sourceFile) Sys() any                     { return nil }

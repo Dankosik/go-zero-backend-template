@@ -308,7 +308,7 @@ func (s *eventMailRecoverySuite) createAndPublish(t *testing.T, recipient string
 	check(t, s.invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
 		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, invID).Scan(&eventID))
 	done, errFn, stopRun := startBackground(t, ctx, func(runCtx context.Context) error {
-		return relayworker.Run(runCtx, s.invWorkerPool, s.publisher.Publish)
+		return relayworker.Relay().RunWithPublisher(runCtx, s.invWorkerPool, s.publisher.Publish)
 	})
 	awaitSQLOrDone(t, ctx, s.invAdmin, done, errFn, 15*time.Second, 25*time.Millisecond, `SELECT state='completed'
 		AND (metadata->'publication'->>'sequence')::bigint > 0 FROM app.river_job WHERE args->>'event_id'=$1`, eventID)

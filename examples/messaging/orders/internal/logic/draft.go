@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -29,7 +28,7 @@ type Drafts struct {
 }
 
 func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository.Response, error) {
-	if saved, err := d.Store.Lookup(ctx, req); !errors.Is(err, pgx.ErrNoRows) {
+	if saved, found, err := d.Store.Lookup(ctx, req); err != nil || found {
 		return saved, err
 	}
 	if _, present := d.active.LoadOrStore(req, struct{}{}); present {
@@ -41,7 +40,7 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 		if ctx.Err() != nil {
 			return repository.Response{}, ctx.Err()
 		}
-		if saved, lookupErr := d.Store.Lookup(ctx, req); !errors.Is(lookupErr, pgx.ErrNoRows) {
+		if saved, found, lookupErr := d.Store.Lookup(ctx, req); lookupErr != nil || found {
 			return saved, lookupErr
 		}
 		return repository.Response{}, err

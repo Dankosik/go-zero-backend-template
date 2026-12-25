@@ -83,7 +83,7 @@ func run(ctx context.Context) error {
 	}
 	defer func() { _ = root.Close() }()
 
-	if err := checkGoTree(root); err != nil {
+	if err := checkTestBuildTags(root); err != nil {
 		return err
 	}
 	modData, err := root.ReadFile("go.mod")
@@ -102,13 +102,17 @@ func run(ctx context.Context) error {
 }
 
 func checkTarget(ctx context.Context, target []string) error {
+	label := "host"
+	if len(target) > 0 {
+		label = strings.Join(target, " ")
+	}
 	cmd := exec.CommandContext(ctx, "go", "list", "-tags=integration,keycloak", "-deps", "-test",
 		"-json=ImportPath,ForTest,Imports,Deps", "./internal/...", "./examples/...")
 	cmd.Env = append(os.Environ(), target...)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return err
+		return fmt.Errorf("go list (%s): %w", label, err)
 	}
 	dec := jsontext.NewDecoder(bytes.NewReader(out))
 	for {
@@ -118,10 +122,10 @@ func checkTarget(ctx context.Context, target []string) error {
 			return nil
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("decode go list (%s): %w", label, err)
 		}
 		if err := checkPackage(pkg); err != nil {
-			return err
+			return fmt.Errorf("%s: %w", label, err)
 		}
 	}
 }
@@ -235,7 +239,7 @@ func isBackgroundCommand(from string) bool {
 func checkGoMod(modPath string, data []byte) error {
 	f, err := modfile.Parse(modPath, data, nil)
 	if err != nil {
-		return fmt.Errorf("%s: %w", modPath, err)
+		return err
 	}
 	var errs []error
 	for _, req := range f.Require {
@@ -258,7 +262,7 @@ func matchesPrefix(p string, prefixes ...string) bool {
 	return false
 }
 
-func checkGoTree(dir *os.Root) error {
+func checkTestBuildTags(dir *os.Root) error {
 	var errs []error
 	walkErr := fs.WalkDir(dir.FS(), ".", func(p string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -275,7 +279,7 @@ func checkGoTree(dir *os.Root) error {
 		}
 		data, err := dir.ReadFile(p)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", p, err))
+			errs = append(errs, err)
 			return nil
 		}
 		if err := checkTestFileBuildTags(p, data); err != nil {

@@ -13,7 +13,6 @@ import (
 
 	gomail "github.com/wneessen/go-mail"
 
-	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/secretfile"
@@ -24,10 +23,10 @@ const (
 	providerName        = "smtp"
 	defaultSTARTTLSPort = 587
 	defaultImplicitPort = 465
-	defaultTimeout      = 5 * time.Second
-	minTimeoutMillis    = 100
-	maxTimeoutMillis    = 7000
 )
+
+// ErrConfig reports invalid SMTP host, port, credentials, sender, timeout, or TLS configuration.
+var ErrConfig = errors.New("smtp_config")
 
 // Config configures the mandatory-TLS SMTP mail sender adapter.
 type Config struct {
@@ -53,7 +52,7 @@ func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // Timeout returns the effective per-send timeout.
 func (c Config) Timeout() time.Duration {
-	return cmp.Or(time.Duration(c.RequestTimeoutMillis)*time.Millisecond, defaultTimeout)
+	return cmp.Or(time.Duration(c.RequestTimeoutMillis)*time.Millisecond, mailworker.DefaultSendTimeout)
 }
 
 // Client sends MIME transactional emails over TLS 1.2+ SMTP without plaintext downgrade.
@@ -61,7 +60,6 @@ type Client struct {
 	client  *gomail.Client
 	from    string
 	replyTo string
-	domain  string
 	timeout time.Duration
 }
 
@@ -77,7 +75,7 @@ func (*Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 // New validates cfg and constructs a mandatory-TLS SMTP Sender client.
 func New(cfg Config) (*Client, error) {
 	if !validHost(cfg.Host) {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
 	defaultPort := defaultSTARTTLSPort
 	if cfg.ImplicitTLS {
@@ -85,26 +83,25 @@ func New(cfg Config) (*Client, error) {
 	}
 	port := cmp.Or(cfg.Port, defaultPort)
 	if port < 1 || port > 65535 {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
 	if (cfg.Username == "") != (cfg.PasswordFile == "") {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
 	if cfg.Username != "" && !strict.CleanText(cfg.Username) {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
-	domain, ok := senderDomain(cfg.From)
-	if !ok || (cfg.ReplyTo != "" && !validSender(cfg.ReplyTo)) {
-		return nil, jobs.ErrConfig
+	if !validSender(cfg.From) || (cfg.ReplyTo != "" && !validSender(cfg.ReplyTo)) {
+		return nil, ErrConfig
 	}
-	if cfg.RequestTimeoutMillis != 0 && (cfg.RequestTimeoutMillis < minTimeoutMillis || cfg.RequestTimeoutMillis > maxTimeoutMillis) {
-		return nil, jobs.ErrConfig
+	timeout, ok := mailworker.ResolveSendTimeoutMillis(cfg.RequestTimeoutMillis)
+	if !ok {
+		return nil, ErrConfig
 	}
 	roots, err := tlsroots.Load(cmp.Or(cfg.CAFile, "system"))
 	if err != nil {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
-	timeout := cfg.Timeout()
 	opts := []gomail.Option{
 		gomail.WithPort(port),
 		gomail.WithTimeout(timeout),
@@ -122,7 +119,7 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Username != "" {
 		pass, err := secretfile.Read(cfg.PasswordFile)
 		if err != nil || !strict.CleanText(pass) {
-			return nil, jobs.ErrConfig
+			return nil, ErrConfig
 		}
 		opts = append(opts,
 			gomail.WithSMTPAuth(gomail.SMTPAuthAutoDiscover),
@@ -132,13 +129,12 @@ func New(cfg Config) (*Client, error) {
 	}
 	mc, err := gomail.NewClient(cfg.Host, opts...)
 	if err != nil {
-		return nil, jobs.ErrConfig
+		return nil, ErrConfig
 	}
 	return &Client{
 		client:  mc,
 		from:    cfg.From,
 		replyTo: cfg.ReplyTo,
-		domain:  domain,
 		timeout: timeout,
 	}, nil
 }
@@ -189,7 +185,7 @@ func (c *Client) buildMIME(msg mailworker.Message) (*gomail.Msg, string, error) 
 			return nil, "", err
 		}
 	}
-	msgID := msg.DeliveryID + "@" + cmp.Or(domain, c.domain)
+	msgID := msg.DeliveryID + "@" + domain
 	m.Subject(msg.Subject)
 	m.SetDate()
 	m.SetMessageIDWithValue(msgID)

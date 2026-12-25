@@ -70,7 +70,7 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 		if err := apply(ctx, tx, d); err != nil {
 			return err
 		}
-		if err := ensureInboxReceiptTx(ctx, tx, d, id); err != nil {
+		if _, err := recordReceiptTx(ctx, tx, d, id); err != nil {
 			return err
 		}
 	}
@@ -82,32 +82,6 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 	}
 	if tag.RowsAffected() != 1 {
 		return ErrQuarantineClosed
-	}
-	return nil
-}
-
-func ensureInboxReceiptTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity) error {
-	tag, err := tx.Exec(ctx, `INSERT INTO app.inbox
-		(logical_consumer, event_id, subject, ce_source, ce_type, ce_subject,
-		ce_time_raw, ce_dataschema, ce_entityrevision, ce_causationid, payload_sha256,
-		stream, stream_generation, stream_sequence)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-		ON CONFLICT (logical_consumer, event_id) DO NOTHING`,
-		d.LogicalConsumer, id.ID, id.Subject, id.Source, id.Type, id.Entity,
-		id.TimeRaw, id.Schema, id.Revision, id.CausationID, id.SHA256,
-		d.Stream, d.Generation, d.Sequence)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 1 {
-		return nil
-	}
-	found, err := Match(ctx, tx, d.LogicalConsumer, id)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return pgx.ErrNoRows
 	}
 	return nil
 }

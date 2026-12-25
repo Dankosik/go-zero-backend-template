@@ -40,6 +40,18 @@ func Handle[T any](decode func(event.Message) (event.Identity, T, error), effect
 }
 
 func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effect func(context.Context, pgx.Tx) error) error {
+	inserted, err := recordReceiptTx(ctx, tx, d, id)
+	if err != nil {
+		return err
+	}
+	if inserted {
+		return effect(ctx, tx)
+	}
+	slog.InfoContext(ctx, "inbox_duplicate")
+	return nil
+}
+
+func recordReceiptTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity) (bool, error) {
 	tag, err := tx.Exec(ctx, `INSERT INTO app.inbox
         (logical_consumer, event_id, subject, ce_source, ce_type, ce_subject,
         ce_time_raw, ce_dataschema, ce_entityrevision, ce_causationid, payload_sha256,
@@ -50,20 +62,19 @@ func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effe
 		id.TimeRaw, id.Schema, id.Revision, id.CausationID, id.SHA256,
 		d.Stream, d.Generation, d.Sequence)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if tag.RowsAffected() == 1 {
-		return effect(ctx, tx)
+		return true, nil
 	}
 	found, err := Match(ctx, tx, d.LogicalConsumer, id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !found {
-		return pgx.ErrNoRows
+		return false, pgx.ErrNoRows
 	}
-	slog.InfoContext(ctx, "inbox_duplicate")
-	return nil
+	return false, nil
 }
 
 type RowQuerier interface {

@@ -22,6 +22,7 @@ import (
 	"example.com/backend/internal/platform/postgres/postgrestest"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
+	"example.com/backend/internal/platform/worker"
 )
 
 func noopCheckAccess(context.Context, *pgxpool.Pool) error { return nil }
@@ -257,9 +258,8 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		wantReason string
 	}{
 		{"config_error", ErrConfig, ErrConfig.Error()},
-		{"postgres_config", postgres.ErrConfig, ErrConfig.Error()},
+		{"worker_config", worker.ErrConfig, ErrConfig.Error()},
 		{"jetstream_config", jetstream.ErrConfig, ErrConfig.Error()},
-		{"telemetry_config", telemetry.ErrConfig, ErrConfig.Error()},
 		{"access_error", ErrAccess, ErrAccess.Error()},
 		{"jetstream_consumer", errors.Join(jetstream.ErrConsumer, jetstream.ErrDrain), jetstream.ErrConsumer.Error()},
 		{"jetstream_unavailable", errors.Join(jetstream.ErrUnavailable, jetstream.ErrDrain), jetstream.ErrUnavailable.Error()},
