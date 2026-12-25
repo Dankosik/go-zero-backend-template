@@ -2,12 +2,12 @@
 
 ## Decision
 
-The platform library is modular Go source owned by each adopting product from its first commit. The default adoption path is a **full-platform copy with binary-level modularity**: a product copies the platform library once and wires only the packages each executable needs through ordinary Go imports so a single service or multiple services share one implementation.
+The platform library is modular Go source owned by each adopting product from its first commit. The default adoption path is **one shared platform copy at the product repository root with binary-level modularity**: a product copies the platform library once into its repository (never duplicating it per microservice) and each executable imports only the packages it needs through ordinary Go imports so a single service or multiple services share one implementation while each compiled binary links only its own dependencies.
 
 | Adoption scope | When it fits | Product maintains |
 | --- | --- | --- |
-| Full platform library (default) | Standard path for every new product; ready to add jobs, RPC, messaging, auth, or adapters without re-copying. | Copied platform packages, dependencies, and portable tests; each executable links only what it imports. |
-| Selected packages | Rare narrow utilities where minimizing repository footprint outweighs keeping the full shelf available. | Selected packages and tests; copy additional packages only when needed. |
+| Full platform library in product monorepo (default) | Standard path for every new product; multiple services share one platform copy and each binary links only what it imports. | One shared platform copy at the product root; unused packages may stay on the shelf for future services or be deleted cleanly with their module dependencies. |
+| Selected packages | Standalone single-purpose repository where minimizing module dependencies and CI scope outweighs keeping unused bricks available. | Selected packages and tests; copy additional packages only when needed. |
 
 Copy only the deployment templates, schemas, and tests needed for actual operations. Preserve third-party license notices and exclude synthetic test identities, fault harnesses, and template-only fixtures.
 

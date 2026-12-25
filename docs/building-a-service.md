@@ -4,11 +4,11 @@
 
 This guide is the primary assembly path for an AI agent building a new product backend from this repository. The authoritative specification for each brick lives here and in the platform packages themselves; the repository examples exist to verify the platform rather than serve as copy-paste catalogues.
 
-## 1. Start from a full platform copy
+## 1. Start from one shared platform copy per product
 
-Copy the full platform library, parameterized container build, and deployment/observability templates into the new product repository and set the product's own Go module path ([ADR 003](decisions/003-distribution.md)).
+Copy the full platform library, parameterized container build, and deployment/observability templates **once** into the root of the new product repository and set the product's own Go module path ([ADR 003](decisions/003-distribution.md)). Never duplicate platform code inside individual microservices.
 
-Wire only the packages each executable actually needs. Keeping unused platform packages in the repository adds no runtime dependency, migration requirement, or credential obligation—a stateless HTTP service builds and runs without a database or broker.
+Each executable inside the product repository imports only the platform packages it actually needs. Because Go links only imported packages into each binary, a narrow service (such as a worker writing parsed files to PostgreSQL) carries zero bytes, runtime dependencies, migration requirements, or credentials from unused bricks like HTTP, gRPC, caching, or messaging. Unused platform packages can remain on the shelf for future services or be deleted cleanly when the product does not need them.
 
 ## 2. Select capabilities by topology
 
