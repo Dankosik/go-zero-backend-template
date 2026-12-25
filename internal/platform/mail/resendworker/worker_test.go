@@ -181,8 +181,8 @@ func TestLocalRunValidationStartupAccessAndConfig(t *testing.T) {
 				From:       "Team <no-reply@example.test>",
 			},
 		}
-		if err := src.RunWithConfig(t.Context(), pool, badCfg); !errors.Is(err, jobs.ErrConfig) || checkCalls != 0 {
-			t.Fatalf("invalid mail config = %v (checkCalls=%d), want jobs.ErrConfig and 0", err, checkCalls)
+		if err := src.RunWithConfig(t.Context(), pool, badCfg); !errors.Is(err, jobs.ErrConfig) || !errors.Is(err, resend.ErrConfig) || checkCalls != 0 {
+			t.Fatalf("invalid mail config = %v (checkCalls=%d), want both config errors and zero access checks", err, checkCalls)
 		}
 		validCfg := resendworker.Config{
 			Mail: resend.Config{

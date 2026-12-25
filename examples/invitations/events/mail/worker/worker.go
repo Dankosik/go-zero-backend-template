@@ -3,7 +3,6 @@ package worker
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -12,17 +11,11 @@ import (
 	mailsource "example.com/backend/examples/invitations/events/mail/source"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	"example.com/backend/internal/platform/jobs"
-	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"example.com/backend/internal/platform/mail/resend"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/telemetry"
-)
-
-const (
-	defaultMaxWorkers = 2
-	maxWorkersLimit   = 10
 )
 
 type SourceConfig = mailsource.Config
@@ -37,15 +30,16 @@ type Config struct {
 }
 
 func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
-	if pool == nil || cfg.MaxWorkers < 0 || cfg.MaxWorkers > maxWorkersLimit {
+	if pool == nil {
 		return jobs.ErrConfig
+	}
+	maxWorkers, err := mailworker.ResolveWorkerCount(cfg.MaxWorkers)
+	if err != nil {
+		return err
 	}
 	sender, err := resend.New(cfg.Mail)
 	if err != nil {
-		if errors.Is(err, resend.ErrConfig) {
-			return fmt.Errorf("%w: %w", jobs.ErrConfig, err)
-		}
-		return err
+		return fmt.Errorf("%w: %w", jobs.ErrConfig, err)
 	}
 	defer sender.CloseIdleConnections()
 	prepareTimeout := cfg.Source.Timeout()
@@ -58,7 +52,7 @@ func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	}
 	defer func() { _ = conn.Close() }()
 	source := invmailv1.NewInvitationsMailServiceClient(conn)
-	return Run(ctx, pool, sender, source, cmp.Or(cfg.MaxWorkers, defaultMaxWorkers), prepareTimeout, sender.Timeout())
+	return Run(ctx, pool, sender, source, maxWorkers, prepareTimeout, sender.Timeout())
 }
 
 func Run(ctx context.Context, pool *pgxpool.Pool, sender mailworker.Sender,
@@ -88,8 +82,5 @@ func Run(ctx context.Context, pool *pgxpool.Pool, sender mailworker.Sender,
 	if err != nil {
 		return cmp.Or(ctx.Err(), err)
 	}
-	r := jobs.NewRegistry()
-	r.SetStopBudget(mailworker.DefaultSoftStop, mailworker.DefaultDrain)
-	jobs.Register(r, mailenqueue.Queue, cmp.Or(maxWorkers, 1), w)
-	return jobs.Run(ctx, pool, r)
+	return jobs.Run(ctx, pool, mailworker.NewRegistry(w, maxWorkers))
 }

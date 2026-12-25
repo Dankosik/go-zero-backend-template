@@ -128,6 +128,28 @@ func TestInvalidDeliveryIDCancelsJob(t *testing.T) {
 	}
 }
 
+func TestResolveWorkerCount(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured int
+		want       int
+		wantErr    error
+	}{
+		{name: "default", configured: 0, want: 2},
+		{name: "minimum", configured: 1, want: 1},
+		{name: "maximum", configured: 10, want: 10},
+		{name: "below minimum", configured: -1, wantErr: jobs.ErrConfig},
+		{name: "above maximum", configured: 11, wantErr: jobs.ErrConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := mailworker.ResolveWorkerCount(tc.configured)
+			if got != tc.want || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ResolveWorkerCount(%d) = (%d, %v), want (%d, %v)", tc.configured, got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestReasonErrorsImplementJobReason(t *testing.T) {
 	rl := &mailworker.RateLimitError{RetryAfter: 3 * time.Second}
 	if !errors.Is(rl, mailworker.ErrRateLimited) {

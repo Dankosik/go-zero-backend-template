@@ -14,7 +14,6 @@ import (
 
 	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
-	mailtemplate "example.com/backend/internal/platform/mail/template"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
 )
@@ -64,92 +63,26 @@ type Message struct {
 	TemplateVersion int64
 }
 
-// Receipt records provider acceptance of a sent email.
+// Receipt records acceptance for delivery. MessageID is Resend's provider ID
+// or the locally generated SMTP Message-ID.
 type Receipt struct {
 	Provider  string
 	MessageID string
 }
 
 // Sender transmits one rendered Message through a mail provider or SMTP server.
+// A send may be accepted before the worker can save its receipt. A retry uses
+// the same DeliveryID, which adapters should use when the provider supports
+// idempotency. SMTP can deliver duplicates on retry.
+//
+// A successful receipt must satisfy strict.CleanBounded for Provider (64 bytes)
+// and MessageID (256 bytes). Return ErrPermanent for a permanent refusal and
+// *RateLimitError for throttling, with a positive RetryAfter to snooze the job.
+// Other failures use the normal River retry schedule. If the parent context
+// and the send both report cancellation, the worker returns context.Canceled
+// without recording an attempt.
 type Sender interface {
 	Send(ctx context.Context, msg Message) (Receipt, error)
-}
-
-// Delivery is the durable delivery intent loaded from app.mail_deliveries.
-type Delivery struct {
-	ID              string
-	DeliveryKey     string
-	SourceKind      string
-	SourceID        string
-	TemplateName    string
-	TemplateVersion int64
-	SendBy          time.Time
-}
-
-type preparedKind uint8
-
-const (
-	preparedCancel preparedKind = iota
-	preparedReady
-	preparedRetry
-)
-
-// Prepared holds the mutually exclusive business eligibility decision and rendered email content.
-// Construct values via Ready, Cancel, or Retry; its zero value cancels delivery without a reason.
-type Prepared struct {
-	kind         preparedKind
-	to           string
-	replyTo      string
-	rendered     mailtemplate.Rendered
-	cancelReason string
-	retryErr     error
-}
-
-// Ready builds an eligible Prepared email from a rendered template.
-func Ready(to string, rendered mailtemplate.Rendered) Prepared {
-	return Prepared{
-		kind:     preparedReady,
-		to:       to,
-		rendered: rendered,
-	}
-}
-
-// WithReplyTo returns a copy of p with an optional per-message Reply-To override.
-func (p Prepared) WithReplyTo(replyTo string) Prepared {
-	p.replyTo = replyTo
-	return p
-}
-
-// Cancel marks a delivery ineligible so the worker finalizes it as cancelled.
-func Cancel(reason string) Prepared { return Prepared{kind: preparedCancel, cancelReason: reason} }
-
-// Retry defers delivery when source data is transiently incomplete or unavailable.
-func Retry(err error) Prepared {
-	return Prepared{kind: preparedRetry, retryErr: cmp.Or[error](err, ErrRetryable)}
-}
-
-// IsReady reports whether p is eligible for sending and returns its recipient and rendered content.
-func (p Prepared) IsReady() (to string, rendered mailtemplate.Rendered, ok bool) {
-	if p.kind != preparedReady {
-		return "", mailtemplate.Rendered{}, false
-	}
-	return p.to, p.rendered, true
-}
-
-// CancelReason reports whether p cancels delivery and returns its optional reason code.
-func (p Prepared) CancelReason() (reason string, ok bool) {
-	if p.kind != preparedCancel {
-		return "", false
-	}
-	return p.cancelReason, true
-}
-
-// RetryErr returns the retryable error when p defers delivery, or nil otherwise.
-func (p Prepared) RetryErr() error {
-	if p.kind != preparedRetry {
-		return nil
-	}
-	return p.retryErr
 }
 
 // CheckAccess verifies that pool holds the worker's required privileges on app.mail_deliveries.
@@ -183,7 +116,11 @@ func ValidateTimeouts(prepare, send time.Duration) error {
 //   - PrepareTx runs inside the initial PostgreSQL transaction with FOR UPDATE row locking
 //     (local-DB mode); non-template errors roll back and return directly to River.
 //   - Prepare runs outside PostgreSQL transactions (remote RPC mode); non-template errors
-//     record an attempt with ErrSourceUnavailable and return retryably.
+//     record a retry with a recognized reason, falling back to ErrSourceUnavailable.
+//     Matching parent cancellation returns immediately.
+//
+// Return Ready, Cancel, or Retry with a nil callback error. An explicit Retry
+// records an attempt in either mode. A callback error takes precedence over its decision.
 type Worker struct {
 	river.WorkerDefaults[mailenqueue.Args]
 	Pool           *pgxpool.Pool
@@ -235,26 +172,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 
 type loadedDelivery struct {
 	delivery Delivery
-	prepared Prepared
-	done     bool
-}
-
-type prepAction uint8
-
-const (
-	prepProceed prepAction = iota
-	prepCancel
-	prepFailRender
-	prepRecordRetry
-	prepReturnErr
-)
-
-type prepDecision struct {
-	action       prepAction
-	prepared     Prepared
-	cancelReason string
-	reason       reasonError
-	rawErr       error
+	prepResult
 }
 
 type deliveryRow struct {
@@ -264,31 +182,8 @@ type deliveryRow struct {
 	found    bool
 }
 
-func classifyPrepared(prep Prepared, prepErr error, remote bool) prepDecision {
-	if prepErr != nil {
-		if errors.Is(prepErr, mailtemplate.ErrUnknown) || errors.Is(prepErr, mailtemplate.ErrInvalid) {
-			return prepDecision{action: prepFailRender, reason: ErrRenderFailed}
-		}
-		if !remote {
-			return prepDecision{action: prepReturnErr, rawErr: prepErr}
-		}
-		return prepDecision{action: prepRecordRetry, reason: safeReason(prepErr, ErrSourceUnavailable)}
-	}
-	switch prep.kind {
-	case preparedRetry:
-		return prepDecision{action: prepRecordRetry, reason: safeReason(prep.retryErr, ErrRetryable)}
-	case preparedReady:
-		return prepDecision{action: prepProceed, prepared: prep}
-	default:
-		return prepDecision{action: prepCancel, cancelReason: prep.cancelReason}
-	}
-}
-
 func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.Args]) (loadedDelivery, error) {
-	var (
-		out    loadedDelivery
-		jobErr error
-	)
+	var out loadedDelivery
 	localMode := w.PrepareTx != nil
 	err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		row, err := loadDelivery(ctx, tx, job.Args.DeliveryID, localMode)
@@ -296,7 +191,7 @@ func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.
 			return err
 		}
 		if !row.found {
-			jobErr = river.JobCancel(ErrPermanent)
+			out.jobErr = river.JobCancel(ErrPermanent)
 			return nil
 		}
 		out.delivery = row.delivery
@@ -315,10 +210,11 @@ func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.
 		prepCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.PrepareTimeout, defaultPrepareTimeout))
 		prep, prepErr := w.PrepareTx(prepCtx, tx, out.delivery)
 		cancel()
-		return applyDecisionTx(ctx, tx, job, out.delivery.ID, classifyPrepared(prep, prepErr, false), &out, &jobErr)
+		out.prepResult, err = applyDecisionTx(ctx, tx, job, out.delivery.ID, classifyPrepared(prep, prepErr, false))
+		return err
 	})
-	if err != nil || out.done || jobErr != nil || localMode {
-		return out, cmp.Or(err, jobErr)
+	if err != nil || out.done || out.jobErr != nil || localMode {
+		return out, cmp.Or(err, out.jobErr)
 	}
 	prepCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.PrepareTimeout, defaultPrepareTimeout))
 	prep, prepErr := w.Prepare(prepCtx, out.delivery)
@@ -332,30 +228,28 @@ func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.
 		return out, nil
 	}
 	err = postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
-		return applyDecisionTx(ctx, tx, job, out.delivery.ID, decision, &out, &jobErr)
+		result, err := applyDecisionTx(ctx, tx, job, out.delivery.ID, decision)
+		out.prepResult = result
+		return err
 	})
-	return out, cmp.Or(err, jobErr)
+	return out, cmp.Or(err, out.jobErr)
 }
 
 func applyDecisionTx(
 	ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args],
-	deliveryID string, decision prepDecision, out *loadedDelivery, jobErr *error,
-) error {
+	deliveryID string, decision prepDecision,
+) (prepResult, error) {
 	switch decision.action {
 	case prepProceed:
-		out.prepared = decision.prepared
-		return nil
+		return prepResult{prepared: decision.prepared}, nil
 	case prepCancel:
-		out.done = true
-		return cancelTx(ctx, tx, job, deliveryID, decision.cancelReason)
+		return prepResult{done: true}, cancelTx(ctx, tx, job, deliveryID, decision.cancelReason)
 	case prepFailRender:
-		*jobErr = river.JobCancel(decision.reason)
-		return failTx(ctx, tx, deliveryID, job.ID, decision.reason)
+		return prepResult{jobErr: river.JobCancel(decision.reason)}, failTx(ctx, tx, deliveryID, job.ID, decision.reason)
 	case prepRecordRetry:
-		*jobErr = decision.reason
-		return recordAttemptTx(ctx, tx, deliveryID, job.ID, decision.reason)
+		return prepResult{jobErr: decision.reason}, recordAttemptTx(ctx, tx, deliveryID, job.ID, decision.reason)
 	default:
-		return decision.rawErr
+		return prepResult{}, decision.rawErr
 	}
 }
 
@@ -386,18 +280,18 @@ func (w *Worker) handleSendError(ctx context.Context, deliveryID string, jobID i
 		}
 		return river.JobCancel(ErrPermanent)
 	}
+	var code reasonError
+	var delay time.Duration
 	if rl, ok := errors.AsType[*RateLimitError](sendErr); ok && rl != nil {
-		if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, ErrRateLimited) }); err != nil {
-			return err
-		}
-		if rl.RetryAfter > 0 {
-			return river.JobSnooze(rl.RetryAfter)
-		}
-		return ErrRateLimited
+		code, delay = ErrRateLimited, rl.RetryAfter
+	} else {
+		code = safeReason(sendErr, ErrRetryable)
 	}
-	code := safeReason(sendErr, ErrRetryable)
 	if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, code) }); err != nil {
 		return err
+	}
+	if delay > 0 {
+		return river.JobSnooze(delay)
 	}
 	return code
 }
