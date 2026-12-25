@@ -1,6 +1,6 @@
 # Timeout budget
 
-[Pattern catalog](../README.md) · [Runtime budgets](../../decisions/foundation.md#client-lifetime-and-budgets) · [Service clients](../../architecture/service-clients/README.md)
+[Pattern catalog](../README.md) · [Runtime defaults](../../decisions/012-runtime.md) · [Architecture](../../architecture/README.md)
 
 Architectural study · 2026-12-16
 
@@ -15,7 +15,7 @@ Nygard separates connect vs. reply delay — either occupies workers fast refusa
 * **Occupancy ([Little 1961](https://bpb-us-e1.wpmucdn.com/sites.mit.edu/dist/9/2055/files/2020/05/ContentServer.pdf)):** Mean occupancy = arrival rate × mean residence. At `1,000 calls/s`, `20 -> 200 ms` lifts occupancy `20 -> 200` calls (apply per boundary; caller frees slot while callee holds one).
 * **Queueing blowup (Pollaczek–Khinchine M/G/1):** Stable FCFS, Poisson arrivals, finite-variance i.i.d. service times -> mean wait scales with **`ρ / (1 − ρ)`** ([Larson & Odoni 1981, §4.7](https://web.mit.edu/course/other/urban_or_book/OldFiles/www/book/chapter4/4.7.html)): utilization `85% -> 95%` multiplies wait **`3.35×`** (higher variance worsens it; mean only, not prod p99).
 
-Ulrich advises propagating deadlines, rechecking per stage, and reserving transit + parent work ([*SRE* ch. 22](https://sre.google/sre-book/addressing-cascading-failures/#xref_cascading-failure_latency-and-deadlines)). This template enforces that via [`rpcclient.WithReserve`](../../decisions/foundation.md#client-lifetime-and-budgets) (default `50 ms`; Orders reserves `900 ms` of `1,800 ms`) and [service clients](../../architecture/service-clients/README.md).
+Ulrich advises propagating deadlines, rechecking per stage, and reserving transit + parent work ([*SRE* ch. 22](https://sre.google/sre-book/addressing-cascading-failures/#xref_cascading-failure_latency-and-deadlines)). The template enforces this by subtracting an explicit completion reserve from the parent deadline before dispatching outbound peer calls ([ADR 012](../../decisions/012-runtime.md)).
 
 ## Working backwards from the deadline
 

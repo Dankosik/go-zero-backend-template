@@ -1,6 +1,6 @@
 # Cursor pagination
 
-[Pattern catalog](../README.md) · [Contract ownership](../../decisions/004-contracts.md) · [Verification plan](../../../tests/README.md)
+[Pattern catalog](../README.md) · [Contract ownership](../../decisions/004-contracts.md)
 
 Architectural study · 2026-12-16
 
@@ -13,7 +13,7 @@ Architectural study · 2026-12-16
 | What may I still read? | Current authority to disclose each row (incl. saved replies) |
 | How long pause? | Lifetime of tokens, query state, and retained history |
 
-The catalog model below is hypothetical (implemented data checks live in [Notes](../../../examples/notes/) and the [verification matrix](../../../tests/README.md#minimum-failure-matrix); no paginated catalog service exists yet).
+The catalog model below is hypothetical to illustrate keyset and snapshot trade-offs.
 
 ## What the boundary means
 

@@ -1,4 +1,4 @@
-# Service-only mTLS RPC source configuration for split Invitations mail (see docs/development/trust.md).
+# Service-only mTLS RPC source configuration for split Invitations mail.
 # All mounted files are read once at startup; rotate cert/CA/password files via rolling restart.
 Postgres:
   Address: postgres.test:5432

@@ -31,7 +31,7 @@ func DiagnosticReader(t *testing.T, admin *pgx.Conn, files ...string) *pgx.Conn 
 			return err
 		}
 		for _, name := range files {
-			ddl, err := os.ReadFile(filepath.Join(root, "docs", "operations", "sql", name))
+			ddl, err := os.ReadFile(filepath.Join(root, "deploy", "sql", name))
 			if err != nil {
 				return err
 			}

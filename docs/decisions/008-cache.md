@@ -1,14 +1,17 @@
-# ADR 008 — Optional Valkey cache
-
-**Status — accepted direction, 16 December 2026.** Platform maintainers own client defaults and compatibility; service owners own key scope, freshness, and fallback.
+# ADR 008 — Optional Valkey cache for non-authoritative reads
 
 ## Decision
 
-* **Server and client:** Use Valkey locally and direct [go-redis](../../internal/platform/redis/README.md) (DNS/non-wildcard IP TLS via `endpoint.Target`) over a narrow protocol surface; operator-managed Redis requires separate compatibility and license review. Services without caching need neither, and optional caches never authorize price, payment, or replay.
-* **Display reuse:** Use [`redis/display`](../../internal/platform/redis/display/README.md) only with explicit stale allowance, trusted clocks, and bounded origin; services own [display policy](../../examples/notes/internal/notes/display.go) (projection, key scope, `MaxAge`, auth, queries, pool reserve). Omitting `Cache` runs `cache_bypass` primary reads ([exercises](../../tests/data.md#optional-display)).
-* **Deferred:** Separate client flag and shared request coalescing await an independent consumer or measured need.
+Use Valkey locally with a direct Redis-protocol client over a narrow key-value surface (`GET`, `SET` with TTL, `DEL`), strictly as an optional optimization for small, public, delay-tolerant display reads.
 
-## Alternatives and consequences
+* **Never authoritative:** Optional caches never authorize writes, pricing, inventory reservations, permissions, or idempotent replay decisions. Services that do not need display caching omit cache configuration and credentials entirely.
+* **Direct client over framework wrapper:** Use the native client directly so verified TLS (including strict DNS/IP SAN matching), explicit ACL credentials, retry caps, and request deadlines stay configurable and predictable—avoiding framework cache wrappers that disable TLS verification or hardcode hidden retries.
+* **Bounded staleness and origin protection:** Enforce explicit freshness budgets derived from pre-read timestamps with trusted clock bounds, fail closed to bounded primary reads when cache or clock trust is absent, reserve origin connection capacity for writes and readiness during cache outages, and rotate cache namespaces rather than dual-reading across breaking payload changes.
 
-* [Optional cache](../technology.md#optional-cache) details licensing, explicit TLS/retry controls (missing in go-zero's standalone adapter), and pause recovery without performance ranking. Revisit go-zero's adapter if it meets those controls, or another client for cluster, tracking, or pipelining.
-* Test certificate rejection, stale fills, invalidation, bounded load, and visibility isolation. If the origin cannot absorb [bounded fallback](../patterns/research/cache-aside.md#who-limits-fallback), shed reads or define a separate availability contract before requiring cache.
+## Trade-offs and reversal triggers
+
+* Operator-supplied Redis remains a compatibility target subject to separate license and behavioral verification; never infer full parity from local Valkey checks.
+* Shared request coalescing stays deferred until measured repeated expensive misses justify bounded registration, independent caller cancellation, and clean drain.
+* Revisit the client choice if framework adapters gain strict TLS/retry/redaction controls, or if measured workloads require pipelining, clustering, or client-side tracking.
+
+[Cache-aside study](../patterns/research/cache-aside.md) · [Request coalescing study](../patterns/research/request-coalescing.md)

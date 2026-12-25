@@ -1,4 +1,4 @@
-# Local mail worker configuration for Booking (see docs/development/trust.md).
+# Local mail worker configuration for Booking.
 # All mounted files are read once at startup; rotate CA, password or API key files via restart.
 # PostgreSQL TLS verify-full connection for the dedicated worker role (needs no OIDC or RPC config).
 Postgres:

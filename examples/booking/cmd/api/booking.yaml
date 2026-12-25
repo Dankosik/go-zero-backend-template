@@ -1,4 +1,4 @@
-# Protected API configuration for Booking (see docs/development/trust.md).
+# Protected API configuration for Booking.
 # All mounted files are read once at startup; rotate cert/CA/password files via rolling restart.
 # OIDC JWKS signing keys refresh automatically after 1m without restart.
 # Local API + PostgreSQL needs no RPC, broker or browser session config.

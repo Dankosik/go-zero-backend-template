@@ -1,6 +1,6 @@
 # Cache-aside under invalidation races and cache loss
 
-[Pattern catalog](../README.md) · [Cache policy](../cache-aside.md)
+[Pattern catalog](../README.md) · [Cache decision](../../decisions/008-cache.md)
 
 Architectural study · 16 December 2026
 

@@ -1,4 +1,4 @@
-# Split mail worker configuration using mTLS RPC to Invitations mail-source (see docs/development/trust.md).
+# Split mail worker configuration using mTLS RPC to Invitations mail-source.
 # All mounted files are read once at startup; rotate cert/CA/password/API-key files via restart.
 Postgres:
   Address: postgres.test:5432

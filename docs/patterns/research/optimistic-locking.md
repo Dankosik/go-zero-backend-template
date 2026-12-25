@@ -47,7 +47,7 @@ Web and box office share a `100`-seat pool (starting `40` each); authority check
 
 ### When another service owns the price
 
-Catalog owns prices; [Orders](../../../examples/messaging/orders/README.md) owns drafts ([HTTP outcomes](../../architecture/messaging/contracts.md#http-outcomes-for-orders)): Orders sees no draft and Catalog confirms `40` (rev `7`) → Orders prepares draft while Catalog publishes `45` (rev `8`) → Orders commits draft at `40` with Catalog uninvolved. Draft revs miss remote price edits; lookup proves price only at lookup time. Business picks binding: a Catalog quote honored through acceptance keeps `40`, whereas current-at-commit pricing needs Catalog participation/locking. Matching retries of accepted drafts return saved terms without re-pricing. Without cross-owner atomicity, workflows model commitments vs. unsettled state ([Helland CIDR 2007 p. 9](https://www.cidrdb.org/cidr2007/papers/cidr07p15.pdf#page=9)).
+Catalog owns prices; Orders owns drafts: Orders sees no draft and Catalog confirms `40` (rev `7`) → Orders prepares draft while Catalog publishes `45` (rev `8`) → Orders commits draft at `40` with Catalog uninvolved. Draft revs miss remote price edits; lookup proves price only at lookup time. Business picks binding: a Catalog quote honored through acceptance keeps `40`, whereas current-at-commit pricing needs Catalog participation/locking. Matching retries of accepted drafts return saved terms without re-pricing. Without cross-owner atomicity, workflows model commitments vs. unsettled state ([Helland CIDR 2007 p. 9](https://www.cidrdb.org/cidr2007/papers/cidr07p15.pdf#page=9)).
 
 ## OCC, offline locks, and isolation
 

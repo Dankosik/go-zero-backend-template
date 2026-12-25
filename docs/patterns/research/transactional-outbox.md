@@ -1,6 +1,6 @@
 # Transactional Outbox
 
-[Pattern catalog](../README.md) · [Publication design](../../../internal/platform/outbox/README.md) · [Delivery decision](../../decisions/005-delivery-profile.md) · [Messaging architecture](../../architecture/messaging/README.md)
+[Pattern catalog](../README.md) · [Delivery decision](../../decisions/005-delivery-profile.md) · [Messaging architecture](../../architecture/messaging.md)
 
 Architectural study · 2026-12-16
 
@@ -77,4 +77,4 @@ Contrast with the repo’s [independent-delivery profile](../../decisions/005-de
 * **Current state only:** Periodic refresh or CDC + snapshot repair (*DBLog* alg. 1).
 * **Different caller promise:** Best-effort hints when loss is harmless; wait for Warehouse or expose pending state when callers need `Cw` (a faster relay never turns `L` into `Cw`).
 
-Use an outbox when publication must survive caller and producer crashes, delay is acceptable, and an owner recovers stalls. Cited reports establish no transferable outage window or duplicate rate for another workload. This template implements the River + JetStream outbox in [`internal/platform/outbox`](../../../internal/platform/outbox/README.md) with failure rehearsals in [Orders](../../../examples/messaging/orders/README.md), [Messaging qualification](../../architecture/messaging/qualification.md), and [`tests/README.md#minimum-failure-matrix`](../../../tests/README.md#minimum-failure-matrix).
+Use an outbox when publication must survive caller and producer crashes, delay is acceptable, and an owner recovers stalls. Cited reports establish no transferable outage window or duplicate rate for another workload. See [ADR 005](../../decisions/005-delivery-profile.md) and [Messaging architecture](../../architecture/messaging.md) for the template's PostgreSQL-plus-JetStream delivery boundary.

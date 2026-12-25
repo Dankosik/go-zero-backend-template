@@ -1,6 +1,6 @@
 # Transactional Inbox
 
-[Pattern catalog](../README.md) · [Inbox contract](../../../internal/platform/inbox/README.md) · [Delivery decision](../../decisions/005-delivery-profile.md) · [Recovery](../../architecture/messaging/recovery.md)
+[Pattern catalog](../README.md) · [Delivery decision](../../decisions/005-delivery-profile.md) · [Messaging architecture](../../architecture/messaging.md) · [Independent restore](../../operations/restore.md)
 
 Architectural study · 2026-12-16
 
@@ -22,7 +22,7 @@ When a broker delivers `E` (from a [Transactional Outbox](transactional-outbox.m
 
 ## What the ACK means in three designs
 
-The repository’s [delivery profile](../../decisions/005-delivery-profile.md) and [`internal/platform/inbox`](../../../internal/platform/inbox/README.md) use Design 1 (`DoubleAck` post-commit).
+The template's [delivery profile](../../decisions/005-delivery-profile.md) uses Design 1 (acknowledging the broker only after transactional inbox and effect commit).
 
 | ACK point | Durable evidence | Crash recovery |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ Monitor oldest unfinished age where work is owed. Under [Alpern & Schneider](htt
 
 * **Scope & conflicts:** Key by `(logical_consumer, occurrence_id)` (replica names let siblings both win; global flags suppress peers; renaming starts fresh history; namespace `E` per producer/tenant; order IDs span placement + cancel while delivery tokens rotate). Bind receipt to subject, immutable attributes, and payload digest (excluding delivery metadata); changed payload under same `E` keeps original decision and durably quarantines conflict pre-retire (races pick first valid copy, not truth; Featonby in [Request idempotency](request-idempotency.md)). Distinct IDs for one purchase admit both unless blocked upstream.
 * **Retention:** Retain past outages + backlog + retries + quarantine + operator replay + restore (`7d` parked + `2d` queued = `9d`). Route expired deliveries to reconciliation (late duplicate or first arrival). Helland/RIFL migration/leases in [Request idempotency](request-idempotency.md) (timers fail on archive replays).
-* **Restore divergence** ([Kleppmann 2016 ch. 3 pp. 85–86](https://martin.kleppmann.com/papers/stream-processing.pdf#page=95); [Recovery](../../architecture/messaging/recovery.md#restore-independently-backed-up-stores)) — one subscriber restores an older snapshot while peers/carriers keep later state:
+* **Restore divergence** ([Kleppmann 2016 ch. 3 pp. 85–86](https://martin.kleppmann.com/papers/stream-processing.pdf#page=95); [Independent restore](../../operations/restore.md)) — one subscriber restores an older snapshot while peers/carriers keep later state:
 
 | Recovered state | Consequence |
 | --- | --- |
@@ -73,4 +73,4 @@ Hohpe & Woolf ([Idempotent Receiver](https://www.enterpriseintegrationpatterns.c
 * **Ordering hazard:** Replaying `balance = 80` after `balance = 60` reverts state; revision checks supersede older full snapshots, yet seeing rev `12` cannot drop unseen increment `11`. [Monzo’s Kafka queue (2024)](https://monzo.com/blog/how-we-built-a-queue-on-top-of-kafka) runs work concurrently while holding committed offsets behind unfinished items, bounding run-ahead and isolating per-group retries.
 * **EOS boundary:** [Narkhede & Wang](https://www.confluent.io/blog/exactly-once-semantics-are-possible-heres-how-apache-kafka-does-it/) commit offsets+state+output inside stream processing; [Tyler Treat](https://bravenewgeek.com/you-cannot-have-exactly-once-delivery-redux/) rejects calling that single delivery; Kleppmann, Beresford & Svingen ([*OLEP* 2019](https://martin.kleppmann.com/papers/olep-cacm.pdf#page=4)) note stream rewind cannot roll back independent DBs.
 
-**Decision & verification:** Use an inbox when repeats change outcomes, deliveries overlap/recur independently, and no permanent row or checkpoint proves completion (cost: per-ID row, contention, history recovery). External reports omit an exact lost-ACK-to-competing-replica trace; this repo verifies the path in [`internal/platform/inbox`](../../../internal/platform/inbox/README.md), [Audit](../../../examples/messaging/audit/README.md), [`saga_test.go`](../../../examples/inventory/integration/saga_test.go), and [`tests/README.md#minimum-failure-matrix`](../../../tests/README.md#minimum-failure-matrix).
+**Decision & verification:** Use an inbox when repeats change outcomes, deliveries overlap/recur independently, and no permanent row or checkpoint proves completion (cost: per-ID row, contention, history recovery). External reports rarely publish an exact lost-ACK-to-competing-replica trace, so verify both crash-before-commit and crash-after-commit-before-ACK directly on your own storage and broker profile.

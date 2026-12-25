@@ -43,7 +43,7 @@ groups:
             At least one database COMMIT returned outcome_unknown in {{ $labels.job }}.
             Find op_ref in sanitized logs and check the read-only receipt view where available.
             A missing receipt leaves the outcome unknown. This alert never authorizes repeating a side effect.
-          runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+          runbook_section: "docs/operations/README.md#database-and-pool-failures"
 
       - alert: BackendHTTPOutcomeUnknown
         expr: >-
@@ -59,7 +59,7 @@ groups:
             {{ $labels.job }} returned 500 outcome_unknown on {{ $labels.http_route }}.
             Trace op_ref through logs and the read-only receipt view where available.
             Verify whether a permitted client retry recovered the original response.
-          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+          runbook_section: "docs/operations/README.md#http-and-rpc-failures"
 
       - alert: BackendRiverJobExhausted
         expr: >-
@@ -76,7 +76,7 @@ groups:
             exhausted max_attempts. Check sanitized River attempt logs and the owner's backlog view.
             Use the owner's recovery command in inspect mode where available.
             This alert never authorizes retrying a side effect or releasing stock.
-          runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
+          runbook_section: "docs/operations/README.md#jobs-and-delivery-recovery"
 
       - alert: BackendRiverJobPanic
         expr: >-
@@ -91,7 +91,7 @@ groups:
           description: >-
             A River attempt panicked in {{ $labels.job }} ({{ $labels.job_queue }}/{{ $labels.job_kind }}).
             Check sanitized river attempt logs and database state before resuming or retrying affected work.
-          runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
+          runbook_section: "docs/operations/README.md#jobs-and-delivery-recovery"
 
       - alert: BackendAccessSourceUnavailable
         expr: >-
@@ -112,7 +112,7 @@ groups:
             {{ $labels.job }} failed access verification because the trust or permission source
             returned {{ $labels.access_reason }}. This is a dependency outage, not a caller
             401/403 permission denial. Tune threshold and for-duration to your product traffic.
-          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+          runbook_section: "docs/operations/README.md#http-and-rpc-failures"
 
       - alert: BackendHTTPAdmissionRejected
         expr: >-
@@ -130,7 +130,7 @@ groups:
             (local concurrency limit reached or instance draining), distinct from 503 dependency_unavailable
             and 401/403 access refusals. Check /readyz, stderr shutdown phases, and pool saturation.
             Tune threshold and for-duration to your product traffic.
-          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+          runbook_section: "docs/operations/README.md#http-and-rpc-failures"
 
       - alert: BackendHTTPDependencyFailure
         expr: >-
@@ -147,7 +147,7 @@ groups:
             {{ $labels.job }} returned {{ $labels.error_type }} on {{ $labels.http_route }}.
             Correlate with PostgreSQL pool/operation panels, RPC client panels, and traces.
             Tune threshold and for-duration to your product traffic.
-          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+          runbook_section: "docs/operations/README.md#http-and-rpc-failures"
 
       - alert: BackendReadinessFailing
         expr: >-
@@ -164,7 +164,7 @@ groups:
             GET /readyz returned 503 on {{ $labels.job }} instance {{ $labels.instance }}.
             Check whether the replica is draining, lost JWKS trust, or failed its PostgreSQL
             primary/privilege probe. Tune for-duration to exclude expected rollout drain.
-          runbook_section: "docs/operations/README.md#runtime-settings-and-probes"
+          runbook_section: "docs/operations/README.md#runtime-and-probes"
 
       - alert: BackendRPCOverload
         expr: >-
@@ -181,7 +181,7 @@ groups:
             {{ $labels.job }} rejected unary RPC calls with ResourceExhausted (concurrency limit
             reached before handler entry, write-outcome=uncommitted), distinct from PermissionDenied
             and Unavailable. Tune threshold and for-duration to your product traffic.
-          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+          runbook_section: "docs/operations/README.md#http-and-rpc-failures"
 
       - alert: BackendRPCClientDependencyFailure
         expr: >-
@@ -199,7 +199,7 @@ groups:
             {{ $labels.rpc_outcome }}. Distinguish budget_exhausted (caller had no reserve left
             before dialing) from timeout/unavailable/overloaded at the peer. Tune threshold and
             for-duration to your product traffic.
-          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+          runbook_section: "docs/operations/README.md#http-and-rpc-failures"
 
       - alert: BackendDBPoolAcquireRejected
         expr: >-
@@ -221,7 +221,7 @@ groups:
             pool slot (distinct from SQL operation errors). Inspect db_pool_connections by
             instance and db_pool_role (acquired vs constructing vs max) and empty-pool wait rate.
             Tune threshold and for-duration to your product traffic.
-          runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+          runbook_section: "docs/operations/README.md#database-and-pool-failures"
 
       - alert: BackendDBOperationErrors
         expr: >-
@@ -239,4 +239,4 @@ groups:
             with outcome {{ $labels.db_outcome }} and cause {{ $labels.db_cause }} (distinct from
             pool acquire wait saturation). Check SQLSTATE cause, primary writability, and grants.
             Tune threshold and for-duration to your product traffic.
-          runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+          runbook_section: "docs/operations/README.md#database-and-pool-failures"
