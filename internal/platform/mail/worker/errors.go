@@ -34,28 +34,34 @@ const (
 	OutcomeInvalidReply
 )
 
-var sendReasons = map[OutcomeKind]reasonError{
-	OutcomeRejectedPermanent: ErrRejected,
-	OutcomeRetryableConfig:   ErrAuthOrDomain,
-	OutcomeRateLimited:       ErrRateLimited,
-	OutcomeUnavailable:       ErrUnavailable,
-	OutcomeConcurrent:        ErrConcurrent,
-	OutcomeConflict:          ErrConflict,
-	OutcomeUnconfirmed:       ErrUnconfirmed,
-	OutcomeInvalidReply:      ErrInvalidReply,
-}
-
 type SendError struct {
 	Kind OutcomeKind
 }
 
 func (e *SendError) reason() reasonError {
-	if e != nil {
-		if reason, ok := sendReasons[e.Kind]; ok {
-			return reason
-		}
+	if e == nil {
+		return ErrUnconfirmed
 	}
-	return ErrUnconfirmed
+	switch e.Kind {
+	case OutcomeRejectedPermanent:
+		return ErrRejected
+	case OutcomeRetryableConfig:
+		return ErrAuthOrDomain
+	case OutcomeRateLimited:
+		return ErrRateLimited
+	case OutcomeUnavailable:
+		return ErrUnavailable
+	case OutcomeConcurrent:
+		return ErrConcurrent
+	case OutcomeConflict:
+		return ErrConflict
+	case OutcomeUnconfirmed:
+		return ErrUnconfirmed
+	case OutcomeInvalidReply:
+		return ErrInvalidReply
+	default:
+		return ErrUnconfirmed
+	}
 }
 
 func (e *SendError) Error() string { return e.reason().Error() }
@@ -68,13 +74,20 @@ func (e *SendError) Unwrap() error {
 }
 
 func ReportErrorCode(stored string) string {
-	for _, reason := range sendReasons {
-		if reason.Error() == stored {
-			return stored
-		}
-	}
 	switch reasonError(stored) {
-	case ErrRenderFailed, ErrReconciliationRequired, ErrRevokedAfterUncertain, ErrRecipientMissing, ErrSourceUnavailable:
+	case ErrRejected,
+		ErrAuthOrDomain,
+		ErrRateLimited,
+		ErrUnavailable,
+		ErrUnconfirmed,
+		ErrInvalidReply,
+		ErrConcurrent,
+		ErrConflict,
+		ErrRenderFailed,
+		ErrReconciliationRequired,
+		ErrRevokedAfterUncertain,
+		ErrRecipientMissing,
+		ErrSourceUnavailable:
 		return stored
 	default:
 		return "mail_unknown"
