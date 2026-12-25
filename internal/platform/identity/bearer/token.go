@@ -16,31 +16,7 @@ func (t *Trust) Access(ctx context.Context, raw string, p Profile) (Access, erro
 	if p.Validate() != nil {
 		return Access{}, ErrInvalid
 	}
-	tok, err := t.parse(ctx, raw, "at+jwt", p.Audience)
-	if err != nil {
-		return Access{}, err
-	}
-	c := tok.claims
-	sub, _ := c["sub"].(string)
-	id, _ := c["jti"].(string)
-	sid, _ := c["sid"].(string)
-	_, hasSID := c["sid"]
-	if !validName(sub) || !validName(id) || c["client_id"] != p.ClientID ||
-		!azpMatches(c, p.ClientID) || (hasSID && !validName(sid)) {
-		return Access{}, ErrInvalid
-	}
-	scope, _ := c["scope"].(string)
-	if _, present := c["scope"]; present {
-		for s := range strings.SplitSeq(scope, " ") {
-			if !ValidScope(s) {
-				return Access{}, ErrInvalid
-			}
-		}
-	}
-	if tok.expired {
-		return Access{}, ErrExpired
-	}
-	return Access{Issuer: t.cfg.Issuer, Subject: sub, ClientID: p.ClientID, SID: sid, Scope: scope, ExpiresAt: tok.expiresAt}, nil
+	return t.access(ctx, raw, p.ClientID, p.Audience, false)
 }
 
 func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProfile) (Access, error) {
@@ -50,7 +26,11 @@ func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProf
 	if p.Validate() != nil {
 		return Access{}, ErrInvalid
 	}
-	tok, err := t.parse(ctx, raw, "at+jwt", p.Audience)
+	return t.access(ctx, raw, p.DelegatorClientID, p.Audience, true)
+}
+
+func (t *Trust) access(ctx context.Context, raw, clientID, audience string, delegated bool) (Access, error) {
+	tok, err := t.parse(ctx, raw, "at+jwt", audience)
 	if err != nil {
 		return Access{}, err
 	}
@@ -58,23 +38,43 @@ func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProf
 	sub, _ := c["sub"].(string)
 	id, _ := c["jti"].(string)
 	sid, _ := c["sid"].(string)
-	azp, _ := c["azp"].(string)
-	if !validName(sub) || !validName(id) || !validName(sid) ||
-		c["client_id"] != p.DelegatorClientID || azp != p.DelegatorClientID {
+	_, hasSID := c["sid"]
+	if !validName(sub) || !validName(id) || c["client_id"] != clientID {
 		return Access{}, ErrInvalid
 	}
-	scope, _ := c["scope"].(string)
-	if _, present := c["scope"]; present {
-		for s := range strings.SplitSeq(scope, " ") {
-			if !ValidScope(s) {
-				return Access{}, ErrInvalid
-			}
+	if delegated {
+		azp, _ := c["azp"].(string)
+		if !validName(sid) || azp != clientID {
+			return Access{}, ErrInvalid
 		}
+	} else if !azpMatches(c, clientID) || (hasSID && !validName(sid)) {
+		return Access{}, ErrInvalid
+	}
+	scope, ok := parseScopes(c)
+	if !ok {
+		return Access{}, ErrInvalid
 	}
 	if tok.expired {
 		return Access{}, ErrExpired
 	}
-	return Access{Issuer: t.cfg.Issuer, Subject: sub, ClientID: p.DelegatorClientID, SID: sid, Scope: scope, ExpiresAt: tok.expiresAt}, nil
+	return Access{Issuer: t.cfg.Issuer, Subject: sub, ClientID: clientID, SID: sid, Scope: scope, ExpiresAt: tok.expiresAt}, nil
+}
+
+func parseScopes(c jwt.MapClaims) (string, bool) {
+	raw, present := c["scope"]
+	if !present {
+		return "", true
+	}
+	scope, ok := raw.(string)
+	if !ok {
+		return "", false
+	}
+	for s := range strings.SplitSeq(scope, " ") {
+		if !ValidScope(s) {
+			return "", false
+		}
+	}
+	return scope, true
 }
 
 type parsedToken struct {

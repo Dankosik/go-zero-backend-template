@@ -9,7 +9,6 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 
 	"example.com/backend/internal/platform/peer/internal/rpcmeta"
 	"example.com/backend/internal/platform/runtime/correlation"
@@ -59,14 +58,22 @@ func validPeerName(name string) bool {
 	return peerNamePattern.MatchString(name)
 }
 
-func rpcOutcome(err error, budgetExhausted bool) string {
-	if err == nil {
+type clientObservation struct {
+	peer    string
+	method  rpcmeta.Method
+	code    codes.Code
+	outcome string
+	elapsed time.Duration
+}
+
+func rpcOutcome(code codes.Code, budgetExhausted bool) string {
+	if code == codes.OK {
 		return "ok"
 	}
 	if budgetExhausted {
 		return "budget_exhausted"
 	}
-	switch status.Code(err) {
+	switch code {
 	case codes.DeadlineExceeded:
 		return "timeout"
 	case codes.Unavailable:
@@ -82,19 +89,19 @@ func rpcOutcome(err error, budgetExhausted bool) string {
 	}
 }
 
-func recordClientMetrics(ctx context.Context, peerName, svc, method string, code codes.Code, outcome string, elapsed time.Duration) {
+func recordClientMetrics(ctx context.Context, obs clientObservation) {
 	m := instruments()
 	m.clientCalls.Add(ctx, 1, metric.WithAttributes(
-		attribute.String("rpc.peer", peerName),
-		attribute.String("rpc.service", svc),
-		attribute.String("rpc.method", method),
-		attribute.String("rpc.grpc.status_code", code.String()),
-		attribute.String("rpc.outcome", outcome),
+		attribute.String("rpc.peer", obs.peer),
+		attribute.String("rpc.service", obs.method.Service),
+		attribute.String("rpc.method", obs.method.Name),
+		attribute.String("rpc.grpc.status_code", obs.code.String()),
+		attribute.String("rpc.outcome", obs.outcome),
 	))
-	m.clientDuration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(
-		attribute.String("rpc.peer", peerName),
-		attribute.String("rpc.service", svc),
-		attribute.String("rpc.method", method),
-		attribute.String("rpc.outcome", outcome),
+	m.clientDuration.Record(ctx, obs.elapsed.Seconds(), metric.WithAttributes(
+		attribute.String("rpc.peer", obs.peer),
+		attribute.String("rpc.service", obs.method.Service),
+		attribute.String("rpc.method", obs.method.Name),
+		attribute.String("rpc.outcome", obs.outcome),
 	))
 }

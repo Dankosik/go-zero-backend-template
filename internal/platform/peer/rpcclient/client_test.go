@@ -2,7 +2,6 @@ package rpcclient
 
 import (
 	"context"
-	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"math"
@@ -348,7 +347,7 @@ func TestClientDialTargetsIPv4IPv6AndDNS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverCreds, err := serverFiles.Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
+	serverCreds, err := serverFiles.ServerCredentials([]string{"quotes.test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +407,7 @@ func TestClientIgnoresProxyWithNonLoopbackSubprocess(t *testing.T) {
 		t.Fatalf("expected direct mTLS health check, proxy hits = %d", proxyHits.Load())
 	}
 
-	creds, err := files.Credentials([]string{"server.test"}, x509.ExtKeyUsageClientAuth)
+	creds, err := files.ClientCredentials("server.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +475,7 @@ func startDNSHealthServer(t *testing.T, host, serviceConfig string, intercept gr
 	})
 
 	dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
-	srvCreds, err := peertest.TLSFiles(dir, "server").Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
+	srvCreds, err := peertest.TLSFiles(dir, "server").ServerCredentials([]string{"quotes.test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,7 +500,7 @@ func TestClientDisablesDNSServiceConfigAndRetries(t *testing.T) {
 			attempts.Add(1)
 			return nil, status.Error(codes.Unavailable, "forced unavailable")
 		})
-	clientCreds, err := clientFiles.Credentials([]string{"server.test"}, x509.ExtKeyUsageClientAuth)
+	clientCreds, err := clientFiles.ClientCredentials("server.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -760,7 +759,7 @@ func TestClientSuppressesHealthyCheckLogsAndSetsTLSAuthority(t *testing.T) {
 		dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
 		serverFiles := peertest.TLSFiles(dir, "server")
 		clientFiles := peertest.TLSFiles(dir, "quotes.test")
-		serverCreds, err := serverFiles.Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
+		serverCreds, err := serverFiles.ServerCredentials([]string{"quotes.test"})
 		if err != nil {
 			t.Fatal(err)
 		}

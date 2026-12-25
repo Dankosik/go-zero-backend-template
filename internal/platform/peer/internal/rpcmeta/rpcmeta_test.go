@@ -73,11 +73,11 @@ func TestPublicStatus(t *testing.T) {
 	}
 }
 
-func TestSplitFullMethod(t *testing.T) {
+func TestParseFullMethod(t *testing.T) {
 	for _, tc := range []struct {
 		fullMethod  string
 		wantService string
-		wantMethod  string
+		wantName    string
 	}{
 		{"/pkg.Service/Method", "pkg.Service", "Method"},
 		{"pkg.Service/Method", "pkg.Service", "Method"},
@@ -86,10 +86,10 @@ func TestSplitFullMethod(t *testing.T) {
 		{"/pkg.Service/Nested/Method", "pkg.Service", "Nested/Method"},
 	} {
 		t.Run(tc.fullMethod, func(t *testing.T) {
-			service, method := rpcmeta.SplitFullMethod(tc.fullMethod)
-			if service != tc.wantService || method != tc.wantMethod {
-				t.Fatalf("SplitFullMethod(%q) = (%q, %q), want (%q, %q)",
-					tc.fullMethod, service, method, tc.wantService, tc.wantMethod)
+			got := rpcmeta.ParseFullMethod(tc.fullMethod)
+			want := rpcmeta.Method{Full: tc.fullMethod, Service: tc.wantService, Name: tc.wantName}
+			if got != want {
+				t.Fatalf("ParseFullMethod(%q) = %+v, want %+v", tc.fullMethod, got, want)
 			}
 		})
 	}

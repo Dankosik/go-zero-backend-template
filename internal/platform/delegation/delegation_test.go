@@ -54,6 +54,9 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 	}
 
 	var zeroEx delegation.Exchanger
+	if zeroEx.HasTarget("inv") {
+		t.Fatal("zero exchanger reported configured target")
+	}
 	if _, err := zeroEx.Exchange(t.Context(), "invitations", "invitations.get"); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("zero exchanger = %v, want ErrUnavailable", err)
 	}
@@ -115,12 +118,19 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 			}
 		})
 	}
+	const exchangerSecret = "portal-secret"
 	ex, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
-		ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096,
+		ClientID: "portal-api", ClientSecret: exchangerSecret, Timeout: time.Second, MaxBytes: 4096,
 		Targets: map[string]delegation.Target{"inv": {Audience: "invitations-rpc"}},
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(fmt.Sprintf("%v %+v %#v", ex, ex, ex), exchangerSecret) {
+		t.Fatal("Exchanger leaked secret in formatting")
+	}
+	if !ex.HasTarget("inv") || ex.HasTarget("missing") {
+		t.Fatal("HasTarget did not match configured targets")
 	}
 	if _, err := ex.Exchange(t.Context(), "unknown", "invitations.get"); !errors.Is(err, identity.ErrExchangeDenied) {
 		t.Fatalf("unknown target = %v, want ErrExchangeDenied", err)
@@ -241,12 +251,6 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(fmt.Sprintf("%v %+v %#v", ex, ex, ex), "portal-secret") {
-		t.Fatal("Exchanger leaked secret in formatting")
-	}
-	if !ex.HasTarget("target") || ex.HasTarget("missing") {
-		t.Fatal("HasTarget did not match configured targets")
-	}
 
 	nowSec := iss.Clock.Load()
 	subjectTok := iss.Sign(t, jwt.MapClaims{
@@ -275,29 +279,36 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	}
 
 	probeClient := health.NewHealthClient(dial("probe.test"))
-	if resp, err := probeClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
-		t.Fatalf("ServiceOnly probe failed: %v, %v", resp, err)
-	}
-	if _, err := probeClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.PerRPCCredentials(creds)); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("ServiceOnly accepted delegation credentials: %v", err)
-	}
-
 	portalClient := health.NewHealthClient(dial("portal.test"))
-	if resp, err := portalClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.PerRPCCredentials(creds)); err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
-		t.Fatalf("delegated portal call failed: %v, %v", resp, err)
-	}
-	if _, err := portalClient.Check(t.Context(), &health.HealthCheckRequest{}); status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("missing user token returned %v, want PermissionDenied", err)
-	}
-	rawFwd := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+subjectTok))
-	if _, err := portalClient.Check(rawFwd, &health.HealthCheckRequest{}); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("forwarded subject token returned %v, want Unauthenticated", err)
-	}
-
 	otherClient := health.NewHealthClient(dial("other.test"))
-	if _, err := otherClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.PerRPCCredentials(creds)); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("mismatched peer replaying portal credentials returned %v, want Unauthenticated", err)
-	}
+
+	t.Run("service_only_probe", func(t *testing.T) {
+		if resp, err := probeClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
+			t.Fatalf("ServiceOnly probe failed: %v, %v", resp, err)
+		}
+		if _, err := probeClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.PerRPCCredentials(creds)); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("ServiceOnly accepted delegation credentials: %v", err)
+		}
+	})
+
+	t.Run("delegated_portal_call", func(t *testing.T) {
+		if resp, err := portalClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.PerRPCCredentials(creds)); err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
+			t.Fatalf("delegated portal call failed: %v, %v", resp, err)
+		}
+		if _, err := portalClient.Check(t.Context(), &health.HealthCheckRequest{}); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("missing user token returned %v, want PermissionDenied", err)
+		}
+		rawFwd := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+subjectTok))
+		if _, err := portalClient.Check(rawFwd, &health.HealthCheckRequest{}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("forwarded subject token returned %v, want Unauthenticated", err)
+		}
+	})
+
+	t.Run("mismatched_peer_replay", func(t *testing.T) {
+		if _, err := otherClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.PerRPCCredentials(creds)); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("mismatched peer replaying portal credentials returned %v, want Unauthenticated", err)
+		}
+	})
 
 	unknownKeyRaw := iss.SignWithKID(t, "k-unknown", jwt.MapClaims{
 		"iss": iss.URL, "aud": "target-rpc", "client_id": "portal-api", "azp": "portal-api",
@@ -306,36 +317,41 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	})
 	unknownCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+unknownKeyRaw))
 
-	iss.Clock.Add(5)
-	iss.SetCertsHandler(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	})
-	var trailer metadata.MD
-	if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&trailer)); status.Code(err) != codes.Unavailable || !delegation.Uncommitted(trailer) {
-		t.Fatalf("receiver JWKS outage returned %v trailer=%v, want Unavailable+uncommitted", err, trailer)
-	}
-
-	iss.Clock.Add(5)
-	iss.SetCertsHandler(func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-releaseCerts:
+	t.Run("receiver_jwks_outage", func(t *testing.T) {
+		t.Cleanup(func() { iss.SetCertsHandler(nil) })
+		iss.Clock.Add(5)
+		iss.SetCertsHandler(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})
+		var trailer metadata.MD
+		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&trailer)); status.Code(err) != codes.Unavailable || !delegation.Uncommitted(trailer) {
+			t.Fatalf("receiver JWKS outage returned %v trailer=%v, want Unavailable+uncommitted", err, trailer)
 		}
 	})
-	logMu.Lock()
-	logOffset := logBuf.Len()
-	logMu.Unlock()
-	var timeoutTrailer metadata.MD
-	if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&timeoutTrailer)); status.Code(err) != codes.DeadlineExceeded || !delegation.Uncommitted(timeoutTrailer) {
-		t.Fatalf("receiver JWKS timeout returned %v trailer=%v, want DeadlineExceeded+uncommitted", err, timeoutTrailer)
-	}
-	logMu.Lock()
-	timeoutLogs := logBuf.String()[logOffset:]
-	logMu.Unlock()
-	if !strings.Contains(timeoutLogs, `"access_reason":"source_timeout"`) || !strings.Contains(timeoutLogs, `"caller_kind":"delegated"`) {
-		t.Fatalf("receiver JWKS timeout missing delegated source_timeout log: %s", timeoutLogs)
-	}
-	iss.SetCertsHandler(nil)
+
+	t.Run("receiver_jwks_timeout", func(t *testing.T) {
+		t.Cleanup(func() { iss.SetCertsHandler(nil) })
+		iss.Clock.Add(5)
+		iss.SetCertsHandler(func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-releaseCerts:
+			}
+		})
+		logMu.Lock()
+		logOffset := logBuf.Len()
+		logMu.Unlock()
+		var timeoutTrailer metadata.MD
+		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&timeoutTrailer)); status.Code(err) != codes.DeadlineExceeded || !delegation.Uncommitted(timeoutTrailer) {
+			t.Fatalf("receiver JWKS timeout returned %v trailer=%v, want DeadlineExceeded+uncommitted", err, timeoutTrailer)
+		}
+		logMu.Lock()
+		timeoutLogs := logBuf.String()[logOffset:]
+		logMu.Unlock()
+		if !strings.Contains(timeoutLogs, `"access_reason":"source_timeout"`) || !strings.Contains(timeoutLogs, `"caller_kind":"delegated"`) {
+			t.Fatalf("receiver JWKS timeout missing delegated source_timeout log: %s", timeoutLogs)
+		}
+	})
 }
 
 type lockedWriter struct {
@@ -356,8 +372,8 @@ func TestWriteRPCProblems(t *testing.T) {
 			Status int    `json:"status"`
 			Code   string `json:"code"`
 		}
-		if w.Code != wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != wantCode {
-			t.Fatalf("got %d %s, want %d %s", w.Code, p.Code, wantHTTP, wantCode)
+		if w.Code != wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Status != wantHTTP || p.Code != wantCode {
+			t.Fatalf("got HTTP %d status %d %s, want %d %s", w.Code, p.Status, p.Code, wantHTTP, wantCode)
 		}
 		if wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
 			t.Fatal("missing Bearer challenge")

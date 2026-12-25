@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -339,6 +340,8 @@ func TestBearerReadinessDuringSlowRefresh(t *testing.T) {
 	api.request(t, 200, "GET", "/readyz", "", nil)
 
 	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	issuer.handle(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-release:
@@ -349,7 +352,7 @@ func TestBearerReadinessDuringSlowRefresh(t *testing.T) {
 	})
 	issuer.clock.Add(61)
 	api.request(t, 503, "GET", "/readyz", "", nil)
-	close(release)
+	unblock()
 	if err := trust.Ready(t.Context()); err != nil {
 		t.Fatal(err)
 	}

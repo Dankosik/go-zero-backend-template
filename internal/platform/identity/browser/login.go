@@ -112,7 +112,13 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "account", status(err, http.StatusForbidden))
 		return
 	}
-	cookie, err := s.create(ctx, a, account, id, access, token.AccessToken, token.RefreshToken)
+	cookie, err := s.create(ctx, a, account, id, tokens{
+		Access:    token.AccessToken,
+		Refresh:   token.RefreshToken,
+		Nonce:     a.nonce,
+		Scope:     access.Scope,
+		ExpiresAt: access.ExpiresAt,
+	})
 	if err != nil {
 		if isCanceled(ctx, err) {
 			return
