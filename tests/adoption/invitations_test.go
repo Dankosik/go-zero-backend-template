@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -21,14 +22,7 @@ import (
 	"example.com/backend/tests/fixtures/probe"
 )
 
-type invitationsPostgresYAML struct {
-	Address      string `yaml:"Address"`
-	Database     string `yaml:"Database"`
-	User         string `yaml:"User"`
-	PasswordFile string `yaml:"PasswordFile"`
-	CAFile       string `yaml:"CAFile,omitempty"`
-	MaxConns     int32  `yaml:"MaxConns"`
-}
+var ipv4Pattern = regexp.MustCompile(`\b(\d+\.){3}\d+\b`)
 
 type invitationsTelemetryYAML struct {
 	Enabled          bool    `yaml:"Enabled"`
@@ -47,14 +41,14 @@ type invitationsYAMLConfig struct {
 	TLS                bookingTLSConfig          `yaml:"TLS"`
 	TeamID             string                    `yaml:"TeamID"`
 	Identity           bookingIdentityConfig     `yaml:"Identity"`
-	Postgres           invitationsPostgresYAML   `yaml:"Postgres"`
+	Postgres           servicePostgresYAML       `yaml:"Postgres"`
 	Telemetry          *invitationsTelemetryYAML `yaml:"Telemetry,omitempty"`
 }
 
-func parseInvitationsConfig(t *testing.T, raw string) invitationsYAMLConfig {
+func parseInvitationsConfig(t *testing.T, raw []byte) invitationsYAMLConfig {
 	t.Helper()
 	var cfg invitationsYAMLConfig
-	check(t, yaml.UnmarshalStrict([]byte(raw), &cfg))
+	check(t, yaml.UnmarshalStrict(raw, &cfg))
 	return cfg
 }
 
@@ -67,7 +61,8 @@ func marshalInvitationsConfig(t *testing.T, cfg invitationsYAMLConfig) []byte {
 
 type invitations struct {
 	*lab
-	provider *identitytest.Provider
+	provider   *identitytest.Provider
+	baseConfig invitationsYAMLConfig
 }
 
 const invitationDB = "postgres.test:5432"
@@ -99,8 +94,9 @@ func (i *invitations) prepareInvitations(t *testing.T) {
 	write(t, i.scratch+"/hosts", []byte("127.0.0.1 postgres.test wrong.test\n"))
 	write(t, i.scratch+"/probe/api.crt", probe.IssueTLS(t, i.scratch, "invitations_app"))
 	write(t, i.scratch+"/invitations_app/ca.crt", read(t, i.scratch+"/probe/ca.crt"))
-	i.config = string(read(t, i.checkout+"/"+productService+"/cmd/api/invitations.yaml"))
-	t.Logf("settings=sha256:%x", sha256.Sum256([]byte(i.config)))
+	raw := read(t, i.checkout+"/"+productService+"/cmd/api/invitations.yaml")
+	t.Logf("settings=sha256:%x", sha256.Sum256(raw))
+	i.baseConfig = parseInvitationsConfig(t, raw)
 	i.startPostgres(t, "invitations")
 	i.issuer(t)
 }
@@ -135,24 +131,29 @@ func (i *invitations) seedInvitations(t *testing.T) {
 		VALUES ('10000000-0000-4000-8000-000000000001','20000000-0000-4000-8000-000000000001',true,true,true)`, invitationIssuer))
 }
 
-func (i *invitations) serveInvitations(t *testing.T, address string) string {
+func (i *invitations) startApp(t *testing.T, binary, cfgName string, cfg invitationsYAMLConfig) string {
 	t.Helper()
-	cfg := parseInvitationsConfig(t, i.config)
-	cfg.Postgres.Address = address
-	write(t, i.scratch+"/invitations_app/service.yaml", marshalInvitationsConfig(t, cfg))
+	write(t, filepath.Join(i.scratch, "invitations_app", cfgName), marshalInvitationsConfig(t, cfg))
 	return i.start(t, "65532:65532", "/app", []string{
 		"--pid", "container:" + i.network,
-		"--mount", bind(i.scratch+"/api", "/app"),
+		"--mount", bind(binary, "/app"),
 		"--mount", bind(i.scratch+"/hosts", "/etc/hosts"),
 		"--mount", bind(i.scratch+"/invitations_app", "/config"),
-	}, i.runtime, "-f", "/config/service.yaml")
+	}, i.runtime, "-f", "/config/"+cfgName)
+}
+
+func (i *invitations) serveInvitations(t *testing.T, address string) string {
+	t.Helper()
+	cfg := i.baseConfig
+	cfg.Postgres.Address = address
+	return i.startApp(t, i.scratch+"/api", "service.yaml", cfg)
 }
 
 func (i *invitations) output(t *testing.T, id string) string {
 	t.Helper()
 	logs, err := exec.CommandContext(t.Context(), "docker", "logs", id).CombinedOutput()
 	check(t, err)
-	if regexp.MustCompile(`\b(\d+\.){3}\d+\b`).Match(logs) {
+	if ipv4Pattern.Match(logs) {
 		t.Fatal("raw address in application output")
 	}
 	markers := []string{

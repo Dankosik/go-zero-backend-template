@@ -3,12 +3,14 @@
 package adoption_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -102,22 +104,42 @@ func (l *lab) prepareJob(t *testing.T, d delivery) string {
 		"--release", d.revision, d.image, d.hash)
 }
 
+func containerHasLog(ctx context.Context, id string, needle []byte) (bool, error) {
+	out, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
+	if err != nil {
+		return false, err
+	}
+	return bytes.Contains(out, needle), nil
+}
+
 func waitLog(t *testing.T, id, needle string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
+	target := []byte(needle)
 	pending := errors.New("log barrier not yet observed")
 	_, err := backoff.Retry(ctx, func() (struct{}, error) {
-		if strings.Contains(docker(t, "logs", id), needle) {
+		found, err := containerHasLog(ctx, id, target)
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		if found {
 			return struct{}{}, nil
 		}
-		if docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
+		running, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Running}}", id).Output()
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		if strings.TrimSpace(string(running)) != "true" {
+			if foundAfterExit, logErr := containerHasLog(ctx, id, target); logErr == nil && foundAfterExit {
+				return struct{}{}, nil
+			}
 			return struct{}{}, backoff.Permanent(errors.New("isolated observer exited"))
 		}
 		return struct{}{}, pending
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0))
 	if err != nil {
-		t.Fatalf("missing barrier %s in isolated observer", needle)
+		t.Fatalf("missing barrier %s in isolated observer: %v", needle, err)
 	}
 }
 
@@ -165,7 +187,7 @@ func (l *lab) upgrade(t *testing.T) {
 		}
 	}
 	next.scratch = t.TempDir()
-	next.config = next.checkout + "/examples/notes/etc/notes.yaml"
+	next.configPath = next.checkout + "/examples/notes/etc/notes.yaml"
 	for _, dir := range []string{"notes_app", "valkey"} {
 		check(t, os.CopyFS(next.scratch+"/"+dir, os.DirFS(l.scratch+"/"+dir)))
 	}
@@ -190,7 +212,7 @@ func (l *lab) upgrade(t *testing.T) {
 	}
 	t.Run("compatible", func(t *testing.T) {
 		docker(t, "start", app, adjacent)
-		result(t, adjacent, "TestAdjacent")
+		result(t, adjacent, "TestAdjacent", "cold", "warm")
 		result(t, observer, "TestUpgrade")
 		l.migrate(t, "notes", "migration_history")
 		stop(t, app)

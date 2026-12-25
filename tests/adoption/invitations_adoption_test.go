@@ -25,10 +25,10 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	l.copyInvitations(t, profile)
 
 	dir := l.checkout
-	service := dir + "/" + productService
-	invitationBindings(t, service)
+	service := filepath.Join(dir, productService)
+	invitationBindings(t, dir, productService)
 	if profile == "events" {
-		run(t, service+"/events", "buf", "generate", "api/events")
+		run(t, filepath.Join(service, "events"), "buf", "generate", "api/events")
 	}
 	run(t, dir, "go", "mod", "tidy")
 	mod := adoptiontest.Product(t, dir)
@@ -104,9 +104,10 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	rewriteProduct(t, l.checkout)
 }
 
-func invitationBindings(t *testing.T, service string) {
+func invitationBindings(t *testing.T, productDir, serviceRel string) {
 	t.Helper()
-	write(t, service+"/internal/svc/email.go", []byte(`package svc
+	service := filepath.Join(productDir, serviceRel)
+	write(t, filepath.Join(service, "internal", "svc", "email.go"), []byte(`package svc
 
 import "strings"
 
@@ -116,7 +117,7 @@ func CanInviteEmail(email string) bool {
 		(!strings.Contains(local, "+") || strings.HasSuffix(local, "+invite"))
 }
 `))
-	api := service + "/invitations.api"
+	api := filepath.Join(service, "invitations.api")
 	const request = "type CreateInvitationRequest {"
 	original := read(t, api)
 	if bytes.Count(original, []byte(request)) != 1 {
@@ -124,22 +125,5 @@ func CanInviteEmail(email string) bool {
 	}
 	spec := bytes.Replace(original, []byte(request), []byte(request+"\n    Source *string `json:\"source,optional\"`"), 1)
 	write(t, api, spec)
-	stage, err := filepath.EvalSymlinks(t.TempDir())
-	check(t, err)
-	write(t, stage+"/invitations.api", spec)
-	parsed, err := modfile.Parse("go.mod", read(t, filepath.Join(service, "..", "..", "go.mod")), nil)
-	check(t, err)
-	stageMod := &modfile.File{}
-	check(t, stageMod.AddModuleStmt(parsed.Module.Mod.Path))
-	if parsed.Go != nil {
-		check(t, stageMod.AddGoStmt(parsed.Go.Version))
-	}
-	formatted, err := stageMod.Format()
-	check(t, err)
-	write(t, filepath.Join(stage, "go.mod"), formatted)
-	run(t, stage, "go", "work", "init", ".")
-	run(t, stage, "env", "HOME="+stage, "TMPDIR="+stage, "GOWORK="+stage+"/go.work", "goctl", "api", "go", "--api", "invitations.api", "--dir", productService)
-	for _, name := range []string{"handler/routes.go", "types/types.go"} {
-		write(t, service+"/internal/"+name, read(t, stage+"/"+productService+"/internal/"+name))
-	}
+	regenerateAPIBindings(t, productDir, serviceRel, "invitations.api")
 }

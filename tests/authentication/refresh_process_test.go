@@ -20,6 +20,7 @@ import (
 
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 type stopBeforeSave struct{}
@@ -73,13 +74,8 @@ func TestRefreshProcessLoss(t *testing.T) {
 	f.provider.Advance(6 * time.Minute)
 	pair := rotatedPair(t, f.provider)
 	f.provider.Refresh(func(w http.ResponseWriter, _ *http.Request) { _ = json.MarshalWrite(w, pair) })
-	resp, err := a.trust.Client().Get(f.provider.Issuer + "/protocol/openid-connect/certs")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
 	input, err := json.Marshal(refreshProcess{
-		Issuer: f.provider.Issuer, Certificate: resp.TLS.PeerCertificates[0].Raw, Now: f.provider.Now(),
+		Issuer: f.provider.Issuer, Certificate: f.provider.Certificate().Raw, Now: f.provider.Now(),
 		Schema: f.pool.Config().ConnConfig.RuntimeParams["search_path"], Cookie: cookie.Value, Key: f.cfg.Keys["v1"],
 	})
 	if err != nil {
@@ -89,13 +85,15 @@ func TestRefreshProcessLoss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	proc := probe.StartProcess(t, probe.ProcessConfig{
+		Env:   append(os.Environ(), "P15_STOP_BEFORE_SAVE=1"),
+		Stdin: bytes.NewReader(input),
+	}, binary, "-test.run=^TestRefreshProcessLoss$")
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binary, "-test.run=^TestRefreshProcessLoss$")
-	cmd.Env = append(os.Environ(), "P15_STOP_BEFORE_SAVE=1")
-	cmd.Stdin = bytes.NewReader(input)
-	if exit, ok := errors.AsType[*exec.ExitError](cmd.Run()); !ok || exit.ExitCode() != 23 {
-		t.Fatal("child did not exit immediately before saving rotated credentials")
+	if exit, ok := errors.AsType[*exec.ExitError](proc.WaitContext(ctx)); !ok || exit.ExitCode() != 23 {
+		code, exited := proc.ExitCode()
+		t.Fatalf("child did not exit immediately before saving rotated credentials (exited=%v code=%d)", exited, code)
 	}
 	b := f.replica(t)
 	f.check(t, b, cookie, false, 503)

@@ -9,7 +9,50 @@ import (
 	"go.yaml.in/yaml/v2"
 )
 
-func rewriteProduct(t *testing.T, dir string, moves ...string) {
+type servicePostgresYAML struct {
+	Address      string `yaml:"Address"`
+	Database     string `yaml:"Database"`
+	User         string `yaml:"User"`
+	PasswordFile string `yaml:"PasswordFile"`
+	CAFile       string `yaml:"CAFile,omitempty"`
+	MaxConns     int32  `yaml:"MaxConns"`
+}
+
+type notesCacheYAML struct {
+	Address      string `yaml:"Address"`
+	User         string `yaml:"User"`
+	PasswordFile string `yaml:"PasswordFile"`
+	CAFile       string `yaml:"CAFile,omitempty"`
+	MaxConns     int    `yaml:"MaxConns"`
+}
+
+type notesYAMLConfig struct {
+	Profile         string               `yaml:"Profile"`
+	ListenOn        string               `yaml:"ListenOn"`
+	TimeoutMillis   int64                `yaml:"TimeoutMillis"`
+	MaxConcurrent   int                  `yaml:"MaxConcurrent"`
+	MaxBytes        int64                `yaml:"MaxBytes"`
+	Postgres        *servicePostgresYAML `yaml:"Postgres,omitempty"`
+	Cache           *notesCacheYAML      `yaml:"Cache,omitempty"`
+	TrustedClock    bool                 `yaml:"TrustedClock,omitempty"`
+	ImmutableSource bool                 `yaml:"ImmutableSource,omitempty"`
+}
+
+func readNotesConfig(t *testing.T, path string) notesYAMLConfig {
+	t.Helper()
+	var cfg notesYAMLConfig
+	check(t, yaml.UnmarshalStrict(read(t, path), &cfg))
+	return cfg
+}
+
+func writeNotesConfig(t *testing.T, path string, cfg notesYAMLConfig) {
+	t.Helper()
+	data, err := yaml.Marshal(cfg)
+	check(t, err)
+	write(t, path, data)
+}
+
+func rewriteProduct(t *testing.T, dir string, moves ...pathRewrite) {
 	t.Helper()
 	rewriteProductModule(t, dir, "example.org/acme", moves...)
 }
@@ -39,22 +82,19 @@ func (l *lab) configure(t *testing.T, c composition) {
 	t.Helper()
 	l.secrets(t, "notes", c)
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
-	l.config = l.checkout + "/examples/notes/etc/notes.yaml"
+	l.configPath = l.checkout + "/examples/notes/etc/notes.yaml"
 	if c.Postgres && c.Cache {
 		return
 	}
-	var cfg map[string]any
-	check(t, yaml.UnmarshalStrict(read(t, l.config), &cfg))
+	cfg := readNotesConfig(t, l.configPath)
 	if !c.Postgres {
-		delete(cfg, "Postgres")
-		cfg["ImmutableSource"] = true
+		cfg.Postgres = nil
+		cfg.ImmutableSource = true
 	}
 	if !c.Cache {
-		delete(cfg, "Cache")
-		delete(cfg, "TrustedClock")
+		cfg.Cache = nil
+		cfg.TrustedClock = false
 	}
-	data, err := yaml.Marshal(cfg)
-	check(t, err)
-	l.config = l.scratch + "/notes.yaml"
-	write(t, l.config, data)
+	l.configPath = l.scratch + "/notes.yaml"
+	writeNotesConfig(t, l.configPath, cfg)
 }

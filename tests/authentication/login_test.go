@@ -5,85 +5,167 @@ package authentication_test
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json/v2"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
 
-	"github.com/MicahParks/jwkset"
-	"github.com/golang-jwt/jwt/v5"
-	"github.com/zeromicro/go-zero/rest"
-
-	"example.com/backend/examples/browser-confirm"
-	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
-	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
 func testCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 	f := setup(t)
 	expect(t, f.api, get("/auth/login?return_to=https://outside.invalid"), 400)
-	for _, name := range []string{"state", "issuer", "duplicate-code", "host", "scheme", "path", "binding", "expired", "nonce", "pkce", "subjects", "sids", "missing-scope", "unknown"} {
-		t.Run(name, func(t *testing.T) {
+	cases := []struct {
+		name         string
+		subject      string
+		mutateLoc    func(t *testing.T, loc string) string
+		mutateCall   func(t *testing.T, f *fixture, cb string, binding *http.Cookie) (string, *http.Cookie)
+		wantStatus   int
+		wantExchange int
+	}{
+		{
+			name: "state",
+			mutateCall: func(t *testing.T, _ *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				return change(t, cb, "state", "wrong-state"), b
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 0,
+		},
+		{
+			name: "issuer",
+			mutateCall: func(t *testing.T, _ *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				return change(t, cb, "iss", "https://outside.invalid/realms/test"), b
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 0,
+		},
+		{
+			name: "duplicate-code",
+			mutateCall: func(_ *testing.T, _ *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				return cb + "&code=second", b
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 0,
+		},
+		{
+			name: "host",
+			mutateCall: func(_ *testing.T, _ *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				return strings.Replace(cb, origin, "https://outside.invalid", 1), b
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 0,
+		},
+		{
+			name: "scheme",
+			mutateCall: func(_ *testing.T, _ *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				return strings.Replace(cb, "https://", "http://", 1), b
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 0,
+		},
+		{
+			name: "path",
+			mutateCall: func(_ *testing.T, _ *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				return strings.Replace(cb, "/auth/callback", "/auth/../auth/callback", 1), b
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 0,
+		},
+		{
+			name: "binding",
+			mutateCall: func(t *testing.T, f *fixture, cb string, _ *http.Cookie) (string, *http.Cookie) {
+				_, other := begin(t, f.api)
+				return cb, other
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 0,
+		},
+		{
+			name: "expired",
+			mutateCall: func(t *testing.T, f *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				f.exec(t, "UPDATE identity_attempts SET expires_at=clock_timestamp()-interval '1 second'")
+				return cb, b
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 0,
+		},
+		{
+			name:         "nonce",
+			mutateLoc:    func(t *testing.T, loc string) string { return change(t, loc, "nonce", "unrelated") },
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 1,
+		},
+		{
+			name: "pkce",
+			mutateLoc: func(t *testing.T, loc string) string {
+				return change(t, loc, "code_challenge", strings.Repeat("x", 43))
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 1,
+		},
+		{
+			name: "subjects",
+			mutateCall: func(t *testing.T, f *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				f.idp.ChangeAccessSubject(parse(t, cb).Query().Get("code"), "other")
+				return cb, b
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 1,
+		},
+		{
+			name: "sids",
+			mutateCall: func(t *testing.T, f *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				f.idp.ChangeAccessSID(parse(t, cb).Query().Get("code"), "other-sid")
+				return cb, b
+			},
+			wantStatus:   http.StatusBadRequest,
+			wantExchange: 1,
+		},
+		{
+			name: "missing-scope",
+			mutateCall: func(t *testing.T, f *fixture, cb string, b *http.Cookie) (string, *http.Cookie) {
+				f.idp.ChangeAccessScope(parse(t, cb).Query().Get("code"), "openid")
+				return cb, b
+			},
+			wantStatus:   http.StatusForbidden,
+			wantExchange: 1,
+		},
+		{
+			name:         "unknown",
+			subject:      "new-customer",
+			wantStatus:   http.StatusForbidden,
+			wantExchange: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			location, binding := begin(t, f.api)
-			subject := "employee"
-			switch name {
-			case "nonce":
-				location = change(t, location, "nonce", "unrelated")
-			case "pkce":
-				location = change(t, location, "code_challenge", strings.Repeat("x", 43))
-			case "unknown":
-				subject = "new-customer"
+			if tc.mutateLoc != nil {
+				location = tc.mutateLoc(t, location)
+			}
+			subject := tc.subject
+			if subject == "" {
+				subject = "employee"
 			}
 			callback := f.idp.Authorize(t, location, subject, "device-a")
-			want := 400
-			switch name {
-			case "state":
-				callback = change(t, callback, "state", "wrong-state")
-			case "issuer":
-				callback = change(t, callback, "iss", "https://outside.invalid/realms/test")
-			case "duplicate-code":
-				callback += "&code=second"
-			case "host":
-				callback = strings.Replace(callback, origin, "https://outside.invalid", 1)
-			case "scheme":
-				callback = strings.Replace(callback, "https://", "http://", 1)
-			case "path":
-				callback = strings.Replace(callback, "/auth/callback", "/auth/../auth/callback", 1)
-			case "binding":
-				_, binding = begin(t, f.api)
-			case "expired":
-				f.exec(t, "UPDATE identity_attempts SET expires_at=clock_timestamp()-interval '1 second'")
-			case "subjects":
-				f.idp.ChangeAccessSubject(parse(t, callback).Query().Get("code"), "other")
-			case "sids":
-				f.idp.ChangeAccessSID(parse(t, callback).Query().Get("code"), "other-sid")
-			case "missing-scope":
-				f.idp.ChangeAccessScope(parse(t, callback).Query().Get("code"), "openid")
-				want = 403
-			case "unknown":
-				want = 403
+			if tc.mutateCall != nil {
+				callback, binding = tc.mutateCall(t, f, callback, binding)
 			}
 			before := f.idp.Exchanges()
-			expect(t, f.api, get(callback, binding), want)
-			switch name {
-			case "nonce", "pkce", "subjects", "sids", "missing-scope", "unknown":
-				before++
-			}
-			if f.idp.Exchanges() != before {
-				t.Error("authorization code was exchanged at the wrong trust boundary")
+			expect(t, f.api, get(callback, binding), tc.wantStatus)
+			if f.idp.Exchanges() != before+tc.wantExchange {
+				t.Errorf("authorization code exchanges = %d, want %d", f.idp.Exchanges()-before, tc.wantExchange)
 			}
 			f.count(t, "SELECT count(*) FROM identity_sessions", 0)
 			f.count(t, "SELECT count(*) FROM employees", 1)
@@ -109,40 +191,19 @@ func testNewLoginSupersedesOutstandingBrowserAttempt(t *testing.T) {
 
 func testNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
 	f := setup(t)
-	started := make(chan struct{})
-	resume := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(resume) })
-	older, err := browser.New(f.cfg, f.trust(t), f.pool, func(ctx context.Context, _ browser.AccountQuery) (uuid.UUID, error) {
-		close(started)
-		select {
-		case <-ctx.Done():
-			return uuid.Nil(), ctx.Err()
-		case <-resume:
-			return uuid.New(), nil
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := web.New("previous", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	older.Register(s.Routes)
-	router, err := rest.NewServerless(s.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pausedAPI, started, unblock := pausedLookupHandler(t, f, uuid.New())
 	location, binding := begin(t, f.api)
 	stale := f.idp.Authorize(t, location, "other", "old-tab")
-	response := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		response <- send(http.HandlerFunc(router.Serve), get(stale, binding))
-		close(response)
-	}()
+	var (
+		wg        sync.WaitGroup
+		staleResp *httptest.ResponseRecorder
+	)
+	wg.Go(func() {
+		staleResp = send(pausedAPI, get(stale, binding))
+	})
 	defer func() {
 		unblock()
-		<-response
+		wg.Wait()
 	}()
 	select {
 	case <-started:
@@ -153,8 +214,9 @@ func testNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
 	callback := f.idp.Authorize(t, location, "employee", "new-tab")
 	current := cookie(t, expect(t, f.api, get(callback, latest), 303), http.SameSiteStrictMode)
 	unblock()
-	if w := <-response; w.Code != 400 || w.Header().Get("Set-Cookie") != "" {
-		t.Fatalf("superseded callback returned %d and could replace the new browser session", w.Code)
+	wg.Wait()
+	if staleResp.Code != 400 || staleResp.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("superseded callback returned %d and could replace the new browser session", staleResp.Code)
 	}
 	f.count(t, "SELECT count(*) FROM identity_sessions", 1)
 	csrf(t, f.api, current)
@@ -166,15 +228,18 @@ func testConcurrentCallbacksConsumeCodeOnceAcrossReplicas(t *testing.T) {
 	location, binding := begin(t, f.api)
 	callback := f.idp.Authorize(t, location, "employee", "device-a")
 	start := make(chan struct{})
-	done := make(chan *httptest.ResponseRecorder, 2)
-	for _, api := range []http.Handler{f.api, peer} {
-		go func() {
+	apis := []http.Handler{f.api, peer}
+	responses := make([]*httptest.ResponseRecorder, len(apis))
+	var wg sync.WaitGroup
+	for i, api := range apis {
+		wg.Go(func() {
 			<-start
-			done <- send(api, get(callback, binding))
-		}()
+			responses[i] = send(api, get(callback, binding))
+		})
 	}
 	close(start)
-	first, second := <-done, <-done
+	wg.Wait()
+	first, second := responses[0], responses[1]
 	if first.Code == 400 {
 		first, second = second, first
 	}
@@ -299,7 +364,11 @@ func testCallbackReturns503OnProviderOrAccountLookupOutage(t *testing.T) {
 		location, binding := begin(t, f.api)
 		callback := f.idp.Authorize(t, location, "employee", "device-a")
 		f.exec(t, "ALTER TABLE employees RENAME TO employees_offline")
-		defer f.exec(t, "ALTER TABLE employees_offline RENAME TO employees")
+		t.Cleanup(func() {
+			cleanCtx, cancel := cleanupContext(t)
+			defer cancel()
+			_, _ = f.pool.Exec(cleanCtx, "ALTER TABLE employees_offline RENAME TO employees")
+		})
 		expect(t, f.api, get(callback, binding), 503)
 		f.count(t, "SELECT count(*) FROM identity_sessions", 0)
 	})
@@ -381,122 +450,50 @@ func testCallbackRejectsNonBearerTokenType(t *testing.T) {
 		"internal/platform/identity/browser/schema.sql",
 		"internal/platform/identity/browser/attempts.sql",
 		"examples/browser-confirm/migrations/00001_browser_confirm.sql")
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	jwk, err := jwkset.NewJWKFromKey(&priv.PublicKey, jwkset.JWKOptions{
-		Metadata: jwkset.JWKMetadataOptions{KID: "k1", USE: "sig", ALG: "RS256"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var (
-		issuerURL string
-		mu        sync.Mutex
-		nonces    = make(map[string]string)
-		tokenType = "MAC"
-	)
-	sign := func(typ string, claims jwt.MapClaims) string {
-		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-		tok.Header["typ"] = typ
-		tok.Header["kid"] = "k1"
-		raw, err := tok.SignedString(priv)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
-	oidcSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/realms/test/protocol/openid-connect/certs":
-			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
-		case "/realms/test/protocol/openid-connect/token":
-			if err := r.ParseForm(); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
+	idp := identitytest.New(t, "invitations-web", "invitations-api", "invitations.write")
+	var tokenType atomic.Pointer[string]
+	tokenType.Store(new("MAC"))
+	proxy := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		idp.ServeHTTP(rec, r)
+		maps.Copy(w.Header(), rec.Header())
+		if r.URL.Path == "/realms/test/protocol/openid-connect/token" && rec.Code == http.StatusOK {
+			var tokens identitytest.Tokens
+			if err := json.Unmarshal(rec.Body.Bytes(), &tokens); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
-			mu.Lock()
-			nonce := nonces[r.PostForm.Get("code")]
-			tt := tokenType
-			mu.Unlock()
-			now := time.Now()
-			_ = json.MarshalWrite(w, map[string]any{
-				"access_token": sign("at+jwt", jwt.MapClaims{
-					"iss": issuerURL, "aud": "invitations-api", "client_id": "invitations-web",
-					"sub": "employee", "sid": "device-a", "scope": "openid invitations.write",
-					"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(), "jti": rand.Text(),
-				}),
-				"id_token": sign("JWT", jwt.MapClaims{
-					"iss": issuerURL, "aud": "invitations-web", "sub": "employee", "sid": "device-a",
-					"nonce": nonce, "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(), "jti": rand.Text(),
-				}),
-				"refresh_token": rand.Text(),
-				"token_type":    tt,
-				"expires_in":    300,
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
+			tokens.Type = *tokenType.Load()
+			w.WriteHeader(rec.Code)
+			_ = json.MarshalWrite(w, tokens)
+			return
 		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
 	}))
-	oidcSrv.StartTLS()
-	issuerURL = oidcSrv.URL + "/realms/test"
-	if _, err := pool.Exec(t.Context(), "INSERT INTO employees(account_id,issuer,subject) VALUES ($1,$2,'employee')", account, issuerURL); err != nil {
-		t.Fatal(err)
-	}
-	roots := x509.NewCertPool()
-	roots.AddCert(oidcSrv.Certificate())
-	trust, err := identity.NewTrust(identity.Config{
-		Issuer: issuerURL, Roots: roots, MaxAge: time.Minute,
-		RefreshInterval: time.Second, Timeout: time.Second, MaxBytes: 65536,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer trust.Close()
-	cfg := browser.Config{
+	proxy.StartTLS()
+	idp.Issuer = proxy.URL + "/realms/test"
+	idp.Roots = x509.NewCertPool()
+	idp.Roots.AddCert(proxy.Certificate())
+
+	f := &fixture{pool: pool, idp: idp, cfg: browser.Config{
 		Origin: origin, ClientID: "invitations-web", Audience: "invitations-api",
-		Scope: "invitations.write", ClientSecret: identitytest.Secret,
+		Scope: "invitations.write", ClientSecret: identitytest.Secret, Now: idp.Now,
 		Keys: map[string][]byte{"v1": bytes.Repeat([]byte{2}, 32)}, ActiveKey: "v1",
 		AttemptTTL: time.Minute, IdleTTL: 15 * time.Minute, AbsoluteTTL: time.Hour,
 		RefreshTimeout: time.Second, RefreshBefore: 10 * time.Second,
-	}
-	server, err := browserconfirm.New(local.Config{
-		Profile: "local", ListenOn: "127.0.0.1:8080",
-		TimeoutMillis: 2000, MaxBytes: 65536, MaxConcurrent: 8,
-	}, cfg, trust, pool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	router, err := rest.NewServerless(server.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	api := http.HandlerFunc(router.Serve)
+	}}
+	f.exec(t, "INSERT INTO employees(account_id,issuer,subject) VALUES ($1,$2,'employee')", account, idp.Issuer)
+	f.api = f.replica(t)
 
-	callbackURL := func(location string) string {
-		q := parse(t, location).Query()
-		code := rand.Text()
-		mu.Lock()
-		nonces[code] = q.Get("nonce")
-		mu.Unlock()
-		return q.Get("redirect_uri") + "?" + url.Values{
-			"code": {code}, "state": {q.Get("state")}, "iss": {issuerURL},
-		}.Encode()
-	}
+	loc, binding := begin(t, f.api)
+	cb := f.idp.Authorize(t, loc, "employee", "device-a")
+	expect(t, f.api, get(cb, binding), http.StatusBadRequest)
+	f.count(t, "SELECT count(*) FROM identity_sessions", 0)
 
-	loc, binding := begin(t, api)
-	expect(t, api, get(callbackURL(loc), binding), http.StatusBadRequest)
-	var sessions int
-	if err := pool.QueryRow(t.Context(), "SELECT count(*) FROM identity_sessions").Scan(&sessions); err != nil || sessions != 0 {
-		t.Fatalf("non-Bearer token_type created %d sessions (%v), want 0", sessions, err)
-	}
-
-	mu.Lock()
-	tokenType = "Bearer"
-	mu.Unlock()
-	loc, binding = begin(t, api)
-	w := expect(t, api, get(callbackURL(loc), binding), http.StatusSeeOther)
-	csrf(t, api, cookie(t, w, http.SameSiteStrictMode))
+	tokenType.Store(new("Bearer"))
+	loc, binding = begin(t, f.api)
+	cb = f.idp.Authorize(t, loc, "employee", "device-a")
+	w := expect(t, f.api, get(cb, binding), http.StatusSeeOther)
+	csrf(t, f.api, cookie(t, w, http.SameSiteStrictMode))
 }
