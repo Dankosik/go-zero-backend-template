@@ -8,7 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const membershipSQL = `SELECT active, can_invite, can_read_invitations
@@ -25,7 +25,7 @@ func CheckMembership(ctx context.Context, db *pgxpool.Pool) error {
 }
 
 func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Membership, error) {
-	ctx, cancel := local.OperationContext(parent, readTimeout)
+	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
 	obs := (Invitations{DB: db}).db()
 	conn, err := obs.Acquire(ctx, acquireTimeout, slowAcquireThreshold)

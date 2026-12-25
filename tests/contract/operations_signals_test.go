@@ -7,7 +7,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,7 +24,6 @@ import (
 	"github.com/yuin/goldmark"
 	mdast "github.com/yuin/goldmark/ast"
 	mdtext "github.com/yuin/goldmark/text"
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -39,6 +37,7 @@ import (
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -296,8 +295,7 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 func emitPlatformMetricsSchema(t *testing.T, root string) map[string]map[string]bool {
 	t.Helper()
 	prevMP := otel.GetMeterProvider()
-	prevWriter := logx.Reset()
-	logx.SetWriter(logx.NewWriter(io.Discard))
+	safelogtest.Discard(t)
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	otel.SetMeterProvider(mp)
@@ -306,7 +304,6 @@ func emitPlatformMetricsSchema(t *testing.T, root string) map[string]map[string]
 		if err := mp.Shutdown(context.WithoutCancel(t.Context())); err != nil {
 			t.Error(err)
 		}
-		logx.SetWriter(prevWriter)
 	})
 
 	emitWebMetrics(t)

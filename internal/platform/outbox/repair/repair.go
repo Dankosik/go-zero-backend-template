@@ -17,6 +17,7 @@ import (
 	"example.com/backend/internal/platform/event"
 	jobrepair "example.com/backend/internal/platform/jobs/repair"
 	"example.com/backend/internal/platform/outbox/record"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 var (
@@ -100,30 +101,11 @@ func Inspect(ctx context.Context, js jetstream.JetStream, pub outbox.PublishEven
 
 func mentions(raw *jetstream.RawStreamMsg, id string) bool {
 	for key, values := range raw.Header {
-		if (equalFoldASCII(key, "ce-id") || equalFoldASCII(key, "Nats-Msg-Id")) && slices.Contains(values, id) {
+		if (strict.EqualFoldASCII(key, "ce-id") || strict.EqualFoldASCII(key, "Nats-Msg-Id")) && slices.Contains(values, id) {
 			return true
 		}
 	}
 	return false
-}
-
-func equalFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		ca, cb := a[i], b[i]
-		if ca >= 'A' && ca <= 'Z' {
-			ca += 'a' - 'A'
-		}
-		if cb >= 'A' && cb <= 'Z' {
-			cb += 'a' - 'A'
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
 }
 
 type Case struct {

@@ -13,12 +13,12 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/messaging/orders/integration/buyer"
 	"example.com/backend/examples/messaging/orders/internal/repository"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -117,7 +117,7 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 			t.Fatalf("busy pool Create leaked %d connections", got)
 		}
 
-		logs := logtest.NewCollector(t)
+		logs := safelogtest.Capture(t)
 		before := logs.String()
 		heldSlow, err := service.Drafts.Store.Pool.Acquire(ctx)
 		check(t, err)

@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/zeromicro/go-zero/core/logx"
+
 	"example.com/backend/internal/platform/runtime/safelog"
 )
 
@@ -32,10 +34,6 @@ func (b *Buffer) String() string {
 	return b.buf.String()
 }
 
-func (b *Buffer) Content() string {
-	return b.String()
-}
-
 func (b *Buffer) Reset() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -46,6 +44,15 @@ func Capture(t testing.TB) *Buffer {
 	t.Helper()
 	buf := &Buffer{}
 	t.Cleanup(safelog.InstallWriter(buf))
+	return buf
+}
+
+func CaptureRaw(t testing.TB) *Buffer {
+	t.Helper()
+	buf := &Buffer{}
+	prev := logx.Reset()
+	logx.SetWriter(logx.NewWriter(buf))
+	t.Cleanup(func() { logx.SetWriter(prev) })
 	return buf
 }
 

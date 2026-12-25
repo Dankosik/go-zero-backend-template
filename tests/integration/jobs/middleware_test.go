@@ -21,7 +21,6 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivertype"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -34,7 +33,8 @@ import (
 	"example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -120,15 +120,14 @@ type attemptRecord struct {
 }
 
 type attemptTelemetry struct {
-	log          *logtest.Buffer
+	log          *safelogtest.Buffer
 	spanRecorder *tracetest.SpanRecorder
 	metricReader *sdkmetric.ManualReader
 }
 
 func captureAttemptTelemetry(t *testing.T) *attemptTelemetry {
 	t.Helper()
-	log := logtest.NewCollector(t)
-	local.InstallSafeLogger()
+	log := safelogtest.Capture(t)
 
 	spanRecorder := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spanRecorder))
@@ -387,7 +386,7 @@ func TestRiverWorkerMiddlewareExecutionPaths(t *testing.T) {
 					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
 						mu.Lock()
 						order = append(order, "outer_before")
-						mwSawOpRef = local.OperationRef(ctx)
+						mwSawOpRef = correlation.OperationRef(ctx)
 						mwSawSpan = trace.SpanContextFromContext(ctx).IsValid()
 						mu.Unlock()
 						err := next(ctx)

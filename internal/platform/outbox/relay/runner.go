@@ -3,7 +3,6 @@ package relay
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"maps"
@@ -190,19 +189,8 @@ func (r Runner) execute(
 	if err != nil {
 		return r.report(stderr, err)
 	}
-	flags := flag.NewFlagSet(r.ServiceName, flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := defaultConfig
-	var sawFile bool
-	flags.Func("f", "relay configuration", func(value string) error {
-		if sawFile || strings.TrimSpace(value) == "" {
-			return jobs.ErrConfig
-		}
-		sawFile = true
-		file = value
-		return nil
-	})
-	if flags.Parse(args) != nil || flags.NArg() != 0 || strings.TrimSpace(file) == "" {
+	file, err := local.ParseConfigFlag(r.ServiceName, defaultConfig, args)
+	if err != nil {
 		return r.report(stderr, jobs.ErrConfig)
 	}
 	if err := ctx.Err(); err != nil {

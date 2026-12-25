@@ -59,7 +59,7 @@ func TestAccessInHTTPCompletion(t *testing.T) {
 				}
 			}})
 			serve := mounted(t, nil, routes...)
-			logs := safelogtest.Capture(t)
+			logs := safelogtest.CaptureRaw(t)
 			recorder.Reset()
 			r := httptest.NewRequest(http.MethodPost, "/items/"+marker, strings.NewReader(marker+"@example.test"))
 			r.Header.Set("Authorization", "Bearer "+marker)
@@ -97,7 +97,7 @@ func TestAccessDropsUnrecognizedValues(t *testing.T) {
 			web.ObserveAccess(w, tc.kind, tc.reason)
 			web.Problem(w, 403)
 		}})
-		logs := safelogtest.Capture(t)
+		logs := safelogtest.CaptureRaw(t)
 		checkProblem(t, get(serve, "/"), 403, "forbidden")
 		checkAccessFields(t, logs.Bytes(), tc.wantKind, tc.wantReason)
 		if strings.Contains(logs.String(), marker) {
@@ -156,7 +156,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 		web.ObserveOperation(w, "fedcba9876543210", local.OutcomeCreated)
 		web.ObserveDegraded(w, staleRead)
 	}})
-	logs := safelogtest.Capture(t)
+	logs := safelogtest.CaptureRaw(t)
 	w := httptest.NewRecorder()
 	serve(w, httptest.NewRequest(http.MethodPost, "/items", http.NoBody))
 	if w.Code != http.StatusCreated {

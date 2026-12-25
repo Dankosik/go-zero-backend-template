@@ -2,6 +2,7 @@ package correlation
 
 import (
 	"context"
+	"encoding/hex"
 	"slices"
 	"strings"
 	"time"
@@ -27,11 +28,12 @@ func OperationContext(parent context.Context, maximum time.Duration) (context.Co
 type operationRefKey struct{}
 
 func ValidOperationRef(ref string) bool {
-	if len(ref) != 16 {
-		return false
-	}
-	for i := range len(ref) {
-		c := ref[i]
+	return len(ref) == 16 && isLowerHex(ref)
+}
+
+func isLowerHex(s string) bool {
+	for i := range len(s) {
+		c := s[i]
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
@@ -64,12 +66,32 @@ func Traceparent(ctx context.Context) string {
 }
 
 func ParseTraceparent(s string) trace.SpanContext {
-	if len(s) != traceparentV0Len || !strings.HasPrefix(s, "00-") {
+	if len(s) != traceparentV0Len || !strings.HasPrefix(s, "00-") || s[35] != '-' || s[52] != '-' ||
+		!isLowerHex(s[3:35]) || !isLowerHex(s[36:52]) || !isLowerHex(s[53:55]) {
 		return trace.SpanContext{}
 	}
-	return trace.SpanContextFromContext(
-		propagation.TraceContext{}.Extract(context.Background(), propagation.MapCarrier{"traceparent": s}),
-	)
+	traceID, err := trace.TraceIDFromHex(s[3:35])
+	if err != nil {
+		return trace.SpanContext{}
+	}
+	spanID, err := trace.SpanIDFromHex(s[36:52])
+	if err != nil {
+		return trace.SpanContext{}
+	}
+	var flags [1]byte
+	if _, err := hex.Decode(flags[:], []byte(s[53:55])); err != nil {
+		return trace.SpanContext{}
+	}
+	parsedFlags := trace.TraceFlags(flags[0])
+	if parsedFlags&^(trace.FlagsSampled|trace.FlagsRandom) != 0 {
+		return trace.SpanContext{}
+	}
+	return trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: parsedFlags,
+		Remote:     true,
+	})
 }
 
 type Attempt struct {

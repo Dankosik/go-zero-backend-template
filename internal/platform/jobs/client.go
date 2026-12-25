@@ -413,10 +413,10 @@ func (a admission) work(
 	if len(job.Metadata) > 0 {
 		_ = json.Unmarshal(job.Metadata, &meta)
 	}
-	if local.ValidOperationRef(meta.OpRef) {
+	if correlation.ValidOperationRef(meta.OpRef) {
 		ctx = local.WithOperationRef(ctx, meta.OpRef)
 	}
-	spanCtx, span := startJobSpan(ctx, job, meta.Traceparent, local.OperationRef(ctx))
+	spanCtx, span := startJobSpan(ctx, job, meta.Traceparent, correlation.OperationRef(ctx))
 	state := &attemptState{}
 	attemptCtx := context.WithValue(spanCtx, attemptStateKey{}, state)
 	defer func() {

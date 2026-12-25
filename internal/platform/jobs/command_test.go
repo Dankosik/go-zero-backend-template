@@ -15,13 +15,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
@@ -32,34 +30,15 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/postgrestest"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/telemetry"
 )
 
 func isolateWorkerTelemetry(t *testing.T) {
 	t.Helper()
 	oteltest.IsolateGlobals(t)
-	prevWriter := logx.Reset()
+	safelogtest.Discard(t)
 	otel.SetMeterProvider(noop.NewMeterProvider())
-	t.Cleanup(func() {
-		logx.SetWriter(prevWriter)
-	})
-}
-
-type syncLogBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncLogBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncLogBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 type spyMeterProvider struct {
@@ -449,8 +428,7 @@ func TestServeTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 
 	t.Run("partial_init_postgres_error_bounds_blackhole_shutdown_and_preserves_error", func(t *testing.T) {
 		isolateWorkerTelemetry(t)
-		var logs syncLogBuffer
-		logx.SetWriter(logx.NewWriter(&logs))
+		logs := safelogtest.Capture(t)
 
 		addr, caPath, _ := writeTestPGFixture(t)
 		endpoint, collectorCA := startBlackholeCollector(t)
@@ -482,8 +460,7 @@ func TestServeTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 
 	t.Run("partial_init_run_error_bounds_blackhole_shutdown_and_preserves_error", func(t *testing.T) {
 		isolateWorkerTelemetry(t)
-		var logs syncLogBuffer
-		logx.SetWriter(logx.NewWriter(&logs))
+		logs := safelogtest.Capture(t)
 
 		addr, caPath, passPath := writeTestPGFixture(t)
 		endpoint, collectorCA := startBlackholeCollector(t)
@@ -537,24 +514,26 @@ func TestExecuteRedactsStderrAndRejectsInvalidFlagsOrNilHooks(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		configFile string
 		args       []string
 		run        func(context.Context, *pgxpool.Pool, Config) error
 		wantStderr string
 	}{
-		{"invalid_enabled_telemetry", []string{"-f", invalidTelFile}, okRun, "orders jobs failed worker_config_invalid\n"},
-		{"invalid_postgres_config", []string{"-f", invalidPGFile}, okRun, "orders jobs failed worker_config_invalid\n"},
-		{"extra_positional_arg", []string{"-f", validFile, secretMarker}, okRun, "orders jobs failed worker_config_invalid\n"},
-		{"unknown_flag_name_redacted", []string{"--" + secretMarker + "=leak"}, okRun, "orders jobs failed worker_config_invalid\n"},
-		{"duplicate_f_flag_rejected", []string{"-f", validFile, "-f", secretMarker}, okRun, "orders jobs failed worker_config_invalid\n"},
-		{"blank_f_flag_rejected", []string{"-f", "   "}, okRun, "orders jobs failed worker_config_invalid\n"},
-		{"nil_run", []string{"-f", validFile}, nil, "orders jobs failed job_registry_invalid\n"},
-		{"access_failure_preserves_reason", []string{"-f", validFile}, func(context.Context, *pgxpool.Pool, Config) error { return ErrAccess }, "orders jobs failed job_access_check_failed\n"},
+		{"invalid_enabled_telemetry", validFile, []string{"-f", invalidTelFile}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"invalid_postgres_config", validFile, []string{"-f", invalidPGFile}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"extra_positional_arg", validFile, []string{"-f", validFile, secretMarker}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"unknown_flag_name_redacted", validFile, []string{"--" + secretMarker + "=leak"}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"duplicate_f_flag_rejected", validFile, []string{"-f", validFile, "-f", secretMarker}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"blank_f_flag_rejected", validFile, []string{"-f", "   "}, okRun, "orders jobs failed worker_config_invalid\n"},
+		{"nil_run", validFile, []string{"-f", validFile}, nil, "orders jobs failed job_registry_invalid\n"},
+		{"nil_run_without_default_file", "", nil, nil, "orders jobs failed job_registry_invalid\n"},
+		{"access_failure_preserves_reason", validFile, []string{"-f", validFile}, func(context.Context, *pgxpool.Pool, Config) error { return ErrAccess }, "orders jobs failed job_access_check_failed\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stderr bytes.Buffer
 			cmd := Command[Config]{
 				Owner:      "orders",
-				ConfigFile: validFile,
+				ConfigFile: tc.configFile,
 				Postgres:   pgFn,
 				Telemetry:  telFn,
 				Run:        tc.run,

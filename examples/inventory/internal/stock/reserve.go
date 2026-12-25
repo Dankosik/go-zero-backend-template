@@ -50,7 +50,7 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 		}
 		return saved, idempotency.OutcomeReplayed, nil
 	}
-	result, err := postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
+	result, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
 		res, changed, err := ReserveTx(ctx, tx, actor, req, s.Authorize)
 		if err != nil {
 			return reserveResult{}, false, err

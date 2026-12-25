@@ -66,7 +66,7 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 		}
 		return saved, nil
 	}
-	return postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
+	return postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
 		dec, changed, err := decideTx(ctx, tx, actor, outcome, req, s.Authorize)
 		if err != nil {
 			return Decision{}, false, err

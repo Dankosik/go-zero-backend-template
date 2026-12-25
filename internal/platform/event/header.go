@@ -34,7 +34,7 @@ func attributes(header map[string][]string) (map[string]string, string, error) {
 			}
 			value = decoded
 		case "content-type":
-			if !equalFoldASCII(value, contentType) {
+			if !strict.EqualFoldASCII(value, contentType) {
 				unsupported = true
 			}
 		default:
@@ -56,25 +56,6 @@ func attributes(header map[string][]string) (map[string]string, string, error) {
 		}
 	}
 	return h, timeRaw, nil
-}
-
-func equalFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		ca, cb := a[i], b[i]
-		if ca >= 'A' && ca <= 'Z' {
-			ca += 'a' - 'A'
-		}
-		if cb >= 'A' && cb <= 'Z' {
-			cb += 'a' - 'A'
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
 }
 
 func printable(s string) bool {

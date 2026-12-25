@@ -15,10 +15,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 type stubTx struct {
@@ -81,7 +81,7 @@ func writeTestPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-func parsePhaseLogs(t *testing.T, buf *bytes.Buffer) []string {
+func parsePhaseLogs(t *testing.T, buf *safelogtest.Buffer) []string {
 	t.Helper()
 	raw := bytes.TrimSpace(buf.Bytes())
 	if len(raw) == 0 {
@@ -104,9 +104,7 @@ func parsePhaseLogs(t *testing.T, buf *bytes.Buffer) []string {
 
 func TestWriteObserverPhasesAndErrorMapping(t *testing.T) {
 	pool := writeTestPool(t)
-	var logs bytes.Buffer
-	defer logx.SetWriter(logx.Reset())
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := safelogtest.CaptureRaw(t)
 
 	sentinel := errors.New("mapped_unavailable")
 	commitMapped := errors.New("mapped_commit")
@@ -209,7 +207,7 @@ func TestWriteObserverPhasesAndErrorMapping(t *testing.T) {
 		"write=ok/none",
 		"commit=aborted/40001",
 	}
-	if got := parsePhaseLogs(t, &logs); !slices.Equal(got, want) {
+	if got := parsePhaseLogs(t, logs); !slices.Equal(got, want) {
 		t.Fatalf("observed phases = %v, want %v", got, want)
 	}
 }
@@ -217,9 +215,7 @@ func TestWriteObserverPhasesAndErrorMapping(t *testing.T) {
 func TestWriteIsolatesPhaseLatencyFromRollbackAndRelease(t *testing.T) {
 	reader := oteltest.RecordMetrics(t)
 	pool := writeTestPool(t)
-	var logs bytes.Buffer
-	defer logx.SetWriter(logx.Reset())
-	logx.SetWriter(logx.NewWriter(&logs))
+	safelogtest.Discard(t)
 
 	obs := Observer{Pool: pool, Message: "ledger postgres"}
 	synctest.Test(t, func(t *testing.T) {
@@ -266,9 +262,7 @@ func TestWriteIsolatesPhaseLatencyFromRollbackAndRelease(t *testing.T) {
 func TestWriteCommitPanicDoesNotEmitCommitOK(t *testing.T) {
 	reader := oteltest.RecordMetrics(t)
 	pool := writeTestPool(t)
-	var logs bytes.Buffer
-	defer logx.SetWriter(logx.Reset())
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := safelogtest.CaptureRaw(t)
 
 	obs := Observer{Pool: pool, Message: "ledger postgres"}
 	rolledBack := false
@@ -302,7 +296,7 @@ func TestWriteCommitPanicDoesNotEmitCommitOK(t *testing.T) {
 		t.Fatalf("rolledBack=%t released=%t, want both true", rolledBack, released)
 	}
 	want := []string{"write=ok/none", "rollback=ok/none"}
-	if got := parsePhaseLogs(t, &logs); !slices.Equal(got, want) {
+	if got := parsePhaseLogs(t, logs); !slices.Equal(got, want) {
 		t.Fatalf("observed phases after commit panic = %v, want %v", got, want)
 	}
 	metricsByName := oteltest.CollectMetrics(t, reader)

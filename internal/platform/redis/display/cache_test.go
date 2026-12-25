@@ -27,7 +27,6 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/logging"
 	"github.com/redis/go-redis/v9/maintnotifications"
-	"github.com/zeromicro/go-zero/core/logx"
 	"golang.org/x/time/rate"
 
 	"example.com/backend/internal/platform/redis/display"
@@ -411,8 +410,8 @@ func newPipeTestClient(t *testing.T) (*respServer, *goredis.Client) {
 				return nil, net.ErrClosed
 			}
 			s.conns[serverConn] = struct{}{}
-			s.mu.Unlock()
 			s.wg.Go(func() { s.serveConn(serverConn) })
+			s.mu.Unlock()
 			return clientConn, nil
 		},
 		Protocol:                 3,
@@ -466,9 +465,7 @@ func (r *outcomeRecorder) reset() {
 func captureOutcomes(t *testing.T) *outcomeRecorder {
 	t.Helper()
 	rec := &outcomeRecorder{}
-	prev := logx.Reset()
-	logx.SetWriter(safelog.NewWriter(logx.NewWriter(rec)))
-	t.Cleanup(func() { logx.SetWriter(prev) })
+	t.Cleanup(safelog.InstallWriter(rec))
 	return rec
 }
 

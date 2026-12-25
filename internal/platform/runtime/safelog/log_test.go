@@ -288,7 +288,7 @@ func TestInstallConcurrentAndDefinedStringReason(t *testing.T) {
 	t.Run("safelogtest_capture_and_discard_restore_cleanly", func(t *testing.T) {
 		outer := safelogtest.Capture(t)
 		logx.Infow("http request", logx.Field("method", "GET"), logx.Field("secret", "outer-secret"))
-		if got := outer.Content(); !strings.Contains(got, `"method":"GET"`) || strings.Contains(got, "outer-secret") {
+		if got := outer.String(); !strings.Contains(got, `"method":"GET"`) || strings.Contains(got, "outer-secret") {
 			t.Fatalf("outer capture = %q", got)
 		}
 		if string(outer.Bytes()) != outer.String() {
@@ -302,15 +302,40 @@ func TestInstallConcurrentAndDefinedStringReason(t *testing.T) {
 		t.Run("inner_discard", func(t *testing.T) {
 			safelogtest.Discard(t)
 			safelog.Install()
+			safelog.InstallStderr()
 			logx.Infow("http request", logx.Field("method", "POST"))
 		})
 		if outer.String() != "" {
 			t.Fatalf("discarded log leaked to outer buffer: %q", outer.String())
 		}
 
+		safelog.InstallStderr()
 		logx.Infow("http request", logx.Field("method", "DELETE"))
 		if !strings.Contains(outer.String(), `"method":"DELETE"`) {
-			t.Fatalf("outer capture was not restored after inner Discard: %q", outer.String())
+			t.Fatalf("outer capture was not restored after inner Discard or InstallStderr: %q", outer.String())
+		}
+	})
+
+	t.Run("out_of_order_install_writer_restore_does_not_leak_dead_override", func(t *testing.T) {
+		var w1, w2, w3 safelogtest.Buffer
+		r1 := safelog.InstallWriter(&w1)
+		r2 := safelog.InstallWriter(&w2)
+		t.Cleanup(r2)
+		t.Cleanup(r1)
+
+		r1()
+		logx.Infow("http request", logx.Field("method", "GET"))
+		if w1.String() != "" || !strings.Contains(w2.String(), `"method":"GET"`) {
+			t.Fatalf("restoring non-top override detached active top: w1=%q w2=%q", w1.String(), w2.String())
+		}
+
+		r2()
+		r3 := safelog.InstallWriter(&w3)
+		defer r3()
+		safelog.Install()
+		logx.Infow("http request", logx.Field("method", "PUT"))
+		if w1.String() != "" || !strings.Contains(w3.String(), `"method":"PUT"`) {
+			t.Fatalf("dead override leaked after out-of-order restore: w1=%q w3=%q", w1.String(), w3.String())
 		}
 	})
 }

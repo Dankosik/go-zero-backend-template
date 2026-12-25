@@ -14,7 +14,7 @@ import (
 func TestOperationRefAndFields(t *testing.T) {
 	const valid = "0123456789abcdef"
 	const marker = "private-marker-1"
-	logs := safelogtest.Capture(t)
+	logs := safelogtest.CaptureRaw(t)
 	ctx := local.WithOperationRef(t.Context(), valid)
 	if got := correlation.OperationRef(ctx); got != valid {
 		t.Fatalf("OperationRef = %q, want %q", got, valid)

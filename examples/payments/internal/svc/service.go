@@ -19,6 +19,7 @@ import (
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
@@ -154,10 +155,10 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		Operation:   OperationStartPayment,
 		Key:         key,
 	}
-	if local.OperationRef(parent) == "" {
+	if correlation.OperationRef(parent) == "" {
 		parent = local.WithOperationRef(parent, scope.Ref())
 	}
-	op, cancel := local.OperationContext(parent, writeTimeout)
+	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
 	work, stop := postgres.WorkContext(op, commitReserve)
 	defer stop()
@@ -185,7 +186,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	if req.OrderID == "" {
 		return AcceptedPayment{}, "", ErrInvalid
 	}
-	res, err := postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (startResult, bool, error) {
+	res, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (startResult, bool, error) {
 		return s.startPaymentTx(ctx, db, tx, actor, scope, req)
 	})
 	if err != nil {
@@ -253,7 +254,7 @@ func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID stri
 	if s == nil || s.Pool == nil {
 		return PaymentView{}, ErrDependencyUnavailable
 	}
-	ctx, cancel := local.OperationContext(parent, readTimeout)
+	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
 	db := s.db()
 	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)

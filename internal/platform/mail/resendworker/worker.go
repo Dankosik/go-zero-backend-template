@@ -34,11 +34,14 @@ func (l Local) Main(owner, configFile string) {
 	if l.validate() == nil {
 		run = l.RunWithConfig
 	}
-	jobs.MainWith(owner, configFile, mailworker.DefaultShutdown,
-		func(c *Config) postgres.Config { return c.Postgres },
-		func(c *Config) *telemetry.Config { return c.Telemetry },
-		run,
-	)
+	jobs.Command[Config]{
+		Owner:        owner,
+		ConfigFile:   configFile,
+		ShutdownWait: mailworker.DefaultShutdown,
+		Postgres:     func(c *Config) postgres.Config { return c.Postgres },
+		Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
+		Run:          run,
+	}.Main()
 }
 
 func (l Local) RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {

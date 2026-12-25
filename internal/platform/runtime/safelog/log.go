@@ -3,6 +3,7 @@ package safelog
 import (
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,10 +13,21 @@ import (
 
 const redactedLogMessage = "redacted_log_message"
 
+type overrideEntry struct {
+	writer logx.Writer
+}
+
 var (
 	installMu sync.Mutex
-	override  logx.Writer
+	overrides []*overrideEntry
 )
+
+func activeOverrideLocked() logx.Writer {
+	if len(overrides) == 0 {
+		return nil
+	}
+	return overrides[len(overrides)-1].writer
+}
 
 type safeLogWriter struct {
 	inner logx.Writer
@@ -34,8 +46,8 @@ func NewWriter(inner logx.Writer) logx.Writer {
 func Install() {
 	installMu.Lock()
 	defer installMu.Unlock()
-	if override != nil {
-		logx.SetWriter(override)
+	if top := activeOverrideLocked(); top != nil {
+		logx.SetWriter(top)
 		return
 	}
 	logx.SetWriter(NewWriter(logx.NewWriter(os.Stdout)))
@@ -44,6 +56,10 @@ func Install() {
 func InstallStderr() {
 	installMu.Lock()
 	defer installMu.Unlock()
+	if top := activeOverrideLocked(); top != nil {
+		logx.SetWriter(top)
+		return
+	}
 	logx.SetWriter(NewWriter(logx.NewWriter(os.Stderr)))
 }
 
@@ -52,17 +68,25 @@ func InstallWriter(out io.Writer) func() {
 		out = io.Discard
 	}
 	next := NewWriter(logx.NewWriter(out))
+	entry := &overrideEntry{writer: next}
 	installMu.Lock()
-	prev := override
-	override = next
+	overrides = append(overrides, entry)
 	logx.SetWriter(next)
 	installMu.Unlock()
 	return sync.OnceFunc(func() {
 		installMu.Lock()
 		defer installMu.Unlock()
-		override = prev
-		if prev != nil {
-			logx.SetWriter(prev)
+		idx := slices.Index(overrides, entry)
+		if idx < 0 {
+			return
+		}
+		wasTop := idx == len(overrides)-1
+		overrides = slices.Delete(overrides, idx, idx+1)
+		if !wasTop {
+			return
+		}
+		if top := activeOverrideLocked(); top != nil {
+			logx.SetWriter(top)
 			return
 		}
 		logx.SetWriter(NewWriter(logx.NewWriter(os.Stdout)))

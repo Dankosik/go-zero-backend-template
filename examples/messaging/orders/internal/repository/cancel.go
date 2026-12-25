@@ -16,6 +16,7 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
@@ -116,7 +117,7 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 		return CancelResponse{}, "", ErrUnavailable
 	}
 	scope := req.Scope()
-	if local.OperationRef(parent) == "" {
+	if correlation.OperationRef(parent) == "" {
 		parent = local.WithOperationRef(parent, scope.Ref())
 	}
 	candResp := CancelResponse{
@@ -128,7 +129,7 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	if err != nil {
 		return CancelResponse{}, "", err
 	}
-	op, cancel := local.OperationContext(parent, cancelWriteTimeout)
+	op, cancel := correlation.OperationContext(parent, cancelWriteTimeout)
 	defer cancel()
 	work, stop := postgres.WorkContext(op, cancelCommitReserve)
 	defer stop()
@@ -155,7 +156,7 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 		return CancelResponse{}, "", db.Observe(work, "replay", lookupStart, lookupErr)
 	}
 
-	got, err := postgres.Write(op, conn, cancelCommitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (cancelWriteOutcome, bool, error) {
+	got, err := postgres.Write(op, conn, cancelCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (cancelWriteOutcome, bool, error) {
 		return cancelTx(ctx, tx, scope, req, candResp, candReceipt)
 	})
 	if err != nil {

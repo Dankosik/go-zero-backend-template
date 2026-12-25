@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -149,7 +148,7 @@ func validOrigin(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		raw != "https://"+u.Host || strings.ToLower(u.Host) != u.Host ||
-		strings.HasSuffix(raw, ":") || strings.ContainsAny(raw, "*%") || !validOriginHost(u) {
+		strings.HasSuffix(raw, ":") || strings.ContainsAny(raw, "*%") || !endpoint.URLHost(u) {
 		return false
 	}
 	if port := u.Port(); port != "" {
@@ -157,15 +156,6 @@ func validOrigin(raw string) bool {
 		return err == nil && n > 0 && strconv.FormatUint(n, 10) == port
 	}
 	return true
-}
-
-func validOriginHost(u *url.URL) bool {
-	host := u.Hostname()
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.String() == host && ip.Zone() == "" && !ip.IsUnspecified() && !ip.Is4In6() && !ip.IsMulticast() &&
-			ip.Is6() == strings.HasPrefix(u.Host, "[")
-	}
-	return !strings.HasPrefix(u.Host, "[") && endpoint.DNSName(host)
 }
 
 func (s *Server) oauthContext(ctx context.Context) context.Context {

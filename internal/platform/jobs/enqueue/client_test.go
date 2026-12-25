@@ -12,6 +12,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
@@ -23,7 +24,7 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 	})
 	ctx, span := tp.Tracer("test").Start(local.WithOperationRef(t.Context(), "0123456789abcdef"), "enqueue")
 	defer span.End()
-	wantTP := local.Traceparent(ctx)
+	wantTP := correlation.Traceparent(ctx)
 
 	existing := &rivertype.JobInsertParams{Metadata: []byte(`{"traceparent":"keep","custom":1,"sequence":9007199254740993,"nested":{"count":9007199254740993,"u64":18446744073709551615,"tag":"preserve"}}`)}
 	empty := &rivertype.JobInsertParams{}

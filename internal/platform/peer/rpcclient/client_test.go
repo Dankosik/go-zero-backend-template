@@ -17,7 +17,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/baggage"
 	otelcodes "go.opentelemetry.io/otel/codes"
@@ -35,11 +34,12 @@ import (
 	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 func TestClientReservesTimeForCaller(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		logs := logtest.NewCollector(t)
+		logs := safelogtest.CaptureRaw(t)
 		call := callBudget("rates", 400*time.Millisecond, true)
 		for _, tc := range []struct{ parent, want time.Duration }{
 			{time.Second, 400 * time.Millisecond},
@@ -100,7 +100,7 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 
 func TestClientReservedStage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		logtest.Discard(t)
+		safelogtest.Discard(t)
 		call := callBudget("catalog", time.Second, true)
 		check := func(ctx context.Context, want time.Duration) {
 			t.Helper()
@@ -137,7 +137,7 @@ func TestClientReservedStage(t *testing.T) {
 
 func TestClientExpiredStageBeforeDispatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		logs := logtest.NewCollector(t)
+		logs := safelogtest.CaptureRaw(t)
 		call := callBudget("invitations", time.Second, true)
 		check := func(ctx context.Context, want codes.Code, outcome string) {
 			t.Helper()
@@ -649,7 +649,7 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 	t.Run("singleSpanEndOnSuccessErrorAndPanic", func(t *testing.T) {
 		recorder := oteltest.RecordSpans(t)
 		reader := oteltest.RecordMetrics(t)
-		logtest.Discard(t)
+		safelogtest.Discard(t)
 
 		call := callBudget("catalog", 500*time.Millisecond, true)
 		method := "/catalog.v1.CatalogService/GetOffer"
@@ -716,7 +716,7 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 
 func TestClientSuppressesHealthyCheckLogsAndSetsTLSAuthority(t *testing.T) {
 	t.Run("health_check_log_suppression", func(t *testing.T) {
-		logs := logtest.NewCollector(t)
+		logs := safelogtest.CaptureRaw(t)
 		call := callBudget("catalog", 500*time.Millisecond, true)
 
 		if err := call(t.Context(), healthpb.Health_Check_FullMethodName, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
@@ -755,7 +755,7 @@ func TestClientSuppressesHealthyCheckLogsAndSetsTLSAuthority(t *testing.T) {
 	})
 
 	t.Run("tls_authority_matches_server_name", func(t *testing.T) {
-		logtest.Discard(t)
+		safelogtest.Discard(t)
 		dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
 		serverFiles := peertest.TLSFiles(dir, "server")
 		clientFiles := peertest.TLSFiles(dir, "quotes.test")

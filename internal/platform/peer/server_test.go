@@ -15,7 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/baggage"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -34,6 +34,8 @@ import (
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 type captureStream struct {
@@ -72,7 +74,7 @@ func TestRuntimeRejectsInvalidSettingsBeforeStartup(t *testing.T) {
 
 func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 	const private = "private-request"
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.CaptureRaw(t)
 	serve := unaryServer(1, time.Second, nil, nil, nil)
 	info := &grpc.UnaryServerInfo{FullMethod: "/example.Service/Read"}
 	for _, tc := range []struct {
@@ -113,7 +115,7 @@ func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 }
 
 func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 	synctest.Test(t, func(t *testing.T) {
 		draining := make(chan struct{})
 		serve := unaryServer(1, time.Second, draining, nil, nil)
@@ -173,7 +175,7 @@ func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
 func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 	const private = "private-baggage-marker"
 	recorder := oteltest.RecordSpans(t)
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 
 	const parentTrace = "0123456789abcdef0123456789abcdef"
 	incoming := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
@@ -241,7 +243,7 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 	recorder := oteltest.RecordSpans(t)
 	reader := oteltest.RecordMetrics(t)
 
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.CaptureRaw(t)
 	serve := unaryServer(1, time.Second, nil, nil, nil)
 	info := &grpc.UnaryServerInfo{FullMethod: "/invitations.v1.InvitationsService/CreateInvitation"}
 	const opRef = "0123456789abcdef"
@@ -309,6 +311,16 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 	if strings.Contains(logs.String(), "op_ref") || strings.Contains(logs.String(), "op_outcome") ||
 		strings.Contains(logs.String(), "invalid-secret-key") || strings.Contains(logs.String(), "invalid-outcome") {
 		t.Fatalf("invalid operation fields leaked into rpc log: %s", logs.String())
+	}
+	if spans := recorder.Ended(); len(spans) != 1 {
+		t.Fatalf("ended spans after invalid ObserveOperation = %d, want 1", len(spans))
+	} else {
+		for _, attr := range spans[0].Attributes() {
+			if attr.Key == "operation.ref" || attr.Key == "operation.outcome" ||
+				attr.Value.AsString() == "invalid-secret-key" || attr.Value.AsString() == "invalid-outcome" {
+				t.Fatalf("invalid operation attribute leaked onto rpc span: %s=%v", attr.Key, attr.Value)
+			}
+		}
 	}
 
 	recorder.Reset()
@@ -539,7 +551,7 @@ func TestValidFullMethod(t *testing.T) {
 }
 
 func TestServerLifecycleAndErrors(t *testing.T) {
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 
 	var nilServer *Server
 	nilServer.Stop()
@@ -749,7 +761,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 }
 
 func TestServerDrainPreservesInFlightAndRefusesNew(t *testing.T) {
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
 	entered := make(chan struct{})
@@ -850,7 +862,7 @@ func TestServerDrainPreservesInFlightAndRefusesNew(t *testing.T) {
 }
 
 func TestServerBoundsIncompleteRequestRead(t *testing.T) {
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
 	srv, err := NewServer("slowread", local.Config{
@@ -957,7 +969,7 @@ func TestServerBoundsIncompleteRequestRead(t *testing.T) {
 }
 
 func TestServerReadinessAndMethodContracts(t *testing.T) {
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 	dir := peertest.WriteStandardPKI(t, time.Now(), "quotes.test")
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
@@ -1152,7 +1164,7 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 }
 
 func TestServerMaxConcurrentStreamsAndOverload(t *testing.T) {
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	var calls atomic.Int32
@@ -1191,7 +1203,7 @@ func TestServerMaxConcurrentStreamsAndOverload(t *testing.T) {
 }
 
 func TestServerEnforcesMaxConcurrentStreamsAndHeaderLimit(t *testing.T) {
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 	var calls atomic.Int32
 	conn, addr := startLocalWorkServer(t, "limits", 3, func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
 		calls.Add(1)
@@ -1241,7 +1253,7 @@ func TestServerEnforcesMaxConcurrentStreamsAndHeaderLimit(t *testing.T) {
 }
 
 func TestServerEnforcesMaxRecvAndSendMsgSizeWithBareClient(t *testing.T) {
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 	const maxBytes = 512
 	exactPayload := strings.Repeat("a", maxBytes-3)
 	overPayload := strings.Repeat("b", maxBytes-2)
@@ -1320,5 +1332,26 @@ func TestServerEnforcesMaxRecvAndSendMsgSizeWithBareClient(t *testing.T) {
 
 	if err := bareConn.Invoke(t.Context(), echoFullMethod, &healthpb.HealthCheckRequest{Service: "send-over"}, new(healthpb.HealthCheckRequest)); status.Code(err) != codes.ResourceExhausted {
 		t.Fatalf("MaxBytes+1 send = %v, want ResourceExhausted", err)
+	}
+}
+
+func TestNewServerInstallsSafeLogger(t *testing.T) {
+	const canary = "raw-peer-secret-canary"
+	var safe safelogtest.Buffer
+	t.Cleanup(safelog.InstallWriter(&safe))
+	var raw safelogtest.Buffer
+	logx.SetWriter(logx.NewWriter(&raw))
+	srv, err := NewServer("safe-peer", local.Config{
+		Profile: "local", ListenOn: "127.0.0.1:18080", TimeoutMillis: 1000, MaxBytes: 1024, MaxConcurrent: 2,
+	}, func(*grpc.Server) {})
+	if err != nil || srv == nil {
+		t.Fatalf("NewServer = (%v, %v)", srv, err)
+	}
+	logx.Error(canary)
+	if raw.String() != "" {
+		t.Fatalf("NewServer did not replace raw writer: %q", raw.String())
+	}
+	if !strings.Contains(safe.String(), "redacted_log_message") || strings.Contains(safe.String(), canary) {
+		t.Fatalf("safe writer output = %q", safe.String())
 	}
 }

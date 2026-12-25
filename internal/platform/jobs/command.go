@@ -3,11 +3,9 @@ package jobs
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -69,20 +67,10 @@ func (c Command[C]) execute(ctx context.Context, args []string, stderr io.Writer
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	flags := flag.NewFlagSet(c.Owner+"-jobs", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := c.ConfigFile
-	var sawFile bool
-	flags.Func("f", "worker configuration", func(value string) error {
-		if sawFile || strings.TrimSpace(value) == "" {
-			return ErrConfig
-		}
-		sawFile = true
-		file = value
-		return nil
-	})
 	var err error
-	if flags.Parse(args) != nil || flags.NArg() != 0 {
+	if c.Postgres == nil || c.Telemetry == nil || c.Run == nil {
+		err = ErrRegistry
+	} else if file, flagErr := local.ParseConfigFlag(c.Owner+"-jobs", c.ConfigFile, args); flagErr != nil {
 		err = ErrConfig
 	} else {
 		err = c.serve(ctx, file)

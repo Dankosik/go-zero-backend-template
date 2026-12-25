@@ -21,7 +21,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/jobs/prepare"
@@ -34,6 +33,7 @@ import (
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -255,7 +255,7 @@ func TestInvitationDispatch(t *testing.T) {
 		return d
 	}
 	const opRef = "0123456789abcdef"
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.Capture(t)
 	createInvitationAt := func(tb *testing.T, enqueueCtx context.Context, invID, email string) string {
 		tb.Helper()
 		check(tb, pgx.BeginFunc(ctx, app, func(tx pgx.Tx) error {
@@ -810,7 +810,7 @@ func TestInvitationDispatch(t *testing.T) {
 	}
 	testInvitation := uuid.New().String()
 	testDelivery := createInvitation(testInvitation, "race@example.test")
-	runHooked(&queryHook{startMatch: "dedupe_scope, request_sha256", onStart: func() {
+	runHooked(&queryHook{startMatch: "request_sha256, first_attempted_at", onStart: func() {
 		_, err := lockConn.Exec(ctx, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", testInvitation)
 		recordHookErr(err)
 	}}, `SELECT state IN ('completed','cancelled') FROM app.river_job WHERE args->>'delivery_id'=$1`, testDelivery)
@@ -838,8 +838,8 @@ func TestInvitationDispatch(t *testing.T) {
 	callsBeforeLockExp := mailSrv.Calls()
 	preReached := false
 	runHooked(&queryHook{
-		startMatch: "dedupe_scope, request_sha256",
-		endMatch:   "dedupe_scope, request_sha256",
+		startMatch: "request_sha256, first_attempted_at",
+		endMatch:   "request_sha256, first_attempted_at",
 		onStart: func() {
 			_, err := lockConn.Exec(ctx, "UPDATE app.mail_deliveries SET send_by=clock_timestamp()+interval '400 milliseconds' WHERE delivery_id=$1", lockExpirePreDel)
 			recordHookErr(err)
@@ -883,8 +883,8 @@ func TestInvitationDispatch(t *testing.T) {
 	callsBeforeWinExp := mailSrv.Calls()
 	winReached := false
 	runHooked(&queryHook{
-		startMatch: "dedupe_scope, request_sha256",
-		endMatch:   "dedupe_scope, request_sha256",
+		startMatch: "request_sha256, first_attempted_at",
+		endMatch:   "request_sha256, first_attempted_at",
 		onStart: func() {
 			_, err := lockConn.Exec(ctx, "UPDATE app.mail_deliveries SET uncertain_since=clock_timestamp()-interval '22 hours'+interval '400 milliseconds' WHERE delivery_id=$1", lockWindowUncDel)
 			recordHookErr(err)

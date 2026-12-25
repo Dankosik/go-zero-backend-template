@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/pathvar"
 	"go.opentelemetry.io/otel"
@@ -30,6 +31,7 @@ import (
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog"
 	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
@@ -169,7 +171,7 @@ func TestCallerCancellationReachesHandler(t *testing.T) {
 			t.Fatal("request lost its caller context")
 		}
 	}})
-	logs := safelogtest.Capture(t)
+	logs := safelogtest.CaptureRaw(t)
 	w := httptest.NewRecorder()
 	serve(w, request("{}").WithContext(ctx))
 	checkProblem(t, w, 500, "internal")
@@ -300,7 +302,7 @@ func TestImplicitOKAfterEarlyHints(t *testing.T) {
 		t.Fatalf("ordinary implicit response lost content type: %q", got)
 	}
 	recorder.Reset()
-	logs := safelogtest.Capture(t)
+	logs := safelogtest.CaptureRaw(t)
 	server := httptest.NewServer(serve)
 	defer server.Close()
 	checkResponses(t, server, "GET /?hints HTTP/1.1\r\nHost: local\r\n\r\n", wantReply{103, ""}, wantReply{200, ""})
@@ -377,7 +379,7 @@ func TestTransparentWritersPreserveUploadAndProblemCode(t *testing.T) {
 		}
 	}})
 	serve := mounted(t, nil, routes...)
-	logs := safelogtest.Capture(t)
+	logs := safelogtest.CaptureRaw(t)
 	w := httptest.NewRecorder()
 	serve(w, request("{}"))
 	checkProblem(t, w, 500, "outcome_unknown")
@@ -404,7 +406,7 @@ func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
 			panic("secret")
 		}
 	}})
-	logs := safelogtest.Capture(t)
+	logs := safelogtest.CaptureRaw(t)
 	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 	for _, tc := range []struct {
 		method, target, registered, route string
@@ -1367,6 +1369,35 @@ func TestCloseUnread(t *testing.T) {
 			}
 			if !tc.wantClose && got != "" {
 				t.Fatalf("Connection = %q, want empty", got)
+			}
+		})
+	}
+}
+
+func TestConstructorsInstallSafeLogger(t *testing.T) {
+	const canary = "raw-web-secret-canary"
+	for _, tc := range []struct {
+		name string
+		make func() (*web.Server, error)
+	}{
+		{"new", func() (*web.Server, error) { return web.New("safe-new", config(), nil) }},
+		{"new_no_store", func() (*web.Server, error) { return web.NewNoStore("safe-nostore", config(), nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var safe safelogtest.Buffer
+			t.Cleanup(safelog.InstallWriter(&safe))
+			var raw safelogtest.Buffer
+			logx.SetWriter(logx.NewWriter(&raw))
+			srv, err := tc.make()
+			if err != nil || srv == nil {
+				t.Fatalf("constructor = (%v, %v)", srv, err)
+			}
+			logx.Error(canary)
+			if raw.String() != "" {
+				t.Fatalf("constructor did not replace raw writer: %q", raw.String())
+			}
+			if !strings.Contains(safe.String(), "redacted_log_message") || strings.Contains(safe.String(), canary) {
+				t.Fatalf("safe writer output = %q", safe.String())
 			}
 		})
 	}

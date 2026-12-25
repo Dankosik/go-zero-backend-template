@@ -65,9 +65,20 @@ func URLHost(u *url.URL) bool {
 		return false
 	}
 	host := u.Hostname()
+	port := u.Port()
+	wantHost := host
 	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.String() == host && ip.Zone() == "" && !ip.IsUnspecified() && !ip.Is4In6() && !ip.IsMulticast() &&
-			ip.Is6() == strings.HasPrefix(u.Host, "[")
+		if ip.String() != host || ip.Zone() != "" || ip.IsUnspecified() || ip.Is4In6() || ip.IsMulticast() {
+			return false
+		}
+		if ip.Is6() {
+			wantHost = "[" + host + "]"
+		}
+	} else if !DNSName(host) {
+		return false
 	}
-	return !strings.HasPrefix(u.Host, "[") && DNSName(host)
+	if port != "" {
+		wantHost += ":" + port
+	}
+	return u.Host == wantHost
 }

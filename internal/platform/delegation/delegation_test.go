@@ -1,7 +1,6 @@
 package delegation_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -10,13 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
@@ -30,7 +27,7 @@ import (
 	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 func TestNewServerAndExchangerValidation(t *testing.T) {
@@ -225,11 +222,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var logMu sync.Mutex
-	var logBuf bytes.Buffer
-	prevWriter := logx.Reset()
-	t.Cleanup(func() { logx.SetWriter(prevWriter) })
-	logx.SetWriter(safelog.NewWriter(logx.NewWriter(lockedWriter{mu: &logMu, buf: &logBuf})))
+	logs := safelogtest.Capture(t)
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- srv.Serve(t.Context()) }()
 	t.Cleanup(func() {
@@ -338,31 +331,16 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 			case <-releaseCerts:
 			}
 		})
-		logMu.Lock()
-		logOffset := logBuf.Len()
-		logMu.Unlock()
+		logs.Reset()
 		var timeoutTrailer metadata.MD
 		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&timeoutTrailer)); status.Code(err) != codes.DeadlineExceeded || !delegation.Uncommitted(timeoutTrailer) {
 			t.Fatalf("receiver JWKS timeout returned %v trailer=%v, want DeadlineExceeded+uncommitted", err, timeoutTrailer)
 		}
-		logMu.Lock()
-		timeoutLogs := logBuf.String()[logOffset:]
-		logMu.Unlock()
+		timeoutLogs := logs.String()
 		if !strings.Contains(timeoutLogs, `"access_reason":"source_timeout"`) || !strings.Contains(timeoutLogs, `"caller_kind":"delegated"`) {
 			t.Fatalf("receiver JWKS timeout missing delegated source_timeout log: %s", timeoutLogs)
 		}
 	})
-}
-
-type lockedWriter struct {
-	mu  *sync.Mutex
-	buf *bytes.Buffer
-}
-
-func (w lockedWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.Write(p)
 }
 
 func TestWriteRPCProblems(t *testing.T) {

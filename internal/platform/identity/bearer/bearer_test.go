@@ -18,12 +18,12 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -367,7 +367,7 @@ func TestBearerTelemetry(t *testing.T) {
 	issuer := newBearerIssuer(t)
 	api := mountBearer(t, issuer.trust(t), "a")
 	recorder := oteltest.RecordSpans(t)
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.CaptureRaw(t)
 	valid := issuer.sign(t, issuer.token("a"))
 	expired, denied := issuer.token("a"), issuer.token("a")
 	mapClaims(t, expired)["exp"] = issuer.clock.Load() - 1

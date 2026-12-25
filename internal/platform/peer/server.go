@@ -34,6 +34,8 @@ import (
 	"example.com/backend/internal/platform/peer/internal/rpcmeta"
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 const (
@@ -136,7 +138,7 @@ func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, 
 		return nil, err
 	}
 	local.ConfigureTrace()
-	local.InstallSafeLogger()
+	safelog.Install()
 
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	draining := make(chan struct{})
@@ -483,7 +485,7 @@ func (o *operationReport) update(ref string, outcome local.OperationOutcome) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if ref != "" {
-		if local.ValidOperationRef(ref) {
+		if correlation.ValidOperationRef(ref) {
 			o.ref = ref
 		} else {
 			o.ref = ""
@@ -662,7 +664,7 @@ func finishUnary(ctx context.Context, span trace.Span, obs serverObservation) {
 		)
 	}
 	if obs.opRef != "" {
-		if local.OperationRef(ctx) == "" {
+		if correlation.OperationRef(ctx) == "" {
 			logger = logger.WithFields(logx.Field("op_ref", obs.opRef))
 		}
 		extra = append(extra, attribute.String("operation.ref", obs.opRef))

@@ -251,6 +251,11 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 		}
 
 		httpSrv.ErrorLog.Printf("tls handshake failure for %s", secretCanary)
+		shutCtx, shutCancel := context.WithTimeout(t.Context(), time.Second)
+		defer shutCancel()
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			t.Fatal(err)
+		}
 		out := logs.String()
 		if !strings.Contains(out, `"content":"http_transport_error"`) {
 			t.Fatalf("missing redacted http_transport_error log: %s", out)

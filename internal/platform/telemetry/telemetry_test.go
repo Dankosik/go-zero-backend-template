@@ -42,6 +42,7 @@ import (
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog"
 	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/telemetry"
 )
@@ -918,4 +919,38 @@ func TestStartFailureLeavesGlobalsUntouched(t *testing.T) {
 			t.Fatal("valid Start did not install global OTel providers")
 		}
 	})
+}
+
+func TestStartInstallsSafeLogger(t *testing.T) {
+	saveGlobals(t)
+	srv, caFile, _ := newTLSCollector(t, http.StatusOK)
+	endpoint := strings.TrimPrefix(srv.URL, "https://")
+	const canary = "raw-telemetry-secret-canary"
+
+	for _, tc := range []struct {
+		name string
+		cfg  telemetry.Config
+	}{
+		{"disabled", telemetry.Config{}},
+		{"enabled", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1, ExportIntervalMs: 100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var safe safelogtest.Buffer
+			t.Cleanup(safelog.InstallWriter(&safe))
+			var raw safelogtest.Buffer
+			logx.SetWriter(logx.NewWriter(&raw))
+			rt, err := telemetry.Start(t.Context(), "invitations", tc.cfg)
+			if err != nil {
+				t.Fatalf("Start(%s) = %v", tc.name, err)
+			}
+			t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
+			logx.Error(canary)
+			if raw.String() != "" {
+				t.Fatalf("Start(%s) did not replace raw writer: %q", tc.name, raw.String())
+			}
+			if !strings.Contains(safe.String(), "redacted_log_message") || strings.Contains(safe.String(), canary) {
+				t.Fatalf("safe writer output = %q", safe.String())
+			}
+		})
+	}
 }

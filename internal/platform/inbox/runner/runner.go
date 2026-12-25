@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -238,7 +237,7 @@ func (s Subscriber) execute(ctx context.Context, env execEnv) int {
 		return 0
 	default:
 	}
-	file, err := s.parseConfigFlag(env.defaultConfig, env.args)
+	file, err := local.ParseConfigFlag(s.ServiceName, env.defaultConfig, env.args)
 	if err != nil {
 		return s.fail(stderr, ErrConfig)
 	}
@@ -255,25 +254,6 @@ func (s Subscriber) execute(ctx context.Context, env execEnv) int {
 	}
 	logx.Info(s.drainedEvent())
 	return 0
-}
-
-func (s Subscriber) parseConfigFlag(defaultConfig string, args []string) (string, error) {
-	flags := flag.NewFlagSet(s.ServiceName, flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := defaultConfig
-	var sawFile bool
-	flags.Func("f", "subscriber configuration", func(value string) error {
-		if sawFile || strings.TrimSpace(value) == "" {
-			return ErrConfig
-		}
-		sawFile = true
-		file = value
-		return nil
-	})
-	if flags.Parse(args) != nil || flags.NArg() != 0 || strings.TrimSpace(file) == "" {
-		return "", ErrConfig
-	}
-	return file, nil
 }
 
 func (s Subscriber) validate() error {

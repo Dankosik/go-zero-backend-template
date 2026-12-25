@@ -19,12 +19,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/oidc"
 )
@@ -146,7 +146,7 @@ func (f sessionTest) revoke(t *testing.T, s *sessionReplica, c *http.Cookie, wan
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.Capture(t)
 	expect(t, s, post(logout, c, "", ""), 204)
 	outcome := "unavailable"
 	if want != "" {

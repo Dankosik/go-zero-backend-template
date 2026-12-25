@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
@@ -350,7 +350,7 @@ func testRefreshProviderFailures(t *testing.T) {
 					w.WriteHeader(http.StatusServiceUnavailable)
 				}
 			})
-			logs := logtest.NewCollector(t)
+			logs := safelogtest.Capture(t)
 			f.check(t, a, cookie, true, tc.immediate)
 			if tc.name == "unavailable" && (!strings.Contains(logs.String(), `"action":"refresh"`) || !strings.Contains(logs.String(), `"outcome":"unavailable"`)) {
 				t.Fatalf("missing refresh unavailable log on expired access token: %s", logs.String())
@@ -572,7 +572,7 @@ func testRefreshPreSendFallbackWhileAccessTokenValid(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.provider.FailNextHandshake(func() {})
-	logs := logtest.NewCollector(t)
+	logs := safelogtest.Capture(t)
 	f.check(t, s, cookie, true, http.StatusOK)
 	if f.provider.Refreshes() != 0 {
 		t.Fatalf("pre-send failure recorded %d provider refreshes, want 0", f.provider.Refreshes())

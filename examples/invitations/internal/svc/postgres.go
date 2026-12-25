@@ -12,6 +12,7 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const (
@@ -112,10 +113,10 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 		return types.Created{}, "", ErrForbidden
 	}
 	scope := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(CreateInvitation), Key: key}
-	if local.OperationRef(parent) == "" {
+	if correlation.OperationRef(parent) == "" {
 		parent = local.WithOperationRef(parent, scope.Ref())
 	}
-	op, cancel := local.OperationContext(parent, writeTimeout)
+	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
 	work, stop := postgres.WorkContext(op, commitReserve)
 	defer stop()
@@ -133,7 +134,7 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 		}
 		return saved, idempotency.OutcomeReplayed, nil
 	}
-	result, err := postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (createResult, bool, error) {
+	result, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (createResult, bool, error) {
 		return inv.save(ctx, db, tx, actor, scope, email)
 	})
 	if err != nil {

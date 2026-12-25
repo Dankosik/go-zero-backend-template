@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
@@ -20,6 +19,7 @@ import (
 	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 func TestNewTLSServerValidatesConfigAndTLS(t *testing.T) {
@@ -44,7 +44,7 @@ func TestNewTLSServerValidatesConfigAndTLS(t *testing.T) {
 }
 
 func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) {
-	logtest.Discard(t)
+	safelogtest.Discard(t)
 	if id, ok := Identity(t.Context()); ok || id != "" {
 		t.Fatalf("empty context returned identity %q, %t", id, ok)
 	}

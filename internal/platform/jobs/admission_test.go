@@ -13,11 +13,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
@@ -134,8 +134,7 @@ func (nonComparableWrapError) Error() string   { return "non-comparable private"
 func (e nonComparableWrapError) Unwrap() error { return e.err }
 
 func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
-	log := logtest.NewCollector(t)
-	local.InstallSafeLogger()
+	log := safelogtest.Capture(t)
 	cause := errors.New("stop")
 	private := errors.New("private")
 	customReason := testReasonError("payment_unconfirmed")
@@ -225,7 +224,7 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 
 func TestAdmissionCorrelatesTraceAndOpRef(t *testing.T) {
 	recorder := oteltest.RecordSpans(t)
-	log := logtest.NewCollector(t)
+	log := safelogtest.Capture(t)
 	const parentTrace = "0123456789abcdef0123456789abcdef"
 	const parentSpan = "0123456789abcdef"
 	const opRef = "fedcba9876543210"
@@ -236,7 +235,7 @@ func TestAdmissionCorrelatesTraceAndOpRef(t *testing.T) {
 	var gotRef string
 	job1 := &rivertype.JobRow{ID: 42, Queue: "default", Kind: "invitation_dispatch_v1", Attempt: 1, MaxAttempts: 3, CreatedAt: now, ScheduledAt: now, Metadata: meta}
 	if err := a.work(t.Context(), job1, nil, func(ctx context.Context) error {
-		gotRef = local.OperationRef(ctx)
+		gotRef = correlation.OperationRef(ctx)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -338,10 +337,9 @@ func (w *testBoundedWorker) Work(ctx context.Context, job *river.Job[testBounded
 
 const privateUnitMarker = "PRIVATE_UNIT_MARKER_9173"
 
-func runBoundedWorker(t *testing.T, ctx context.Context, worker *testBoundedWorker) (*logtest.Buffer, error) {
+func runBoundedWorker(t *testing.T, ctx context.Context, worker *testBoundedWorker) (*safelogtest.Buffer, error) {
 	t.Helper()
-	log := logtest.NewCollector(t)
-	local.InstallSafeLogger()
+	log := safelogtest.Capture(t)
 	bw := boundedWorker[testBoundedArgs]{
 		Worker:    worker,
 		admission: &admission{done: t.Context().Done()},
@@ -357,7 +355,7 @@ func runBoundedAttemptCtx(
 	ctx context.Context,
 	work func(context.Context, *river.Job[testBoundedArgs]) error,
 	mws ...rivertype.WorkerMiddleware,
-) (*logtest.Buffer, error) {
+) (*safelogtest.Buffer, error) {
 	t.Helper()
 	var mwFn func(*rivertype.JobRow) []rivertype.WorkerMiddleware
 	if len(mws) > 0 {
@@ -366,7 +364,7 @@ func runBoundedAttemptCtx(
 	return runBoundedWorker(t, ctx, &testBoundedWorker{mw: mwFn, work: work})
 }
 
-func assertAttemptLog(t *testing.T, log *logtest.Buffer, wantOutcome, wantReason, forbidden string) {
+func assertAttemptLog(t *testing.T, log *safelogtest.Buffer, wantOutcome, wantReason, forbidden string) {
 	t.Helper()
 	var entry struct {
 		Outcome string `json:"outcome"`
@@ -431,8 +429,7 @@ func TestAdmissionRemoteCancelReportsCancelled(t *testing.T) {
 		{"wrapped_safe_reason", rivertype.ErrJobCancelledRemotely, fmt.Errorf("private: %w", testReasonError("publication_unconfirmed")), "publication_unconfirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			log := logtest.NewCollector(t)
-			local.InstallSafeLogger()
+			log := safelogtest.Capture(t)
 			ctx, cancel := context.WithCancelCause(t.Context())
 			a := admission{done: t.Context().Done()}
 			err := a.work(ctx, &rivertype.JobRow{Attempt: 3, MaxAttempts: 3}, nil, func(context.Context) error {
@@ -494,8 +491,7 @@ func TestBoundedWorkerMiddlewareCannotDowngradeWorkCancel(t *testing.T) {
 }
 
 func TestAdmissionLiveContextCanceledConsumesAttempt(t *testing.T) {
-	log := logtest.NewCollector(t)
-	local.InstallSafeLogger()
+	log := safelogtest.Capture(t)
 	a := admission{done: t.Context().Done()}
 	err := a.work(t.Context(), &rivertype.JobRow{}, nil, func(context.Context) error {
 		return fmt.Errorf("private: %w", context.Canceled)
@@ -507,8 +503,7 @@ func TestAdmissionLiveContextCanceledConsumesAttempt(t *testing.T) {
 }
 
 func TestAdmissionNonComparableContextCausePreservesReason(t *testing.T) {
-	log := logtest.NewCollector(t)
-	local.InstallSafeLogger()
+	log := safelogtest.Capture(t)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	nonComparableCause := nonComparableWrapError{err: errors.New("stop"), tags: []string{"private"}}
 	a := admission{done: t.Context().Done()}

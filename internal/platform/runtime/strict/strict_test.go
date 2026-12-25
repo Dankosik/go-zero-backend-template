@@ -117,7 +117,7 @@ func TestLowerASCII(t *testing.T) {
 		{"\u017f", "", false},
 		{"\u212a", "", false},
 		{"MaxWor\u212aers", "", false},
-		{"caf\u00e9", "", false},
+		{"demo\u00e9", "", false},
 		{string([]byte{0x80}), "", false},
 	} {
 		got, ok := strict.LowerASCII(tc.in)

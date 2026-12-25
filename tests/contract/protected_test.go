@@ -1,7 +1,6 @@
 package contract_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -22,7 +21,6 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/pathvar"
@@ -33,6 +31,7 @@ import (
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
@@ -159,9 +158,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	}()
 	defer otel.SetTracerProvider(otel.GetTracerProvider())
 	otel.SetTracerProvider(provider)
-	var logs bytes.Buffer
-	defer logx.SetWriter(logx.Reset())
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := safelogtest.CaptureRaw(t)
 
 	var routes *rest.Serverless
 	requests := 0
@@ -220,7 +217,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	}
 	for _, method := range []string{"GET", "POST"} {
 		requests++
-		start, spanStart := logs.Len(), len(recorder.Ended())
+		start, spanStart := len(logs.Bytes()), len(recorder.Ended())
 		panicRequest := httptest.NewRequestWithContext(t.Context(), method, "/items/7", nil)
 		panicRequest.Header.Set("Authorization", "Bearer panic")
 		reply := httptest.NewRecorder()
