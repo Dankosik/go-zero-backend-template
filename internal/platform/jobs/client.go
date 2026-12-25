@@ -76,6 +76,7 @@ const (
 	outcomeFailed      attemptOutcome = "failed"
 	outcomePanic       attemptOutcome = "panic"
 	outcomeCancelled   attemptOutcome = "cancelled"
+	outcomeSnoozed     attemptOutcome = "snoozed"
 	outcomeInterrupted attemptOutcome = "interrupted"
 )
 
@@ -529,7 +530,7 @@ func cancelAfterWork(ctx context.Context, err error) error {
 	if cancelled, ok := errors.AsType[*river.JobCancelError](classified); ok {
 		return cancelled
 	}
-	if outcome == outcomeInterrupted || classified == nil {
+	if outcome == outcomeInterrupted || outcome == outcomeSnoozed || classified == nil {
 		return river.JobCancel(errFailed)
 	}
 	return river.JobCancel(classified)
@@ -538,6 +539,9 @@ func cancelAfterWork(ctx context.Context, err error) error {
 func attemptReason(err error) string {
 	if cancelled, ok := errors.AsType[*river.JobCancelError](err); ok {
 		return cancelled.Unwrap().Error()
+	}
+	if _, ok := errors.AsType[*river.JobSnoozeError](err); ok {
+		return "job_snoozed"
 	}
 	if err != nil {
 		return err.Error()
@@ -668,6 +672,15 @@ func classifyFailure(ctx context.Context, err error) (outcome attemptOutcome, cl
 	if isNilValue(orig) {
 		if remoteCancel {
 			return outcomeCancelled, river.JobCancel(errFailed)
+		}
+		return outcomeFailed, errFailed
+	}
+	if snooze, ok := orig.(*river.JobSnoozeError); ok { //nolint:errorlint // only direct top-level JobSnooze is permitted; wrapped/smuggled snooze stays rejected
+		if remoteCancel {
+			return outcomeCancelled, river.JobCancel(errFailed)
+		}
+		if snooze.Duration >= 0 {
+			return outcomeSnoozed, river.JobSnooze(snooze.Duration)
 		}
 		return outcomeFailed, errFailed
 	}

@@ -140,12 +140,9 @@ func isForbiddenServingDep(dep string) bool {
 		module+"internal/platform/mail/template",
 		module+"internal/platform/mail/worker",
 		module+"internal/platform/mail/resend",
-		module+"internal/platform/mail/recover",
-		module+"internal/platform/providerhttp",
+		module+"internal/platform/mail/smtp",
 		module+"examples/payments/worker",
-		module+"examples/payments/httpprovider",
 		module+"examples/payments/provider",
-		module+"examples/payments/recover",
 	)
 }
 

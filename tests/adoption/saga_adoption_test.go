@@ -23,7 +23,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 	}
 	platformDirs := []string{
 		"endpoint", "event", "idempotency", "inbox/consume", "inbox/runner", "inbox/reconcile", "inbox/redrive",
-		"jetstream", "jobs", "outbox/record", "outbox/relay", "postgres", "providerhttp", "recovery",
+		"jetstream", "jobs", "outbox/record", "outbox/relay", "postgres", "recovery",
 		"regfile", "runtime", "secretfile", "strictyaml", "telemetry", "tlsroots", "web",
 	}
 	for _, rel := range platformDirs {
@@ -63,10 +63,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/riverqueue/river"},
 			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
-				"example.org/acme/internal/platform/providerhttp",
-				"example.org/acme/services/payments/httpprovider",
 				"example.org/acme/services/payments/worker",
-				"example.org/acme/services/payments/recover",
 				"example.org/acme/services/inventory",
 			},
 		},
@@ -83,18 +80,6 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/riverqueue/river", "github.com/nats-io/nats.go"},
 			forbidMods: []string{"github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
-				"example.org/acme/internal/platform/providerhttp",
-				"example.org/acme/services/payments/httpprovider",
-				"example.org/acme/services/payments/recover",
-				"example.org/acme/services/inventory",
-			},
-		},
-		{
-			name:       "payment-recover",
-			pkg:        "./services/payments/events/cmd/payment-recover",
-			reqMods:    []string{"github.com/riverqueue/river"},
-			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
-			forbidPkgs: []string{
 				"example.org/acme/services/inventory",
 			},
 		},
@@ -104,8 +89,6 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/pressly/goose/v3", "github.com/riverqueue/river"},
 			forbidMods: []string{"github.com/nats-io/"},
 			forbidPkgs: []string{
-				"example.org/acme/internal/platform/providerhttp",
-				"example.org/acme/services/payments/httpprovider",
 				"example.org/acme/services/inventory",
 			},
 		},
@@ -115,7 +98,6 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/pressly/goose/v3"},
 			forbidMods: []string{"github.com/riverqueue/", "github.com/nats-io/"},
 			forbidPkgs: []string{
-				"example.org/acme/internal/platform/providerhttp",
 				"example.org/acme/services/payments",
 			},
 		},
@@ -125,11 +107,8 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/nats-io/nats.go"},
 			forbidMods: []string{"github.com/riverqueue/", "github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
-				"example.org/acme/internal/platform/providerhttp",
 				"example.org/acme/internal/platform/recovery",
-				"example.org/acme/services/payments/httpprovider",
 				"example.org/acme/services/payments/worker",
-				"example.org/acme/services/payments/recover",
 				"example.org/acme/services/payments/enqueue",
 			},
 		},
@@ -139,11 +118,8 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/jackc/pgx/v5"},
 			forbidMods: []string{"github.com/riverqueue/", "github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
-				"example.org/acme/internal/platform/providerhttp",
 				"example.org/acme/internal/platform/inbox/runner",
-				"example.org/acme/services/payments/httpprovider",
 				"example.org/acme/services/payments/worker",
-				"example.org/acme/services/payments/recover",
 				"example.org/acme/services/payments/enqueue",
 			},
 		},
@@ -153,11 +129,8 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/nats-io/nats.go"},
 			forbidMods: []string{"github.com/riverqueue/", "github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
-				"example.org/acme/internal/platform/providerhttp",
 				"example.org/acme/internal/platform/inbox/runner",
-				"example.org/acme/services/payments/httpprovider",
 				"example.org/acme/services/payments/worker",
-				"example.org/acme/services/payments/recover",
 				"example.org/acme/services/payments/enqueue",
 			},
 		},
@@ -172,7 +145,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		applied string
 	}{
 		{owner: "inventory", applied: "applied=2"},
-		{owner: "payments", applied: "applied=6"},
+		{owner: "payments", applied: "applied=2"},
 	} {
 		cluster.Prepare(t, tc.owner, "app,worker")
 		cfg := cluster.Config(tc.owner + "_migrator")

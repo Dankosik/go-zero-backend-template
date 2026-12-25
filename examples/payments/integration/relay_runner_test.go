@@ -30,7 +30,6 @@ import (
 	paymentsevents "example.com/backend/examples/payments/events"
 	"example.com/backend/examples/payments/events/outcome"
 	payrelay "example.com/backend/examples/payments/events/worker"
-	"example.com/backend/examples/payments/provider"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/inbox/runner"
 	"example.com/backend/internal/platform/jetstream"
@@ -107,7 +106,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	tenant := uuid.NewV7()
 	buyerPrincipal := uuid.NewV7()
 
-	recordSettledOutcome := func(t *testing.T, resID, orderID uuid.UUID, status provider.ChargeStatus, declineCode string) (paymentID, eventID string, pubJobID int64) {
+	recordSettledOutcome := func(t *testing.T, resID, orderID uuid.UUID, status payworker.ChargeStatus, declineCode string) (paymentID, eventID string, pubJobID int64) {
 		t.Helper()
 		subCtx := t.Context()
 		paymentID = uuid.NewV7().String()
@@ -122,7 +121,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 			DecidedAt:     time.Now().UTC(),
 		}
 		var provName, provCharge, declCode *string
-		if status == provider.StatusSucceeded {
+		if status == payworker.StatusSucceeded {
 			o.ProviderName = "simpay"
 			o.ProviderChargeID = "chg_" + paymentID[:8]
 			o.EvidenceSource = payworker.EvidenceProviderDirect
@@ -209,7 +208,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 		check(t, err)
 
 		r0, o0 := seedReservation(t)
-		_, _, pubJobID := recordSettledOutcome(t, r0, o0, provider.StatusSucceeded, "")
+		_, _, pubJobID := recordSettledOutcome(t, r0, o0, payworker.StatusSucceeded, "")
 
 		relayProc := probe.StartProcess(t, probe.ProcessConfig{
 			Env:       []string{},
@@ -255,7 +254,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 					brk.Restart(t)
 				}
 			}()
-			_, eventID, jobID := recordSettledOutcome(t, r1, o1, provider.StatusSucceeded, "")
+			_, eventID, jobID := recordSettledOutcome(t, r1, o1, payworker.StatusSucceeded, "")
 			downCfg := relay.Config{
 				Postgres:  cluster.Config("payments_worker"),
 				JetStream: brk.Config(broker.Publisher),
@@ -294,7 +293,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 
 		t.Run("lost_publish_confirmation_retried_with_same_event_and_one_effect", func(t *testing.T) {
 			subCtx := t.Context()
-			_, eventID, jobID := recordSettledOutcome(t, r2, o2, provider.StatusSucceeded, "")
+			_, eventID, jobID := recordSettledOutcome(t, r2, o2, payworker.StatusSucceeded, "")
 			var original outbox.PublishEventV1
 			check(t, payAdmin.QueryRow(subCtx, `SELECT args FROM app.river_job WHERE id=$1`, jobID).Scan(&original))
 			wantMsg, err := original.Message()
@@ -377,7 +376,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 				_, _ = provClient.JS.UpdateStream(restoreCtx, streamCfg)
 			})
 
-			_, eventID, jobID := recordSettledOutcome(t, r3, o3, provider.StatusDeclined, "card_declined")
+			_, eventID, jobID := recordSettledOutcome(t, r3, o3, payworker.StatusDeclined, "card_declined")
 			var original outbox.PublishEventV1
 			check(t, payAdmin.QueryRow(subCtx, `SELECT args FROM app.river_job WHERE id=$1`, jobID).Scan(&original))
 			wantMsg, err := original.Message()

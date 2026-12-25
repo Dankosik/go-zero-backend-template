@@ -14,11 +14,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -31,7 +33,6 @@ import (
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/adoptiontest"
-	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
@@ -51,7 +52,7 @@ func TestBookingAdoption(t *testing.T) {
 	rewriteProduct(t, dir, bookingMove)
 
 	run(t, dir, "go", "mod", "tidy")
-	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2")
+	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2", "github.com/resend/resend-go/v4", "github.com/wneessen/go-mail")
 	run(t, dir, "go", "mod", "verify")
 	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./..."},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + bookingProductApp, Test: "TestCountHandlerFailsClosedAndSkips503OnCancel"},
@@ -140,6 +141,8 @@ func TestBookingAdoption(t *testing.T) {
 	rootGoMod := filepath.Join(root, "go.mod")
 	riverVer := requiredModuleVersion(t, rootGoMod, "github.com/riverqueue/river")
 	riverDriverVer := requiredModuleVersion(t, rootGoMod, "github.com/riverqueue/river/riverdriver/riverpgxv5")
+	resendVer := requiredModuleVersion(t, rootGoMod, "github.com/resend/resend-go/v4")
+	smtpVer := requiredModuleVersion(t, rootGoMod, "github.com/wneessen/go-mail")
 	const productExclusion = "github.com/riverqueue/river@v0.0.1"
 	run(t, dir, "go", "mod", "edit", "-exclude="+productExclusion)
 	copyBookingJobs(t, root, dir)
@@ -151,6 +154,8 @@ func TestBookingAdoption(t *testing.T) {
 	run(t, dir, "go", "get",
 		"github.com/riverqueue/river@"+riverVer,
 		"github.com/riverqueue/river/riverdriver/riverpgxv5@"+riverDriverVer,
+		"github.com/resend/resend-go/v4@"+resendVer,
+		"github.com/wneessen/go-mail@"+smtpVer,
 	)
 	run(t, dir, "go", "mod", "tidy")
 	run(t, dir, "go", "mod", "verify")
@@ -161,8 +166,10 @@ func TestBookingAdoption(t *testing.T) {
 		t.Fatal("adding Jobs removed the product's module exclusion")
 	}
 
-	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./internal/platform/jobs/...", "./internal/platform/mail/...", "./internal/platform/providerhttp/...", "./" + bookingProductApp + "/jobs/..."},
-		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/providerhttp", Test: "TestParseHTTPSBaseURLAndNewClientValidation"},
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./internal/platform/jobs/...", "./internal/platform/mail/...", "./" + bookingProductApp + "/jobs/..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/mail/worker", Test: "TestWorkerValidation"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/mail/resend", Test: "TestConfigValidationAndRedaction"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/mail/smtp", Test: "TestConfigValidationAndRedaction"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + bookingProductApp + "/jobs/prepare", Test: "TestBookingConfirmationTemplateV1"},
 	)
 
@@ -173,9 +180,9 @@ func TestBookingAdoption(t *testing.T) {
 			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
 				"example.org/acme/internal/platform/mail/resend",
+				"example.org/acme/internal/platform/mail/smtp",
 				"example.org/acme/internal/platform/mail/worker",
 				"example.org/acme/internal/platform/mail/template",
-				"example.org/acme/internal/platform/providerhttp",
 			},
 		},
 		{
@@ -230,7 +237,7 @@ func TestBookingAdoption(t *testing.T) {
 	workerCtx, workerCancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer workerCancel()
 
-	mailSrv := mailtest.Start(t)
+	mailSrv := startAdoptedResendStub(t)
 	workerCfgFile := filepath.Join(tlsDir, "worker.yaml")
 	workerCfg, err := yaml.Marshal(struct {
 		Postgres postgres.Config `yaml:"Postgres"`
@@ -244,12 +251,12 @@ func TestBookingAdoption(t *testing.T) {
 			CAFile:       appCfg.CAFile,
 			MaxConns:     8,
 		},
-		Mail: mailSrv.Config("Booking <no-reply@example.test>"),
+		Mail: mailSrv.config("Booking <no-reply@example.test>"),
 	})
 	check(t, err)
 	write(t, workerCfgFile, workerCfg)
 
-	workerForbidden := []string{probe.Marker, workerPass, mailSrv.CurrentAPIKey(), "employee@example.test"}
+	workerForbidden := []string{probe.Marker, workerPass, mailSrv.apiKey, "employee@example.test"}
 	workerProc := startHostProc(t, hostProcConfig{
 		env:       cleanPGEnv(os.Environ()),
 		forbidden: workerForbidden,
@@ -266,7 +273,7 @@ func TestBookingAdoption(t *testing.T) {
 		var id string
 		var ok bool
 		err := admin.QueryRow(pollCtx, `SELECT d.delivery_id::text,
-			d.status='accepted' AND d.provider_name='resend' AND d.accepted_at IS NOT NULL
+			d.status='sent' AND d.provider_name='resend' AND d.provider_message_id IS NOT NULL
 			AND d.finalized_at IS NOT NULL AND j.state='completed'
 			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 			WHERE d.source_id=$1`, idR2).Scan(&id, &ok)
@@ -286,11 +293,86 @@ func TestBookingAdoption(t *testing.T) {
 	stopHostProc(t, workerProc, "jobs-worker", workerForbidden...)
 	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = 'booking_worker'")
 
-	stored, found := mailSrv.ByKey(deliveryID)
-	if !found || len(mailSrv.Accepted()) != 1 || stored.To[0] != "employee@example.test" ||
+	stored, found, count := mailSrv.byKey(deliveryID)
+	if !found || count != 1 || len(stored.To) != 1 || stored.To[0] != "employee@example.test" ||
 		stored.Subject != "Booking confirmed: west / R2" || !strings.Contains(stored.Text, idR2) {
-		t.Fatalf("unexpected delivered booking email: found=%v count=%d stored=%+v", found, len(mailSrv.Accepted()), stored)
+		t.Fatalf("unexpected delivered booking email: found=%v count=%d stored=%+v", found, count, stored)
 	}
+}
+
+type adoptedResendPayload struct {
+	To      []string `json:"to"`
+	Subject string   `json:"subject"`
+	Text    string   `json:"text"`
+}
+
+type adoptedResendStub struct {
+	server  *httptest.Server
+	apiKey  string
+	keyFile string
+	caFile  string
+
+	mu       sync.Mutex
+	accepted map[string]adoptedResendPayload
+}
+
+func startAdoptedResendStub(t *testing.T) *adoptedResendStub {
+	t.Helper()
+	s := &adoptedResendStub{
+		apiKey:   string(probe.Password()),
+		accepted: map[string]adoptedResendPayload{},
+	}
+	s.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/emails" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+s.apiKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		if key == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var payload adoptedResendPayload
+		if err := json.UnmarshalRead(r.Body, &payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		if _, exists := s.accepted[key]; !exists {
+			s.accepted[key] = payload
+		}
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"adopt-booking-1"}`)
+	}))
+	t.Cleanup(s.server.Close)
+	dir := t.TempDir()
+	s.keyFile = filepath.Join(dir, "resend_api_key")
+	s.caFile = filepath.Join(dir, "resend_ca.pem")
+	write(t, s.keyFile, []byte(s.apiKey+"\n"))
+	write(t, s.caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.server.Certificate().Raw}))
+	return s
+}
+
+func (s *adoptedResendStub) config(from string) resend.Config {
+	return resend.Config{
+		BaseURL:              s.server.URL,
+		APIKeyFile:           s.keyFile,
+		CAFile:               s.caFile,
+		From:                 from,
+		RequestTimeoutMillis: 2000,
+	}
+}
+
+func (s *adoptedResendStub) byKey(key string) (adoptedResendPayload, bool, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.accepted[key]
+	return p, ok, len(s.accepted)
 }
 
 func copyBookingBase(t *testing.T, root, dir string) {
@@ -313,7 +395,7 @@ func copyBookingBase(t *testing.T, root, dir string) {
 
 func copyBookingJobs(t *testing.T, root, dir string) {
 	t.Helper()
-	for _, pkg := range []string{"jobs", "mail", "providerhttp", "recovery"} {
+	for _, pkg := range []string{"jobs", "mail"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, "jobs"), os.DirFS(filepath.Join(root, "examples", "booking", "jobs"))))

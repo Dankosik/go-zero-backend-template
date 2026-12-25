@@ -41,7 +41,6 @@ import (
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/broker"
-	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
@@ -82,14 +81,14 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 		}
 		check(t, inbox.Process(ctx, pool, d, apply))
 
-		mailSrv := mailtest.Start(t)
-		resendClient := newResendClient(t, mailSrv.Config("Invitations <no-reply@example.test>"))
+		mailSrv := startResendStub(t)
+		resendClient := newResendClient(t, mailSrv.config("Invitations <no-reply@example.test>"))
 
 		completeAndClean := func() {
 			reg := jobs.NewRegistry()
 			reg.SetStopBudget(mailworker.DefaultSoftStop, mailworker.DefaultDrain)
 			jobs.Register(reg, mailenqueue.Queue, 1, &mailworker.Worker{
-				Pool: pool, Transport: resendClient, SendTimeout: 2 * time.Second,
+				Pool: pool, Sender: resendClient, SendTimeout: 2 * time.Second,
 				PrepareTx: func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
 					return mailworker.Ready("race@example.test", mailtemplate.Rendered{
 						Subject: "Invitation", Text: "Hello", HTML: "<p>Hello</p>",
@@ -99,7 +98,7 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 			done, errFn, stopRun := startBackground(t, ctx, func(runCtx context.Context) error {
 				return jobs.Run(runCtx, pool, reg)
 			})
-			awaitSQLOrDone(t, ctx, admin, done, errFn, 15*time.Second, 25*time.Millisecond, `SELECT d.status='accepted' AND j.state='completed'
+			awaitSQLOrDone(t, ctx, admin, done, errFn, 15*time.Second, 25*time.Millisecond, `SELECT d.status='sent' AND j.state='completed'
 				FROM app.mail_deliveries d JOIN app.river_job j ON j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
 				WHERE d.source_id=$1`, invID)
 			check(t, stopRun())
@@ -137,8 +136,8 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 		if !triggered || deliveryQueries != 1 {
 			t.Fatalf("expected single combined delivery+job query after trigger: triggered=%v queries=%d", triggered, deliveryQueries)
 		}
-		if mailSrv.Calls() != 1 {
-			t.Fatalf("expected 1 provider call, got %d", mailSrv.Calls())
+		if mailSrv.callsTotal() != 1 {
+			t.Fatalf("expected 1 provider call, got %d", mailSrv.callsTotal())
 		}
 	})
 
@@ -210,7 +209,7 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 type eventMailRecoverySuite struct {
 	cluster        *pgtest.Cluster
 	brokerSrv      *broker.Server
-	mailSrv        *mailtest.Server
+	mailSrv        *resendStub
 	invAdmin       *pgx.Conn
 	mailAdmin      *pgx.Conn
 	invAppPool     *pgxpool.Pool
@@ -280,8 +279,8 @@ func newEventMailRecoverySuite(t *testing.T) *eventMailRecoverySuite {
 		return rpcclient.Ready(readyCtx, workerConn)
 	})
 
-	mailSrv := mailtest.Start(t)
-	resendClient := newResendClient(t, mailSrv.Config("Invitations <no-reply@example.test>"))
+	mailSrv := startResendStub(t)
+	resendClient := newResendClient(t, mailSrv.config("Invitations <no-reply@example.test>"))
 	enqueueEvent, err := producer.New()
 	check(t, err)
 
@@ -488,7 +487,7 @@ func (s *eventMailRecoverySuite) testLostFinalDeliveryCaptureAndRedrive(t *testi
 	check(t, alerts.Purge(ctx))
 	expect(t, s.mailAdmin, `SELECT NOT EXISTS(TABLE app.inbox) AND NOT EXISTS(TABLE app.mail_deliveries) AND NOT EXISTS(TABLE app.inbox_quarantine)`)
 
-	callsBefore := s.mailSrv.Calls()
+	callsBefore := s.mailSrv.callsTotal()
 	detected := s.runReconcile(t, s.reconcileCfg, "-window", "1ms")
 	if detected.Captured != 1 || detected.Pending != 0 || detected.Advisories != 0 || !detected.AdvisoriesAvailable || detected.OpenRanges != 0 {
 		t.Fatalf("unexpected lost-final capture report: %+v", detected)
@@ -502,8 +501,8 @@ func (s *eventMailRecoverySuite) testLostFinalDeliveryCaptureAndRedrive(t *testi
 	check(t, s.mailAdmin.QueryRow(ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
 		WHERE logical_consumer=$1 AND stream_generation='g1' AND stream_sequence=$2 AND failure_code='missing'`,
 		mailsub.LogicalConsumer, seq1).Scan(&case1))
-	if s.mailSrv.Calls() != callsBefore {
-		t.Fatalf("reconcile scan contacted mail provider (%d calls)", s.mailSrv.Calls()-callsBefore)
+	if s.mailSrv.callsTotal() != callsBefore {
+		t.Fatalf("reconcile scan contacted mail provider (%d calls)", s.mailSrv.callsTotal()-callsBefore)
 	}
 
 	rep1, _, err := s.runRedrive(ctx, redrive.Approval{
@@ -515,14 +514,14 @@ func (s *eventMailRecoverySuite) testLostFinalDeliveryCaptureAndRedrive(t *testi
 		t.Fatalf("unexpected redrive report for lost final delivery: %+v", rep1)
 	}
 	expect(t, s.mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
-		AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$2 AND status='pending' AND attempt_count=0 AND uncertain_since IS NULL)
+		AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$2 AND status='pending' AND attempt_count=0)
 		AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND state='available')`, evt1, inv1)
 
-	s.runMailWorkerUntil(t, `SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE source_id=$1`, inv1)
+	s.runMailWorkerUntil(t, `SELECT status='sent' AND attempt_count=1 FROM app.mail_deliveries WHERE source_id=$1`, inv1)
 	var del1 string
 	check(t, s.mailAdmin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", inv1).Scan(&del1))
-	if sent, ok := s.mailSrv.ByKey(del1); !ok || len(sent.To) != 1 || sent.To[0] != firstEmail || s.mailSrv.Calls() != callsBefore+1 {
-		t.Fatalf("unexpected delivered email after redrive: ok=%v msg=%+v calls=%d", ok, sent, s.mailSrv.Calls())
+	if sent, ok := s.mailSrv.byKey(del1); !ok || len(sent.To) != 1 || sent.To[0] != firstEmail || s.mailSrv.callsTotal() != callsBefore+1 {
+		t.Fatalf("unexpected delivered email after redrive: ok=%v msg=%+v calls=%d", ok, sent, s.mailSrv.callsTotal())
 	}
 
 	repeatScan := s.runReconcile(t, s.reconcileCfg, "-window", "1ms")
@@ -535,8 +534,8 @@ func (s *eventMailRecoverySuite) testLostFinalDeliveryCaptureAndRedrive(t *testi
 	}); err == nil {
 		t.Fatal("second redrive on already resolved case succeeded")
 	}
-	if s.mailSrv.Calls() != callsBefore+1 {
-		t.Fatalf("repeat scan/redrive caused extra email sends: %d", s.mailSrv.Calls()-callsBefore)
+	if s.mailSrv.callsTotal() != callsBefore+1 {
+		t.Fatalf("repeat scan/redrive caused extra email sends: %d", s.mailSrv.callsTotal()-callsBefore)
 	}
 }
 
@@ -595,7 +594,7 @@ func (s *eventMailRecoverySuite) testAdvisoryRaceAndUncertainDuplicateGuard(t *t
 		t.Fatalf("concurrent delivery vs redrive failed: ordinaryErr=%v redriveErr=%v report=%+v", ordinaryErr, redriveErr, raceReport)
 	}
 	expect(t, s.mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
-		AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$2 AND status='pending' AND attempt_count=0 AND uncertain_since IS NULL)
+		AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$2 AND status='pending' AND attempt_count=0)
 		AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND args @> jsonb_build_object('delivery_id', (SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$2)))`,
 		evt2, inv2)
 
@@ -604,15 +603,15 @@ func (s *eventMailRecoverySuite) testAdvisoryRaceAndUncertainDuplicateGuard(t *t
 	_, err = s.mailAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=1
 		WHERE queue='mail' AND args @> jsonb_build_object('delivery_id', $1::text)`, del2)
 	check(t, err)
-	callsBeforeDrop := s.mailSrv.Calls()
-	s.mailSrv.QueueFor(del2, mailtest.Action{DropAfterAccept: true})
-	s.runMailWorkerUntil(t, `SELECT d.status='uncertain' AND d.attempt_count=1 AND d.uncertain_since IS NOT NULL
+	callsBeforeDrop := s.mailSrv.callsTotal()
+	s.mailSrv.queue(del2, stubMailAction{dropAfterAccept: true})
+	s.runMailWorkerUntil(t, `SELECT d.status='pending' AND d.attempt_count=1 AND d.last_error_code='mail_retryable'
 		AND j.state='discarded' AND j.attempt=1 FROM app.mail_deliveries d
 		JOIN app.river_job j ON j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
 		WHERE d.delivery_id=$1`, del2)
-	callsAfterUncertain := s.mailSrv.Calls()
-	if sent, ok := s.mailSrv.ByKey(del2); !ok || len(sent.To) != 1 || sent.To[0] != secondEmail || callsAfterUncertain != callsBeforeDrop+1 {
-		t.Fatalf("lost response should leave one accepted mail for invitation, calls=%d", callsAfterUncertain)
+	callsAfterDrop := s.mailSrv.callsTotal()
+	if sent, ok := s.mailSrv.byKey(del2); !ok || len(sent.To) != 1 || sent.To[0] != secondEmail || callsAfterDrop != callsBeforeDrop+1 {
+		t.Fatalf("lost response should leave one accepted mail for invitation, calls=%d", callsAfterDrop)
 	}
 
 	var origSendBy time.Time
@@ -632,19 +631,19 @@ func (s *eventMailRecoverySuite) testAdvisoryRaceAndUncertainDuplicateGuard(t *t
 		WHERE logical_consumer=$1 AND stream_generation='g1' AND stream_sequence=99`, mailsub.LogicalConsumer).Scan(&dupCase))
 	dupRep, _, err := s.runRedrive(ctx, redrive.Approval{
 		ID: uuid.NewV7().String(), Actor: "ops-mail", Consumer: mailsub.LogicalConsumer,
-		CaseID: dupCase, Action: redrive.ActionRedrive, Reason: "redrive duplicate event while mail is uncertain", Budget: 1,
+		CaseID: dupCase, Action: redrive.ActionRedrive, Reason: "redrive duplicate event while mail is pending", Budget: 1,
 	})
 	check(t, err)
 	if dupRep.State != redrive.StateResolvedRedriven || dupRep.EventID != dupEvt2.String() {
 		t.Fatalf("unexpected duplicate redrive report: %+v", dupRep)
 	}
 	expect(t, s.mailAdmin, `SELECT count(*)=1 FROM app.inbox WHERE event_id=$1`, dupEvt2.String())
-	expect(t, s.mailAdmin, `SELECT count(*)=1 AND bool_and(delivery_id=$1 AND send_by=$2 AND status='uncertain'
-		AND attempt_count=1 AND uncertain_since IS NOT NULL) FROM app.mail_deliveries WHERE source_id=$3`,
+	expect(t, s.mailAdmin, `SELECT count(*)=1 AND bool_and(delivery_id=$1 AND send_by=$2 AND status='pending'
+		AND attempt_count=1 AND last_error_code='mail_retryable') FROM app.mail_deliveries WHERE source_id=$3`,
 		del2, origSendBy, inv2)
 	expect(t, s.mailAdmin, `SELECT count(*)=1 AND bool_and(state='discarded' AND attempt=1) FROM app.river_job WHERE queue='mail'
 		AND args @> jsonb_build_object('delivery_id', $1::text)`, del2)
-	if s.mailSrv.Calls() != callsAfterUncertain {
-		t.Fatalf("replay or redrive resumed uncertain mail: calls=%d want %d", s.mailSrv.Calls(), callsAfterUncertain)
+	if s.mailSrv.callsTotal() != callsAfterDrop {
+		t.Fatalf("replay or redrive resumed mail: calls=%d want %d", s.mailSrv.callsTotal(), callsAfterDrop)
 	}
 }

@@ -42,80 +42,16 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 		pkg         string
 		denied      string
 		unavailable string
-		usesFile    bool
-		makeConfig  func(t *testing.T, addr, approvalPath string) map[string]any
-		makeApprove func() map[string]any
+		makeConfig  func(t *testing.T, addr string) map[string]any
 	}
 
 	targets := []target{
-		{
-			name:        "mail-recover",
-			pkg:         "./examples/booking/jobs/cmd/mail-recover",
-			denied:      "mail_recovery_denied",
-			unavailable: "mail_recovery_unavailable",
-			usesFile:    true,
-			makeConfig: func(t *testing.T, addr, approvalPath string) map[string]any {
-				t.Helper()
-				return map[string]any{
-					"Postgres": map[string]any{
-						"Address":      addr,
-						"Database":     "booking",
-						"User":         "booking_worker",
-						"PasswordFile": passPath,
-						"CAFile":       caPath,
-						"MaxConns":     2,
-					},
-					"Operator":     "ops-booking",
-					"ApprovalFile": approvalPath,
-				}
-			},
-			makeApprove: func() map[string]any {
-				return map[string]any{
-					"decision_id": "10000000-0000-4000-8000-000000000001",
-					"delivery_id": "20000000-0000-4000-8000-000000000002",
-					"action":      "inspect",
-					"actor":       "ops-booking",
-					"reason":      approvalMarker,
-				}
-			},
-		},
-		{
-			name:        "payment-recover",
-			pkg:         "./examples/payments/cmd/payment-recover",
-			denied:      "payment_recovery_denied",
-			unavailable: "payment_recovery_unavailable",
-			usesFile:    true,
-			makeConfig: func(t *testing.T, addr, approvalPath string) map[string]any {
-				t.Helper()
-				return map[string]any{
-					"Postgres": map[string]any{
-						"Address":      addr,
-						"Database":     "payments",
-						"User":         "payments_worker",
-						"PasswordFile": passPath,
-						"CAFile":       caPath,
-						"MaxConns":     2,
-					},
-					"Operator":     "ops-pay",
-					"ApprovalFile": approvalPath,
-				}
-			},
-			makeApprove: func() map[string]any {
-				return map[string]any{
-					"decision_id": "10000000-0000-7000-8000-0000000000aa",
-					"payment_id":  "20000000-0000-7000-8000-0000000000bb",
-					"action":      "inspect",
-					"actor":       "ops-pay",
-					"reason":      approvalMarker,
-				}
-			},
-		},
 		{
 			name:        "audit-redrive",
 			pkg:         "./examples/messaging/audit/cmd/audit-redrive",
 			denied:      "recovery_denied",
 			unavailable: "recovery_unavailable",
-			makeConfig: func(t *testing.T, addr, _ string) map[string]any {
+			makeConfig: func(t *testing.T, addr string) map[string]any {
 				t.Helper()
 				return map[string]any{
 					"Postgres": map[string]any{
@@ -198,11 +134,7 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 					}
 				}()
 
-				var approvalPath string
-				if tc.usesFile {
-					approvalPath = writeRecoveryJSON(t, filepath.Join(t.TempDir(), "approval.json"), tc.makeApprove(), 0o600)
-				}
-				cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, ln.Addr().String(), approvalPath), 0o600)
+				cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, ln.Addr().String()), 0o600)
 
 				proc := probe.StartProcess(t, probe.ProcessConfig{
 					Env:       []string{},

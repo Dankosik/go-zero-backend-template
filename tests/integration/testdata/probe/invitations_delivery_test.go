@@ -8,9 +8,8 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
-
-	"example.com/backend/tests/fixtures/mailtest"
 )
 
 func TestInvitationEnqueueFailure(t *testing.T) {
@@ -49,8 +48,34 @@ func TestInvitationMailProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	srv := mailtest.New(expectedKey, "")
-	srv.SetNextID(func(seq int) string { return fmt.Sprintf("adopt-msg-%d", seq) })
+	var (
+		mu   sync.Mutex
+		keys = map[string]string{}
+	)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/emails" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+expectedKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		if key == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		id, ok := keys[key]
+		if !ok {
+			id = fmt.Sprintf("adopt-msg-%d", len(keys)+1)
+			keys[key] = id
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
+	})
 	t.Log("mail ready")
-	t.Fatal(http.ServeTLS(listener, srv, "/mail/server.crt", "/mail/server.key"))
+	t.Fatal(http.ServeTLS(listener, handler, "/mail/server.crt", "/mail/server.key"))
 }

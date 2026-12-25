@@ -15,10 +15,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
@@ -98,23 +99,6 @@ func openWorkerPool(t *testing.T, owner string, cfg postgres.Config) *pgxpool.Po
 	return pool
 }
 
-func openGatedPool(t *testing.T, cluster *pgtest.Cluster, role, owner string, worker bool, tracer pgx.QueryTracer) (*pgtest.Gate, *pgxpool.Pool) {
-	t.Helper()
-	gate := cluster.Gate(t, role)
-	var basePool *pgxpool.Pool
-	if worker {
-		basePool = openWorkerPool(t, owner, gate.Config)
-	} else {
-		basePool = openPool(t, owner, gate.Config)
-	}
-	tracedCfg := basePool.Config()
-	tracedCfg.ConnConfig.Tracer = tracer
-	tracedPool, err := pgxpool.NewWithConfig(t.Context(), tracedCfg)
-	check(t, err)
-	t.Cleanup(tracedPool.Close)
-	return gate, tracedPool
-}
-
 func newResendClient(t *testing.T, cfg resend.Config) *resend.Client {
 	t.Helper()
 	client, err := resend.New(cfg)
@@ -149,18 +133,6 @@ func buildBinary(t *testing.T, dir, name, pkg string) string {
 		t.Fatalf("build %s: %v\n%s", pkg, err, out)
 	}
 	return outPath
-}
-
-func startTLSStub(t *testing.T, apiKey string, handler http.Handler) (string, string, string) {
-	t.Helper()
-	srv := httptest.NewTestServer(t, handler)
-	srv.StartTLS()
-	dir := t.TempDir()
-	caPath := filepath.Join(dir, "ca.crt")
-	keyPath := filepath.Join(dir, "api.key")
-	check(t, os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
-	check(t, os.WriteFile(keyPath, []byte(apiKey+"\n"), 0o600))
-	return srv.URL, caPath, keyPath
 }
 
 func startBackground(t *testing.T, ctx context.Context, fn func(context.Context) error) (<-chan struct{}, func() error, func() error) {
@@ -251,45 +223,6 @@ func awaitCondOrDone(t *testing.T, ctx context.Context, desc string, done <-chan
 	}
 }
 
-type commitTracer struct {
-	onCommit func()
-	once     sync.Once
-}
-
-func (c *commitTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if strings.EqualFold(data.SQL, "commit") && c.onCommit != nil {
-		c.once.Do(c.onCommit)
-	}
-	return ctx
-}
-
-func (*commitTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
-
-type queryHook struct {
-	startMatch string
-	endMatch   string
-	startOnce  sync.Once
-	endOnce    sync.Once
-	onStart    func()
-	onEnd      func()
-}
-
-func (h *queryHook) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
-	if h.startMatch != "" && strings.Contains(q.SQL, h.startMatch) && h.onStart != nil {
-		h.startOnce.Do(h.onStart)
-	}
-	if h.endMatch != "" && strings.Contains(q.SQL, h.endMatch) {
-		return context.WithValue(ctx, h, true)
-	}
-	return ctx
-}
-
-func (h *queryHook) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryEndData) {
-	if ctx.Value(h) == true && q.Err == nil && h.onEnd != nil {
-		h.endOnce.Do(h.onEnd)
-	}
-}
-
 type testDB struct {
 	Cluster    *pgtest.Cluster
 	App, Admin *pgxpool.Pool
@@ -367,4 +300,135 @@ func createInvitationWithMail(t *testing.T, enqueueCtx context.Context, appPool 
 	var deliveryID string
 	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&deliveryID))
 	return deliveryID
+}
+
+type sentMail struct {
+	ID      string
+	To      []string          `json:"to"`
+	Subject string            `json:"subject"`
+	Text    string            `json:"text"`
+	HTML    string            `json:"html"`
+	Headers map[string]string `json:"headers"`
+}
+
+type stubMailAction struct {
+	dropAfterAccept bool
+	status          int
+	errorName       string
+	retryAfter      string
+	invalidJSON200  bool
+}
+
+type resendStub struct {
+	srv      *httptest.Server
+	caPath   string
+	keyPath  string
+	apiKey   string
+	total    atomic.Int64
+	mu       sync.Mutex
+	calls    map[string]int
+	actions  map[string][]stubMailAction
+	accepted map[string]sentMail
+}
+
+func startResendStub(t *testing.T) *resendStub {
+	t.Helper()
+	st := &resendStub{
+		apiKey:   "re_invitations_test_key",
+		calls:    make(map[string]int),
+		actions:  make(map[string][]stubMailAction),
+		accepted: make(map[string]sentMail),
+	}
+	st.srv = httptest.NewTLSServer(http.HandlerFunc(st.handle))
+	t.Cleanup(st.srv.Close)
+	dir := t.TempDir()
+	st.caPath = filepath.Join(dir, "ca.crt")
+	st.keyPath = filepath.Join(dir, "api.key")
+	check(t, os.WriteFile(st.caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: st.srv.Certificate().Raw}), 0o600))
+	check(t, os.WriteFile(st.keyPath, []byte(st.apiKey+"\n"), 0o600))
+	return st
+}
+
+func (s *resendStub) config(from string) resend.Config {
+	return resend.Config{
+		BaseURL:              s.srv.URL,
+		APIKeyFile:           s.keyPath,
+		CAFile:               s.caPath,
+		From:                 from,
+		RequestTimeoutMillis: 2000,
+	}
+}
+
+func (s *resendStub) queue(key string, acts ...stubMailAction) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.actions[key] = append(s.actions[key], acts...)
+}
+
+func (s *resendStub) byKey(key string) (sentMail, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.accepted[key]
+	return m, ok
+}
+
+func (s *resendStub) callsTotal() int64 { return s.total.Load() }
+
+func (s *resendStub) callsFor(key string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[key]
+}
+
+func (s *resendStub) handle(w http.ResponseWriter, r *http.Request) {
+	s.total.Add(1)
+	if r.Method != http.MethodPost || r.URL.Path != "/emails" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
+	var msg sentMail
+	if err := json.UnmarshalRead(r.Body, &msg); err != nil || key == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	s.calls[key]++
+	var act stubMailAction
+	if q := s.actions[key]; len(q) > 0 {
+		act = q[0]
+		s.actions[key] = q[1:]
+	}
+	if act.status != 0 {
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if act.retryAfter != "" {
+			w.Header().Set("Retry-After", act.retryAfter)
+		}
+		w.WriteHeader(act.status)
+		_, _ = fmt.Fprintf(w, `{"name":%q,"message":"stub error"}`, act.errorName)
+		return
+	}
+	stored, exists := s.accepted[key]
+	if !exists {
+		msg.ID = "re_" + uuid.NewV7().String()
+		s.accepted[key] = msg
+		stored = msg
+	}
+	s.mu.Unlock()
+	if act.dropAfterAccept {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+	}
+	if act.invalidJSON200 {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprintf(w, `{"id":%q}`, stored.ID)
 }
