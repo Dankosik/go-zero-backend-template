@@ -21,7 +21,7 @@ type ServiceContext struct {
 	conn   *grpc.ClientConn
 }
 
-func New(config local.Config, remote local.Peer, db postgres.Config) (*ServiceContext, error) {
+func New(parent context.Context, config local.Config, remote local.Peer, db postgres.Config) (*ServiceContext, error) {
 	if err := remote.Validate(config); err != nil {
 		return nil, err
 	}
@@ -29,7 +29,7 @@ func New(config local.Config, remote local.Peer, db postgres.Config) (*ServiceCo
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := local.Startup(3 * time.Second)
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	pool, err := postgres.NewPool(ctx, "orders", db)
 	if err != nil {

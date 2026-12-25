@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -142,7 +143,9 @@ func serveKCBookingRPC(t *testing.T) {
 	}, trust, pool)
 	check(t, err)
 	defer server.Stop()
-	check(t, server.Serve(t.Context()))
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	check(t, server.Serve(runCtx))
 }
 
 func serveKCPortal(t *testing.T) {
@@ -187,7 +190,9 @@ func serveKCPortal(t *testing.T) {
 	}, trust, ex, bookingv1.NewBookingServiceClient(conn))
 	check(t, err)
 	defer server.Routes.Stop()
-	check(t, server.Serve(t.Context()))
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	check(t, server.Serve(runCtx))
 }
 
 type delegationRealm struct {

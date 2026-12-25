@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgerrcode"
@@ -27,7 +29,6 @@ import (
 
 const (
 	startupTimeout           = 5 * time.Second
-	shutdownWait             = 5 * time.Second
 	drainTimeout             = time.Second
 	telemetryShutdownTimeout = 500 * time.Millisecond
 )
@@ -62,7 +63,7 @@ func SingleQueue(maxWorkers int) func(*Worker) *jobs.Registry {
 
 func (r Runner) Main(defaultConfig string) {
 	slog.SetDefault(local.NewLogger(os.Stdout))
-	ctx, stop := local.WorkerContext(shutdownWait)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	var args []string
 	if len(os.Args) > 1 {
 		args = os.Args[1:]

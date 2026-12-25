@@ -88,7 +88,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			name:     "payment-recover",
 			pkg:      "./services/payments/events/cmd/payment-recover",
 			required: []string{"github.com/riverqueue/river"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/nats-io/", "github.com/pressly/goose/v3", "example.org/acme/services/inventory"},
+			forbid:   []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "example.org/acme/services/inventory"},
 		},
 		{
 			name:     "payments-migrate",
@@ -112,13 +112,13 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			name:     "inventory-inbox-redrive",
 			pkg:      "./services/inventory/events/cmd/inbox-redrive",
 			required: []string{"github.com/jackc/pgx/v5"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			forbid:   []string{"github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
 		},
 		{
 			name:     "inventory-inbox-reconcile",
 			pkg:      "./services/inventory/events/cmd/inbox-reconcile",
 			required: []string{"github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			forbid:   []string{"github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
 		},
 	}
 

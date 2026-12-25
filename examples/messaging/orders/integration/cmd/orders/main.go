@@ -10,6 +10,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"example.com/backend/examples/messaging/orders/integration/buyer"
 	"example.com/backend/examples/messaging/orders/internal/handler"
@@ -51,11 +53,14 @@ func main() {
 }
 
 func run(file string) (err error) {
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var c config
 	if err := local.Load(file, &c); err != nil {
 		return err
 	}
-	service, err := svc.New(c.Config, c.Peers.Catalog, c.Postgres)
+	service, err := svc.New(runCtx, c.Config, c.Peers.Catalog, c.Postgres)
 	if err != nil {
 		return err
 	}
@@ -69,8 +74,17 @@ func run(file string) (err error) {
 		slog.Info("orders shutdown", slog.String("phase", "logger_closing"))
 	}()
 	handler.Register(s.Routes, service.Drafts, c.MaxBytes, buyer.Access(os.Getenv("ORDERS_ACCESS_FILE")))
-	if err := s.Serve(context.Background()); err != nil {
-		return err
+	noticeDone := make(chan struct{})
+	stopNotice := context.AfterFunc(runCtx, func() {
+		defer close(noticeDone)
+		slog.Info("orders shutdown", slog.String("phase", "stopping"))
+	})
+	serveErr := s.Serve(runCtx)
+	if !stopNotice() {
+		<-noticeDone
+	}
+	if serveErr != nil {
+		return serveErr
 	}
 	slog.Info("orders shutdown", slog.String("phase", "users_done"))
 	return nil

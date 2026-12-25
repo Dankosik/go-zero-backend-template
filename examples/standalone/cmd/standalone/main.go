@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"example.com/backend/examples/standalone/internal/config"
 	"example.com/backend/examples/standalone/internal/handler"
@@ -36,6 +38,9 @@ func main() {
 }
 
 func run(file string) error {
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var c config.Config
 	if err := local.Load(file, &c); err != nil {
 		return err
@@ -49,5 +54,5 @@ func run(file string) error {
 	}
 	defer s.Routes.Stop()
 	handler.RegisterHandlers(s.Routes, ctx)
-	return s.Serve(context.Background())
+	return s.Serve(runCtx)
 }

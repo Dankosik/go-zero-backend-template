@@ -24,7 +24,6 @@ import (
 
 	"example.com/backend/examples/invitations/internal/app"
 	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/tlsroots"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
@@ -137,7 +136,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			defer gate.Drop()
 			cfg := c
 			cfg.Postgres = gate.Config
-			startup, cancel := local.Startup(tc.budget)
+			startup, cancel := context.WithTimeout(t.Context(), tc.budget)
 			defer cancel()
 			err := app.Run(startup, cfg, nil)
 			gate.Wait(t)

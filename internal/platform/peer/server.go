@@ -12,9 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/proc"
-	"github.com/zeromicro/go-zero/core/service"
-	"github.com/zeromicro/go-zero/core/syncx"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
@@ -40,6 +37,7 @@ import (
 const (
 	maxHeaderBytes       = 8 << 10
 	maxConnectionIdle    = 5 * time.Minute
+	wrapUpWait           = time.Second
 	minForceStopWait     = 500 * time.Millisecond
 	maxConcurrentRPCs    = 1024
 	healthStreamHeadroom = 1
@@ -87,13 +85,16 @@ type Server struct {
 	ready    []func(context.Context) bool
 	options  []grpc.ServerOption
 	unary    []grpc.UnaryServerInterceptor
+	wrapUp   time.Duration
 
 	mu           sync.Mutex
 	started      bool
 	stopped      bool
 	drainAt      time.Time
 	draining     chan struct{}
+	stopSignal   chan struct{}
 	stopDone     chan struct{}
+	serveCtx     atomic.Pointer[context.Context]
 	grpcServer   *grpc.Server
 	healthServer *health.Server
 }
@@ -102,7 +103,7 @@ func NewServer(name string, c local.Config, register func(*grpc.Server), opts ..
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	return newServer(c.Server(), c.Service(name), nil, register, opts)
+	return newServer(c.Server(), name, nil, register, opts)
 }
 
 func NewTLSServer(name string, c local.Server, files TLS, allowedPeers []string, register func(*grpc.Server), opts ...ServerOption) (*Server, error) {
@@ -117,11 +118,11 @@ func NewTLSServer(name string, c local.Server, files TLS, allowedPeers []string,
 	if err != nil {
 		return nil, err
 	}
-	return newServer(c, c.Service(name), peers, register, opts, grpc.Creds(creds))
+	return newServer(c, name, peers, register, opts, grpc.Creds(creds))
 }
 
-func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, register func(*grpc.Server), serverOpts []ServerOption, grpcOpts ...grpc.ServerOption) (*Server, error) {
-	if strings.TrimSpace(conf.Name) == "" || register == nil {
+func newServer(c local.Server, name string, allowedPeers []string, register func(*grpc.Server), serverOpts []ServerOption, grpcOpts ...grpc.ServerOption) (*Server, error) {
+	if strings.TrimSpace(name) == "" || register == nil {
 		return nil, errors.New("RPC service requires a name and a registration function")
 	}
 	var parsed serverOptions
@@ -133,13 +134,9 @@ func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, 
 			return nil, err
 		}
 	}
-	if err := conf.SetUp(); err != nil {
-		return nil, err
-	}
 	local.ConfigureTrace()
 
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
-	draining := make(chan struct{})
 	peers := slices.Clone(allowedPeers)
 
 	opts := make([]grpc.ServerOption, 0, len(grpcOpts)+7)
@@ -160,27 +157,41 @@ func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, 
 		grpc.MaxConcurrentStreams(uint32(min(max(c.MaxConcurrent, 1), maxConcurrentRPCs)+healthStreamHeadroom)),
 	)
 
-	unary := make([]grpc.UnaryServerInterceptor, 0, 1+len(parsed.unary))
-	unary = append(unary, unaryServer(c.MaxConcurrent, timeout, draining, proc.Done(), peers))
-	unary = append(unary, parsed.unary...)
-
-	return &Server{
-		cfg:      c,
-		register: register,
-		ready:    parsed.ready,
-		options:  opts,
-		unary:    unary,
-		draining: draining,
-		stopDone: make(chan struct{}),
-	}, nil
+	s := &Server{
+		cfg:        c,
+		register:   register,
+		ready:      parsed.ready,
+		options:    opts,
+		wrapUp:     wrapUpWait,
+		draining:   make(chan struct{}),
+		stopSignal: make(chan struct{}),
+		stopDone:   make(chan struct{}),
+	}
+	s.unary = make([]grpc.UnaryServerInterceptor, 0, 1+len(parsed.unary))
+	s.unary = append(s.unary, unaryServer(c.MaxConcurrent, timeout, s.isDraining, peers))
+	s.unary = append(s.unary, parsed.unary...)
+	return s, nil
 }
 
-func (s *Server) Serve(startup context.Context) error {
-	return s.serve(startup, func() (net.Listener, error) {
-		lis, err := (&net.ListenConfig{}).Listen(startup, "tcp", s.cfg.ListenOn)
+func (s *Server) isDraining() bool {
+	if s == nil {
+		return false
+	}
+	if isClosed(s.draining) {
+		return true
+	}
+	if ctxPtr := s.serveCtx.Load(); ctxPtr != nil && (*ctxPtr).Err() != nil {
+		return true
+	}
+	return false
+}
+
+func (s *Server) Serve(ctx context.Context) error {
+	return s.serve(ctx, func() (net.Listener, error) {
+		lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.cfg.ListenOn)
 		if err != nil {
-			if startup.Err() != nil {
-				return nil, startup.Err()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 			return nil, ErrListen
 		}
@@ -188,12 +199,12 @@ func (s *Server) Serve(startup context.Context) error {
 	})
 }
 
-func (s *Server) serveWithListener(startup context.Context, lis net.Listener) error {
+func (s *Server) serveWithListener(ctx context.Context, lis net.Listener) error {
 	if lis == nil {
 		return errors.New("RPC server requires a listener")
 	}
 	opened := false
-	err := s.serve(startup, func() (net.Listener, error) {
+	err := s.serve(ctx, func() (net.Listener, error) {
 		opened = true
 		return lis, nil
 	})
@@ -203,14 +214,14 @@ func (s *Server) serveWithListener(startup context.Context, lis net.Listener) er
 	return err
 }
 
-func (s *Server) serve(startup context.Context, open func() (net.Listener, error)) error {
+func (s *Server) serve(ctx context.Context, open func() (net.Listener, error)) error {
 	if s == nil || s.register == nil {
 		return errors.New("RPC server is not initialized")
 	}
-	if startup == nil {
-		return errors.New("RPC server startup requires a context")
+	if ctx == nil {
+		return errors.New("RPC server requires a context")
 	}
-	alreadyStopped, err := s.claimStart(startup)
+	alreadyStopped, err := s.claimStart(ctx)
 	if err != nil {
 		return err
 	}
@@ -222,20 +233,10 @@ func (s *Server) serve(startup context.Context, open func() (net.Listener, error
 		s.markAborted()
 		return err
 	}
-	return s.serveBound(startup, lis)
+	return s.serveBound(ctx, lis)
 }
 
-func startupInterrupt(startup context.Context) error {
-	if err := startup.Err(); err != nil {
-		return err
-	}
-	if isClosed(proc.Done()) {
-		return context.Canceled
-	}
-	return nil
-}
-
-func (s *Server) claimStart(startup context.Context) (alreadyStopped bool, err error) {
+func (s *Server) claimStart(ctx context.Context) (alreadyStopped bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.started {
@@ -245,7 +246,7 @@ func (s *Server) claimStart(startup context.Context) (alreadyStopped bool, err e
 	if s.stopped {
 		return true, nil
 	}
-	if err := startupInterrupt(startup); err != nil {
+	if err := ctx.Err(); err != nil {
 		s.abortLocked()
 		return false, err
 	}
@@ -262,11 +263,12 @@ func (s *Server) abortLocked() {
 	s.beginDrainLocked()
 	if !s.stopped {
 		s.stopped = true
+		close(s.stopSignal)
 		close(s.stopDone)
 	}
 }
 
-func (s *Server) serveBound(startup context.Context, lis net.Listener) error {
+func (s *Server) serveBound(ctx context.Context, lis net.Listener) error {
 	h := health.NewServer()
 
 	opts := make([]grpc.ServerOption, 0, len(s.options)+3)
@@ -279,7 +281,7 @@ func (s *Server) serveBound(startup context.Context, lis net.Listener) error {
 		grpc.ChainStreamInterceptor(disableStream),
 	)
 	g := grpc.NewServer(opts...)
-	healthpb.RegisterHealthServer(g, &readinessHealthServer{base: h, ready: s.ready})
+	healthpb.RegisterHealthServer(g, &readinessHealthServer{base: h, ready: s.ready, draining: s.isDraining})
 	s.register(g)
 
 	s.mu.Lock()
@@ -289,7 +291,7 @@ func (s *Server) serveBound(startup context.Context, lis net.Listener) error {
 		_ = lis.Close()
 		return nil
 	}
-	if err := startupInterrupt(startup); err != nil {
+	if err := ctx.Err(); err != nil {
 		s.abortLocked()
 		s.mu.Unlock()
 		g.Stop()
@@ -300,19 +302,39 @@ func (s *Server) serveBound(startup context.Context, lis net.Listener) error {
 	}
 	s.grpcServer = g
 	s.healthServer = h
+	serveCtx := ctx
+	s.serveCtx.Store(&serveCtx)
 	s.mu.Unlock()
 
-	proc.AddWrapUpListener(s.beginDrain)
-	proc.AddShutdownListener(s.Stop)
+	defer func() { _ = lis.Close() }()
 
-	if err := startupInterrupt(startup); err != nil {
-		_ = lis.Close()
-		s.Stop()
-		return err
-	}
+	serveDone := make(chan struct{})
+	var watcher sync.WaitGroup
+	watcher.Go(func() {
+		select {
+		case <-ctx.Done():
+			s.beginDrain()
+			if s.wrapUp > 0 {
+				timer := time.NewTimer(s.wrapUp)
+				select {
+				case <-timer.C:
+				case <-s.stopSignal:
+					timer.Stop()
+				case <-serveDone:
+					timer.Stop()
+					return
+				}
+			}
+			s.Stop()
+		case <-s.stopSignal:
+		case <-serveDone:
+		}
+	})
 
 	err := g.Serve(lis)
+	close(serveDone)
 	s.Stop()
+	watcher.Wait()
 	if err == nil || errors.Is(err, grpc.ErrServerStopped) {
 		return nil
 	}
@@ -336,6 +358,7 @@ func (s *Server) Stop() {
 		return
 	}
 	s.stopped = true
+	close(s.stopSignal)
 	g := s.grpcServer
 	drainAt := s.drainAt
 	done := s.stopDone
@@ -406,12 +429,16 @@ func disableStream(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHa
 
 type readinessHealthServer struct {
 	healthpb.UnimplementedHealthServer
-	base  *health.Server
-	ready []func(context.Context) bool
+	base     *health.Server
+	ready    []func(context.Context) bool
+	draining func() bool
 }
 
 func (h *readinessHealthServer) Check(ctx context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
 	for _, check := range h.ready {
+		if h.draining != nil && h.draining() {
+			return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_NOT_SERVING}, nil
+		}
 		resp, err := h.base.Check(ctx, req)
 		if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
 			return resp, err
@@ -428,6 +455,9 @@ func (h *readinessHealthServer) Check(ctx context.Context, req *healthpb.HealthC
 	}
 	if ctx.Err() != nil {
 		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	if h.draining != nil && h.draining() {
+		return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_NOT_SERVING}, nil
 	}
 	return h.base.Check(ctx, req)
 }
@@ -579,8 +609,8 @@ func ServiceOnlyInterceptor(allowedPeers, allowedMethods []string) (grpc.UnarySe
 	}, nil
 }
 
-func unaryServer(limit int, timeout time.Duration, draining, procDone <-chan struct{}, allowedPeers []string) grpc.UnaryServerInterceptor {
-	slots := syncx.NewLimit(limit)
+func unaryServer(limit int, timeout time.Duration, isDraining func() bool, allowedPeers []string) grpc.UnaryServerInterceptor {
+	slots := make(chan struct{}, max(limit, 1))
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
 		start := time.Now()
 		method := rpcmeta.ParseFullMethod(info.FullMethod)
@@ -616,15 +646,17 @@ func unaryServer(limit int, timeout time.Duration, draining, procDone <-chan str
 			finishUnary(spanCtx, span, obs)
 		}()
 
-		if isClosed(draining) || isClosed(procDone) {
+		if isDraining != nil && isDraining() {
 			MarkUncommitted(ctx)
 			return nil, status.Error(codes.Unavailable, "shutting down")
 		}
-		if !slots.TryBorrow() {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
 			MarkUncommitted(ctx)
 			return nil, status.Error(codes.ResourceExhausted, "busy")
 		}
-		defer func() { _ = slots.Return() }()
 
 		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > timeout {
 			var cancel context.CancelFunc

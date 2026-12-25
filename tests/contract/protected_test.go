@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,7 +25,6 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/pathvar"
 	"go.opentelemetry.io/otel/trace"
@@ -293,16 +293,17 @@ func TestTermBeforeServing(t *testing.T) {
 		return
 	}
 	c, files := protectedSettings(t)
-	ctx, cancel := local.Startup(3 * time.Second)
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	startup, cancel := context.WithTimeout(runCtx, 3*time.Second)
 	defer cancel()
 	auth := testAuth(func(context.Context) bool { return true }, func(r *http.Request) (*http.Request, error) { return r, nil })
-	s, err := web.NewProtected(ctx, "stopping", c, files, auth, nil)
+	s, err := web.NewProtected(startup, "stopping", c, files, auth, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	cancel()
 	defer s.Routes.Stop()
-	stopped := make(chan struct{})
-	proc.AddShutdownListener(func() { close(stopped) })
 	interrupted := false
 	s.Routes.Use(func(next http.HandlerFunc) http.HandlerFunc {
 		if !interrupted {
@@ -310,11 +311,11 @@ func TestTermBeforeServing(t *testing.T) {
 			if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 				t.Fatal(err)
 			}
-			<-stopped
+			<-runCtx.Done()
 		}
 		return next
 	})
-	if err := s.Serve(ctx); !errors.Is(err, context.Canceled) || !interrupted {
+	if err := s.Serve(runCtx); !errors.Is(err, context.Canceled) || !interrupted {
 		t.Fatal("listener started after shutdown", err)
 	}
 }
@@ -350,12 +351,15 @@ func runProtectedDrainChild(t *testing.T) {
 		ListenOn: listenOn, TimeoutMillis: 1500, ShutdownWaitMillis: 5000, MaxConcurrent: 1, MaxBytes: 256,
 	}
 	files := web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")}
-	startup, cancel := local.Startup(3 * time.Second)
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	startup, cancel := context.WithTimeout(runCtx, 3*time.Second)
 	defer cancel()
 	s, err := web.NewProtected(startup, "protected-drain", srvCfg, files, auth, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	cancel()
 	defer s.Routes.Stop()
 
 	enteredFile := filepath.Join(dir, "entered")
@@ -410,7 +414,7 @@ func runProtectedDrainChild(t *testing.T) {
 			web.JSON(w, http.StatusCreated, map[string]any{"name": body.Name, "writes": n}, "/v1/items/"+body.Name)
 		}},
 	})
-	if err := s.Serve(startup); err != nil {
+	if err := s.Serve(runCtx); err != nil {
 		t.Fatal(err)
 	}
 }

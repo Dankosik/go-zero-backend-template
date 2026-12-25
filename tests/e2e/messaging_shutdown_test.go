@@ -95,7 +95,7 @@ func TestOrdersShutdown(t *testing.T) {
 					t.Fatal("failed to establish keep-alive")
 				}
 				check(t, api.cmd.Process.Signal(signal))
-				api.await(t, "Got signal")
+				api.await(t, `"phase":"stopping"`)
 				reused := false
 				ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(conn httptrace.GotConnInfo) { reused = conn.Reused }})
 				rejected := uuid.New().String()
@@ -229,13 +229,10 @@ func (l *lab) overlap(t *testing.T, addr string, sub jetstream.Consumer) {
 	log := first.output(t)
 	gate.Drop()
 	drained := exit == nil && strings.Contains(log, "audit_drained")
-	ws, wsOK := first.cmd.ProcessState.Sys().(syscall.WaitStatus)
-	forced := exit != nil && wsOK && ws.Signal() == syscall.SIGTERM &&
-		strings.Contains(log, "going to force kill the process")
-	if strings.Count(log, "inbox_received") != 1 || !strings.Contains(log, "inbox_uncertain") || (!drained && !forced) {
+	if strings.Count(log, "inbox_received") != 1 || !strings.Contains(log, "inbox_uncertain") || !drained {
 		t.Fatalf("subscriber failed to bound shutdown with one admitted delivery: %v\n%s", exit, log)
 	}
-	t.Logf("Audit with COMMIT reply withheld: drained=%t forced=%t", drained, forced)
+	t.Logf("Audit with COMMIT reply withheld: drained=%t", drained)
 	replacement.await(t, "inbox_redelivery")
 	acknowledged(t, sub, 2)
 	replacement.stop(t)

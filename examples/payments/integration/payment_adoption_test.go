@@ -157,7 +157,6 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 			"example.com/acme-payments/services/payments/events",
 		}, nil},
 		{"payment-recover", "./services/payments/cmd/payment-recover", []string{
-			"github.com/zeromicro/go-zero/core/proc",
 			"example.com/acme-payments/services/payments/events",
 		}, nil},
 		{"payments-migrate", "./services/payments/cmd/migrate", []string{

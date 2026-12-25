@@ -2,6 +2,7 @@ package display
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,8 @@ func TestDrainSuppressesOptionalCacheWork(t *testing.T) {
 	defer client.Close()
 	hook := &countHook{}
 	client.AddHook(hook)
+	var draining atomic.Bool
+	draining.Store(true)
 	cache, err := New(client, Policy{
 		Operation:    "drain test",
 		MaxAge:       time.Second,
@@ -43,6 +46,7 @@ func TestDrainSuppressesOptionalCacheWork(t *testing.T) {
 		MaxInFlight:  2,
 		SourceRate:   rate.Limit(100),
 		SourceBurst:  2,
+		Draining:     draining.Load,
 	}, Codec[string]{
 		Format:   1,
 		Validate: func(_ string, v string) bool { return v != "" },
@@ -50,7 +54,6 @@ func TestDrainSuppressesOptionalCacheWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache.draining = func() bool { return true }
 	got, found, err := cache.Get(t.Context(), "k", Public, func(context.Context) (string, bool, error) {
 		return "ok", true, nil
 	})
@@ -60,5 +63,10 @@ func TestDrainSuppressesOptionalCacheWork(t *testing.T) {
 	cache.Invalidate(t.Context(), "k")
 	if len(hook.cmds) != 0 {
 		t.Fatalf("drain allowed optional cache commands: %v", hook.cmds)
+	}
+	draining.Store(false)
+	cache.Invalidate(t.Context(), "k")
+	if len(hook.cmds) != 1 || hook.cmds[0] != "del" {
+		t.Fatalf("non-draining invalidate cmds = %v, want [del]", hook.cmds)
 	}
 }

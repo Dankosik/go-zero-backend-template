@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/zeromicro/go-zero/rest"
 
@@ -27,12 +29,15 @@ func Main(file string, spaceID, actor int64, allowed func() bool) {
 }
 
 func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var c Config
 	if err := local.Load(file, &c); err != nil {
 		return err
 	}
 
-	ctx, err := NewServiceContext(c, spaceID, actor, allowed)
+	ctx, err := newServiceContext(runCtx, c, spaceID, actor, allowed, func() bool { return runCtx.Err() != nil })
 	if err != nil {
 		return err
 	}
@@ -53,7 +58,7 @@ func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
 		routes = append(routes, rest.Route{Method: http.MethodPost, Path: "/v1/notes/rename", Handler: ctx.rename})
 	}
 	server.Routes.AddRoutes(routes)
-	if err := server.Serve(context.Background()); err != nil {
+	if err := server.Serve(runCtx); err != nil {
 		return err
 	}
 	slog.Info("notes shutdown", slog.String("phase", "users_done"))

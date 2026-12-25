@@ -67,7 +67,7 @@ func cancelDraft(ctx context.Context, serve http.HandlerFunc, draftID string, ex
 func mountWithConfig(t *testing.T, cfg postgres.Config, target string, authorize func(*http.Request) handler.Buyer) (*svc.ServiceContext, http.HandlerFunc) {
 	t.Helper()
 	config := local.Config{ListenOn: "127.0.0.1:8080", Profile: "local", MaxConcurrent: 32, MaxBytes: 4096, TimeoutMillis: 1800}
-	service, err := svc.New(config, local.Peer{Target: target, TimeoutMillis: 400}, cfg)
+	service, err := svc.New(t.Context(), config, local.Peer{Target: target, TimeoutMillis: 400}, cfg)
 	check(t, err)
 	t.Cleanup(func() { check(t, service.Close()) })
 	server, err := web.New("orders", config, service.Ready)

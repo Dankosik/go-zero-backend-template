@@ -59,7 +59,7 @@ func TestDelegationAdoption(t *testing.T) {
 
 	run(t, dir, "go", "build", "-mod=readonly", "./...")
 	clientDeps := run(t, dir, "go", "list", "-deps", "./internal/platform/peer/rpcclient")
-	for _, forbidden := range []string{"github.com/zeromicro/go-zero/core/proc", "github.com/zeromicro/go-zero/zrpc", "k8s.io/", "go.etcd.io/etcd/"} {
+	for _, forbidden := range []string{"github.com/zeromicro/go-zero/zrpc", "k8s.io/", "go.etcd.io/etcd/"} {
 		if strings.Contains(clientDeps, forbidden) {
 			t.Fatalf("peer/rpcclient pulled forbidden dependency %q", forbidden)
 		}

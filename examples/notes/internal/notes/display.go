@@ -70,6 +70,12 @@ func NewPreview(notes Notes, cache *redis.Client, trustedClock bool) (*Preview, 
 	return newPreview(notes, cache, defaultDisplayPolicy(notes.DB, trustedClock))
 }
 
+func newPreviewWithDraining(notes Notes, cache *redis.Client, trustedClock bool, draining func() bool) (*Preview, error) {
+	policy := defaultDisplayPolicy(notes.DB, trustedClock)
+	policy.Draining = draining
+	return newPreview(notes, cache, policy)
+}
+
 func newPreview(notes Notes, cache *redis.Client, policy display.Policy) (*Preview, error) {
 	store, err := display.New(cache, policy, display.Codec[displayNote]{
 		Format: 1,

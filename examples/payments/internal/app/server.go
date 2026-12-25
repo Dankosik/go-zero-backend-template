@@ -154,10 +154,12 @@ func Mount(c local.Config, service *svc.Service, actor svc.Actor) (*web.Server, 
 	return server, nil
 }
 
-func Run(startup context.Context, c Config) error {
+func Run(ctx context.Context, c Config) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
+	startup, cancelStartup := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelStartup()
 	var telCfg telemetry.Config
 	if c.Telemetry != nil {
 		telCfg = *c.Telemetry
@@ -193,7 +195,11 @@ func Run(startup context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	return server.Serve(startup)
+	if err := startup.Err(); err != nil {
+		return err
+	}
+	cancelStartup()
+	return server.Serve(ctx)
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {

@@ -9,13 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -37,7 +38,8 @@ import (
 
 type countedRates struct {
 	ratesv1.UnimplementedRatesServiceServer
-	calls atomic.Int32
+	calls    atomic.Int32
+	draining <-chan struct{}
 }
 
 type pausableClient struct {
@@ -60,7 +62,7 @@ func (s *countedRates) GetRate(ctx context.Context, req *ratesv1.GetRateRequest)
 			return nil, err
 		}
 		select {
-		case <-proc.Done():
+		case <-s.draining:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -104,7 +106,9 @@ func serveProtectedRates(t *testing.T, c local.Config, dir string) {
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	rates := new(countedRates)
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rates := &countedRates{draining: runCtx.Done()}
 	server, err := peer.NewTLSServer("rates", c.Server(), peerFiles(dir, "server"), []string{"quotes.test"}, func(g *grpc.Server) {
 		ratesv1.RegisterRatesServiceServer(g, rates)
 	})
@@ -112,7 +116,7 @@ func serveProtectedRates(t *testing.T, c local.Config, dir string) {
 		t.Fatal(err)
 	}
 	defer server.Stop()
-	if err := server.Serve(t.Context()); err != nil {
+	if err := server.Serve(runCtx); err != nil {
 		t.Fatal(err)
 	}
 	if n := rates.calls.Load(); n != 1 {

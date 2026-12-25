@@ -9,8 +9,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/proc"
-
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -91,13 +89,15 @@ func (c Config) Validate() error {
 	return nil
 }
 
-func Run(startup context.Context, c Config, delivery *booking.Delivery) error {
+func Run(ctx context.Context, c Config, delivery *booking.Delivery) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 	if err := delivery.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
+	startup, cancelStartup := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelStartup()
 	var telCfg telemetry.Config
 	if c.Telemetry != nil {
 		telCfg = *c.Telemetry
@@ -144,9 +144,21 @@ func Run(startup context.Context, c Config, delivery *booking.Delivery) error {
 	if err != nil {
 		return err
 	}
-	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "booking phase=stopping") })
-	if err := server.Serve(startup); err != nil {
+	if err := startup.Err(); err != nil {
 		return err
+	}
+	cancelStartup()
+	noticeDone := make(chan struct{})
+	stopNotice := context.AfterFunc(ctx, func() {
+		defer close(noticeDone)
+		fmt.Fprintln(os.Stderr, "booking phase=stopping")
+	})
+	serveErr := server.Serve(ctx)
+	if !stopNotice() {
+		<-noticeDone
+	}
+	if serveErr != nil {
+		return serveErr
 	}
 	fmt.Fprintf(os.Stderr, "booking phase=users_done acquired=%d\n", pool.Stat().AcquiredConns())
 	return nil

@@ -153,8 +153,6 @@ func isForbiddenServingDep(dep string) bool {
 }
 
 func checkRuntimeDeps(name, from string, deps []string) error {
-	hasRecovery := name == module+"internal/platform/recovery"
-	hasProc := false
 	testSupport := isTestSupport(from)
 	for _, dep := range deps {
 		if isBannedModule(dep) {
@@ -168,15 +166,6 @@ func checkRuntimeDeps(name, from string, deps []string) error {
 				return fmt.Errorf("%s links %s", name, dep)
 			}
 		}
-		if dep == module+"internal/platform/recovery" {
-			hasRecovery = true
-		}
-		if dep == "github.com/zeromicro/go-zero/core/proc" {
-			hasProc = true
-		}
-	}
-	if hasRecovery && hasProc {
-		return fmt.Errorf("%s links github.com/zeromicro/go-zero/core/proc", name)
 	}
 	return nil
 }

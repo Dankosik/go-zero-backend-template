@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"example.com/backend/examples/rpc/quotes/internal/config"
 	"example.com/backend/examples/rpc/quotes/internal/handler"
@@ -36,6 +38,9 @@ func main() {
 }
 
 func run(file string) (err error) {
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var c config.Config
 	if err := local.Load(file, &c); err != nil {
 		return err
@@ -55,7 +60,7 @@ func run(file string) (err error) {
 		slog.Info("quotes shutdown", slog.String("phase", "logger_closing"))
 	}()
 	handler.RegisterHandlers(s.Routes, ctx)
-	if err := s.Serve(context.Background()); err != nil {
+	if err := s.Serve(runCtx); err != nil {
 		return err
 	}
 	slog.Info("quotes shutdown", slog.String("phase", "users_done"))

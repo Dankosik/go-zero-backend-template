@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/internal/platform/runtime"
 )
 
@@ -91,7 +93,7 @@ func TestCanceledBoundListener(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	done := make(chan error, 1)
-	go func() { done <- serveBound(ctx, &http.Server{}, listener, time.Second) }()
+	go func() { done <- (&Server{}).serveBound(ctx, &http.Server{}, listener, time.Second) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
@@ -287,4 +289,273 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 			}
 		}
 	})
+}
+
+func freeLocalAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return addr
+}
+
+func waitHTTPReady(t *testing.T, client *http.Client, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/readyz", http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server at %s did not become ready: %v", addr, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestServePreCanceledDoesNotOpenPort(t *testing.T) {
+	occupied, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	srv, err := New("precanceled", local.Config{
+		Profile: "local", ListenOn: occupied.Addr().String(),
+		TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := srv.Serve(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Serve(canceled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestServeGracefulDrainAndIndependentInstances(t *testing.T) {
+	prevLogger := slog.Default()
+	slog.SetDefault(local.NewLogger(&syncServeLogBuffer{}))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	addrA := freeLocalAddr(t)
+	addrB := freeLocalAddr(t)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+
+	srvA, err := New("svc-a", local.Config{
+		Profile: "local", ListenOn: addrA,
+		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvA.wrapUp = 200 * time.Millisecond
+	srvA.Routes.AddRoutes([]rest.Route{{
+		Method: http.MethodGet,
+		Path:   "/work",
+		Handler: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("hold") == "1" {
+				close(entered)
+				<-release
+			}
+			w.WriteHeader(http.StatusOK)
+		},
+	}})
+
+	srvB, err := New("svc-b", local.Config{
+		Profile: "local", ListenOn: addrB,
+		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvB.wrapUp = 0
+	srvB.Routes.AddRoutes([]rest.Route{{
+		Method: http.MethodGet,
+		Path:   "/work",
+		Handler: func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		},
+	}})
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+
+	doneA := make(chan error, 1)
+	doneB := make(chan error, 1)
+	go func() { doneA <- srvA.Serve(ctxA) }()
+	go func() { doneB <- srvB.Serve(ctxB) }()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	waitHTTPReady(t, client, addrA)
+	waitHTTPReady(t, client, addrB)
+
+	inFlightStatus := make(chan int, 1)
+	go func() {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addrA+"/work?hold=1", http.NoBody)
+		if err != nil {
+			inFlightStatus <- 0
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			inFlightStatus <- -1
+			return
+		}
+		_ = resp.Body.Close()
+		inFlightStatus <- resp.StatusCode
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight request did not reach srvA")
+	}
+
+	cancelA()
+
+	getStatus := func(url string) int {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", url, err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if got := getStatus("http://" + addrA + "/livez"); got != http.StatusOK {
+		t.Fatalf("draining srvA /livez = %d, want 200", got)
+	}
+	if got := getStatus("http://" + addrA + "/readyz"); got != http.StatusServiceUnavailable {
+		t.Fatalf("draining srvA /readyz = %d, want 503", got)
+	}
+	if got := getStatus("http://" + addrA + "/work"); got != http.StatusServiceUnavailable {
+		t.Fatalf("draining srvA /work = %d, want 503", got)
+	}
+	if got := getStatus("http://" + addrB + "/readyz"); got != http.StatusOK {
+		t.Fatalf("independent srvB /readyz = %d while srvA draining, want 200", got)
+	}
+	if got := getStatus("http://" + addrB + "/work"); got != http.StatusOK {
+		t.Fatalf("independent srvB /work = %d while srvA draining, want 200", got)
+	}
+
+	unblock()
+	select {
+	case code := <-inFlightStatus:
+		if code != http.StatusOK {
+			t.Fatalf("in-flight request on srvA got status %d, want 200", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight request on srvA did not finish")
+	}
+
+	select {
+	case err := <-doneA:
+		if err != nil {
+			t.Fatalf("srvA.Serve(ctxA) = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("srvA did not exit after cancelA")
+	}
+
+	if got := getStatus("http://" + addrB + "/work"); got != http.StatusOK {
+		t.Fatalf("independent srvB /work = %d after srvA exited, want 200", got)
+	}
+
+	cancelB()
+	select {
+	case err := <-doneB:
+		if err != nil {
+			t.Fatalf("srvB.Serve(ctxB) = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("srvB did not exit after cancelB")
+	}
+}
+
+func TestServeBoundReturnsErrServeOnStuckHandler(t *testing.T) {
+	prevLogger := slog.Default()
+	slog.SetDefault(local.NewLogger(&syncServeLogBuffer{}))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	httpSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(entered)
+			<-release
+			w.WriteHeader(http.StatusOK)
+		}),
+		ReadHeaderTimeout: time.Second,
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- (&Server{}).serveBound(ctx, httpSrv, ln, 50*time.Millisecond) }()
+
+	var reqWG sync.WaitGroup
+	t.Cleanup(func() {
+		unblock()
+		reqWG.Wait()
+	})
+	reqWG.Go(func() {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/", http.NoBody)
+		if err != nil {
+			return
+		}
+		resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	})
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stuck request did not enter handler")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrServe) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("serveBound stuck handler = %v, want ErrServe + context.DeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveBound did not bound stuck handler shutdown")
+	}
 }

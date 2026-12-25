@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,11 +51,7 @@ func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) err
 
 func (c Command[C]) Main() {
 	slog.SetDefault(local.NewLogger(os.Stdout))
-	shutdownWait := c.ShutdownWait
-	if shutdownWait <= 0 {
-		shutdownWait = 4 * time.Second
-	}
-	ctx, stop := local.WorkerContext(shutdownWait)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	var args []string
 	if len(os.Args) > 1 {
 		args = os.Args[1:]

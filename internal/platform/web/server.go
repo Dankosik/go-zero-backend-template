@@ -12,10 +12,11 @@ import (
 	"os"
 	"path"
 	"slices"
+	"sync/atomic"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/proc"
-	"github.com/zeromicro/go-zero/core/syncx"
+	"github.com/zeromicro/go-zero/core/service"
+	zerotrace "github.com/zeromicro/go-zero/core/trace"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/httpx"
 	"github.com/zeromicro/go-zero/rest/router"
@@ -95,6 +96,9 @@ type Server struct {
 	config   local.Server
 	identity *tls.Certificate
 	noStore  bool
+	wrapUp   time.Duration
+	draining atomic.Bool
+	serveCtx atomic.Pointer[context.Context]
 }
 
 type TLS struct {
@@ -135,18 +139,26 @@ func (r DegradedReason) String() string {
 	return r.code
 }
 
+func restServiceConf(name, mode string) service.ServiceConf {
+	return service.ServiceConf{
+		Name:      name,
+		Mode:      mode,
+		Telemetry: zerotrace.Config{Disabled: true},
+	}
+}
+
 func New(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, false, nil, ready)
+	return newServer(rest.RestConf{ServiceConf: restServiceConf(name, service.DevMode)}, c.Server(), nil, false, nil, ready)
 }
 
 func NewNoStore(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, true, nil, ready)
+	return newServer(rest.RestConf{ServiceConf: restServiceConf(name, service.DevMode)}, c.Server(), nil, true, nil, ready)
 }
 
 func NewProtected(ctx context.Context, name string, c local.Server, files TLS, auth Auth, ready func(context.Context) bool) (*Server, error) {
@@ -183,7 +195,7 @@ func NewProtected(ctx context.Context, name string, c local.Server, files TLS, a
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	conf := rest.RestConf{ServiceConf: c.Service(name), CertFile: files.CertFile, KeyFile: files.KeyFile}
+	conf := rest.RestConf{ServiceConf: restServiceConf(name, service.ProMode), CertFile: files.CertFile, KeyFile: files.KeyFile}
 	return newServer(conf, c, &cert, true, auth.Middleware, func(ctx context.Context) bool {
 		return auth.Ready(ctx) && (ready == nil || ready(ctx))
 	})
@@ -194,7 +206,7 @@ func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, noSt
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{config: c, identity: identity, noStore: noStore}
+	s := &Server{config: c, identity: identity, noStore: noStore, wrapUp: wrapUp}
 	admission := s.admit(authenticate)
 	onMiss := s.observe
 	if authenticate != nil {
@@ -219,7 +231,7 @@ func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, noSt
 		{Method: http.MethodGet, Path: "/readyz", Handler: func(w http.ResponseWriter, r *http.Request) {
 			ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
 			defer cancel()
-			if ready != nil && !ready(ctx) || ctx.Err() != nil || draining() {
+			if ready != nil && !ready(ctx) || ctx.Err() != nil || s.isDraining() {
 				Problem(w, http.StatusServiceUnavailable)
 				return
 			}
@@ -250,17 +262,21 @@ func failure(status int) http.HandlerFunc {
 	}
 }
 
-func draining() bool {
-	select {
-	case <-proc.Done():
-		return true
-	default:
+func (s *Server) isDraining() bool {
+	if s == nil {
 		return false
 	}
+	if s.draining.Load() {
+		return true
+	}
+	if ctxPtr := s.serveCtx.Load(); ctxPtr != nil && (*ctxPtr).Err() != nil {
+		return true
+	}
+	return false
 }
 
 func (s *Server) admit(authenticate rest.Middleware) rest.Middleware {
-	limit := syncx.NewLimit(s.config.MaxConcurrent)
+	slots := make(chan struct{}, max(s.config.MaxConcurrent, 1))
 	timeout := time.Duration(s.config.TimeoutMillis) * time.Millisecond
 	reject := s.observe(failure(http.StatusServiceUnavailable))
 	return func(next http.HandlerFunc) http.HandlerFunc {
@@ -278,11 +294,17 @@ func (s *Server) admit(authenticate rest.Middleware) rest.Middleware {
 				probe(w, r)
 				return
 			}
-			if draining() || !limit.TryBorrow() {
+			if s.isDraining() {
 				reject(w, r)
 				return
 			}
-			defer limit.Return()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			default:
+				reject(w, r)
+				return
+			}
 			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > timeout {
 				ctx, cancel := context.WithTimeout(r.Context(), timeout)
 				defer cancel()

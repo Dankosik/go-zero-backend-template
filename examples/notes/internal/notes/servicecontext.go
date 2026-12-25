@@ -32,6 +32,10 @@ type ServiceContext struct {
 }
 
 func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*ServiceContext, error) {
+	return newServiceContext(context.Background(), c, spaceID, actor, allowed, nil)
+}
+
+func newServiceContext(parent context.Context, c Config, spaceID, actor int64, allowed func() bool, draining func() bool) (*ServiceContext, error) {
 	if allowed == nil {
 		return nil, ErrPermission
 	}
@@ -50,7 +54,7 @@ func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*Se
 	}
 	s := &ServiceContext{Config: c, Actor: actor, Notes: Notes{SpaceID: spaceID}, allowed: allowed}
 	if c.Postgres != nil {
-		ctx, cancel := local.Startup(2 * time.Second)
+		ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 		defer cancel()
 		pool, err := postgres.NewPool(ctx, "notes", *c.Postgres)
 		if err != nil {
@@ -68,7 +72,7 @@ func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*Se
 		}
 		s.cache = cache
 	}
-	preview, err := NewPreview(s.Notes, s.cache, c.TrustedClock)
+	preview, err := newPreviewWithDraining(s.Notes, s.cache, c.TrustedClock, draining)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}

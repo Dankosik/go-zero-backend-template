@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
-	"time"
+	"os/signal"
+	"syscall"
 
 	"example.com/backend/examples/booking/internal/app"
 	"example.com/backend/internal/platform/runtime"
@@ -20,11 +22,11 @@ func main() {
 }
 
 func start() error {
-	startup, cancel := local.Startup(3 * time.Second)
-	defer cancel()
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	c, err := app.LoadConfig(os.Args[1:])
 	if err != nil {
 		return err
 	}
-	return app.Run(startup, c, nil)
+	return app.Run(runCtx, c, nil)
 }

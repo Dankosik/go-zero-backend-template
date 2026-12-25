@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -202,7 +203,9 @@ func serveInvitationsRPCChild(t *testing.T) {
 	}, trust, inv)
 	check(t, err)
 	defer server.Stop()
-	check(t, server.Serve(t.Context()))
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	check(t, server.Serve(runCtx))
 }
 
 func servePortalChild(t *testing.T) {
@@ -244,7 +247,9 @@ func servePortalChild(t *testing.T) {
 	}, trust, ex, invitationsv1.NewInvitationsServiceClient(conn))
 	check(t, err)
 	defer server.Routes.Stop()
-	check(t, server.Serve(t.Context()))
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	check(t, server.Serve(runCtx))
 }
 
 func TestInvitationsDelegation(t *testing.T) {

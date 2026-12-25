@@ -1,7 +1,6 @@
 package local
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"io"
@@ -11,9 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/proc"
-	"github.com/zeromicro/go-zero/core/service"
-	"github.com/zeromicro/go-zero/core/trace"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -47,37 +43,6 @@ func ParseConfigFlag(name, defaultFile string, args []string) (string, error) {
 		return "", errConfigFlag
 	}
 	return file, nil
-}
-
-func WorkerContext(wait time.Duration) (context.Context, context.CancelFunc) {
-	proc.Setup(proc.ShutdownConf{WaitTime: wait})
-	return cancelOnStop(context.WithCancel(context.Background()))
-}
-
-func Startup(timeout time.Duration) (context.Context, context.CancelFunc) {
-	return cancelOnStop(context.WithTimeout(context.Background(), timeout))
-}
-
-func cancelOnStop(ctx context.Context, cancel context.CancelFunc) (context.Context, context.CancelFunc) {
-	select {
-	case <-proc.Done():
-		cancel()
-		return ctx, cancel
-	default:
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		select {
-		case <-proc.Done():
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	return ctx, func() {
-		cancel()
-		<-done
-	}
 }
 
 func ConfigureTrace() {
@@ -193,19 +158,4 @@ func (p Peer) validateTimeout(callerMillis int64) error {
 		return errors.New("peer requires at least 25ms and a 50ms caller reserve")
 	}
 	return nil
-}
-
-func (c Config) Service(name string) service.ServiceConf {
-	conf := c.Server().Service(name)
-	conf.Mode = service.DevMode
-	return conf
-}
-
-func (c Server) Service(name string) service.ServiceConf {
-	return service.ServiceConf{
-		Name:      name,
-		Mode:      service.ProMode,
-		Shutdown:  proc.ShutdownConf{WaitTime: time.Duration(c.ShutdownWaitMillis) * time.Millisecond},
-		Telemetry: trace.Config{Disabled: true},
-	}
 }

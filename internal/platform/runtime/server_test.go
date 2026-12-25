@@ -15,9 +15,6 @@ func TestServerValidate(t *testing.T) {
 			t.Errorf("%s: %v", address, err)
 		}
 	}
-	if wait := c.Service("app").Shutdown.WaitTime; wait != 7*time.Second {
-		t.Errorf("shutdown wait %v", wait)
-	}
 	for name, invalidate := range map[string]func(*Server){
 		"implicit wildcard": func(c *Server) { c.ListenOn = ":443" },
 		"hostname":          func(c *Server) { c.ListenOn = "example.org:443" },

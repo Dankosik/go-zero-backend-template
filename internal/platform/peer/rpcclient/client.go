@@ -21,6 +21,7 @@ import (
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/peer/internal/rpcmeta"
 	"example.com/backend/internal/platform/peer/rpctls"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
@@ -29,18 +30,12 @@ const (
 	maxHeaderBytes         = 8 << 10
 	minMaxBytes            = 256
 	maxMaxBytes            = 1 << 20
-	minCallerTimeoutMillis = 100
-	maxLocalTimeoutMillis  = 2000
-	minPeerTimeoutMillis   = 25
 	minWorkerTimeoutMillis = 100
 	maxWorkerTimeoutMillis = 10000
 	maxDurationMillis      = math.MaxInt64 / int64(time.Millisecond)
 )
 
-var (
-	localAddress     = netip.AddrFrom4([4]byte{127, 0, 0, 1})
-	errCallerReserve = errors.New("caller reserve exhausted")
-)
+var errCallerReserve = errors.New("caller reserve exhausted")
 
 type Target struct {
 	Target        string
@@ -57,7 +52,13 @@ func ConnectLocal(peerName string, caller Caller, target Target) (*grpc.ClientCo
 	if err := validatePeerName(peerName); err != nil {
 		return nil, err
 	}
-	if err := validateLocalCaller(caller, target); err != nil {
+	if err := (local.Peer{Target: target.Target, TimeoutMillis: target.TimeoutMillis}).Validate(local.Config{
+		Profile:       "local",
+		ListenOn:      caller.ListenOn,
+		TimeoutMillis: caller.TimeoutMillis,
+		MaxBytes:      caller.MaxBytes,
+		MaxConcurrent: 1,
+	}); err != nil {
 		return nil, err
 	}
 	return connect(peerName, caller.MaxBytes, target, true, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -67,7 +68,13 @@ func ConnectTLS(peerName string, caller Caller, target Target, files rpctls.TLS,
 	if err := validatePeerName(peerName); err != nil {
 		return nil, err
 	}
-	if err := validateTLSCaller(caller, target); err != nil {
+	if err := (local.Peer{Target: target.Target, TimeoutMillis: target.TimeoutMillis}).ValidateServer(local.Server{
+		ListenOn:           caller.ListenOn,
+		TimeoutMillis:      caller.TimeoutMillis,
+		MaxBytes:           caller.MaxBytes,
+		MaxConcurrent:      1,
+		ShutdownWaitMillis: maxDurationMillis,
+	}); err != nil {
 		return nil, err
 	}
 	return connectTLS(peerName, caller.MaxBytes, target, files, serverName, true)
@@ -112,52 +119,6 @@ func connectTLS(peerName string, maxBytes int64, target Target, files rpctls.TLS
 		grpc.WithTransportCredentials(creds),
 		grpc.WithAuthority(serverName),
 	)
-}
-
-func validateLocalCaller(caller Caller, target Target) error {
-	listen, err := endpoint.Listener(caller.ListenOn)
-	if err != nil || listen.Addr() != localAddress {
-		return errors.New("caller must use a 127.0.0.1:port listener")
-	}
-	if caller.TimeoutMillis < minCallerTimeoutMillis || caller.TimeoutMillis > maxLocalTimeoutMillis {
-		return errors.New("caller TimeoutMillis must be 100..2000")
-	}
-	if err := validateMaxBytes(caller.MaxBytes); err != nil {
-		return err
-	}
-	dst, err := endpoint.Listener(target.Target)
-	if err != nil || dst.Addr() != localAddress || target.Target == caller.ListenOn {
-		return errors.New("peer must use a distinct 127.0.0.1:port")
-	}
-	return validatePeerTimeout(target.TimeoutMillis, caller.TimeoutMillis)
-}
-
-func validateTLSCaller(caller Caller, target Target) error {
-	listen, err := endpoint.Listener(caller.ListenOn)
-	if err != nil {
-		return err
-	}
-	if caller.TimeoutMillis < minCallerTimeoutMillis || caller.TimeoutMillis > maxDurationMillis {
-		return errors.New("caller TimeoutMillis must be >= 100")
-	}
-	if err := validateMaxBytes(caller.MaxBytes); err != nil {
-		return err
-	}
-	host, port, err := endpoint.Target(target.Target)
-	if err != nil {
-		return err
-	}
-	if endpoint.SameTarget(listen, host, port) {
-		return errors.New("peer must use a distinct address")
-	}
-	return validatePeerTimeout(target.TimeoutMillis, caller.TimeoutMillis)
-}
-
-func validatePeerTimeout(peerMillis, callerMillis int64) error {
-	if peerMillis < minPeerTimeoutMillis || peerMillis > callerMillis-CallerReserve.Milliseconds() {
-		return errors.New("peer requires at least 25ms and a 50ms caller reserve")
-	}
-	return nil
 }
 
 func connect(peerName string, maxBytes int64, target Target, reserveCaller bool, opts ...grpc.DialOption) (*grpc.ClientConn, error) {

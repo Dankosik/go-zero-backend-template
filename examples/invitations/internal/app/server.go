@@ -9,7 +9,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/proc"
 
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
@@ -95,13 +94,15 @@ type Delivery struct {
 	Enqueue   func(context.Context, pgx.Tx, string) error
 }
 
-func Run(startup context.Context, c Config, delivery *Delivery) error {
+func Run(ctx context.Context, c Config, delivery *Delivery) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 	if delivery != nil && (delivery.Enqueue == nil || delivery.AccessSQL == "") {
 		return ErrConfig
 	}
+	startup, cancelStartup := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelStartup()
 	var telCfg telemetry.Config
 	if c.Telemetry != nil {
 		telCfg = *c.Telemetry
@@ -152,9 +153,21 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 	if err != nil {
 		return err
 	}
-	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
-	if err := server.Serve(startup); err != nil {
+	if err := startup.Err(); err != nil {
 		return err
+	}
+	cancelStartup()
+	noticeDone := make(chan struct{})
+	stopNotice := context.AfterFunc(ctx, func() {
+		defer close(noticeDone)
+		fmt.Fprintln(os.Stderr, "invitations phase=stopping")
+	})
+	serveErr := server.Serve(ctx)
+	if !stopNotice() {
+		<-noticeDone
+	}
+	if serveErr != nil {
+		return serveErr
 	}
 	fmt.Fprintf(os.Stderr, "invitations phase=users_done acquired=%d\n", pool.Stat().AcquiredConns())
 	return nil

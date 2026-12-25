@@ -180,7 +180,7 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var buf bytes.Buffer
-		env.wrapped = func() { wrapped = true }
+		env.waitStopNotice = func() { wrapped = true }
 		env.run = func(runCtx context.Context, cfg Config) error { return runFn(runCtx, cancel, cfg) }
 		env.stderr = &buf
 		code = s.execute(ctx, env)
@@ -306,14 +306,21 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 	})
 
 	t.Run("already_done_exits_cleanly", func(t *testing.T) {
-		done := make(chan struct{})
-		close(done)
-		code, wrapped, stderr := runExec(t, spec, execEnv{done: done, defaultConfig: cfgPath}, func(context.Context, context.CancelFunc, Config) error {
-			t.Fatal("runFn must not run when proc already done")
-			return nil
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		var buf bytes.Buffer
+		wrapped := false
+		code := spec.execute(canceled, execEnv{
+			waitStopNotice: func() { wrapped = true },
+			defaultConfig:  cfgPath,
+			run: func(context.Context, Config) error {
+				t.Fatal("runFn must not run when context is already canceled")
+				return nil
+			},
+			stderr: &buf,
 		})
-		if code != 0 || wrapped || stderr != "" {
-			t.Fatalf("already done got code=%d wrapped=%v stderr=%q", code, wrapped, stderr)
+		if code != 0 || wrapped || buf.String() != "" {
+			t.Fatalf("already done got code=%d wrapped=%v stderr=%q", code, wrapped, buf.String())
 		}
 	})
 }

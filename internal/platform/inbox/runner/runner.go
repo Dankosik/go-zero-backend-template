@@ -7,11 +7,12 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/proc"
 
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
@@ -21,7 +22,6 @@ import (
 )
 
 const (
-	shutdownWait             = 4 * time.Second
 	drainTimeout             = time.Second
 	telemetryShutdownTimeout = 500 * time.Millisecond
 	defaultStartupTimeout    = 5 * time.Second
@@ -196,27 +196,33 @@ func (s Subscriber) reason(err error) string {
 }
 
 type execEnv struct {
-	done          <-chan struct{}
-	wrapped       func()
-	defaultConfig string
-	args          []string
-	run           func(context.Context, Config) error
-	stderr        io.Writer
+	waitStopNotice func()
+	defaultConfig  string
+	args           []string
+	run            func(context.Context, Config) error
+	stderr         io.Writer
 }
 
 func (s Subscriber) runMain(defaultConfig string, args []string, stderr io.Writer) int {
-	ctx, stop := local.WorkerContext(shutdownWait)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	wrapped := proc.AddWrapUpListener(func() {
+	noticeDone := make(chan struct{})
+	stopNotice := context.AfterFunc(ctx, func() {
+		defer close(noticeDone)
 		slog.Info(s.stoppingEvent())
 	})
+	waitNotice := func() {
+		if !stopNotice() {
+			<-noticeDone
+		}
+	}
+	defer waitNotice()
 	return s.execute(ctx, execEnv{
-		done:          proc.Done(),
-		wrapped:       wrapped,
-		defaultConfig: defaultConfig,
-		args:          args,
-		run:           s.Run,
-		stderr:        stderr,
+		waitStopNotice: waitNotice,
+		defaultConfig:  defaultConfig,
+		args:           args,
+		run:            s.Run,
+		stderr:         stderr,
 	})
 }
 
@@ -233,10 +239,8 @@ func (s Subscriber) execute(ctx context.Context, env execEnv) int {
 	if s.validate() != nil {
 		return s.fail(stderr, ErrConfig)
 	}
-	select {
-	case <-env.done:
+	if ctx.Err() != nil {
 		return 0
-	default:
 	}
 	file, err := local.ParseConfigFlag(s.ServiceName, env.defaultConfig, env.args)
 	if err != nil {
@@ -247,8 +251,8 @@ func (s Subscriber) execute(ctx context.Context, env execEnv) int {
 		return s.fail(stderr, ErrConfig)
 	}
 	err = env.run(ctx, cfg)
-	if ctx.Err() != nil && env.wrapped != nil {
-		env.wrapped()
+	if ctx.Err() != nil && env.waitStopNotice != nil {
+		env.waitStopNotice()
 	}
 	if err != nil {
 		return s.fail(stderr, err)

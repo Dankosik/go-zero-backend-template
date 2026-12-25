@@ -98,17 +98,17 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		{
 			name:   "orders-repair",
 			pkg:    "./examples/messaging/orders/cmd/orders-repair",
-			forbid: []string{"github.com/zeromicro/go-zero/core/proc", "example.org/acme/internal/platform/jobs/migrate", "example.org/acme/internal/platform/providerhttp", "github.com/pressly/goose/v3"},
+			forbid: []string{"example.org/acme/internal/platform/jobs/migrate", "example.org/acme/internal/platform/providerhttp", "github.com/pressly/goose/v3"},
 		},
 		{
 			name:   "mail-recover",
 			pkg:    "./examples/invitations/jobs/cmd/mail-recover",
-			forbid: []string{"github.com/zeromicro/go-zero/core/proc", "github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbid: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
 		},
 		{
 			name:   "payment-recover",
 			pkg:    "./examples/payments/cmd/payment-recover",
-			forbid: []string{"github.com/zeromicro/go-zero/core/proc", "github.com/nats-io/", "github.com/pressly/goose/v3"},
+			forbid: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
 		},
 	}
 

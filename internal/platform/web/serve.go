@@ -8,9 +8,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/internal/platform/runtime"
@@ -101,28 +101,28 @@ func (s *Server) httpServer() (*http.Server, error) {
 	return server, nil
 }
 
-func (s *Server) Serve(startup context.Context) error {
+func (s *Server) Serve(ctx context.Context) error {
 	if s == nil || s.Routes == nil {
 		return errors.New("HTTP server is not initialized")
 	}
-	if startup == nil {
-		return errors.New("HTTP server startup requires a context")
+	if ctx == nil {
+		return errors.New("HTTP server requires a context")
 	}
 	server, err := s.httpServer()
 	if err != nil {
 		return err
 	}
-	if err := startup.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if draining() {
-		return context.Canceled
-	}
-	listener, err := (&net.ListenConfig{}).Listen(startup, "tcp", s.config.ListenOn)
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.config.ListenOn)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return ErrListen
 	}
-	return serveBound(startup, server, listener, shutdownBudget(s.config))
+	return s.serveBound(ctx, server, listener, shutdownBudget(s.config))
 }
 
 func shutdownBudget(c local.Server) time.Duration {
@@ -144,33 +144,57 @@ func shutdownServer(parent context.Context, server *http.Server, budget time.Dur
 	return nil
 }
 
-func serveBound(startup context.Context, server *http.Server, listener net.Listener, budget time.Duration) error {
-	if err := startup.Err(); err != nil {
+func (s *Server) serveBound(ctx context.Context, server *http.Server, listener net.Listener, budget time.Duration) error {
+	defer func() { _ = listener.Close() }()
+	if err := ctx.Err(); err != nil {
 		return errors.Join(err, listener.Close())
 	}
-	if draining() {
-		return errors.Join(context.Canceled, listener.Close())
-	}
+	s.draining.Store(false)
+	serveCtx := ctx
+	s.serveCtx.Store(&serveCtx)
+
+	serveDone := make(chan struct{})
 	stopped := make(chan error, 1)
-	proc.AddShutdownListener(func() {
-		stopped <- shutdownServer(startup, server, budget)
+	var watcher sync.WaitGroup
+	watcher.Go(func() {
+		select {
+		case <-ctx.Done():
+			s.draining.Store(true)
+			if s.wrapUp > 0 {
+				timer := time.NewTimer(s.wrapUp)
+				select {
+				case <-timer.C:
+				case <-serveDone:
+					timer.Stop()
+					return
+				}
+			}
+			stopped <- shutdownServer(ctx, server, budget)
+		case <-serveDone:
+		}
 	})
-	if err := startup.Err(); err != nil {
-		return errors.Join(err, listener.Close())
-	}
-	if draining() {
-		return errors.Join(context.Canceled, listener.Close())
-	}
+
 	var err error
 	if server.TLSConfig == nil {
 		err = server.Serve(listener)
 	} else {
 		err = server.ServeTLS(listener, "", "")
 	}
-	if errors.Is(err, http.ErrServerClosed) {
-		return <-stopped
+	close(serveDone)
+	watcher.Wait()
+
+	select {
+	case stopErr := <-stopped:
+		if stopErr != nil {
+			return stopErr
+		}
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return ErrServe
+	default:
 	}
-	if stopErr := shutdownServer(startup, server, budget); stopErr != nil {
+	if stopErr := shutdownServer(ctx, server, budget); stopErr != nil {
 		return stopErr
 	}
 	return ErrServe

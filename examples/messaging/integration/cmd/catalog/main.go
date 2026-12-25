@@ -11,6 +11,8 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
@@ -74,6 +76,9 @@ func main() {
 }
 
 func run(file string) error {
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8090", TimeoutMillis: 500, MaxConcurrent: 32, MaxBytes: 4096}
 	if file != "" {
 		if err := local.Load(file, &c); err != nil {
@@ -99,5 +104,5 @@ func run(file string) error {
 		return err
 	}
 	defer s.Stop()
-	return s.Serve(context.Background())
+	return s.Serve(runCtx)
 }

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
-	"time"
+	"os/signal"
+	"syscall"
 
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/internal/app"
@@ -22,8 +24,8 @@ func main() {
 }
 
 func start() error {
-	startup, cancel := local.Startup(3 * time.Second)
-	defer cancel()
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	c, err := app.LoadConfig(os.Args[1:])
 	if err != nil {
 		return err
@@ -32,5 +34,5 @@ func start() error {
 	if err != nil {
 		return err
 	}
-	return app.Run(startup, c, &booking.Delivery{Enqueue: enqueue, AccessSQL: producer.AccessSQL})
+	return app.Run(runCtx, c, &booking.Delivery{Enqueue: enqueue, AccessSQL: producer.AccessSQL})
 }

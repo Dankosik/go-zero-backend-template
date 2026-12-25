@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"google.golang.org/grpc"
 
@@ -39,6 +41,9 @@ func main() {
 }
 
 func run(file string) error {
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var c config.Config
 	if err := local.Load(file, &c); err != nil {
 		return err
@@ -53,5 +58,5 @@ func run(file string) error {
 		return err
 	}
 	defer s.Stop()
-	return s.Serve(context.Background())
+	return s.Serve(runCtx)
 }

@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/zeromicro/go-zero/rest"
 
@@ -36,6 +38,9 @@ func main() {
 }
 
 func run(file string) (err error) {
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var c config
 	if err := local.Load(file, &c); err != nil {
 		return err
@@ -55,7 +60,7 @@ func run(file string) (err error) {
 		{Method: http.MethodPost, Path: "/final", Handler: handler(c.MaxBytes, calc.Final)},
 		{Method: http.MethodPost, Path: "/preview", Handler: handler(c.MaxBytes, calc.Preview)},
 	})
-	return server.Serve(context.Background())
+	return server.Serve(runCtx)
 }
 
 func handler(limit int64, calculate func(context.Context, string, string) (logic.Result, error)) http.HandlerFunc {
