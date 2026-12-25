@@ -9,13 +9,13 @@ The backend owner delivers tested source, immutable container build inputs, sche
 Authenticate every release package before promotion and halt on missing scope, failed verification, or digest mismatches:
 
 * **Provenance:** Source revision, built executable target, toolchain versions, target platform, verification run evidence, and dependency/vulnerability audit results.
-* **Immutable artifacts:** Deploy by verified platform-specific image digest—never mutable tags or unverified rebuilds. Keep configuration, secrets, trust material, and migration inputs external to container images.
+* **Immutable artifacts:** Deploy by verified platform-specific image digest—never mutable tags or unverified rebuilds. Keep configuration, secrets, approval files, and trust material external to container images, while versioned SQL migrations and schema verification checks travel embedded inside the immutable migrator binary.
 * **Licensing and notices:** Inventory every linked module, base image layer, and operated component per release; retain required license notices and corresponding source access for covered components (such as MPL-2.0 modules).
 
 ## Schema and database releases
 
 * **Separate out-of-band migrator:** Run migrations through a dedicated one-shot migrator binary with explicit migrator credentials—never run DDL from serving APIs or workers, and withhold runtime database access on fresh installations until initial migrations and postconditions pass.
-* **Serialized append-only history:** Execute approved migration packages serially under one verified session holding the migration lock. Preserve applied versions, filenames, and SQL bytes immutably; append higher versions rather than editing history or running automatic down migrations.
+* **Serialized append-only history:** Lint migration DDL statically in CI and execute embedded release migrations serially under one verified session holding the migration lock. Verify applied migration versions, filenames, and SQL checksums against persisted history before running any DDL, and preserve applied history immutably—append higher versions rather than editing history or running automatic down migrations.
 * **Postconditions and interruption recovery:** Verify schema, privilege, and constraint postconditions on every release (including no-op runs). After an interrupted migration, confirm the prior session and lock are clear, verify ledger and catalog consistency before resuming an identical package, and inspect any interrupted concurrent index explicitly before dropping or rebuilding it.
 
 ## Rollout, rollback, and forward repair

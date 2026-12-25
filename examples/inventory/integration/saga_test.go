@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,9 +26,13 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
 
+	"example.com/backend/examples/inventory"
+	inventoryevents "example.com/backend/examples/inventory/events"
 	"example.com/backend/examples/inventory/events/subscriber"
 	"example.com/backend/examples/inventory/internal/stock"
+	"example.com/backend/examples/payments"
 	payenqueue "example.com/backend/examples/payments/enqueue"
+	paymentsevents "example.com/backend/examples/payments/events"
 	"example.com/backend/examples/payments/events/outcome"
 	"example.com/backend/examples/payments/httpprovider"
 	"example.com/backend/examples/payments/provider"
@@ -102,16 +107,25 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 	cluster.Prepare(t, "provider", "app")
 
 	if _, err := migrate.Run(ctx, migrate.Options{
-		Owner: "inventory", Roles: []string{"app", "worker"},
-		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../events",
-		Config: cluster.Config("inventory_migrator"),
+		Owner:           "inventory",
+		Roles:           []string{"app", "worker"},
+		Migrations:      inventory.MigrationsFS,
+		VerifySQL:       inventory.VerifySQL,
+		ExtraMigrations: []fs.FS{inventoryevents.MigrationsFS},
+		ExtraVerifySQL:  []string{inventoryevents.VerifySQL},
+		Config:          cluster.Config("inventory_migrator"),
 	}); err != nil {
 		t.Fatalf("migrate inventory events: %v", err)
 	}
 	if _, err := migrate.Run(ctx, migrate.Options{
-		Owner: "payments", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
-		Dir: "../../payments/migrations", VerifyFile: "../../payments/verify.sql", Extension: "../../payments/events",
-		Config: cluster.Config("payments_migrator"),
+		Owner:           "payments",
+		Roles:           []string{"app", "worker"},
+		River:           jobsmigrate.River{},
+		Migrations:      payments.MigrationsFS,
+		VerifySQL:       payments.VerifySQL,
+		ExtraMigrations: []fs.FS{paymentsevents.MigrationsFS},
+		ExtraVerifySQL:  []string{paymentsevents.VerifySQL},
+		Config:          cluster.Config("payments_migrator"),
 	}); err != nil {
 		t.Fatalf("migrate payments events: %v", err)
 	}

@@ -57,6 +57,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		"internal/platform/regfile",
 		"internal/platform/runtime",
 		"internal/platform/secretfile",
+		"internal/platform/strictyaml",
 		"internal/platform/telemetry",
 		"internal/platform/tlsroots",
 		"internal/platform/web",
@@ -97,7 +98,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/idempotency", Test: "TestKey"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/jobs", Test: "TestServeRejectsInvalidConfigAndNilHooks"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/jobs/enqueue", Test: "TestTraceMetadataInjectsAndPreservesExistingFields"},
-		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/jobs/migrate", Test: "TestRiverPlan"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/jobs/migrate", Test: "TestRiverApplyRejectsInvalidInputsAndPreservesContext"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/postgres", Test: "TestCommitOutcome"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/postgres/migrate", Test: "TestMigrationRoles"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/providerhttp", Test: "TestParseHTTPSBaseURLAndNewClientValidation"},
@@ -194,15 +195,13 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 
 	var plan struct {
 		Roles []string `json:"roles"`
-		River *struct {
-			Line   string `json:"line"`
-			Target int    `json:"target"`
-		} `json:"river"`
+		River bool     `json:"river"`
+		Files []string `json:"files"`
 	}
 	planOut := strings.TrimSpace(runInDir(t, serviceDir, migrateBin, "--plan"))
 	if err := json.Unmarshal([]byte(planOut), &plan); err != nil ||
 		!slices.Equal(plan.Roles, []string{"app", "worker"}) ||
-		plan.River == nil || plan.River.Line != "main" || plan.River.Target < 1 {
+		!plan.River || len(plan.Files) != 5 {
 		t.Fatalf("unexpected standalone payments-migrate --plan output: %s (err=%v)", planOut, err)
 	}
 

@@ -58,7 +58,11 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 	if err != nil {
 		return Decision{}, err
 	}
-	defer conn.Release()
+	defer func() {
+		if conn != nil {
+			conn.Release()
+		}
+	}()
 
 	saved, found, err := s.lookupDecision(work, db, conn, actor, outcome, req)
 	if err != nil {
@@ -67,7 +71,9 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 	if found {
 		return saved, nil
 	}
-	return postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
+	writeConn := conn
+	conn = nil
+	return postgres.Write(op, writeConn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
 		dec, changed, err := decideTx(ctx, tx, actor, outcome, req, s.Authorize)
 		if err != nil {
 			return Decision{}, false, err

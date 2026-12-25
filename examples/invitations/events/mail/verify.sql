@@ -1,5 +1,9 @@
 SELECT to_regclass('app.mail_deliveries') IS NOT NULL
 AND to_regclass('app.mail_delivery_recovery') IS NOT NULL
+AND has_table_privilege('mail_worker', 'app.mail_deliveries', 'SELECT')
+AND has_any_column_privilege('mail_worker', 'app.mail_deliveries', 'INSERT')
+AND has_any_column_privilege('mail_worker', 'app.mail_deliveries', 'UPDATE')
+AND NOT has_table_privilege('mail_worker', 'app.mail_deliveries', 'DELETE,TRUNCATE')
 AND has_table_privilege('mail_worker', 'app.inbox', 'INSERT')
 AND has_table_privilege('mail_worker', 'app.inbox', 'SELECT')
 AND NOT has_table_privilege('mail_worker', 'app.inbox', 'UPDATE,DELETE,TRUNCATE')

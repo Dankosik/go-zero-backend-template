@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -71,6 +72,21 @@ func assert(t *testing.T, c *pgx.Conn, statement string) {
 	}
 }
 
+func assertSQL(t *testing.T, ctx context.Context, c *pgx.Conn, query string, args ...any) {
+	t.Helper()
+	var ok bool
+	check(t, c.QueryRow(ctx, query, args...).Scan(&ok))
+	if !ok {
+		t.Fatalf("failed assertion: %s", query)
+	}
+}
+
+func platformSchema(t *testing.T, parts ...string) string {
+	t.Helper()
+	elems := append([]string{"..", "..", "..", "internal", "platform"}, parts...)
+	return string(read(t, filepath.Join(elems...)))
+}
+
 func deny(t *testing.T, c *pgx.Conn, statement string) {
 	t.Helper()
 	if _, err := c.Exec(t.Context(), statement); state(err) != pgerrcode.InsufficientPrivilege {
@@ -109,26 +125,34 @@ func TestWorkerRoles(t *testing.T) {
 	sql(t, owner, "GRANT TEMP ON DATABASE orders TO orders_migrator")
 	migration(t, c.Migration(t, fixture+"/orders", "orders"), "postgres_target")
 	sql(t, owner, "REVOKE TEMP ON DATABASE orders FROM orders_migrator")
-	migration(t, c.Migration(t, fixture+"/orders", "orders"), "migration_history")
-	assert(t, owner, "SELECT to_regclass('migrations.release_file') IS NULL")
-	sql(t, owner, "CREATE ROLE orders_worker LOGIN; GRANT USAGE ON SCHEMA app TO orders_worker; GRANT pg_monitor TO orders_worker")
-	migration(t, c.Migration(t, fixture+"/orders", "orders"), "migration_history")
-	sql(t, owner, "REVOKE pg_monitor FROM orders_worker; GRANT USAGE ON SCHEMA migrations TO orders_worker")
-	migration(t, c.Migration(t, fixture+"/orders", "orders"), "migration_history")
+	migration(t, c.Migration(t, fixture+"/orders", "orders"), "migration_failed")
+	assert(t, owner, "SELECT to_regclass('app.order_draft') IS NULL")
 	c.Provision(t, fixture+"/audit", "audit", "worker")
 	auditAdmin := connect(t, c.AdminDSN("audit"))
-	sql(t, auditAdmin, "ALTER DEFAULT PRIVILEGES FOR ROLE audit_migrator GRANT EXECUTE ON ROUTINES TO PUBLIC")
-	migration(t, c.Migration(t, fixture+"/audit", "audit"), "migration_history")
-	sql(t, auditAdmin, "ALTER DEFAULT PRIVILEGES FOR ROLE audit_migrator REVOKE EXECUTE ON ROUTINES FROM PUBLIC")
+	sql(t, auditAdmin, "GRANT pg_monitor TO audit_worker")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	badPool, err := postgres.NewWorkerPool(ctx, "audit", c.Config("audit_worker"))
+	check(t, err)
+	if err := badPool.Ping(ctx); !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("expected ErrTarget for worker with pg_monitor, got %v", err)
+	}
+	badPool.Close()
+	sql(t, auditAdmin, "REVOKE pg_monitor FROM audit_worker; GRANT USAGE ON SCHEMA migrations TO audit_worker")
+	badPool, err = postgres.NewWorkerPool(ctx, "audit", c.Config("audit_worker"))
+	check(t, err)
+	if err := badPool.Ping(ctx); !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("expected ErrTarget for worker with migrations usage, got %v", err)
+	}
+	badPool.Close()
+	sql(t, auditAdmin, "REVOKE USAGE ON SCHEMA migrations FROM audit_worker")
 	migration(t, c.Migration(t, fixture+"/audit", "audit"), "applied=0")
 	audit := connect(t, c.DSN("audit_worker"))
 	assert(t, audit, "SELECT session_user='audit_worker' AND to_regrole('audit_app') IS NULL")
-	for _, statement := range []string{"CREATE TABLE app.extra(v int)", "CREATE TEMP TABLE extra(v int)", "SELECT * FROM migrations.release_file"} {
+	for _, statement := range []string{"CREATE TABLE app.extra(v int)", "CREATE TEMP TABLE extra(v int)", "SELECT * FROM migrations.applied_checksums"} {
 		deny(t, audit, statement)
 	}
 	cfg := c.Config("audit_worker")
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
 	if _, err := postgres.NewPool(ctx, "audit", cfg); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatal("worker login accepted as application")
 	}
@@ -143,6 +167,73 @@ func TestWorkerRoles(t *testing.T) {
 	c.Provision(t, fixture+"/projection", "projection", "worker")
 	projection := connect(t, c.DSN("projection_worker"))
 	assert(t, projection, "SELECT to_regrole('projection_app') IS NULL AND has_column_privilege('app.river_job','kind','UPDATE')")
+}
+
+func TestPoolCheckTargetOnceAndTimeouts(t *testing.T) {
+	c := pgtest.Start(t)
+	c.Provision(t, fixture+"/orders", "orders", "app,worker")
+	owner := connect(t, c.AdminDSN("orders"))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	cfg := c.Config("orders_app")
+	cfg.MaxConns = 2
+	cfg.LockTimeoutMillis = 120
+	cfg.StatementTimeoutMillis = 340
+	cfg.IdleInTxTimeoutMillis = 2500
+	cfg.WriteLockTimeoutMillis = 820
+	cfg.WriteStatementTimeoutMillis = 930
+
+	pool, err := postgres.NewPool(ctx, "orders", cfg)
+	check(t, err)
+	t.Cleanup(pool.Close)
+
+	conn1, err := pool.Acquire(ctx)
+	check(t, err)
+	defer conn1.Release()
+
+	var pid1 int32
+	var lockT, stmtT, idleT string
+	check(t, conn1.QueryRow(ctx, `SELECT pg_backend_pid(),
+		current_setting('lock_timeout'),
+		current_setting('statement_timeout'),
+		current_setting('idle_in_transaction_session_timeout')`).Scan(&pid1, &lockT, &stmtT, &idleT))
+	if lockT != "120ms" || stmtT != "340ms" || idleT != "2500ms" {
+		t.Fatalf("unexpected session timeouts: lock=%q stmt=%q idle=%q", lockT, stmtT, idleT)
+	}
+
+	sql(t, owner, "GRANT TEMP ON DATABASE orders TO orders_app")
+	defer sqlCleanup(t, owner, "REVOKE TEMP ON DATABASE orders FROM orders_app")
+
+	conn2, err := pool.Acquire(ctx)
+	check(t, err)
+	var pid2 int32
+	check(t, conn2.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid2))
+	conn2.Release()
+	if pid2 == pid1 {
+		t.Fatalf("expected second distinct backend connection while conn1 held, got same pid %d", pid1)
+	}
+
+	freshPool, err := postgres.NewPool(ctx, "orders", cfg)
+	check(t, err)
+	defer freshPool.Close()
+	if err := freshPool.Ping(ctx); !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("new pool with widened privilege got %v, want ErrTarget", err)
+	}
+
+	sql(t, owner, "REVOKE TEMP ON DATABASE orders FROM orders_app")
+	conn3, err := pool.Acquire(ctx)
+	check(t, err)
+	var writeLockT, writeStmtT string
+	_, err = postgres.Write(ctx, conn3, 250*time.Millisecond, postgres.Observer{Pool: pool, Message: "timeout_check"},
+		func(wctx context.Context, tx pgx.Tx) (struct{}, bool, error) {
+			err := tx.QueryRow(wctx, `SELECT current_setting('lock_timeout'), current_setting('statement_timeout')`).Scan(&writeLockT, &writeStmtT)
+			return struct{}{}, true, err
+		})
+	check(t, err)
+	if writeLockT != "820ms" || writeStmtT != "930ms" {
+		t.Fatalf("unexpected write timeouts: lock=%q stmt=%q, want 820ms / 930ms", writeLockT, writeStmtT)
+	}
 }
 
 type task struct{}

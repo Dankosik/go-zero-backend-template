@@ -5,6 +5,7 @@ package integration_test
 import (
 	"encoding/json/v2"
 	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,7 +19,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 
+	"example.com/backend/examples/payments"
 	payenqueue "example.com/backend/examples/payments/enqueue"
+	paymentsevents "example.com/backend/examples/payments/events"
 	"example.com/backend/examples/payments/httpprovider"
 	"example.com/backend/examples/payments/internal/svc"
 	payworker "example.com/backend/examples/payments/worker"
@@ -39,14 +42,20 @@ func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {
 	stage1 := t.TempDir()
 	check(t, os.MkdirAll(filepath.Join(stage1, "migrations"), 0o750))
 	check(t, os.WriteFile(filepath.Join(stage1, "migrations", "00001_river.sql"), mig001, 0o600))
-	check(t, os.WriteFile(filepath.Join(stage1, "verify.sql"), []byte("SELECT true;\n"), 0o600))
 
 	t.Run("compatibleUpgradePreservesDeclinedHistoryAndRejectsOldPartialIndex", func(t *testing.T) {
 		ctx := t.Context()
 		c := pgtest.Start(t)
 		c.Prepare(t, "payments", "app,worker")
-		if out, err := c.MigrationFrom(t, "..", stage1, "payments").CombinedOutput(); err != nil {
-			t.Fatalf("stage1 migrate failed: %v\n%s", err, out)
+		if _, err := migrate.Run(ctx, migrate.Options{
+			Owner:      "payments",
+			Roles:      []string{"app", "worker"},
+			River:      jobsmigrate.River{},
+			Migrations: os.DirFS(filepath.Join(stage1, "migrations")),
+			VerifySQL:  "SELECT true;\n",
+			Config:     c.Config("payments_migrator"),
+		}); err != nil {
+			t.Fatalf("stage1 migrate failed: %v", err)
 		}
 		admin := connectAdmin(t, ctx, c.AdminDSN("payments"))
 
@@ -167,9 +176,14 @@ func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {
 		}
 
 		_, err = migrate.Run(ctx, migrate.Options{
-			Owner: "payments", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
-			Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../events",
-			Config: c.Config("payments_migrator"),
+			Owner:           "payments",
+			Roles:           []string{"app", "worker"},
+			River:           jobsmigrate.River{},
+			Migrations:      payments.MigrationsFS,
+			VerifySQL:       payments.VerifySQL,
+			ExtraMigrations: []fs.FS{paymentsevents.MigrationsFS},
+			ExtraVerifySQL:  []string{paymentsevents.VerifySQL},
+			Config:          c.Config("payments_migrator"),
 		})
 		check(t, err)
 		ins, err := jobenqueue.NewInserter()
@@ -241,8 +255,15 @@ func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {
 		ctx := t.Context()
 		c := pgtest.Start(t)
 		c.Prepare(t, "payments", "app,worker")
-		if out, err := c.MigrationFrom(t, "..", stage1, "payments").CombinedOutput(); err != nil {
-			t.Fatalf("stage1 migrate failed: %v\n%s", err, out)
+		if _, err := migrate.Run(ctx, migrate.Options{
+			Owner:      "payments",
+			Roles:      []string{"app", "worker"},
+			River:      jobsmigrate.River{},
+			Migrations: os.DirFS(filepath.Join(stage1, "migrations")),
+			VerifySQL:  "SELECT true;\n",
+			Config:     c.Config("payments_migrator"),
+		}); err != nil {
+			t.Fatalf("stage1 migrate failed: %v", err)
 		}
 		admin := connectAdmin(t, ctx, c.AdminDSN("payments"))
 

@@ -7,13 +7,14 @@ import (
 	"os"
 	"testing"
 
+	"example.com/backend/examples/invitations"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
 func TestInvitationHistory(t *testing.T) {
 	t.Run("repeat", func(t *testing.T) {
 		db := startDB(t)
-		migrateInvitations(t, db.Cluster, "../migrations", "../verify.sql", 0)
+		migrateInvitations(t, db.Cluster, invitations.MigrationsFS, invitations.VerifySQL, 0)
 	})
 	for _, tc := range []struct {
 		name, seed, intact, failure string
@@ -44,7 +45,7 @@ func TestInvitationHistory(t *testing.T) {
 				check(t, os.WriteFile(old+name, data, 0o600))
 				count = 1
 			}
-			migrateInvitations(t, cluster, old, "", count)
+			migrateInvitations(t, cluster, os.DirFS(old), "", count)
 			ctx := t.Context()
 			admin := connectConn(t, cluster.AdminDSN("invitations"))
 			if _, err := admin.Exec(ctx, tc.seed); err != nil {

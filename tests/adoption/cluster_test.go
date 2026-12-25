@@ -40,7 +40,6 @@ var standardShutdownPhases = []string{
 
 type lab struct {
 	root, checkout, scratch, arch, network, pg, runtime, app, configPath string
-	extension                                                            string
 }
 
 type composition struct {
@@ -253,21 +252,15 @@ func verifyAdoptedCommands(t *testing.T, dir, binDir string, specs []adoptedComm
 func assertMigrationPlan(t *testing.T, dir, bin string, wantRoles []string, wantRiver bool) {
 	t.Helper()
 	raw := strings.TrimSpace(run(t, dir, bin, "--plan"))
-	var plan migrate.Profile
+	var plan migrate.Plan
 	if err := json.Unmarshal([]byte(raw), &plan, json.RejectUnknownMembers(true)); err != nil {
 		t.Fatalf("%s --plan invalid JSON %q: %v", bin, raw, err)
 	}
 	if !slices.Equal(plan.Roles, wantRoles) {
 		t.Fatalf("%s --plan roles = %v, want %v (%s)", bin, plan.Roles, wantRoles, raw)
 	}
-	if wantRiver {
-		if plan.River == nil || plan.River.Line != "main" || plan.River.Target < 1 {
-			t.Fatalf("%s --plan = %s, want main river target", bin, raw)
-		}
-		return
-	}
-	if plan.River != nil {
-		t.Fatalf("%s --plan = %s, want no river target", bin, raw)
+	if plan.River != wantRiver || len(plan.Files) == 0 {
+		t.Fatalf("%s --plan = %s, want river=%v and embedded files", bin, raw, wantRiver)
 	}
 }
 

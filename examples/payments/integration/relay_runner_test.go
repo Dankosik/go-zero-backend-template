@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,8 +22,12 @@ import (
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
 
+	"example.com/backend/examples/inventory"
+	inventoryevents "example.com/backend/examples/inventory/events"
 	"example.com/backend/examples/inventory/events/subscriber"
+	"example.com/backend/examples/payments"
 	payenqueue "example.com/backend/examples/payments/enqueue"
+	paymentsevents "example.com/backend/examples/payments/events"
 	"example.com/backend/examples/payments/events/outcome"
 	payrelay "example.com/backend/examples/payments/events/worker"
 	"example.com/backend/examples/payments/provider"
@@ -47,15 +52,24 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	cluster.Prepare(t, "inventory", "app,worker")
 
 	_, err := migrate.Run(ctx, migrate.Options{
-		Owner: "payments", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
-		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../events",
-		Config: cluster.Config("payments_migrator"),
+		Owner:           "payments",
+		Roles:           []string{"app", "worker"},
+		River:           jobsmigrate.River{},
+		Migrations:      payments.MigrationsFS,
+		VerifySQL:       payments.VerifySQL,
+		ExtraMigrations: []fs.FS{paymentsevents.MigrationsFS},
+		ExtraVerifySQL:  []string{paymentsevents.VerifySQL},
+		Config:          cluster.Config("payments_migrator"),
 	})
 	check(t, err)
 	_, err = migrate.Run(ctx, migrate.Options{
-		Owner: "inventory", Roles: []string{"app", "worker"},
-		Dir: "../../inventory/migrations", VerifyFile: "../../inventory/verify.sql", Extension: "../../inventory/events",
-		Config: cluster.Config("inventory_migrator"),
+		Owner:           "inventory",
+		Roles:           []string{"app", "worker"},
+		Migrations:      inventory.MigrationsFS,
+		VerifySQL:       inventory.VerifySQL,
+		ExtraMigrations: []fs.FS{inventoryevents.MigrationsFS},
+		ExtraVerifySQL:  []string{inventoryevents.VerifySQL},
+		Config:          cluster.Config("inventory_migrator"),
 	})
 	check(t, err)
 

@@ -29,7 +29,7 @@ func (l *lab) commit(t *testing.T) string {
 }
 
 type delivery struct {
-	path, revision, image, hash, runtime string
+	path, revision, image, runtime string
 }
 
 func (l *lab) successor(t *testing.T) (*lab, delivery) {
@@ -68,22 +68,6 @@ $$;
 	digest := func(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
 	d := delivery{path: l.scratch + "/release", revision: revision, image: digest(read(t, n.app)), runtime: l.runtime}
 	n.compile(t, n.checkout, d.path+"/migrate", "build", "./examples/notes/cmd/migrate")
-	path := n.checkout + "/examples/notes"
-	check(t, os.CopyFS(d.path+"/migrations", os.DirFS(path+"/migrations")))
-	write(t, d.path+"/verify.sql", read(t, path+"/verify.sql"))
-	entries, err := os.ReadDir(d.path + "/migrations")
-	check(t, err)
-	var files []map[string]any
-	for i, entry := range entries {
-		files = append(files, map[string]any{"name": entry.Name(), "version": i + 1, "sha256": digest(read(t, d.path+"/migrations/"+entry.Name()))})
-	}
-	data, err := json.Marshal(map[string]any{
-		"owner": "notes", "target": "notes/notes", "roles": []string{"app"}, "revision": revision, "image": d.image,
-		"binary": digest(read(t, d.path+"/migrate")), "check": digest(read(t, d.path+"/verify.sql")), "files": files,
-	})
-	check(t, err)
-	write(t, d.path+"/manifest.json", data)
-	d.hash = digest(data)
 	return &n, d
 }
 
@@ -97,11 +81,9 @@ func (l *lab) releaseJob(t *testing.T, d delivery) string {
 func (l *lab) prepareJob(t *testing.T, d delivery) string {
 	t.Helper()
 	return l.create(t, "65532:65532", "/release/migrate", []string{
-		"--workdir", "/release",
 		"--mount", bind(d.path, "/release"), "--mount", bind(l.scratch+"/notes_migrator", "/run/migration"),
 		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432",
-	}, d.runtime,
-		"--release", d.revision, d.image, d.hash)
+	}, d.runtime)
 }
 
 func containerHasLog(ctx context.Context, id string, needle []byte) (bool, error) {
@@ -145,8 +127,8 @@ func waitLog(t *testing.T, id, needle string) {
 
 func (l *lab) upgrade(t *testing.T) {
 	next, d := l.successor(t)
-	t.Logf("Notes linux/%s revision=%s successor=%s migration=sha256:%x manifest=%s",
-		l.arch, d.revision, d.image, sha256.Sum256(read(t, d.path+"/migrate")), d.hash)
+	t.Logf("Notes linux/%s revision=%s successor=%s migration=sha256:%x",
+		l.arch, d.revision, d.image, sha256.Sum256(read(t, d.path+"/migrate")))
 	l.probe(t, "TestSeedUpgrade")
 	if !t.Run("preflight", func(t *testing.T) {
 		out := expectExit(t, next.another(t, "5432", false), 1)
@@ -176,12 +158,7 @@ func (l *lab) upgrade(t *testing.T) {
 				t.Fatalf("expected %s within the migration deadline", trial.outcome)
 			}
 			result(t, observer, name)
-			file := "00003_subtitle.sql"
-			hash := sha256.Sum256(read(t, d.path+"/migrations/"+file))
-			if l.psql(t, "notes", "SELECT name||':'||sha256||':'||release FROM migrations.release_file WHERE version=3;") !=
-				fmt.Sprintf("%s:sha256:%x:%s", file, hash, d.hash) {
-				t.Fatal("interrupted release did not preserve the approved SQL and manifest identity")
-			}
+			l.assertDB(t, "SELECT array_agg(version ORDER BY version)=ARRAY[1,2]::bigint[] FROM migrations.applied_checksums")
 		}) {
 			return
 		}
@@ -263,66 +240,53 @@ func (l *lab) upgrade(t *testing.T) {
 			t.Fatal("repaired deployment did not verify")
 		}
 	})
-	t.Run("faults", func(t *testing.T) { l.rehearseFailures(t, d) })
+	t.Run("faults", func(t *testing.T) { l.rehearseFailures(t, next) })
 }
 
-func (l *lab) rehearseFailures(t *testing.T, d delivery) {
+func (l *lab) rehearseFailures(t *testing.T, next *lab) {
+	rebuild := func() {
+		t.Helper()
+		l.compile(t, l.checkout, l.scratch+"/migrate", "build", "./examples/notes/cmd/migrate")
+	}
 	dir := l.checkout + "/examples/notes/migrations"
 	file := filepath.Join(dir, "00003_subtitle.sql")
-	write(t, file, read(t, d.path+"/migrations/00003_subtitle.sql"))
+	write(t, file, read(t, next.checkout+"/examples/notes/migrations/00003_subtitle.sql"))
+	write(t, l.checkout+"/examples/notes/verify.sql", read(t, next.checkout+"/examples/notes/verify.sql"))
+	rebuild()
 	l.migrate(t, "notes", "applied=0")
 	contents := read(t, file)
 	write(t, file, append(contents, '\n'))
+	rebuild()
 	l.migrate(t, "notes", "migration_history")
 	write(t, file, contents)
+	rebuild()
 	l.migrate(t, "notes", "applied=0")
 	fourth := filepath.Join(dir, "00004_regular.sql")
 	write(t, fourth, []byte("-- +goose Up\nCREATE TABLE app.marker(v bigint);\nINSERT INTO app.marker SELECT 1/count(*) FROM app.note WHERE id=90;\n"))
+	rebuild()
 	l.migrate(t, "notes", "migration_failed")
-	l.assertDB(t, "SELECT to_regclass('app.marker') IS NULL AND (SELECT max(version_id)=3 FROM migrations.goose_db_version) AND (SELECT max(version)=4 FROM migrations.release_file)")
+	l.assertDB(t, "SELECT to_regclass('app.marker') IS NULL AND (SELECT max(version_id)=3 FROM migrations.goose_db_version) AND (SELECT max(version)=3 FROM migrations.applied_checksums)")
 	l.psql(t, "notes", "INSERT INTO app.note(space_id,id,title) VALUES(1,90,'marker');")
 	l.migrate(t, "notes", "applied=1")
 	l.migrate(t, "notes", "applied=0")
 	l.assertDB(t, "SELECT count(*)=1 AND min(v)=1 FROM app.marker")
-	write(t, filepath.Join(dir, "00005_concurrent.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_revision ON app.note (revision) WHERE title <> 'a;b';\n"))
-	l.psql(t, "notes", `CREATE FUNCTION migrations.abort_ledger() RETURNS trigger LANGUAGE plpgsql AS $$
- BEGIN RAISE EXCEPTION 'fixture rollback'; END;
- $$;
- CREATE TRIGGER abort_ledger BEFORE INSERT ON migrations.goose_db_version FOR EACH ROW WHEN (NEW.version_id=5) EXECUTE FUNCTION migrations.abort_ledger();`)
-	l.migrate(t, "notes", "migration_postconditions")
-	l.assertDB(t, "SELECT to_regclass('app.idx_revision') IS NULL")
-	l.psql(t, "notes", "ALTER FUNCTION migrations.abort_ledger() OWNER TO notes_migrator; REVOKE EXECUTE ON FUNCTION migrations.abort_ledger() FROM PUBLIC;")
-	l.migrate(t, "notes", "migration_failed")
-	l.assertDB(t, `SELECT indisvalid AND indisready AND indislive AND NOT indisunique AND pg_get_expr(indpred,indrelid) LIKE '%a;b%'
-   AND (SELECT relowner='notes_migrator'::regrole FROM pg_class WHERE oid=indexrelid)
-   AND pg_get_indexdef(indexrelid,1,true)='revision'
-   AND NOT EXISTS(SELECT FROM pg_constraint WHERE conindid=indexrelid)
-   AND (SELECT max(version_id)=4 FROM migrations.goose_db_version)
-   FROM pg_index WHERE indexrelid='app.idx_revision'::regclass AND indrelid='app.note'::regclass`)
-	l.psql(t, "notes", "DROP TRIGGER abort_ledger ON migrations.goose_db_version; DROP FUNCTION migrations.abort_ledger();")
-	l.migrate(t, "notes", "migration_history")
-	l.psql(t, "notes", "DROP INDEX CONCURRENTLY app.idx_revision;")
-	l.migrate(t, "notes", "applied=1")
 	l.psql(t, "notes", "INSERT INTO app.marker(v) SELECT v FROM app.marker;")
-	write(t, filepath.Join(dir, "00006_duplicate.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_duplicated ON app.marker (v);\n"))
+	write(t, filepath.Join(dir, "00005_duplicate.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_duplicated ON app.marker (v);\n"))
+	rebuild()
 	l.migrate(t, "notes", "migration_failed")
 	l.assertDB(t, `SELECT NOT indisvalid AND NOT indisready AND indislive AND indisunique
    AND pg_get_indexdef(indexrelid,1,true)='v'
    AND (SELECT relowner='notes_migrator'::regrole FROM pg_class WHERE oid=indexrelid)
    AND NOT EXISTS(SELECT FROM pg_constraint WHERE conindid=indexrelid)
-   AND (SELECT max(version_id)=5 FROM migrations.goose_db_version)
+   AND (SELECT max(version_id)=4 FROM migrations.goose_db_version)
    FROM pg_index WHERE indexrelid='app.idx_duplicated'::regclass AND indrelid='app.marker'::regclass`)
-	l.migrate(t, "notes", "migration_history")
+	l.migrate(t, "notes", "migration_postconditions")
 	l.psql(t, "notes", "DROP INDEX CONCURRENTLY app.idx_duplicated;")
 	l.psql(t, "notes", "DELETE FROM app.marker WHERE ctid=(SELECT ctid FROM app.marker LIMIT 1);")
 	l.migrate(t, "notes", "applied=1")
 	l.assertDB(t, `SELECT indisvalid AND indisready AND indislive AND indisunique
-   AND pg_get_indexdef(indexrelid,1,true)='v' AND (SELECT max(version_id)=6 FROM migrations.goose_db_version)
+   AND pg_get_indexdef(indexrelid,1,true)='v' AND (SELECT max(version_id)=5 FROM migrations.goose_db_version)
    FROM pg_index WHERE indexrelid='app.idx_duplicated'::regclass AND indrelid='app.marker'::regclass`)
-	write(t, filepath.Join(dir, "00007_first.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pair ON app.note (title);\n"))
-	write(t, filepath.Join(dir, "00008_second.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_pair ON app.note (revision);\n"))
-	l.migrate(t, "notes", "migration_history")
-	l.assertDB(t, `SELECT indisvalid AND NOT indisunique AND pg_get_indexdef(indexrelid,1,true)='title' AND (SELECT max(version_id)=7 FROM migrations.goose_db_version) FROM pg_index WHERE indexrelid='app.idx_pair'::regclass`)
 }
 
 func (l *lab) assertDB(t *testing.T, sql string) {

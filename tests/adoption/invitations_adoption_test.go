@@ -20,7 +20,6 @@ const productService = "examples/invitations"
 func adoptInvitations(t *testing.T, profile string) *invitations {
 	t.Helper()
 	l := newLab(t)
-	l.extension = profile
 	l.prepareCase(t)
 	l.copyInvitations(t, profile)
 
@@ -80,9 +79,9 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 
 func (l *lab) copyInvitations(t *testing.T, profile string) {
 	t.Helper()
-	platform := []string{"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency", "identity/bearer"}
+	platform := []string{"endpoint", "regfile", "runtime", "secretfile", "strictyaml", "tlsroots", "telemetry", "web", "postgres", "idempotency", "identity/bearer"}
 	product := []string{"api", "cmd", "internal", "migrations"}
-	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/verify.sql"}
+	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/migrations.go", productService + "/verify.sql"}
 	switch profile {
 	case "jobs":
 		product = append(product, "jobs")
@@ -90,7 +89,7 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	case "events":
 		product = append(product, "events/cmd/api", "events/cmd/migrate", "events/api", "events/contract", "events/producer", "events/migrations")
 		platform = append(platform, "event", "outbox/record", "jobs/enqueue", "jobs/migrate")
-		files = append(files, productService+"/events/buf.gen.yaml", productService+"/events/verify.sql")
+		files = append(files, productService+"/events/buf.gen.yaml", productService+"/events/migrations.go", productService+"/events/verify.sql")
 	}
 	for _, file := range files {
 		write(t, l.checkout+"/"+file, read(t, l.root+"/"+file))

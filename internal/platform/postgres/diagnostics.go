@@ -122,7 +122,7 @@ func TechnicalOutcome(ctx context.Context, err error) (kind Kind, outcome, cause
 
 func (o Observer) Acquire(ctx context.Context, maxWait, slowThreshold time.Duration) (*pgxpool.Conn, error) {
 	start := time.Now()
-	conn, err := Acquire(ctx, o.Pool, maxWait)
+	conn, err := acquire(ctx, o.Pool, maxWait)
 	if err == nil {
 		elapsed := time.Since(start)
 		if slowThreshold <= 0 || elapsed >= slowThreshold {
@@ -188,7 +188,7 @@ func (o Observer) classify(ctx context.Context, err error) Result {
 }
 
 func (o Observer) emit(ctx context.Context, phase string, elapsed time.Duration, outcome, cause string) {
-	Observe(ctx, o.Pool, Observation{
+	observe(ctx, o.Pool, observation{
 		Message: o.Message,
 		Phase:   phase,
 		Elapsed: elapsed,
@@ -197,7 +197,7 @@ func (o Observer) emit(ctx context.Context, phase string, elapsed time.Duration,
 	})
 }
 
-type Observation struct {
+type observation struct {
 	Message string
 	Phase   string
 	Elapsed time.Duration
@@ -205,7 +205,7 @@ type Observation struct {
 	Cause   string
 }
 
-func Observe(ctx context.Context, pool *pgxpool.Pool, obs Observation) {
+func observe(ctx context.Context, pool *pgxpool.Pool, obs observation) {
 	if pool == nil || obs.Message == "" {
 		return
 	}

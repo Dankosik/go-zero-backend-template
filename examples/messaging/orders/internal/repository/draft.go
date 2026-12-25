@@ -157,7 +157,6 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 	if err != nil {
 		return Response{}, err
 	}
-	defer conn.Release()
 	got, err := postgres.Write(ctx, conn, draftCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (draftWriteOutcome, bool, error) {
 		return saveDraftTx(ctx, tx, s.Inserter, req, permit)
 	})

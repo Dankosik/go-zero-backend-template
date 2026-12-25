@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"example.com/backend/examples/invitations"
+	invevents "example.com/backend/examples/invitations/events"
+	invmail "example.com/backend/examples/invitations/events/mail"
+	invjobs "example.com/backend/examples/invitations/jobs"
 	"example.com/backend/internal/platform/jetstream"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/mail/resend"
@@ -290,11 +295,11 @@ type testDB struct {
 	App, Admin *pgxpool.Pool
 }
 
-func migrateInvitations(t *testing.T, cluster *pgtest.Cluster, dir, verify string, want int) {
+func migrateInvitations(t *testing.T, cluster *pgtest.Cluster, fsys fs.FS, verify string, want int) {
 	t.Helper()
 	applied, err := migrate.Run(t.Context(), migrate.Options{
-		Owner: "invitations", Roles: []string{"app"}, Dir: dir,
-		VerifyFile: verify, Config: cluster.Config("invitations_migrator"),
+		Owner: "invitations", Roles: []string{"app"}, Migrations: fsys,
+		VerifySQL: verify, Config: cluster.Config("invitations_migrator"),
 	})
 	check(t, err)
 	if applied != want {
@@ -306,7 +311,7 @@ func startDB(t *testing.T) *testDB {
 	t.Helper()
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "invitations", "app")
-	migrateInvitations(t, cluster, "../migrations", "../verify.sql", 2)
+	migrateInvitations(t, cluster, invitations.MigrationsFS, invitations.VerifySQL, 2)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	admin, err := pgxpool.New(ctx, cluster.AdminDSN("invitations"))
@@ -319,9 +324,21 @@ func startDB(t *testing.T) *testDB {
 func provisionDelivery(t *testing.T, cluster *pgtest.Cluster, variant string) {
 	t.Helper()
 	cluster.Prepare(t, "invitations", "app,worker")
+	var extraFS fs.FS
+	var extraVerify string
+	switch variant {
+	case "../jobs", "jobs":
+		extraFS, extraVerify = invjobs.MigrationsFS, invjobs.VerifySQL
+	case "../events", "events":
+		extraFS, extraVerify = invevents.MigrationsFS, invevents.VerifySQL
+	default:
+		t.Fatalf("unknown invitations delivery variant %q", variant)
+	}
 	_, err := migrate.Run(t.Context(), migrate.Options{
 		Owner: "invitations", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
-		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: variant, Config: cluster.Config("invitations_migrator"),
+		Migrations: invitations.MigrationsFS, ExtraMigrations: []fs.FS{extraFS},
+		VerifySQL: invitations.VerifySQL, ExtraVerifySQL: []string{extraVerify},
+		Config: cluster.Config("invitations_migrator"),
 	})
 	check(t, err)
 }
@@ -331,7 +348,7 @@ func provisionMailDB(t *testing.T, cluster *pgtest.Cluster) {
 	cluster.Prepare(t, "mail", "worker")
 	_, err := migrate.Run(t.Context(), migrate.Options{
 		Owner: "mail", Roles: []string{"worker"}, River: jobsmigrate.River{},
-		Dir: "../events/mail/migrations", VerifyFile: "../events/mail/verify.sql",
+		Migrations: invmail.MigrationsFS, VerifySQL: invmail.VerifySQL,
 		Config: cluster.Config("mail_migrator"),
 	})
 	check(t, err)

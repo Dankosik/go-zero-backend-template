@@ -94,7 +94,7 @@ func TestInvitationRoles(t *testing.T) {
 		"UPDATE app.team_members SET can_invite = true",
 		"INSERT INTO app.invitation_accounts DEFAULT VALUES",
 		"SELECT version_id FROM migrations.goose_db_version",
-		"SELECT version FROM migrations.release_file",
+		"SELECT version FROM migrations.applied_checksums",
 	} {
 		if _, err := app.Exec(ctx, stmt); sqlState(err) != pgerrcode.InsufficientPrivilege {
 			t.Fatalf("expected permission denial for %s, got %s", stmt, sqlState(err))

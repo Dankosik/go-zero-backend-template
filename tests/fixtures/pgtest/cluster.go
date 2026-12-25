@@ -148,12 +148,7 @@ func (c *Cluster) Prepare(t *testing.T, owner, roles string) {
 	probe.PSQL(t, c.Container, "postgres", grants.String())
 }
 
-func (c *Cluster) Migration(t *testing.T, root, owner string) *exec.Cmd {
-	t.Helper()
-	return c.MigrationFrom(t, root, root, owner)
-}
-
-func (c *Cluster) MigrationFrom(t *testing.T, source, root, owner string) *exec.Cmd {
+func (c *Cluster) Migration(t *testing.T, source, owner string) *exec.Cmd {
 	t.Helper()
 	source, err := filepath.Abs(source)
 	check(t, err)
@@ -164,7 +159,7 @@ func (c *Cluster) MigrationFrom(t *testing.T, source, root, owner string) *exec.
 		c.migrators[source] = path
 	}
 	cmd := exec.CommandContext(t.Context(), path)
-	cmd.Dir = root
+	cmd.Dir = c.dir
 	cfg := c.Config(owner + "_migrator")
 	cmd.Env = []string{"DATA_ADDRESS=" + cfg.Address, "DATA_PASSWORD_FILE=" + cfg.PasswordFile, "DATA_CA_FILE=" + cfg.CAFile}
 	return cmd

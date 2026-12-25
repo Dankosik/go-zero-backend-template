@@ -64,7 +64,19 @@ boundaries:
     go run ./dev/check_boundaries.go
 
 check-migrations:
-    python3 -IB dev/check_migrations.py
+    #!/usr/bin/env bash
+    set -euo pipefail
+    in_tx=()
+    no_tx=()
+    while IFS= read -r f; do
+        if rg -q -- '-- \+goose NO TRANSACTION' "$f"; then
+            no_tx+=("$f")
+        else
+            in_tx+=("$f")
+        fi
+    done < <(rg --files -g '*.sql' examples tests/fixtures internal/platform | rg '(^internal/platform/|/migrations/|/0[0-9]{4}_)' | sort)
+    if (( ${#in_tx[@]} > 0 )); then squawk check --include=require-table-schema "${in_tx[@]}"; fi
+    if (( ${#no_tx[@]} > 0 )); then squawk check --include=require-table-schema --no-assume-in-transaction "${no_tx[@]}"; fi
 
 check-gen: boundaries check-migrations
     python3 -IB dev/generate.py check

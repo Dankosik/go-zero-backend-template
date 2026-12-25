@@ -53,10 +53,12 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 	auditInvSQL, err := os.ReadFile("../events/audit/00004_invitations.sql")
 	check(t, err)
 	check(t, os.WriteFile(filepath.Join(auditMigDir, "00004_invitations.sql"), auditInvSQL, 0o600))
+	auditVerifySQL, err := os.ReadFile(auditRoot + "/verify.sql")
+	check(t, err)
 	cluster.Prepare(t, "audit", "worker")
 	_, err = migrate.Run(ctx, migrate.Options{
-		Owner: "audit", Roles: []string{"worker"}, Dir: auditMigDir,
-		VerifyFile: auditRoot + "/verify.sql", Config: cluster.Config("audit_migrator"),
+		Owner: "audit", Roles: []string{"worker"}, Migrations: os.DirFS(auditMigDir),
+		VerifySQL: string(auditVerifySQL), Config: cluster.Config("audit_migrator"),
 	})
 	check(t, err)
 
