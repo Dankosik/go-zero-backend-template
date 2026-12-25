@@ -24,8 +24,11 @@
 
 ### Design for reuse
 
-* **Build deep bricks proactively, filtered by the overnight-agent test:** Expand the platform library ahead of upcoming products for common technical pipelines and frequent external SaaS adapters, keeping a brick only when it saves an overnight agent from writing technical plumbing or missing a real failure mode ([ADR 001](../decisions/001-stdlib-foundation.md)).
-* **Keep standard Go seams:** Encapsulate dangerous technical assembly inside the brick while keeping its public API on standard Go types; keep domain rules and divergent business failure policies local to callers.
+* **Build bricks and chassis proactively, filtered by the overnight-agent test:** Expand the platform library ahead of upcoming products for common technical pipelines, repeatable multi-brick assembly, and frequent external SaaS adapters, keeping a package only when it saves an overnight agent from writing technical plumbing or missing a real failure mode ([ADR 001](../decisions/001-stdlib-foundation.md)).
+* **Place new code in the right layer:**
+  * **Layer 1 (independent standard bricks):** Isolated technical transports, storage/broker/cache clients, and thin SaaS adapters. Keep Layer 1 free of dependencies on Layer 2 or unrelated bricks so unused capabilities link zero bytes.
+  * **Layer 2 (thin assembly chassis):** Repeatable multi-brick wiring (process lifecycles, receipt-based idempotency orchestration, outbox/inbox runners, fail-closed route guards) that removes boilerplate across services while keeping business-facing boundaries on standard Go types, introducing no custom engines, and preserving a direct escape hatch to Layer 1.
+  * **Product services:** Domain rules, authorization policies, schemas, and divergent business failure semantics stay local to callers.
 * **Revisit constraints before writing workarounds:** Follow the selection order (Go stdlib → mature library / official SDK → thin glue). When enforcing a local rule requires heavy adapters, reflection, or banning stdlib, challenge the rule before adding custom glue.
 * **Weigh total cost and delete obsolete paths:** Respect process seams (keep one-shot migration commands isolated from long-running server lifecycles). The template has no backward-compatibility obligation ([ADR 003](../decisions/003-distribution.md)); remove superseded code, config, tests, CI rules, and docs completely.
 

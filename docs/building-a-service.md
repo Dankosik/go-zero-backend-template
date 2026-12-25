@@ -1,8 +1,10 @@
 # Building a service
 
-[Product vision](vision.md) · [Architecture](architecture/README.md) · [Technology stack](technology.md) · [Decisions](decisions/README.md)
+[Product vision](vision.md) · [Architecture](architecture/README.md) · [Pattern studies](patterns/README.md) · [Technology stack](technology.md) · [Decisions](decisions/README.md)
 
 This guide is the primary assembly path for an AI agent building a new product backend from this repository. The authoritative specification for each brick lives here and in the platform packages themselves; the repository examples exist to verify the platform rather than serve as copy-paste catalogues.
+
+**Start at Layer 2, drop to Layer 1 only when needed:** Use the platform's thin assembly chassis (process runners, idempotency orchestrators, outbox/inbox runners, migrator entrypoints) as the default path for standard APIs and workers so startup, shutdown, auth, telemetry, and retry safety cannot drift. Drop directly to independent Layer 1 bricks only when a service or endpoint genuinely diverges (for example, a stateless HTTP service without a database, domain-keyed uniqueness instead of separate receipts, or a custom transport flow).
 
 ## 1. Start from one shared platform copy per product
 

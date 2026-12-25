@@ -20,13 +20,23 @@ Start from a real user action: an authenticated actor performs a protected write
 
 Ten products can have ten domain models while sharing one proven operational foundation.
 
-## Deep standard bricks, not a framework
+## Two-layer platform: standard bricks + thin assembly chassis
 
-Start at the call site: business handlers must read like plain Go and contain only business logic, transaction boundaries, and domain error mapping.
+Start at the call site: business handlers must read like plain Go and contain only domain logic, transaction boundaries, and business error mapping. To let an overnight agent focus exclusively on domain rules without hand-wiring infrastructure, the platform is intentionally organized into two layers:
 
-* **Build deep, opinionated bricks:** Encapsulate every error-prone technical pipeline once inside the platform (TLS, timeouts, admission limits, probes, telemetry, redaction, shutdown) so agents cannot misassemble infrastructure or drift across services.
-* **Keep standard Go seams:** Expose standard Go types at every brick boundary rather than proprietary routers, hidden lifecycles, or manual per-handler telemetry hooks.
-* **Prefer stdlib and mature libraries:** Build on Go stdlib, standard contract generators, official OpenTelemetry instrumentation, and official SDKs for common SaaS—never hand-rolled engines or heavy wrappers.
+* **Layer 1 — Independent standard bricks:** Deep, opinionated, fail-closed wrappers over Go stdlib, mature specialist libraries, and official SDKs (serving, auth, database pools, durable jobs, messaging, caching, outbound and SaaS adapters). Bricks stay decoupled from one another so each binary links only what it uses.
+* **Layer 2 — Thin assembly chassis (micro-framework):** Ready-made process runners and workflow orchestrators (API, worker, relay, subscriber, and migrator lifecycles; receipt-based idempotency; route policy and request-handling helpers) composed strictly from Layer 1 bricks so services cannot drift or miswire shutdown, readiness, or retry safety.
+
+A thin, transparent micro-framework built over standard Go is a strength; a proprietary all-in-one framework is a liability. Keep the boundary unmistakable:
+
+| Dimension | Our thin assembly chassis (yes) | Umbrella framework or custom engine (no) |
+| --- | --- | --- |
+| Underneath | Go stdlib, mature specialist libraries, and official SDKs only | Custom routers, ORMs, DI containers, loggers, or protocol engines |
+| Business-facing seam | Standard Go types (handlers, contexts, native transactions, loggers, HTTP clients) | Proprietary request contexts, session wrappers, or mandatory handler hooks |
+| Non-standard cases | Direct escape hatch down to Layer 1 bricks per service or route | All-or-nothing lock-in where stepping outside conventions breaks the stack |
+| Coupling & binary footprint | Layer 2 composes Layer 1; Layer 1 never imports Layer 2; unused bricks cost zero bytes | Monolithic runtime pulling database, broker, or web deps into every binary |
+| Agent clarity | Small, readable, repo-owned Go packages documented with standard package docs | Thousands of lines of reflection, magic lifecycles, or external framework quirks |
+
 * **High rigor without absurdity:** Enforce real commercial reliability, but revisit any local constraint that forces heavy workarounds around standard libraries.
 
 ## How backends are assembled
