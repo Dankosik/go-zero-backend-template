@@ -6,7 +6,7 @@ Architectural study · 16 December 2026 · [Pattern catalog](../README.md)
 
 ## Reference model and states
 
-Buyer submits an order draft; matching retries recover saved drafts locally without Catalog ([Orders workflow](../../../examples/messaging/orders/README.md)). New drafts need Catalog quotes; tracking calls Carrier. Carrier, shared outbound slots, and breakers are hypothetical:
+Buyer submits an order draft; matching retries recover saved drafts locally without Catalog. New drafts need Catalog quotes; tracking calls Carrier. Carrier, shared outbound slots, and breakers are hypothetical:
 
 `Buyer → Auth/route → Draft: local lookup → hit (snapshot) | miss → Quote breaker → Shared outbound slots → Catalog`; `Track → Tracking breaker → Shared outbound slots → Carrier` (refusal → Orders picks outcome; dispatched outcome+duration → its breaker). An entrance breaker breaks replays and tracking; separate breakers still let slow quotes fill the shared pool before the first error.
 
@@ -66,7 +66,7 @@ Separate demand, dispatched attempts, unfinished calls, trials, refusals, and bu
 
 ## What would demonstrate isolation?
 
-**Correctness:** auth before saved result, matching [request identity](../../../internal/platform/idempotency/README.md), valid freshness, 1 classification/attempt, pre-trip late replies ≠ trials, uncertain writes resolved by identity (never Catalog breaker). **Progress:** bounded concurrent trials/timeouts, eligible traffic or safe probes, returning load within warm-up capacity. In [Netflix CHAP (Basiri et al., 2017, "Concentration")](https://netflixtechblog.com/chap-chaos-automation-platform-53e6d528371f), fleet-wide fault injection diluted failure rates below trip thresholds until isolated clusters concentrated faults on few callers—inspect single controllers alongside fleet totals.
+**Correctness:** auth before saved result, matching [request identity](request-idempotency.md), valid freshness, 1 classification/attempt, pre-trip late replies ≠ trials, uncertain writes resolved by identity (never Catalog breaker). **Progress:** bounded concurrent trials/timeouts, eligible traffic or safe probes, returning load within warm-up capacity. In [Netflix CHAP (Basiri et al., 2017, "Concentration")](https://netflixtechblog.com/chap-chaos-automation-platform-53e6d528371f), fleet-wide fault injection diluted failure rates below trip thresholds until isolated clusters concentrated faults on few callers—inspect single controllers alongside fleet totals.
 
 | Intervention | Required evidence |
 | --- | --- |
@@ -74,6 +74,6 @@ Separate demand, dispatched attempts, unfinished calls, trials, refusals, and bu
 | Replay authorized draft; vary identity/input | Matching request returns snapshot with `0` Catalog calls or second writes; unauthorized/conflicting fail. |
 | Restore 1 replica, then full capacity under load | Aggregate trials fit spare capacity; failed trial reopens; healthy partitions work; fresh drafts recover. |
 
-**Repository boundary:** [Local profile](../../decisions/foundation.md#transport-decisions) has no breaker. [`tests/contract/foundation_test.go`](../../../tests/contract/foundation_test.go) checks local success during peer outage and paid lookups post-restart. [Readiness covers full API](../../decisions/foundation.md#signals-and-recovery), so routers dropping unready callers can hide local ops (direct calls ≠ routed availability). The [synthetic route probe](../../technology.md#disposable-probes) motivates the replay check in the [verification matrix](../../../tests/README.md#minimum-failure-matrix).
+**Design boundary:** The template's [runtime defaults](../../decisions/012-runtime.md) avoid default route-wide circuit breakers so a downstream outage cannot block local idempotent replay; readiness covers the full routed promise, so routers ejecting unready instances can still hide local operations if readiness is scoped too broadly.
 
 **Keep it simple:** Use bounded waits and isolated capacity for slow calls or non-predictive history, retry budgets for retry storms, and server-side selective shedding when the server knows available capacity.

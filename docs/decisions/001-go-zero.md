@@ -2,16 +2,16 @@
 
 ## Decision
 
-Prefer [go-zero](https://github.com/zeromicro/go-zero) as the Go service foundation, starting from native Go, framework, and protocol-library APIs. Choose the simplest option meeting caller behavior and keep one default per need:
+Prefer [go-zero](https://github.com/zeromicro/go-zero) as the Go service foundation while starting from native Go, framework, and protocol-library APIs. Choose the simplest option meeting caller behavior and keep one default per need:
 
-* **HTTP and RPC:** Check go-zero conventions, config, and extension points first; use stdlib or a specialist library when it fits more directly.
-* **Shared packages:** Share repeated setup (logging, pools, telemetry) without hiding native types (e.g., return a pgx pool so callers pass transactions directly).
-* **Coordination:** Centralize technical patterns like post-write publication; leave publish decisions and payloads to the product.
-* **Generation:** Use standard generators for contracts and [source ownership](003-distribution.md) for everything else.
+* **HTTP and RPC:** Check go-zero conventions, config, and extension points first; use stdlib or a specialist library directly when it fits better or avoids unsafe framework defaults.
+* **Shared packages:** Share repeated setup (logging, pools, telemetry, trust) without hiding native types—for example, expose native database pools and transactions so callers keep transaction boundaries visible.
+* **Coordination:** Centralize technical mechanics such as post-write publication and deduplication; leave domain rules, payloads, and failure policies to the owning service.
+* **Generation:** Use standard contract generators for derived wire bindings and [source ownership](003-distribution.md) for everything else.
 
 ## Trade-offs
 
-* Wrappers mirroring a library's API hinder upgrades and diagnosis. Shared code earns its place by removing repeated technical decisions or preventing concrete failures; a second implementation needs a distinct use case.
-* Compare alternatives on the same request (failure handling, deployment inputs, operating cost) with the smallest exposing test; revisit the framework when maintaining overrides costs more than the work it saves.
+* Wrappers that mirror a library's full API complicate upgrades and incident diagnosis. Shared abstractions earn their place only by eliminating repeated technical failure handling; a second implementation requires a distinct use case.
+* Revisit framework choices whenever maintaining overrides around framework defaults costs more than the boilerplate the framework removes.
 
-[Current runtime decisions](foundation.md) · [Ownership](../architecture/README.md)
+[Runtime defaults](012-runtime.md) · [Architecture](../architecture/README.md)

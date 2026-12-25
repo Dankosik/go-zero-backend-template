@@ -1,34 +1,24 @@
 # ADR 011 — Service-owned PostgreSQL data and schema releases
 
-**Accepted for the local data profile.** Service owners approve schema and transaction changes; operators control provisioning, release order, credentials, and recovery. Extends [003](003-distribution.md), [005](005-delivery-profile.md), and [007](007-release.md); [009](009-repository.md) and [010](010-build.md) apply.
-
 ## Decision
 
-* **Ownership and pools:** Give each service one database (operator owns DB and `app`/`migrations`; migrator owns objects and grants explicit object/column rights to direct logins without admin/extra memberships; audit inherited defaults). Use one native pgx pool per process, role, and purpose on one approved DNS/IP endpoint ([postgres README](../../internal/platform/postgres/README.md#endpoint-and-trust)). Open only required dependencies and close opened ones on partial startup failure ([Notes](../../tests/data.md#services-and-dependencies)); write readiness stays independent of optional display cache. Startup never runs DDL.
-* **Transactions and budgets:** Services define atomic work on one `pgx.Tx`, set explicit budgets/errors (Payments, Invitations, and Orders return HTTP 503 on `ErrAcquireTimeout`; [Orders draft](../../examples/messaging/orders/internal/repository/draft.go) keeps an 800 ms statement limit and releases lookup slots before Catalog), and share [deadlines](../../internal/platform/runtime/config.go), [acquisition](../../internal/platform/postgres/pool.go), [diagnostics](../../internal/platform/postgres/diagnostics.go), and [`Write`/commit/rollback classification](../../internal/platform/postgres/transaction.go) ([API contract](../../internal/platform/postgres/README.md#use-an-application-login)).
-* **Readiness and worker grants:** Split release checks (keys, ownership, grants) from startup (types/capabilities) and readiness (projections, predicates, replay columns, server-derived values; local replay survives peer outages). Workers verify required grants—including quarantine updates—before accepting work; missing grants stop the entire command including sibling queues because release checks miss later drift.
-* **Idempotency:** Use [standard receipts](../../internal/platform/idempotency/README.md) (unique-key winner election; conflict reads winner in a new Read Committed statement on the same transaction). Services own scope, auth rechecks, JSON schema versions, and `Match`/domain equality, keep custom receipts when business rows elect winners, and reconcile text IDs before admitting UUID writers ([Invitations](../../tests/data.md#durable-invitations)).
-* **Separate schema releases:** Ship a product-owned Goose [migrator](../../internal/platform/postgres/migrate/README.md) ([base](../../examples/invitations/cmd/migrate/), [Jobs](../../examples/invitations/jobs/cmd/migrate/), [Events](../../examples/invitations/events/cmd/migrate/) with [River hook](../../internal/platform/jobs/migrate/)) only with PostgreSQL. Declare the union of runtime logins (worker-only needs no app login); run an approved manifest before new writers under one verified pgx session holding the outer Goose lock across River per-version commits, service SQL, and postconditions ([PostgreSQL artifacts](../operations/release.md#postgresql-artifacts); [fixtures](../../tests/data.md) rehearse upgrades without authorizing production).
-* **Migration guards and ledger:**
-  * `UpByOne` acquires the session lock and checks for existing objects under pending concurrent index names before each file so earlier files cannot mask another definition via `IF NOT EXISTS`; valid unrecorded indexes still need reconciliation.
-  * [`validate.go`](../../internal/platform/postgres/migrate/validate.go) ignores quoted text and line comments when enforcing Goose transaction ownership and the single concurrent index while passing original bytes to Goose; index drops and reindexing stay operator-run.
-  * [`check_migrations.py`](../../dev/check_migrations.py) checks names, order, migrator rules, and Squawk lint over Up SQL and platform templates without deployed-DB visibility—products preserve applied versions/filenames/bytes and append higher versions.
-  * [`history.go`](../../internal/platform/postgres/migrate/history.go) logs admitted version, hash, and manifest pre-SQL and initializes both journals atomically; retain external manifests after failure—as DB owners can alter objects, the ledger is an audit aid, not a trust root.
+Isolate relational state per service and separate schema management strictly from request serving:
+
+* **Database and role separation:** Give each stateful service its own database and four distinct privilege boundaries:
+  * *Cluster operator:* Provisions databases, schemas, logins, network rules, and backups; never used by running apps.
+  * *Migrator role:* Runs out-of-band DDL, owns created objects, and grants explicit least-privilege table/column rights; never serves user traffic.
+  * *Application role:* Connects only after migrations and postconditions pass; runs application DML without DDL, temp objects, or migration-ledger access.
+  * *Worker role:* Uses a dedicated login and pool scoped strictly to required queue and business projections.
+* **Native transactions and explicit uncertainty:** Use one native `pgx` pool per process, role, and purpose over verified TLS and SCRAM authentication. Services define atomic boundaries on a single transaction—never opening a second pool connection or making network calls inside an active transaction. Classify commit failures explicitly into confirmed rollback versus commit-unknown so callers reconcile uncertain commits by idempotency key rather than assuming rollback.
+* **Idempotency receipts:** Elect a single winning writer via scoped database uniqueness; under Read Committed isolation, a losing concurrent transaction reads the committed winner in a subsequent statement and compares semantic intent before replaying or rejecting.
+* **Out-of-band serialized migrations:** Ship migrations in a separate one-shot migrator command—never run DDL during API or worker startup. Execute migrations under a single verified database session holding an advisory lock across ledger admission, job-queue schema updates, append-only SQL migrations, and postcondition checks. Guard concurrent index creation explicitly and verify database postconditions even on no-op runs.
 
 ## Rejected alternatives and trade-offs
 
-| Rejected option | Why rejected |
-| --- | --- |
-| go-zero `SingleFlight` / `LockedCalls` | Single-process only (`SingleFlight` deduplicates overlap; `LockedCalls` serializes each); neither survives restarts nor supports independent waiter cancellation. |
-| go-zero `sqlx.TransactCtx` | Wraps `database/sql` and converts panics to errors; River needs native `pgx.Tx`. |
-| `pgx.BeginFunc` | Reuses request context for begin/commit/rollback, breaking cleanup after cancellation ([atomic edits](../../tests/data.md#atomic-edits), [Inbox](../../examples/messaging/audit/integration/consumer/transaction_test.go), [subscriber](../../tests/resilience/subscriber_test.go)). |
-| Custom `*pgxpool.Conn` lease | `Conn.Release()` is idempotent and `*pgxpool.Conn` satisfies `idempotency.RowQuerier` directly. |
-| Shared budget struct | Explicit per-service budgets avoid hidden universal timeouts. |
-| `runtime/correlation` in `postgres` | Keeps `postgres` free of `internal/platform/runtime` for minimal worker/one-shot adoption. |
-| `RunWrite` / generic `JSONCodec` | Only some writes use `app.request_receipt`, some release slots before RPCs, and replay versioning is explicit. |
-| Per-service migrate subcommand | Ships DDL code inside request-serving binaries. |
-| Separate lock connection | Lock connection can drop while DDL continues. |
-| Shared application schema | Couples releases, grants, and recovery across services (shared clusters still need cluster backup/failover). |
+* **Framework SQL wrappers and ORMs:** Rejected because wrapping `database/sql` hides native transaction handles required by transactional job enqueues and obscures constraint and commit classification.
+* **Automatic down migrations:** Rejected in favor of append-only expand-contract migrations and forward corrective fixes; rollback of application binaries is safe only while the predecessor still understands every written row and obligation.
+* **Shared application schemas:** Rejected because sharing tables across services couples schema releases, grants, and disaster recovery.
+* **Startup DDL and separate lock connections:** Rejected because request-serving binaries must not hold DDL rights, and a separate lock connection can drop while DDL continues executing.
+* **Revisit when:** Transactional poolers (requiring disabled prepared-statement caching and poll-only workers), cross-row serializable anomalies, or stricter queue-table privilege boundaries alter the database profile.
 
-* **River privilege trade-off:** Pinned River enqueue needs `SELECT` on job rows and `UPDATE(kind)`, letting a trusted service login alter kinds via direct SQL; workers get explicit queue DML column grants and operators keep index maintenance ([database checks](../../tests/messaging/database)). Revisit the queue if unacceptable.
-* **Recovery and revisit:** On failed rollout, stop new writers, preserve history, roll back binaries only while compatible with current state/obligations, fix schema forward, and never run automatic `Down`. On data loss, fence writes, restore an isolated copy, reconcile changes/grants, and pick a recovery point. Revisit if ownership, transaction boundaries, release serialization, or recovery history changes ([postgres README](../../internal/platform/postgres/README.md), [data checks](../../tests/data.md)).
+[Operations](../operations/README.md) · [Release handoff](../operations/release.md)

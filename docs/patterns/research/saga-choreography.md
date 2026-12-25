@@ -1,6 +1,6 @@
 # Saga choreography
 
-[Pattern catalog](../README.md) · [Event contracts](../../architecture/messaging/contracts.md) · [Inventory](../../../examples/inventory/README.md) · [Payments](../../../examples/payments/README.md)
+[Pattern catalog](../README.md) · [Messaging architecture](../../architecture/messaging.md) · [Delivery decision](../../decisions/005-delivery-profile.md)
 
 Architectural study · 2026-12-16
 
@@ -33,7 +33,7 @@ Inventory checks capacity and grants exclusive hold `H1` atomically (competing l
 
 “Stock reserved” states a committed fact; “Charge this amount” or “release requested” directs work even on pub-sub (Hohpe & Woolf, [*EIP* 2003](https://www.informit.com/store/enterprise-integration-patterns-designing-building-9780321200686) ch. 5, [Command](https://www.informit.com/articles/article.aspx?p=1398616) / [Event](https://www.informit.com/articles/article.aspx?p=1398616&seqNum=3)). Taking Orders offline post-placement splits designs: above, Payments and Inventory still settle `H1` while buyer status lags; in Orders-directed compensation, failure routes via Orders to request release, stalling release while Orders is down. Emitting `reservation confirmed` exposes Inventory completion.
 
-**Implemented Variant A:** This repo implements direct settlement (one logical payment per reservation; Payments emits `payments.outcome.v1` and Inventory confirms/releases `H1` via Inbox without Orders mediating release) in [`examples/inventory`](../../../examples/inventory/README.md) and [`examples/payments`](../../../examples/payments/README.md), verified in [`saga_test.go`](../../../examples/inventory/integration/saga_test.go) and [`saga_adoption_test.go`](../../../tests/adoption/saga_adoption_test.go).
+**Direct settlement:** One logical payment maps to one reservation; Payments emits the terminal outcome event and Inventory confirms or releases `H1` directly via its transactional inbox without Orders mediating release.
 
 ## What makes a release safe
 

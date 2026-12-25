@@ -2,37 +2,28 @@
 
 ## Decision
 
-[The platform](../../internal/platform/README.md) is a modular Go library owned by the adopting product from its first commit. Adopt the whole library or a subset via ordinary Go imports so a monolith or separate services share one implementation.
+The platform library is modular Go source owned by each adopting product from its first commit. Products copy either the full library or a selected subset and wire it through ordinary Go imports so a monolith or multiple services share one implementation.
 
-| Scope | When it fits | Product maintains |
+| Adoption scope | When it fits | Product maintains |
 | --- | --- | --- |
-| All of `internal/platform` | Services will add capabilities over time. | All retained packages, dependencies, and portable tests, including unused ones. |
-| Selected packages and dependencies | Operations are known or dependencies are tight. | Selected source and tests; copy missing dependencies when expanding. |
+| Full platform library | Services will add capabilities over time. | All copied packages, dependencies, and portable tests. |
+| Selected packages | Required capabilities are narrow or dependencies must stay minimal. | Selected packages and tests; copy additional packages only when needed. |
 
-Copy only contracts, config, migrations, and tests needed for actual operations. Keep license notices; exclude live credentials, synthetic identities, and project-specific risk exceptions.
+Copy only the contracts, configuration, migrations, and tests needed for actual operations. Preserve third-party license notices and exclude synthetic test identities, fault harnesses, and template-only fixtures.
 
 ## Independence
 
-* Products own module layout, service boundaries, deployment model, Go `internal` placement, and any own shared libraries.
-* Each command picks its dependencies, privileges, and lifecycle; copying a package creates no obligation to run its service, provision infrastructure, or apply SQL.
-* Products must build, test, and run without this checkout, a central SDK, or coordinated template releases.
+* Products own their module path, service boundaries, deployment topology, and any product-specific shared packages.
+* Each executable opens only the dependencies, credentials, and lifecycles it uses; keeping a package in the repository creates no obligation to run its infrastructure or apply its migrations.
+* Products must build, test, and run without a template checkout, central SDK, or coordinated template releases.
 
 ## Fix propagation
 
-| Scope | How fixes reach callers |
-| --- | --- |
-| Multiple callers, one product | Fix once, test affected callers, release affected binaries. |
-| Independent products | [Port the fix](../development/README.md#port-a-fix) and regression test selectively, adapting to local interfaces and data. |
-| Reference repository | Improve the template and example for future adopters without affecting existing products. |
+* **Within one product:** Fix the shared platform package once, test affected callers, and release affected binaries.
+* **Across independent products:** Port fixes and regression tests selectively, adapting to local business rules and applied schemas.
+* **In the template:** Improve shared packages for future adopters without coupling existing products.
 
-We accept selective porting across diverging copies. Keep each shared technical decision in one package even if multiple recipes copy it; separate independently changing decisions.
+## Generation and compatibility
 
-## Generation and assembly
-
-* Use goctl, Buf, and protoc strictly for contract-derived code; keep assembly, config, and logic editable so callers wire native clients and shared helpers directly.
-* Custom project, service, and worker generators, component installers, export sync metadata, and auto-updaters are removed and outside the target architecture ([simplification](../roadmap.md#simplify-the-existing-template)). Assembly changes must preserve runtime guarantees (worker recovery, readiness).
-
-## Compatibility and acceptance
-
-* **No template compatibility:** Change or delete template APIs, layout, commands, obsolete tests, CI, and docs directly—no aliases, shims, or parallel paths for older revisions. Products own compatibility for their consumers, data, and pending work ([ADR 007](007-release.md)).
-* **Acceptance:** Verify the [adoption path](../development/README.md#use-a-pattern-in-a-product) in a fresh module without this checkout, check product and per-binary dependencies separately, and confirm rule edits and fix ports work without reconstructing the starter revision.
+* Use standard contract generators strictly for derived wire bindings; keep application assembly, configuration, handlers, and business logic editable. Custom project generators, component installers, export metadata, and auto-updaters are excluded by design.
+* **No template compatibility:** Change or delete template packages, layouts, commands, and docs directly without legacy aliases or parallel paths. Deployed products own compatibility for their own clients, stored data, and pending work ([ADR 007](007-release.md)).

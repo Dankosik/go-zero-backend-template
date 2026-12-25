@@ -82,7 +82,7 @@ type prometheusRuleSpec struct {
 
 func readDashboard(t *testing.T, root string) dashboard {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(root, "docs", "operations", "observability", "grafana-application-diagnostics.json"))
+	raw, err := os.ReadFile(filepath.Join(root, "deploy", "observability", "grafana-application-diagnostics.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func readDashboard(t *testing.T, root string) dashboard {
 
 func readPrometheusRules(t *testing.T, root string) prometheusRulesDoc {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(root, "docs", "operations", "observability", "prometheus-rules.yaml"))
+	raw, err := os.ReadFile(filepath.Join(root, "deploy", "observability", "prometheus-rules.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -871,7 +871,7 @@ func TestOperationsArtifactsContract(t *testing.T) {
 	}
 
 	t.Run("prometheus_rules", func(t *testing.T) {
-		tests, err := os.ReadFile(filepath.Join(root, "docs", "operations", "observability", "prometheus-rules-test.yaml"))
+		tests, err := os.ReadFile(filepath.Join(root, "deploy", "observability", "prometheus-rules-test.yaml"))
 		if err != nil {
 			t.Fatal(err)
 		}

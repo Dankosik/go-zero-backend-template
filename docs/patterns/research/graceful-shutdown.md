@@ -1,6 +1,6 @@
 # Graceful shutdown
 
-Architectural study · 16 December 2026 · [Pattern catalog](../README.md) · [Operations](../../operations/README.md#lifecycle) · [Verification plan](../../../tests/README.md#minimum-failure-matrix)
+Architectural study · 16 December 2026 · [Pattern catalog](../README.md) · [Runtime defaults](../../decisions/012-runtime.md) · [Operations](../../operations/README.md)
 
 **How does a retiring replica transfer unfinished work safely?** Close admission, finish what fits in budget, and leave remaining obligations with a recoverable owner—keeping the *old* attempt safe after a successor takes over. Model: stock service retiring replica **A** while **B** starts (waiting for idle stalls under traffic; killing A cannot recall in-flight writes; lost replies/acks duplicate or drop reservations). Citations cover their own systems.
 
@@ -60,7 +60,7 @@ Keep obligations durable until settled/transferred; bind renewals/releases to de
 
 ## How to challenge the handoff
 
-Checks ([verification plan](../../../tests/README.md#minimum-failure-matrix)):
+Key checks:
 
 | Intervention | Decisive observation |
 | --- | --- |

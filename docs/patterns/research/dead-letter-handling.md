@@ -1,6 +1,6 @@
 # Dead-letter handling
 
-[Pattern catalog](../README.md) · [Delivery profile](../../decisions/005-delivery-profile.md) · [Incident decisions](../../operations/README.md#incident-decisions)
+[Pattern catalog](../README.md) · [Delivery profile](../../decisions/005-delivery-profile.md) · [Operations](../../operations/README.md)
 
 Architectural study · 2026-12-16
 

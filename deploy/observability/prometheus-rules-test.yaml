@@ -94,7 +94,7 @@ tests:
             exp_annotations:
               summary: "Lost PostgreSQL COMMIT reply in invitations"
               description: "At least one database COMMIT returned outcome_unknown in invitations. Find op_ref in sanitized logs and check the read-only receipt view where available. A missing receipt leaves the outcome unknown. This alert never authorizes repeating a side effect."
-              runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+              runbook_section: "docs/operations/README.md#database-and-pool-failures"
       - eval_time: 2m
         alertname: BackendHTTPOutcomeUnknown
         exp_alerts:
@@ -106,7 +106,7 @@ tests:
             exp_annotations:
               summary: "HTTP outcome_unknown on invitations /v1/invitations"
               description: "invitations returned 500 outcome_unknown on /v1/invitations. Trace op_ref through logs and the read-only receipt view where available. Verify whether a permitted client retry recovered the original response."
-              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+              runbook_section: "docs/operations/README.md#http-and-rpc-failures"
       - eval_time: 9m
         alertname: BackendCommitOutcomeUnknown
         exp_alerts: []
@@ -137,7 +137,7 @@ tests:
             exp_annotations:
               summary: "River job exhausted attempts in invitations-jobs (mail/mail_send_v1)"
               description: "One or more River jobs in queue mail (mail_send_v1) exhausted max_attempts. Check sanitized River attempt logs and the owner's backlog view. Use the owner's recovery command in inspect mode where available. This alert never authorizes retrying a side effect or releasing stock."
-              runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
+              runbook_section: "docs/operations/README.md#jobs-and-delivery-recovery"
       - eval_time: 2m
         alertname: BackendRiverJobPanic
         exp_alerts:
@@ -150,7 +150,7 @@ tests:
             exp_annotations:
               summary: "River worker panic in payments-relay (publish/publish_event_v1)"
               description: "A River attempt panicked in payments-relay (publish/publish_event_v1). Check sanitized river attempt logs and database state before resuming or retrying affected work."
-              runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
+              runbook_section: "docs/operations/README.md#jobs-and-delivery-recovery"
       - eval_time: 9m
         alertname: BackendRiverJobExhausted
         exp_alerts: []
@@ -184,7 +184,7 @@ tests:
             exp_annotations:
               summary: "HTTP admission saturation or drain in invitations /v1/invitations"
               description: "invitations rejected requests on /v1/invitations with 503 unavailable (local concurrency limit reached or instance draining), distinct from 503 dependency_unavailable and 401/403 access refusals. Check /readyz, stderr shutdown phases, and pool saturation. Tune threshold and for-duration to your product traffic."
-              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+              runbook_section: "docs/operations/README.md#http-and-rpc-failures"
       - eval_time: 3m
         alertname: BackendHTTPDependencyFailure
         exp_alerts:
@@ -197,7 +197,7 @@ tests:
             exp_annotations:
               summary: "HTTP dependency failure in invitations /v1/invitations (dependency_unavailable)"
               description: "invitations returned dependency_unavailable on /v1/invitations. Correlate with PostgreSQL pool/operation panels, RPC client panels, and traces. Tune threshold and for-duration to your product traffic."
-              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+              runbook_section: "docs/operations/README.md#http-and-rpc-failures"
       - eval_time: 3m
         alertname: BackendAccessSourceUnavailable
         exp_alerts:
@@ -209,7 +209,7 @@ tests:
             exp_annotations:
               summary: "Authorization or JWKS source failed in invitations (source_unavailable)"
               description: "invitations failed access verification because the trust or permission source returned source_unavailable. This is a dependency outage, not a caller 401/403 permission denial. Tune threshold and for-duration to your product traffic."
-              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+              runbook_section: "docs/operations/README.md#http-and-rpc-failures"
       - eval_time: 3m
         alertname: BackendReadinessFailing
         exp_alerts:
@@ -221,7 +221,7 @@ tests:
             exp_annotations:
               summary: "Replica readiness failing in invitations (a2)"
               description: "GET /readyz returned 503 on invitations instance a2. Check whether the replica is draining, lost JWKS trust, or failed its PostgreSQL primary/privilege probe. Tune for-duration to exclude expected rollout drain."
-              runbook_section: "docs/operations/README.md#runtime-settings-and-probes"
+              runbook_section: "docs/operations/README.md#runtime-and-probes"
       - eval_time: 11m
         alertname: BackendHTTPAdmissionRejected
         exp_alerts: []
@@ -257,7 +257,7 @@ tests:
             exp_annotations:
               summary: "RPC admission overload in invitations-rpc invitations.v1.InvitationsService/Create"
               description: "invitations-rpc rejected unary RPC calls with ResourceExhausted (concurrency limit reached before handler entry, write-outcome=uncommitted), distinct from PermissionDenied and Unavailable. Tune threshold and for-duration to your product traffic."
-              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+              runbook_section: "docs/operations/README.md#http-and-rpc-failures"
       - eval_time: 3m
         alertname: BackendAccessSourceUnavailable
         exp_alerts:
@@ -269,7 +269,7 @@ tests:
             exp_annotations:
               summary: "Authorization or JWKS source failed in invitations-rpc (source_timeout)"
               description: "invitations-rpc failed access verification because the trust or permission source returned source_timeout. This is a dependency outage, not a caller 401/403 permission denial. Tune threshold and for-duration to your product traffic."
-              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+              runbook_section: "docs/operations/README.md#http-and-rpc-failures"
       - eval_time: 3m
         alertname: BackendRPCClientDependencyFailure
         exp_alerts:
@@ -282,7 +282,7 @@ tests:
             exp_annotations:
               summary: "Outbound RPC failure from portal to invitations (timeout)"
               description: "Outbound RPC calls from portal to peer invitations reported timeout. Distinguish budget_exhausted (caller had no reserve left before dialing) from timeout/unavailable/overloaded at the peer. Tune threshold and for-duration to your product traffic."
-              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+              runbook_section: "docs/operations/README.md#http-and-rpc-failures"
       - eval_time: 11m
         alertname: BackendRPCOverload
         exp_alerts: []
@@ -313,7 +313,7 @@ tests:
             exp_annotations:
               summary: "PostgreSQL pool acquire saturation in invitations"
               description: "Callers in invitations timed out or canceled while waiting for a PostgreSQL pool slot (distinct from SQL operation errors). Inspect db_pool_connections by instance and db_pool_role (acquired vs constructing vs max) and empty-pool wait rate. Tune threshold and for-duration to your product traffic."
-              runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+              runbook_section: "docs/operations/README.md#database-and-pool-failures"
       - eval_time: 3m
         alertname: BackendDBOperationErrors
         exp_alerts:
@@ -327,7 +327,7 @@ tests:
             exp_annotations:
               summary: "PostgreSQL operation error in payments-api (write/timeout/57014)"
               description: "PostgreSQL operations in payments-api failed at phase write with outcome timeout and cause 57014 (distinct from pool acquire wait saturation). Check SQLSTATE cause, primary writability, and grants. Tune threshold and for-duration to your product traffic."
-              runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+              runbook_section: "docs/operations/README.md#database-and-pool-failures"
       - eval_time: 11m
         alertname: BackendDBPoolAcquireRejected
         exp_alerts: []

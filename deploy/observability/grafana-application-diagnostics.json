@@ -895,7 +895,7 @@
           "language": "markdown",
           "showLineNumbers": false
         },
-        "content": "### Verify durable work before recovery\n\nA zero rate or a cleared alert leaves the outcome open. Follow the read-only queries in `docs/operations/diagnostics.md`.\n\n- Check River and mail for stalled jobs, stranded sends and expired mandatory notices.\n- Use the producer's Outbox view from `outbox_orders.sql`, `outbox_invitations.sql` or `outbox_payments.sql`. Check JetStream and the receiving Inbox separately.\n- For a held reservation, match Payments and Inventory by tenant, reservation and order. Follow the Payments event ID to the Inbox. Missing evidence leaves the result unknown.\n\n**An alert alone never authorizes another send, a charge or a stock release.**",
+        "content": "### Verify durable work before recovery\n\nA zero rate or a cleared alert leaves the outcome open. Use the read-only diagnostic SQL views in `deploy/sql/` and follow the recovery principles in `docs/operations/README.md`.\n\n- Check River and mail for stalled jobs, stranded sends and expired mandatory notices.\n- Use the producer's Outbox view from `outbox_orders.sql`, `outbox_invitations.sql` or `outbox_payments.sql`. Check JetStream and the receiving Inbox separately.\n- For a held reservation, match Payments and Inventory by tenant, reservation and order. Follow the Payments event ID to the Inbox. Missing evidence leaves the result unknown.\n\n**An alert alone never authorizes another send, a charge or a stock release.**",
         "mode": "markdown"
       },
       "title": "Mandatory DB, Log and Provider Checks",
