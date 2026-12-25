@@ -25,7 +25,7 @@ func New() (func(context.Context, pgx.Tx, string) error, error) {
 		return nil, err
 	}
 	return func(ctx context.Context, tx pgx.Tx, id string) error {
-		_, created, err := mailenqueue.RecordTx(ctx, tx, client, mailenqueue.Spec{
+		created, err := mailenqueue.RecordTx(ctx, tx, client, mailenqueue.Spec{
 			DeliveryKey:     "invitation:" + id,
 			SourceKind:      SourceKind,
 			SourceID:        id,

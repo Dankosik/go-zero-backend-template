@@ -111,7 +111,7 @@ func recordMail(ctx context.Context, tx pgx.Tx, inserter *river.Client[pgx.Tx], 
 		TemplateVersion: TemplateVersion,
 		SendBy:          inv.OccurredAt.Add(SendWindow),
 	}
-	_, created, err := mailenqueue.RecordTx(ctx, tx, inserter, spec)
+	created, err := mailenqueue.RecordTx(ctx, tx, inserter, spec)
 	if err != nil {
 		return err
 	}

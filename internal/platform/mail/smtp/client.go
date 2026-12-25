@@ -50,11 +50,6 @@ func (Config) GoString() string { return "smtp.Config{[redacted]}" }
 // LogValue redacts credentials and paths in structured logs.
 func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// Timeout returns the effective per-send timeout.
-func (c Config) Timeout() time.Duration {
-	return cmp.Or(time.Duration(c.RequestTimeoutMillis)*time.Millisecond, mailworker.DefaultSendTimeout)
-}
-
 // Client sends MIME transactional emails over TLS 1.2+ SMTP without plaintext downgrade.
 type Client struct {
 	client  *gomail.Client
@@ -148,6 +143,8 @@ func (c *Client) Timeout() time.Duration {
 }
 
 // Send formats msg as a plain+HTML MIME email and transmits it over mandatory TLS.
+// The receipt contains the Message-ID generated from DeliveryID and the sender
+// domain. A retry can deliver a duplicate even when it reuses that ID.
 func (c *Client) Send(ctx context.Context, msg mailworker.Message) (mailworker.Receipt, error) {
 	if c == nil || c.client == nil {
 		return mailworker.Receipt{}, mailworker.ErrPermanent

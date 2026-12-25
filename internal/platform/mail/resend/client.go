@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -32,12 +31,8 @@ const (
 	maxRetryAfter    = time.Hour
 )
 
-var (
-	// ErrConfig reports invalid Resend endpoint, sender, timeout, credential, or TLS configuration.
-	ErrConfig = errors.New("resend_config")
-
-	errResponseTooLarge = errors.New("resend response exceeded size cap")
-)
+// ErrConfig reports invalid Resend endpoint, sender, timeout, credential, or TLS configuration.
+var ErrConfig = errors.New("resend_config")
 
 // Config configures the Resend mail sender adapter.
 type Config struct {
@@ -58,11 +53,6 @@ func (Config) GoString() string { return "resend.Config{[redacted]}" }
 // LogValue redacts secret paths in structured logs.
 func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// Timeout returns the effective HTTP request timeout.
-func (c Config) Timeout() time.Duration {
-	return cmp.Or(time.Duration(c.RequestTimeoutMillis)*time.Millisecond, mailworker.DefaultSendTimeout)
-}
-
 // Client sends transactional emails through Resend using Idempotency-Key deduplication.
 type Client struct {
 	sdk       *resendapi.Client
@@ -82,6 +72,7 @@ func (Client) GoString() string { return "resend.Client{[redacted]}" }
 func (*Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // New validates cfg and constructs a hardened Resend Sender client.
+// Any failure returns ErrConfig.
 func New(cfg Config) (*Client, error) {
 	baseURL, err := parseBaseURL(cmp.Or(cfg.BaseURL, defaultBaseURL))
 	if err != nil {
@@ -145,6 +136,7 @@ func (c *Client) CloseIdleConnections() {
 }
 
 // Send submits msg to Resend with DeliveryID as the Idempotency-Key.
+// The receipt contains the message ID returned by Resend.
 func (c *Client) Send(ctx context.Context, msg mailworker.Message) (mailworker.Receipt, error) {
 	if c == nil || c.sdk == nil || !strict.CleanBounded(msg.DeliveryID, 256) || !strict.ValidBareEmail(msg.To) {
 		return mailworker.Receipt{}, mailworker.ErrPermanent
@@ -176,7 +168,7 @@ func (c *Client) Send(ctx context.Context, msg mailworker.Message) (mailworker.R
 	if err != nil {
 		return mailworker.Receipt{}, classifyError(ctx, err)
 	}
-	if sent == nil || !strict.CleanBounded(sent.Id, 256) {
+	if !strict.CleanBounded(sent.Id, 256) {
 		return mailworker.Receipt{}, mailworker.ErrRetryable
 	}
 	return mailworker.Receipt{Provider: providerName, MessageID: sent.Id}, nil
@@ -189,35 +181,14 @@ type hardenedTransport struct {
 
 func (t *hardenedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	// Clear GetBody so net/http.Transport never implicitly replays POST requests
-	// carrying Idempotency-Key on stale keep-alive resets; River owns all retries.
+	// Clearing GetBody prevents the transport from recreating the POST body on retry.
 	clone.GetBody = nil
 	resp, err := t.base.RoundTrip(clone)
 	if err != nil {
 		return nil, err
 	}
-	resp.Body = &limitedBody{ReadCloser: resp.Body, rem: t.maxBytes}
+	resp.Body = http.MaxBytesReader(nil, resp.Body, t.maxBytes)
 	return resp, nil
-}
-
-type limitedBody struct {
-	io.ReadCloser
-	rem int64
-}
-
-func (b *limitedBody) Read(p []byte) (int, error) {
-	if b.rem < 0 {
-		return 0, errResponseTooLarge
-	}
-	if int64(len(p)) > b.rem+1 {
-		p = p[:b.rem+1]
-	}
-	n, err := b.ReadCloser.Read(p)
-	b.rem -= int64(n)
-	if b.rem < 0 {
-		return max(0, n+int(b.rem)), errResponseTooLarge
-	}
-	return n, err
 }
 
 func classifyError(ctx context.Context, err error) error {
@@ -225,9 +196,6 @@ func classifyError(ctx context.Context, err error) error {
 		return &mailworker.RateLimitError{RetryAfter: parseRetryAfter(rl.RetryAfter)}
 	}
 	if apiErr, ok := errors.AsType[*resendapi.ResendError](err); ok {
-		if apiErr.StatusCode == http.StatusTooManyRequests {
-			return &mailworker.RateLimitError{}
-		}
 		if apiErr.StatusCode == http.StatusRequestTimeout ||
 			(apiErr.StatusCode == http.StatusConflict && apiErr.Name == "concurrent_idempotent_requests") {
 			return mailworker.ErrRetryable

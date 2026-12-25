@@ -251,7 +251,7 @@ func (s *dispatchSuite) testCoreDispatchOutcomesAndRetries(t *testing.T) {
 		defer cancel()
 		_ = postgres.Rollback(cleanCtx, txDup)
 	}()
-	_, created, err := mailenqueue.RecordTx(ctx, txDup, inserter, mailenqueue.Spec{
+	created, err := mailenqueue.RecordTx(ctx, txDup, inserter, mailenqueue.Spec{
 		DeliveryKey:     "invitation:" + active,
 		SourceKind:      producer.SourceKind,
 		SourceID:        active,

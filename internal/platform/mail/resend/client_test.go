@@ -217,7 +217,7 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 				name: "oversized_response_rejected",
 				handler: func(w http.ResponseWriter, _ *http.Request) {
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write([]byte(`{"id":"` + strings.Repeat("a", 70<<10) + `"}`))
+					_, _ = w.Write([]byte(`{"padding":"` + strings.Repeat("a", 70<<10) + `","id":"re_msg_42"}`))
 				},
 				wantErr: mailworker.ErrRetryable,
 			},

@@ -75,13 +75,13 @@ func (s Spec) Validate() error {
 }
 
 // RecordTx inserts a unique delivery intent and its River job within tx.
-// When delivery_key already exists, it returns ("", false, nil) without enqueuing a duplicate job.
-func RecordTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec Spec) (string, bool, error) {
+// When delivery_key already exists, it returns (false, nil) without enqueuing a duplicate job.
+func RecordTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec Spec) (created bool, err error) {
 	if tx == nil || client == nil {
-		return "", false, ErrInvalid
+		return false, ErrInvalid
 	}
 	if err := spec.Validate(); err != nil {
-		return "", false, err
+		return false, err
 	}
 	deliveryID := uuid.NewV7().String()
 	tag, err := tx.Exec(ctx, `INSERT INTO app.mail_deliveries
@@ -91,13 +91,13 @@ func RecordTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec
 		deliveryID, spec.DeliveryKey, spec.SourceKind, spec.SourceID,
 		spec.TemplateName, spec.TemplateVersion, spec.SendBy.UTC())
 	if err != nil {
-		return "", false, err
+		return false, err
 	}
 	if tag.RowsAffected() == 0 {
-		return "", false, nil
+		return false, nil
 	}
 	if _, err := client.InsertTx(ctx, tx, Args{DeliveryID: deliveryID}, nil); err != nil {
-		return "", false, err
+		return false, err
 	}
-	return deliveryID, true, nil
+	return true, nil
 }

@@ -45,7 +45,7 @@ func TestSpecValidation(t *testing.T) {
 			}
 		})
 	}
-	if _, _, err := RecordTx(t.Context(), nil, nil, valid); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("nil handles returned %v, want ErrInvalid", err)
+	if created, err := RecordTx(t.Context(), nil, nil, valid); created || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nil handles returned (%t, %v), want (false, ErrInvalid)", created, err)
 	}
 }
