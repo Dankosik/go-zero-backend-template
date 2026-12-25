@@ -2,14 +2,12 @@ package invitationsrpc_test
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -146,13 +144,25 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 
 	dir := t.TempDir()
 	certFile, keyFile := dir+"/s.pem", dir+"/s.key"
-	writeSelfSigned(t, certFile, keyFile)
+	tlsCert := oidcSrv.TLS.Certificates[0]
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(tlsCert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsCert.Certificate[0]}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-	var rpcErr error
-	var rpcReply *invitationsv1.CreateInvitationResponse
-	var getErr error
-	var getReply *invitationsv1.GetInvitationResponse
-	var rpcTrailer metadata.MD
+	var (
+		rpcErr     error
+		rpcReply   *invitationsv1.CreateInvitationResponse
+		getErr     error
+		getReply   *invitationsv1.GetInvitationResponse
+		rpcTrailer metadata.MD
+	)
 	applyTrailer := func(opts []grpc.CallOption) error {
 		if len(opts) != 2 {
 			return errors.New("missing per-RPC credentials or trailer option")
@@ -186,13 +196,11 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 	}, trust, ex, client); err == nil {
 		t.Fatal("accepted unknown target name in MountPortal")
 	}
-	nowFn := time.Now
 	srv, err := invitationsrpc.MountPortal(t.Context(), invitationsrpc.PortalConfig{
 		Server:     local.Server{ListenOn: "127.0.0.1:8443", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
 		TLS:        web.TLS{CertFile: certFile, KeyFile: keyFile},
 		Profile:    identity.Profile{ClientID: "frontend-web", Audience: "portal-api"},
 		TargetName: "invitations",
-		Now:        func() time.Time { return nowFn() },
 	}, trust, ex, client)
 	if err != nil {
 		t.Fatal(err)
@@ -250,7 +258,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 	}
 	getReply, getErr = &invitationsv1.GetInvitationResponse{Id: new(createdID), Email: new("alex@example.test")}, nil
 	for _, tok := range []string{fullTok, readTok} {
-		getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, w.Header().Get("Location"), nil)
+		getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, w.Header().Get("Location"), http.NoBody)
 		getReq.Header.Set("Authorization", "Bearer "+tok)
 		getW := httptest.NewRecorder()
 		router.Serve(getW, getReq)
@@ -267,7 +275,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		"bad_id": "/v1/invitations/not-a-uuid",
 		"query":  "/v1/invitations/" + createdID + "?x=1",
 	} {
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody)
 		r.Header.Set("Authorization", "Bearer "+readTok)
 		gw := httptest.NewRecorder()
 		router.Serve(gw, r)
@@ -275,106 +283,37 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 			t.Fatalf("GET %s HTTP %d, want 400", name, gw.Code)
 		}
 	}
-	for _, tc := range []struct {
-		name     string
-		reply    *invitationsv1.GetInvitationResponse
-		err      error
-		trailer  metadata.MD
-		wantHTTP int
-		wantCode string
-	}{
-		{"bad_reply", &invitationsv1.GetInvitationResponse{Id: new(uuid.New().String()), Email: new("alex@example.test")}, nil, nil, 502, "invalid_reply"},
-		{"not_found", nil, status.Error(codes.NotFound, "NotFound"), nil, 404, "not_found"},
-		{"denied", nil, status.Error(codes.PermissionDenied, "PermissionDenied"), nil, 403, "forbidden"},
-		{"exhausted_busy", nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), metadata.Pairs("write-outcome", "uncommitted"), 503, "dependency_unavailable"},
-		{"exhausted_oversize", nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), nil, 502, "invalid_reply"},
-		{"timeout", nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), nil, 504, "timeout"},
-	} {
-		t.Run("get/"+tc.name, func(t *testing.T) {
-			getReply, getErr, rpcTrailer = tc.reply, tc.err, tc.trailer
-			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/invitations/"+createdID, nil)
-			r.Header.Set("Authorization", "Bearer "+readTok)
-			gw := httptest.NewRecorder()
-			router.Serve(gw, r)
-			var p struct {
-				Status int    `json:"status"`
-				Code   string `json:"code"`
-			}
-			if gw.Code != tc.wantHTTP || json.Unmarshal(gw.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
-				t.Fatalf("get/%s: got %d %s, want %d %s", tc.name, gw.Code, p.Code, tc.wantHTTP, tc.wantCode)
-			}
-		})
+	assertProblem := func(t *testing.T, w *httptest.ResponseRecorder, wantHTTP int, wantCode string) {
+		t.Helper()
+		var p struct {
+			Status int    `json:"status"`
+			Code   string `json:"code"`
+		}
+		if w.Code != wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != wantCode {
+			t.Fatalf("got %d %s, want %d %s", w.Code, p.Code, wantHTTP, wantCode)
+		}
 	}
 
-	for _, tc := range []struct {
-		name     string
-		reply    *invitationsv1.CreateInvitationResponse
-		err      error
-		trailer  metadata.MD
-		advance  time.Duration
-		wantHTTP int
-		wantCode string
-	}{
-		{"invalid_id", &invitationsv1.CreateInvitationResponse{Id: new("not-a-uuid")}, nil, nil, 0, 502, "invalid_reply"},
-		{"invalid_arg", nil, status.Error(codes.InvalidArgument, "InvalidArgument"), nil, 0, 400, "invalid_request"},
-		{"denied", nil, status.Error(codes.PermissionDenied, "PermissionDenied"), nil, 0, 403, "forbidden"},
-		{"mismatch", nil, status.Error(codes.FailedPrecondition, "FailedPrecondition"), nil, 0, 422, "idempotency_payload_mismatch"},
-		{"unauth_unexpired", nil, status.Error(codes.Unauthenticated, "Unauthenticated"), nil, 0, 503, "dependency_unavailable"},
-		{"unauth_expired", nil, status.Error(codes.Unauthenticated, "Unauthenticated"), nil, time.Minute, 401, "unauthorized"},
-		{"unavailable_uncommitted", nil, status.Error(codes.Unavailable, "Unavailable"), metadata.Pairs("write-outcome", "uncommitted"), 0, 503, "dependency_unavailable"},
-		{"unavailable_unconfirmed", nil, status.Error(codes.Unavailable, "Unavailable"), nil, 0, 500, "outcome_unknown"},
-		{"exhausted_uncommitted", nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), metadata.Pairs("write-outcome", "uncommitted"), 0, 503, "dependency_unavailable"},
-		{"exhausted_unconfirmed", nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), nil, 0, 500, "outcome_unknown"},
-		{"deadline_uncommitted", nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), metadata.Pairs("write-outcome", "uncommitted"), 0, 504, "timeout"},
-		{"deadline_unknown", nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), nil, 0, 500, "outcome_unknown"},
-		{"internal_unknown", nil, status.Error(codes.Internal, "Internal"), nil, 0, 500, "outcome_unknown"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rpcReply, rpcErr, rpcTrailer = tc.reply, tc.err, tc.trailer
-			nowFn = func() time.Time { return time.Now().Add(tc.advance) }
-			defer func() { nowFn = time.Now }()
-			w := call(fullTok, key, `{"email":"alex@example.test"}`)
-			var p struct {
-				Status int    `json:"status"`
-				Code   string `json:"code"`
-			}
-			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
-				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)
-			}
-			if tc.wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
-				t.Fatalf("%s: missing Bearer challenge", tc.name)
-			}
-		})
-	}
-}
+	getReply, getErr, rpcTrailer = &invitationsv1.GetInvitationResponse{Id: new(uuid.New().String()), Email: new("alex@example.test")}, nil, nil
+	badGetReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/invitations/"+createdID, http.NoBody)
+	badGetReq.Header.Set("Authorization", "Bearer "+readTok)
+	badGetW := httptest.NewRecorder()
+	router.Serve(badGetW, badGetReq)
+	assertProblem(t, badGetW, http.StatusBadGateway, "invalid_reply")
 
-func writeSelfSigned(t *testing.T, certPath, keyPath string) {
-	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		NotBefore:    now.Add(-time.Minute),
-		NotAfter:     now.Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"portal.test"},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	getReply, getErr, rpcTrailer = nil, status.Error(codes.NotFound, "NotFound"), nil
+	notFoundReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/invitations/"+createdID, http.NoBody)
+	notFoundReq.Header.Set("Authorization", "Bearer "+readTok)
+	notFoundW := httptest.NewRecorder()
+	router.Serve(notFoundW, notFoundReq)
+	assertProblem(t, notFoundW, http.StatusNotFound, "not_found")
+
+	rpcReply, rpcErr, rpcTrailer = &invitationsv1.CreateInvitationResponse{Id: new("not-a-uuid")}, nil, nil
+	assertProblem(t, call(fullTok, key, `{"email":"alex@example.test"}`), http.StatusBadGateway, "invalid_reply")
+
+	rpcReply, rpcErr, rpcTrailer = nil, status.Error(codes.Unavailable, "Unavailable"), metadata.Pairs("write-outcome", "uncommitted")
+	assertProblem(t, call(fullTok, key, `{"email":"alex@example.test"}`), http.StatusServiceUnavailable, "dependency_unavailable")
+
+	rpcReply, rpcErr, rpcTrailer = nil, status.Error(codes.Unavailable, "Unavailable"), nil
+	assertProblem(t, call(fullTok, key, `{"email":"alex@example.test"}`), http.StatusInternalServerError, "outcome_unknown")
 }

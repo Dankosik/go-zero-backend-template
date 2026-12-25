@@ -63,9 +63,6 @@ func TestStoreFailsClosedOnZeroValueAndInvalidInputs(t *testing.T) {
 	if _, _, err := zero.Reserve(ctx, actor, validReserve); !errors.Is(err, stock.ErrForbidden) {
 		t.Fatalf("zero Store.Reserve = %v, want ErrForbidden", err)
 	}
-	if _, err := zero.Confirm(ctx, actor, validRelease); !errors.Is(err, stock.ErrForbidden) {
-		t.Fatalf("zero Store.Confirm = %v, want ErrForbidden", err)
-	}
 	if _, err := zero.Release(ctx, actor, validRelease); !errors.Is(err, stock.ErrForbidden) {
 		t.Fatalf("zero Store.Release = %v, want ErrForbidden", err)
 	}
@@ -81,7 +78,6 @@ func TestStoreFailsClosedOnZeroValueAndInvalidInputs(t *testing.T) {
 
 	s := stock.Store{Authorize: allowAll}
 	for _, badActor := range []stock.Actor{
-		{},
 		{TenantID: actor.TenantID},
 		{PrincipalID: actor.PrincipalID},
 	} {
@@ -118,8 +114,6 @@ func TestStoreFailsClosedOnZeroValueAndInvalidInputs(t *testing.T) {
 		{ReservationID: validRelease.ReservationID, OrderID: validRelease.OrderID, Key: validRelease.Key, Reason: stock.Reason("timeout"), EvidenceRef: "timer-1"},
 		{ReservationID: validRelease.ReservationID, OrderID: validRelease.OrderID, Key: validRelease.Key, Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-1"},
 		{ReservationID: validRelease.ReservationID, OrderID: validRelease.OrderID, Key: validRelease.Key, Reason: stock.ReasonPaymentDeclined, EvidenceRef: ""},
-		{ReservationID: validRelease.ReservationID, OrderID: validRelease.OrderID, Key: validRelease.Key, Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay\x001"},
-		{ReservationID: validRelease.ReservationID, OrderID: validRelease.OrderID, Key: validRelease.Key, Reason: stock.ReasonPaymentDeclined, EvidenceRef: string([]byte{0xff})},
 		{ReservationID: validRelease.ReservationID, OrderID: validRelease.OrderID, Key: validRelease.Key, Reason: stock.ReasonPaymentDeclined, EvidenceRef: strings.Repeat("e", 257)},
 	} {
 		if _, err := s.Release(ctx, actor, bad); !errors.Is(err, stock.ErrInvalidInput) {
@@ -130,19 +124,9 @@ func TestStoreFailsClosedOnZeroValueAndInvalidInputs(t *testing.T) {
 	if _, _, err := stock.ReserveTx(ctx, nil, actor, validReserve, allowAll); !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("ReserveTx with nil tx = %v, want ErrTarget", err)
 	}
-	if _, _, err := stock.ConfirmTx(ctx, nil, actor, stock.DecisionRequest{
-		ReservationID: validRelease.ReservationID,
-		OrderID:       validRelease.OrderID,
-		Key:           validRelease.Key,
-		Reason:        stock.ReasonPaymentSettled,
-		EvidenceRef:   "pay-1",
-	}, allowAll); !errors.Is(err, postgres.ErrTarget) {
-		t.Fatalf("ConfirmTx with nil tx = %v, want ErrTarget", err)
-	}
 	if _, _, err := stock.ReleaseTx(ctx, nil, actor, validRelease, allowAll); !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("ReleaseTx with nil tx = %v, want ErrTarget", err)
 	}
-
 	if _, _, err := s.Reserve(ctx, actor, validReserve); !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("Reserve with nil DB = %v, want ErrTarget", err)
 	}

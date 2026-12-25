@@ -186,7 +186,7 @@ Cross-service gRPC only ([Delegation](../../internal/platform/delegation/README.
 | HTTPS `TLS.{CertFile,KeyFile}` | **Restart** (`web.NewProtected`). | Restore pair; roll. |
 | Issuer `Identity.CAFile` | **Restart** (`identity.OpenTrust`): stage old+new PEM → roll → switch issuer cert → prune old CA in second roll. | Restore bundle with live CA; roll. |
 | PostgreSQL `Postgres.{CAFile,PasswordFile}` | **Restart** (`pgxpool.Config`). | Restore CA/password; roll. |
-| RPC mTLS `CAFile`/`CertFile`/`KeyFile` | [`rpctls`](../../internal/platform/peer/rpctls/tls.go) captures at construction (even pre-handshake). Roll overlapping CA bundles before leaf replacement. | Restore bundle + pair; rebuild ([Booking test](../../examples/booking/integration/trust_config_test.go)). |
+| RPC mTLS `CAFile`/`CertFile`/`KeyFile` | [`rpctls`](../../internal/platform/peer/rpctls/tls.go) captures at construction (even pre-handshake). Roll overlapping CA bundles before leaf replacement. | Restore bundle + pair; rebuild ([peer TLS test](../../tests/contract/peer_tls_test.go)). |
 | Resend `Mail.{APIKeyFile,CAFile}` | **Restart** (`resend.New`). Keep `BaseURL` + `AccountID` constant to preserve `dedupe_scope`. | Restore `sending_access` key (+ CA); restart. |
 | Delegation / browser `ClientSecret` | **Restart** (startup-loaded). | Restore prior secret; roll. |
 | Browser AEAD `Keys` / `ActiveKey` | **Two-phase roll:** add new ID to `Keys` everywhere → switch `ActiveKey` in second roll → prune old ID after expiry. | Switch `ActiveKey` back while keeping both IDs in `Keys`. |

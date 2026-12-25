@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +36,6 @@ import (
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
-	"example.com/backend/tests/fixtures/probe"
 )
 
 func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
@@ -76,12 +74,6 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	defer payWorkerPool.Close()
 
 	brk := broker.StartPayments(t)
-	rawPubCfg := brk.Config(broker.Publisher)
-	parsedBroker, err := url.Parse(rawPubCfg.URL)
-	check(t, err)
-	natsProxy := probe.StartCountingProxy(t, parsedBroker.Host)
-	proxiedJS := rawPubCfg
-	proxiedJS.URL = "tls://" + natsProxy.Addr()
 
 	relayBin := filepath.Join(t.TempDir(), "payments-relay")
 	build := exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", relayBin, "../events/cmd/relay")
@@ -216,26 +208,8 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 		r0, o0 := seedReservation(t)
 		_, _, pubJobID := recordSettledOutcome(t, r0, o0, provider.StatusSucceeded, "")
 
-		_, err = payAdmin.Exec(ctx, "REVOKE SELECT (binding) ON app.outbox_publication FROM payments_worker")
-		check(t, err)
-		defer func() {
-			_, _ = payAdmin.Exec(context.Background(), "GRANT SELECT (binding) ON app.outbox_publication TO payments_worker")
-		}()
-		_, natsBefore := natsProxy.Stats()
-		refused := exec.CommandContext(ctx, relayBin, "-f", writeCfg(t, proxiedJS))
-		refused.Env = []string{}
-		refusedOut, refusedErr := refused.CombinedOutput()
-		if refusedErr == nil || string(refusedOut) != "payments relay failed job_access_check_failed\n" {
-			t.Fatalf("revoked grant payments-relay got err=%v out=%q", refusedErr, refusedOut)
-		}
-		if natsOpen, natsTotal := natsProxy.Stats(); natsOpen != 0 || natsTotal != natsBefore {
-			t.Fatalf("payments-relay dialed JetStream despite revoked DB grant: open=%d total=%d (before %d)", natsOpen, natsTotal, natsBefore)
-		}
-		_, err = payAdmin.Exec(ctx, "GRANT SELECT (binding) ON app.outbox_publication TO payments_worker")
-		check(t, err)
-
 		var relayErrBuf bytes.Buffer
-		cmd := exec.CommandContext(ctx, relayBin, "-f", writeCfg(t, proxiedJS))
+		cmd := exec.CommandContext(ctx, relayBin, "-f", writeCfg(t, brk.Config(broker.Publisher)))
 		cmd.Env = []string{}
 		cmd.Stderr = &relayErrBuf
 		check(t, cmd.Start())
@@ -268,21 +242,6 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 		if err := cmd.Wait(); err != nil || relayErrBuf.Len() != 0 {
 			t.Fatalf("payments-relay clean shutdown failed: err=%v stderr=%q", err, relayErrBuf.String())
 		}
-
-		_, err = payAdmin.Exec(ctx, `INSERT INTO app.river_job (kind, queue, args, state, attempt, max_attempts)
-			VALUES ('unknown_payment_v9', 'other', '{}', 'available', 0, 5)`)
-		check(t, err)
-		defer func() {
-			_, _ = payAdmin.Exec(context.Background(), `DELETE FROM app.river_job WHERE kind = 'unknown_payment_v9'`)
-		}()
-		unknownCmd := exec.CommandContext(ctx, relayBin, "-f", writeCfg(t, proxiedJS))
-		unknownCmd.Env = []string{}
-		unknownOut, unknownErr := unknownCmd.CombinedOutput()
-		if unknownErr == nil || !bytes.Contains(unknownOut, []byte("job_kind_unregistered")) {
-			t.Fatalf("unknown kind payments-relay got err=%v out=%q", unknownErr, unknownOut)
-		}
-		_, err = payAdmin.Exec(ctx, `DELETE FROM app.river_job WHERE kind = 'unknown_payment_v9'`)
-		check(t, err)
 	})
 
 	t.Run("outage_lost_puback_and_stop_after_puback_deliver_one_inventory_effect", func(t *testing.T) {

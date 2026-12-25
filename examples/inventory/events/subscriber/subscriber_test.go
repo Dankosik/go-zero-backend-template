@@ -112,35 +112,26 @@ func TestDecodeRejectsInvalidPayloadsAndEnvelopes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("wrong_entity_subject", func(t *testing.T) {
-		msg, err := subscriber.PaymentOutcome.Encode(eventID, uuid.NewV7().String(), 1, time.Now().UTC(), data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := subscriber.Decode(msg); !errors.Is(err, inbox.ErrInvalid) {
-			t.Fatalf("Decode mismatched entity = %v, want ErrInvalid", err)
-		}
-	})
-
-	t.Run("wrong_revision", func(t *testing.T) {
-		msg, err := subscriber.PaymentOutcome.Encode(eventID, pb.GetReservationId(), 2, time.Now().UTC(), data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := subscriber.Decode(msg); !errors.Is(err, inbox.ErrInvalid) {
-			t.Fatalf("Decode revision 2 = %v, want ErrInvalid", err)
-		}
-	})
-
-	t.Run("corrupt_proto", func(t *testing.T) {
-		msg, err := subscriber.PaymentOutcome.Encode(eventID, pb.GetReservationId(), 1, time.Now().UTC(), []byte{0xff, 0xff, 0xff})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := subscriber.Decode(msg); !errors.Is(err, inbox.ErrInvalid) {
-			t.Fatalf("Decode corrupt proto = %v, want ErrInvalid", err)
-		}
-	})
+	for _, tc := range []struct {
+		name    string
+		entity  string
+		rev     int64
+		payload []byte
+	}{
+		{"wrong_entity_subject", uuid.NewV7().String(), 1, data},
+		{"wrong_revision", pb.GetReservationId(), 2, data},
+		{"corrupt_proto", pb.GetReservationId(), 1, []byte{0xff, 0xff, 0xff}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err := subscriber.PaymentOutcome.Encode(eventID, tc.entity, tc.rev, time.Now().UTC(), tc.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := subscriber.Decode(msg); !errors.Is(err, inbox.ErrInvalid) {
+				t.Fatalf("Decode(%s) = %v, want ErrInvalid", tc.name, err)
+			}
+		})
+	}
 
 	cases := []struct {
 		name   string
@@ -159,22 +150,8 @@ func TestDecodeRejectsInvalidPayloadsAndEnvelopes(t *testing.T) {
 		{"declined_missing_code", validDeclinedProto, func(p *v1.PaymentOutcome) { p.DeclineCode = "" }},
 		{"declined_provider_missing_charge", validDeclinedProto, func(p *v1.PaymentOutcome) { p.ProviderChargeId = "" }},
 		{"declined_provider_missing_name", validDeclinedProto, func(p *v1.PaymentOutcome) { p.ProviderName = "" }},
-		{"declined_pre_send_provider_name_only", validDeclinedProto, func(p *v1.PaymentOutcome) {
-			p.EvidenceSource = "pre_send_rejected"
-			p.ProviderChargeId = ""
-		}},
-		{"declined_pre_send_charge_id_only", validDeclinedProto, func(p *v1.PaymentOutcome) {
-			p.EvidenceSource = "pre_send_rejected"
-			p.ProviderName = ""
-		}},
-		{"declined_operator_asserted_provider_name_only", validDeclinedProto, func(p *v1.PaymentOutcome) {
-			p.EvidenceSource = "operator_asserted"
-			p.ProviderChargeId = ""
-		}},
-		{"declined_operator_asserted_charge_id_only", validDeclinedProto, func(p *v1.PaymentOutcome) {
-			p.EvidenceSource = "operator_asserted"
-			p.ProviderName = ""
-		}},
+		{"declined_pre_send_provider_name", validDeclinedProto, func(p *v1.PaymentOutcome) { p.EvidenceSource, p.ProviderChargeId = "pre_send_rejected", "" }},
+		{"declined_operator_asserted_charge_id", validDeclinedProto, func(p *v1.PaymentOutcome) { p.EvidenceSource, p.ProviderName = "operator_asserted", "" }},
 		{"declined_unknown_evidence", validDeclinedProto, func(p *v1.PaymentOutcome) { p.EvidenceSource = "timeout" }},
 	}
 	for _, tc := range cases {

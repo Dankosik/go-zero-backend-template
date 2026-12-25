@@ -11,6 +11,7 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/postgres"
@@ -152,4 +153,18 @@ func waitForMembershipLock(ctx context.Context, observer *pgx.Conn, holder, wait
 		return struct{}{}, nil
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Millisecond)), backoff.WithMaxElapsedTime(0))
 	return err
+}
+
+func beginMembershipTx(t *testing.T, pool *pgxpool.Pool) pgx.Tx {
+	t.Helper()
+	tx, err := pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := postgres.Rollback(t.Context(), tx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Error(err)
+		}
+	})
+	return tx
 }

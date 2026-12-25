@@ -7,11 +7,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"example.com/backend/internal/platform/jetstream"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
+	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -20,6 +23,23 @@ func check(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func expect(t *testing.T, db *pgx.Conn, sql string, args ...any) {
+	t.Helper()
+	var ok bool
+	check(t, db.QueryRow(t.Context(), sql, args...).Scan(&ok))
+	if !ok {
+		t.Fatalf("expected %s", sql)
+	}
+}
+
+func connect(t *testing.T, server *broker.Server, role string) *jetstream.Client {
+	t.Helper()
+	client, err := jetstream.Open(t.Context(), server.Config(role))
+	check(t, err)
+	t.Cleanup(client.Conn.Close)
+	return client
 }
 
 type testDB struct {

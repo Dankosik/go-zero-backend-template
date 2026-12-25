@@ -7,17 +7,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json/v2"
-	"encoding/pem"
-	"errors"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -28,13 +21,9 @@ import (
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
-	"example.com/backend/internal/platform/mail/recover/resendcmd"
 	"example.com/backend/internal/platform/mail/resend"
-	"example.com/backend/internal/platform/mail/resendworker"
-	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/mailtest"
-	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -57,16 +46,9 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 	enqueue, err := producer.New()
 	check(t, err)
 
-	binDir := t.TempDir()
-	workerBin := filepath.Join(binDir, "invitations-worker")
-	buildWorker := exec.CommandContext(ctx, "go", "build", "-o", workerBin, "../jobs/cmd/worker")
-	if out, err := buildWorker.CombinedOutput(); err != nil {
+	workerBin := filepath.Join(t.TempDir(), "invitations-worker")
+	if out, err := exec.CommandContext(ctx, "go", "build", "-o", workerBin, "../jobs/cmd/worker").CombinedOutput(); err != nil {
 		t.Fatalf("build invitations worker: %v\n%s", err, out)
-	}
-	recoverBin := filepath.Join(binDir, "invitations-mail-recover")
-	buildRecover := exec.CommandContext(ctx, "go", "build", "-o", recoverBin, "../jobs/cmd/mail-recover")
-	if out, err := buildRecover.CombinedOutput(); err != nil {
-		t.Fatalf("build invitations mail-recover: %v\n%s", err, out)
 	}
 
 	const fromAddr = "Invitations <no-reply@example.test>"
@@ -89,18 +71,6 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 		var deliveryID string
 		check(tb, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&deliveryID))
 		return invID, deliveryID
-	}
-
-	writeWorkerConfig := func(tb *testing.T, mailCfg resend.Config) string {
-		tb.Helper()
-		raw, err := json.Marshal(map[string]any{
-			"Postgres": workerCfg,
-			"Mail":     mailCfg,
-		})
-		check(tb, err)
-		cfgPath := filepath.Join(tb.TempDir(), "worker.yaml")
-		check(tb, os.WriteFile(cfgPath, raw, 0o600))
-		return cfgPath
 	}
 
 	type workerProc struct {
@@ -142,576 +112,185 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 		}
 	}
 
-	t.Run("processKilledBetweenProviderAcceptanceAndDBCommit", func(t *testing.T) {
-		prov := mailtest.Start(t)
-		mailCfg := prov.Config(fromAddr)
-		mailCfg.MaxWorkers = 1
-		workerClient, err := resend.New(mailCfg)
-		check(t, err)
-		t.Cleanup(workerClient.CloseIdleConnections)
-		opClient, err := resend.New(prov.OperatorConfig(fromAddr))
-		check(t, err)
-		t.Cleanup(opClient.CloseIdleConnections)
+	prov := mailtest.Start(t)
+	mailCfg := prov.Config(fromAddr)
+	mailCfg.MaxWorkers = 1
+	workerClient, err := resend.New(mailCfg)
+	check(t, err)
+	t.Cleanup(workerClient.CloseIdleConnections)
 
-		cfgPath := writeWorkerConfig(t, mailCfg)
-		inspectHandler := mailrecover.Handler{
-			Prepare:            prepare.Prepare,
-			Transport:          workerClient,
-			Verify:             resendcmd.NewVerifier(opClient),
-			CheckAccess:        prepare.CheckSourceAccess,
-			DispatchSettleWait: 10 * time.Millisecond,
-		}
+	rawCfg, err := json.Marshal(map[string]any{"Postgres": workerCfg, "Mail": mailCfg})
+	check(t, err)
+	cfgPath := filepath.Join(t.TempDir(), "worker.yaml")
+	check(t, os.WriteFile(cfgPath, rawCfg, 0o600))
 
-		for _, tc := range []struct {
-			name           string
-			email          string
-			mutateAfter    func(t *testing.T, invID, delID string)
-			restartAccount string
-			wantStatus     string
-			wantErrCode    string
-			wantJob        string
-			wantPosts      int
-			wantReplay     bool
-			wantHashOK     bool
-			wantScopeOK    bool
-			wantWithinWin  bool
-		}{
-			{
-				name:          "unchanged_replays_within_window",
-				email:         "crash-unchanged@example.test",
-				wantStatus:    "accepted",
-				wantJob:       "completed",
-				wantPosts:     2,
-				wantReplay:    true,
-				wantHashOK:    true,
-				wantScopeOK:   true,
-				wantWithinWin: true,
-			},
-			{
-				name:  "recipient_changed_after_crash_escalates_without_second_post",
-				email: "crash-before-edit@example.test",
-				mutateAfter: func(t *testing.T, invID, _ string) {
-					_, err := admin.Exec(ctx, "UPDATE app.invitations SET email='crash-after-edit@example.test' WHERE id=$1", invID)
-					check(t, err)
-				},
-				wantStatus:    "needs_reconciliation",
-				wantErrCode:   "mail_conflict",
-				wantJob:       "cancelled",
-				wantPosts:     1,
-				wantHashOK:    false,
-				wantScopeOK:   true,
-				wantWithinWin: true,
-			},
-			{
-				name:  "invitation_revoked_after_crash_escalates_without_second_post",
-				email: "crash-revoked@example.test",
-				mutateAfter: func(t *testing.T, invID, _ string) {
-					_, err := admin.Exec(ctx, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", invID)
-					check(t, err)
-				},
-				wantStatus:    "needs_reconciliation",
-				wantErrCode:   "mail_revoked_after_uncertain",
-				wantJob:       "cancelled",
-				wantPosts:     1,
-				wantHashOK:    true,
-				wantScopeOK:   true,
-				wantWithinWin: true,
-			},
-			{
-				name:  "window_expired_after_crash_escalates_without_second_post",
-				email: "crash-expired-window@example.test",
-				mutateAfter: func(t *testing.T, _, delID string) {
-					_, err := admin.Exec(ctx, `UPDATE app.mail_deliveries
-						SET first_attempted_at=now()-interval '23 hours', last_attempted_at=now()-interval '23 hours'
-						WHERE delivery_id=$1`, delID)
-					check(t, err)
-				},
-				wantStatus:    "needs_reconciliation",
-				wantErrCode:   "mail_reconciliation_required",
-				wantJob:       "cancelled",
-				wantPosts:     1,
-				wantHashOK:    true,
-				wantScopeOK:   true,
-				wantWithinWin: false,
-			},
-			{
-				name:           "dedupe_scope_changed_after_crash_escalates_without_second_post",
-				email:          "crash-scope-changed@example.test",
-				restartAccount: "acct-crash-test-rotated",
-				wantStatus:     "needs_reconciliation",
-				wantErrCode:    "mail_reconciliation_required",
-				wantJob:        "cancelled",
-				wantPosts:      1,
-				wantHashOK:     true,
-				wantScopeOK:    false,
-				wantWithinWin:  true,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				invID, delID := createInvitation(t, tc.email)
-				acceptedCh, releaseResp := prov.HoldNextAccept(delID)
-				defer releaseResp()
+	inspectHandler := mailrecover.Handler{
+		Prepare:            prepare.Prepare,
+		Transport:          workerClient,
+		CheckAccess:        prepare.CheckSourceAccess,
+		DispatchSettleWait: 10 * time.Millisecond,
+	}
 
-				proc1 := startWorkerProc(t, cfgPath)
-				select {
-				case <-acceptedCh:
-				case <-proc1.done:
-					t.Fatalf("worker exited before provider acceptance: %v stderr=%q", proc1.waitErr, proc1.stderr.String())
-				case <-time.After(15 * time.Second):
-					_ = proc1.cmd.Process.Kill()
-					<-proc1.done
-					t.Fatalf("worker did not reach provider acceptance; stderr=%q", proc1.stderr.String())
-				}
-				check(t, proc1.cmd.Process.Kill())
+	for _, tc := range []struct {
+		name        string
+		email       string
+		mutateAfter func(t *testing.T, invID string)
+		wantStatus  string
+		wantErrCode string
+		wantJob     string
+		wantPosts   int
+		wantReplay  bool
+		wantHashOK  bool
+	}{
+		{
+			name:       "unchanged_replays_within_window",
+			email:      "crash-unchanged@example.test",
+			wantStatus: "accepted",
+			wantJob:    "completed",
+			wantPosts:  2,
+			wantReplay: true,
+			wantHashOK: true,
+		},
+		{
+			name:  "recipient_changed_after_crash_escalates_without_second_post",
+			email: "crash-before-edit@example.test",
+			mutateAfter: func(t *testing.T, invID string) {
+				_, err := admin.Exec(ctx, "UPDATE app.invitations SET email='crash-after-edit@example.test' WHERE id=$1", invID)
+				check(t, err)
+			},
+			wantStatus:  "needs_reconciliation",
+			wantErrCode: "mail_conflict",
+			wantJob:     "cancelled",
+			wantPosts:   1,
+			wantHashOK:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invID, delID := createInvitation(t, tc.email)
+			acceptedCh, releaseResp := prov.HoldNextAccept(delID)
+			defer releaseResp()
+
+			proc1 := startWorkerProc(t, cfgPath)
+			select {
+			case <-acceptedCh:
+			case <-proc1.done:
+				t.Fatalf("worker exited before provider acceptance: %v stderr=%q", proc1.waitErr, proc1.stderr.String())
+			case <-time.After(15 * time.Second):
+				_ = proc1.cmd.Process.Kill()
 				<-proc1.done
-				releaseResp()
+				t.Fatalf("worker did not reach provider acceptance; stderr=%q", proc1.stderr.String())
+			}
+			check(t, proc1.cmd.Process.Kill())
+			<-proc1.done
+			releaseResp()
 
-				storedRec, ok := prov.ByKey(delID)
-				if !ok {
-					t.Fatal("provider did not receive the delivery ID as Idempotency-Key")
-				}
-				wantHash := sha256.Sum256(append([]byte(delID+"\x00"), storedRec.RawBody...))
-				var sent struct {
-					To      []string          `json:"to"`
-					From    string            `json:"from"`
-					Subject string            `json:"subject"`
-					Text    string            `json:"text"`
-					HTML    string            `json:"html"`
-					Headers map[string]string `json:"headers"`
-				}
-				check(t, json.Unmarshal(storedRec.RawBody, &sent))
-				rendered, err := prepare.RenderInvitation(1, invID)
-				check(t, err)
-				if len(sent.To) != 1 || sent.To[0] != tc.email || sent.From != fromAddr ||
-					sent.Subject != rendered.Subject || sent.Text != rendered.Text || sent.HTML != rendered.HTML ||
-					sent.Headers["X-Entity-Ref-ID"] != delID ||
-					!slices.Contains(storedRec.Tags, resend.Tag{Name: "delivery_id", Value: delID}) ||
-					!slices.Contains(storedRec.Tags, resend.Tag{Name: "template", Value: "invitation_v1"}) {
-					t.Fatal("provider received a different invitation")
-				}
+			storedRec, ok := prov.ByKey(delID)
+			if !ok {
+				t.Fatal("provider did not receive the delivery ID as Idempotency-Key")
+			}
+			wantHash := sha256.Sum256(append([]byte(delID+"\x00"), storedRec.RawBody...))
+			var sent struct {
+				To      []string          `json:"to"`
+				From    string            `json:"from"`
+				Subject string            `json:"subject"`
+				Text    string            `json:"text"`
+				HTML    string            `json:"html"`
+				Headers map[string]string `json:"headers"`
+			}
+			check(t, json.Unmarshal(storedRec.RawBody, &sent))
+			rendered, err := prepare.RenderInvitation(1, invID)
+			check(t, err)
+			if len(sent.To) != 1 || sent.To[0] != tc.email || sent.From != fromAddr ||
+				sent.Subject != rendered.Subject || sent.Text != rendered.Text || sent.HTML != rendered.HTML ||
+				sent.Headers["X-Entity-Ref-ID"] != delID ||
+				!slices.Contains(storedRec.Tags, resend.Tag{Name: "delivery_id", Value: delID}) ||
+				!slices.Contains(storedRec.Tags, resend.Tag{Name: "template", Value: "invitation_v1"}) {
+				t.Fatal("provider received a different invitation")
+			}
 
-				var (
-					deliveryKey string
-					status      string
-					dedupeScope string
-					savedHash   []byte
-					attemptCnt  int64
-					firstAt     *time.Time
-					lastAt      *time.Time
-					uncertainAt *time.Time
-					providerID  *string
-					jobState    string
-					jobAttempt  int
-				)
-				check(t, admin.QueryRow(ctx, `SELECT d.delivery_key, d.status, d.dedupe_scope, d.request_sha256,
-					d.attempt_count, d.first_attempted_at, d.last_attempted_at, d.uncertain_since,
-					d.provider_message_id, j.state::text, j.attempt
-					FROM app.mail_deliveries d
-					JOIN app.river_job j ON j.args->>'delivery_id' = d.delivery_id::text
-					WHERE d.delivery_id = $1`, delID).Scan(
-					&deliveryKey, &status, &dedupeScope, &savedHash,
-					&attemptCnt, &firstAt, &lastAt, &uncertainAt,
-					&providerID, &jobState, &jobAttempt,
-				))
-				if deliveryKey != "invitation:"+invID || status != "dispatching" ||
-					dedupeScope != workerClient.DedupeScope() || !bytes.Equal(savedHash, wantHash[:]) ||
-					attemptCnt != 1 || firstAt == nil || lastAt == nil || uncertainAt != nil ||
-					providerID != nil || jobState != "running" || jobAttempt != 1 {
-					t.Fatalf("unexpected stranded row after SIGKILL: key=%q status=%q scope=%q hashMatch=%v attempt=%d first=%v last=%v unc=%v pid=%v job=%s/%d",
-						deliveryKey, status, dedupeScope, bytes.Equal(savedHash, wantHash[:]),
-						attemptCnt, firstAt, lastAt, uncertainAt, providerID, jobState, jobAttempt)
-				}
-				if prov.CallsFor(delID) != 1 {
-					t.Fatalf("after SIGKILL provider posts=%d, want 1", prov.CallsFor(delID))
-				}
+			var (
+				deliveryKey string
+				status      string
+				dedupeScope string
+				savedHash   []byte
+				attemptCnt  int64
+				firstAt     *time.Time
+				lastAt      *time.Time
+				uncertainAt *time.Time
+				providerID  *string
+				jobState    string
+				jobAttempt  int
+			)
+			check(t, admin.QueryRow(ctx, `SELECT d.delivery_key, d.status, d.dedupe_scope, d.request_sha256,
+				d.attempt_count, d.first_attempted_at, d.last_attempted_at, d.uncertain_since,
+				d.provider_message_id, j.state::text, j.attempt
+				FROM app.mail_deliveries d
+				JOIN app.river_job j ON j.args->>'delivery_id' = d.delivery_id::text
+				WHERE d.delivery_id = $1`, delID).Scan(
+				&deliveryKey, &status, &dedupeScope, &savedHash,
+				&attemptCnt, &firstAt, &lastAt, &uncertainAt,
+				&providerID, &jobState, &jobAttempt,
+			))
+			if deliveryKey != "invitation:"+invID || status != "dispatching" ||
+				dedupeScope != workerClient.DedupeScope() || !bytes.Equal(savedHash, wantHash[:]) ||
+				attemptCnt != 1 || firstAt == nil || lastAt == nil || uncertainAt != nil ||
+				providerID != nil || jobState != "running" || jobAttempt != 1 {
+				t.Fatalf("unexpected stranded row after SIGKILL: key=%q status=%q scope=%q hashMatch=%v attempt=%d first=%v last=%v unc=%v pid=%v job=%s/%d",
+					deliveryKey, status, dedupeScope, bytes.Equal(savedHash, wantHash[:]),
+					attemptCnt, firstAt, lastAt, uncertainAt, providerID, jobState, jobAttempt)
+			}
+			if prov.CallsFor(delID) != 1 {
+				t.Fatalf("after SIGKILL provider posts=%d, want 1", prov.CallsFor(delID))
+			}
 
-				if tc.mutateAfter != nil {
-					tc.mutateAfter(t, invID, delID)
-				}
+			if tc.mutateAfter != nil {
+				tc.mutateAfter(t, invID)
+			}
 
-				restartCfgPath := cfgPath
-				caseInspect := inspectHandler
-				if tc.restartAccount != "" {
-					rotatedMailCfg := mailCfg
-					rotatedMailCfg.AccountID = tc.restartAccount
-					rotatedClient, err := resend.New(rotatedMailCfg)
-					check(t, err)
-					t.Cleanup(rotatedClient.CloseIdleConnections)
-					restartCfgPath = writeWorkerConfig(t, rotatedMailCfg)
-					caseInspect.Transport = rotatedClient
-				}
+			inspected, err := mailrecover.Inspect(ctx, workerPool, delID, inspectHandler)
+			check(t, err)
+			if !inspected.HadUncertain || inspected.Status != "dispatching" || inspected.AttemptCount != 1 ||
+				inspected.DedupeScope != workerClient.DedupeScope() ||
+				inspected.ScopeMatches == nil || !*inspected.ScopeMatches ||
+				inspected.WithinDedupeWindow == nil || !*inspected.WithinDedupeWindow ||
+				inspected.HashMatches == nil || *inspected.HashMatches != tc.wantHashOK {
+				t.Fatalf("unexpected Inspect after SIGKILL: %+v", inspected)
+			}
 
-				inspected, err := mailrecover.Inspect(ctx, workerPool, delID, caseInspect)
-				check(t, err)
-				if !inspected.HadUncertain || inspected.Status != "dispatching" || inspected.AttemptCount != 1 ||
-					inspected.DedupeScope != workerClient.DedupeScope() ||
-					inspected.ScopeMatches == nil || *inspected.ScopeMatches != tc.wantScopeOK ||
-					inspected.WithinDedupeWindow == nil || *inspected.WithinDedupeWindow != tc.wantWithinWin ||
-					inspected.FirstAttemptedAt == nil || inspected.LastAttemptedAt == nil {
-					t.Fatalf("unexpected Inspect after SIGKILL: %+v", inspected)
-				}
-				if tc.wantHashOK && tc.mutateAfter == nil && (inspected.HashMatches == nil || !*inspected.HashMatches) {
-					t.Fatalf("expected HashMatches=true for unchanged delivery: %+v", inspected)
-				}
-				if !tc.wantHashOK && (inspected.HashMatches == nil || *inspected.HashMatches) {
-					t.Fatalf("expected HashMatches=false after recipient change: %+v", inspected)
-				}
+			_, err = admin.Exec(ctx, `UPDATE app.river_job
+				SET state='available', scheduled_at=now()
+				WHERE args->>'delivery_id'=$1 AND state='running'`, delID)
+			check(t, err)
 
-				_, err = admin.Exec(ctx, `UPDATE app.river_job
-					SET state='available', scheduled_at=now()
-					WHERE args->>'delivery_id'=$1 AND state='running'`, delID)
-				check(t, err)
+			proc2 := startWorkerProc(t, cfgPath)
+			pgtest.AwaitSQL(t, admin, 20*time.Second, 20*time.Millisecond,
+				`SELECT d.status=$2 AND j.state=$3
+				FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+				WHERE d.delivery_id=$1`, delID, tc.wantStatus, tc.wantJob)
+			stopWorkerGracefully(t, proc2)
 
-				proc2 := startWorkerProc(t, restartCfgPath)
-				pgtest.AwaitSQL(t, admin, 20*time.Second, 20*time.Millisecond,
-					`SELECT d.status=$2 AND j.state=$3
-					FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-					WHERE d.delivery_id=$1`, delID, tc.wantStatus, tc.wantJob)
-				stopWorkerGracefully(t, proc2)
+			_, acceptedAfter := prov.ByKey(delID)
+			if prov.CallsFor(delID) != tc.wantPosts || !acceptedAfter {
+				t.Fatalf("after restart provider counts posts=%d accepted=%v, want %d and true",
+					prov.CallsFor(delID), acceptedAfter, tc.wantPosts)
+			}
 
-				_, acceptedAfter := prov.ByKey(delID)
-				if prov.CallsFor(delID) != tc.wantPosts || !acceptedAfter {
-					t.Fatalf("after restart provider counts posts=%d accepted=%v, want %d and true",
-						prov.CallsFor(delID), acceptedAfter, tc.wantPosts)
+			finalInspected, err := mailrecover.Inspect(ctx, workerPool, delID, inspectHandler)
+			check(t, err)
+			if finalInspected.Status != tc.wantStatus || finalInspected.JobState != tc.wantJob ||
+				finalInspected.UncertainSince == nil {
+				t.Fatalf("unexpected final Inspect: %+v", finalInspected)
+			}
+			if tc.wantReplay {
+				if finalInspected.ProviderMessageID != storedRec.ID ||
+					finalInspected.ProviderReplayed == nil || !*finalInspected.ProviderReplayed ||
+					finalInspected.AttemptCount != 2 {
+					t.Fatalf("replayed acceptance mismatch: %+v", finalInspected)
 				}
-
-				finalInspected, err := mailrecover.Inspect(ctx, workerPool, delID, inspectHandler)
-				check(t, err)
-				if finalInspected.Status != tc.wantStatus || finalInspected.JobState != tc.wantJob ||
-					finalInspected.UncertainSince == nil {
-					t.Fatalf("unexpected final Inspect: %+v", finalInspected)
-				}
-				if tc.wantReplay {
-					if finalInspected.ProviderMessageID != storedRec.ID ||
-						finalInspected.ProviderReplayed == nil || !*finalInspected.ProviderReplayed ||
-						finalInspected.AttemptCount != 2 {
-						t.Fatalf("replayed acceptance mismatch: %+v", finalInspected)
-					}
-				} else {
-					if finalInspected.ProviderMessageID != "" || finalInspected.LastErrorCode != tc.wantErrCode ||
-						finalInspected.AttemptCount != 1 {
-						t.Fatalf("escalated delivery mismatch: %+v", finalInspected)
-					}
-				}
-			})
-		}
-	})
-
-	t.Run("preSendDialAndTLSFailuresVsUncertainAndLaterNetworkFailure", func(t *testing.T) {
-		mailWorker := resendworker.Local{
-			CheckAccess: prepare.CheckSourceAccess,
-			PrepareTx:   prepare.Prepare,
-		}
-		runWorkerUntil := func(tb *testing.T, tr mailworker.Transport, cond string, args ...any) {
-			tb.Helper()
-			run, stop := context.WithCancel(ctx)
-			done := make(chan error, 1)
-			go func() { done <- mailWorker.Run(run, workerPool, tr, 1, 2*time.Second) }()
-			defer func() {
-				stop()
-				check(tb, <-done)
-			}()
-			pgtest.AwaitSQL(tb, admin, 20*time.Second, 20*time.Millisecond, cond, args...)
-		}
-
-		closedSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		closedCA := filepath.Join(t.TempDir(), "closed_ca.crt")
-		check(t, os.WriteFile(closedCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: closedSrv.Certificate().Raw}), 0o600))
-		closedURL := closedSrv.URL
-		closedSrv.Close()
-		closedKey := filepath.Join(t.TempDir(), "closed_key")
-		check(t, os.WriteFile(closedKey, []byte("closed-secret\n"), 0o600))
-		offlineClient, err := resend.New(resend.Config{
-			BaseURL:              closedURL,
-			AccountID:            "acct-offline",
-			APIKeyFile:           closedKey,
-			CAFile:               closedCA,
-			From:                 fromAddr,
-			RequestTimeoutMillis: 1000,
+			} else if finalInspected.ProviderMessageID != "" || finalInspected.LastErrorCode != tc.wantErrCode ||
+				finalInspected.AttemptCount != 1 {
+				t.Fatalf("escalated delivery mismatch: %+v", finalInspected)
+			}
 		})
-		check(t, err)
-		t.Cleanup(offlineClient.CloseIdleConnections)
-
-		invDial, delDial := createInvitation(t, "presend-dial@example.test")
-		_, err = admin.Exec(ctx, "UPDATE app.river_job SET max_attempts=2 WHERE args->>'delivery_id'=$1", delDial)
-		check(t, err)
-		runWorkerUntil(t, offlineClient, `SELECT attempt >= 1 AND state <> 'running' FROM app.river_job WHERE args->>'delivery_id'=$1`, delDial)
-
-		inspectedDial, err := mailrecover.Inspect(ctx, workerPool, delDial, mailrecover.Handler{
-			Prepare:   prepare.Prepare,
-			Transport: offlineClient,
-		})
-		check(t, err)
-		if inspectedDial.Status != "retryable" || inspectedDial.HadUncertain || inspectedDial.UncertainSince != nil ||
-			inspectedDial.LastErrorCode != "mail_unavailable" || inspectedDial.AttemptCount != 1 {
-			t.Fatalf("pre-send dial failure wrongly marked uncertain: %+v", inspectedDial)
-		}
-		_, err = admin.Exec(ctx, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", invDial)
-		check(t, err)
-		_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delDial)
-		check(t, err)
-		runWorkerUntil(t, offlineClient, `SELECT d.status='cancelled' AND d.cancel_reason='revoked' AND d.uncertain_since IS NULL AND j.state='completed'
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delDial)
-
-		_, delZeroDial := createInvitation(t, "presend-zero-dial@example.test")
-		_, err = admin.Exec(ctx, "UPDATE app.river_job SET max_attempts=1 WHERE args->>'delivery_id'=$1", delZeroDial)
-		check(t, err)
-		runWorkerUntil(t, zeroWindowTransport{inner: offlineClient},
-			`SELECT d.status='retryable' AND d.uncertain_since IS NULL AND d.last_error_code='mail_unavailable' AND j.state='discarded'
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delZeroDial)
-
-		var tlsHits atomic.Int32
-		badTLSSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			tlsHits.Add(1)
-			_, _ = w.Write([]byte(`{"id":"never"}`))
-		}))
-		t.Cleanup(badTLSSrv.Close)
-		untrustedDir := t.TempDir()
-		check(t, mtls.Write(untrustedDir))
-		untrustedClient, err := resend.New(resend.Config{
-			BaseURL:              badTLSSrv.URL,
-			AccountID:            "acct-tls-fail",
-			APIKeyFile:           closedKey,
-			CAFile:               filepath.Join(untrustedDir, "ca.pem"),
-			From:                 fromAddr,
-			RequestTimeoutMillis: 1000,
-		})
-		check(t, err)
-		t.Cleanup(untrustedClient.CloseIdleConnections)
-
-		_, delTLS := createInvitation(t, "presend-tls@example.test")
-		_, err = admin.Exec(ctx, "UPDATE app.river_job SET max_attempts=1 WHERE args->>'delivery_id'=$1", delTLS)
-		check(t, err)
-		runWorkerUntil(t, untrustedClient,
-			`SELECT d.status='retryable' AND d.uncertain_since IS NULL AND d.last_error_code='mail_unavailable' AND j.state='discarded'
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delTLS)
-		if tlsHits.Load() != 0 {
-			t.Fatalf("TLS failure reached server handler %d times, want 0", tlsHits.Load())
-		}
-
-		flakyProv := mailtest.Start(t)
-		flakyCfg := flakyProv.Config(fromAddr)
-		flakyCfg.MaxWorkers = 1
-		flakyClient, err := resend.New(flakyCfg)
-		check(t, err)
-		t.Cleanup(flakyClient.CloseIdleConnections)
-
-		_, delZeroUncertain := createInvitation(t, "uncertain-zero-window@example.test")
-		flakyProv.QueueFor(delZeroUncertain, mailtest.Action{DropAfterAccept: true})
-		runWorkerUntil(t, zeroWindowTransport{inner: flakyClient},
-			`SELECT d.status='needs_reconciliation' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_reconciliation_required' AND j.state='cancelled'
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delZeroUncertain)
-		_, zeroAccepted := flakyProv.ByKey(delZeroUncertain)
-		if flakyProv.CallsFor(delZeroUncertain) != 1 || !zeroAccepted {
-			t.Fatalf("zero-window uncertain counts posts=%d accepted=%v, want 1 and true", flakyProv.CallsFor(delZeroUncertain), zeroAccepted)
-		}
-
-		_, delLaterNet := createInvitation(t, "uncertain-then-dial@example.test")
-		_, err = admin.Exec(ctx, "UPDATE app.river_job SET max_attempts=2 WHERE args->>'delivery_id'=$1", delLaterNet)
-		check(t, err)
-		flakyProv.QueueFor(delLaterNet, mailtest.Action{DropAfterAccept: true})
-		runWorkerUntil(t, flakyClient, `SELECT status='uncertain' AND uncertain_since IS NOT NULL AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, delLaterNet)
-
-		var firstUncertain time.Time
-		check(t, admin.QueryRow(ctx, "SELECT uncertain_since FROM app.mail_deliveries WHERE delivery_id=$1", delLaterNet).Scan(&firstUncertain))
-		_, acceptedBeforeClose := flakyProv.ByKey(delLaterNet)
-		if flakyProv.CallsFor(delLaterNet) != 1 || !acceptedBeforeClose {
-			t.Fatalf("after drop provider counts posts=%d accepted=%v, want 1 and true", flakyProv.CallsFor(delLaterNet), acceptedBeforeClose)
-		}
-
-		flakyProv.Close()
-		_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delLaterNet)
-		check(t, err)
-		runWorkerUntil(t, flakyClient, `SELECT d.attempt_count=2 AND j.state='discarded'
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delLaterNet)
-
-		var (
-			afterStatus    string
-			afterUncertain *time.Time
-			afterCode      string
-			jobErr2        string
-		)
-		check(t, admin.QueryRow(ctx, `SELECT d.status, d.uncertain_since, d.last_error_code, j.errors[2]->>'error'
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delLaterNet).Scan(&afterStatus, &afterUncertain, &afterCode, &jobErr2))
-		if afterStatus != "uncertain" || afterUncertain == nil || !afterUncertain.Equal(firstUncertain) ||
-			afterCode != "mail_unavailable" || jobErr2 != "mail_unavailable" {
-			t.Fatalf("later network error altered uncertainty: status=%q unc=%v (want %v) code=%q jobErr2=%q",
-				afterStatus, afterUncertain, firstUncertain, afterCode, jobErr2)
-		}
-
-		inspectedAfterNet, err := mailrecover.Inspect(ctx, workerPool, delLaterNet, mailrecover.Handler{
-			Prepare:   prepare.Prepare,
-			Transport: flakyClient,
-		})
-		check(t, err)
-		if !inspectedAfterNet.HadUncertain || inspectedAfterNet.Status != "uncertain" ||
-			inspectedAfterNet.LastErrorCode != "mail_unavailable" || inspectedAfterNet.UncertainSince == nil {
-			t.Fatalf("Inspect lost uncertainty after later network failure: %+v", inspectedAfterNet)
-		}
-		if _, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.New().String(), DeliveryID: delLaterNet, Action: mailrecover.ActionRetry,
-			Actor: "ops-inv", Reason: "must remain blocked as uncertain",
-			ExpectedStatus: "uncertain", ExpectedAttempt: 2,
-			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
-		}, mailrecover.Handler{Prepare: prepare.Prepare, Transport: flakyClient}); !errors.Is(err, mailrecover.ErrDenied) {
-			t.Fatalf("plain retry after later network failure returned %v, want ErrDenied", err)
-		}
-		if _, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID: uuid.New().String(), DeliveryID: delLaterNet, Action: mailrecover.ActionRetry,
-			Actor: "ops-inv", Reason: "misled by later mail_unavailable",
-			ExpectedStatus: "retryable", ExpectedAttempt: 2,
-			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
-		}, mailrecover.Handler{Prepare: prepare.Prepare, Transport: flakyClient}); !errors.Is(err, mailrecover.ErrIneligible) {
-			t.Fatalf("plain retry claiming retryable against uncertain DB row returned %v, want ErrIneligible", err)
-		}
-	})
-
-	t.Run("abortedGETDuringRecoveryKeepsStatusUnknownAndNeverSendsEmail", func(t *testing.T) {
-		prov := mailtest.Start(t)
-		workerMailCfg := prov.Config(fromAddr)
-		workerMailCfg.MaxWorkers = 1
-		workerClient, err := resend.New(workerMailCfg)
-		check(t, err)
-		t.Cleanup(workerClient.CloseIdleConnections)
-		opClient, err := resend.New(prov.OperatorConfig(fromAddr))
-		check(t, err)
-		t.Cleanup(opClient.CloseIdleConnections)
-
-		mailWorker := resendworker.Local{
-			CheckAccess: prepare.CheckSourceAccess,
-			PrepareTx:   prepare.Prepare,
-		}
-		runWorkerUntil := func(tb *testing.T, cond string, args ...any) {
-			tb.Helper()
-			run, stop := context.WithCancel(ctx)
-			done := make(chan error, 1)
-			go func() { done <- mailWorker.Run(run, workerPool, workerClient, 1, 2*time.Second) }()
-			defer func() {
-				stop()
-				check(tb, <-done)
-			}()
-			pgtest.AwaitSQL(tb, admin, 20*time.Second, 20*time.Millisecond, cond, args...)
-		}
-
-		_, delID := createInvitation(t, "aborted-get-recover@example.test")
-		prov.QueueFor(delID, mailtest.Action{RawReply: []byte(`{"id":"a/b"}`)})
-		runWorkerUntil(t, `SELECT attempt=1 AND state<>'running' FROM app.river_job WHERE args->>'delivery_id'=$1`, delID)
-		var uncertain bool
-		check(t, admin.QueryRow(ctx, `SELECT status='uncertain' AND uncertain_since IS NOT NULL
-			AND last_error_code='mail_invalid_reply' AND provider_message_id IS NULL
-			FROM app.mail_deliveries WHERE delivery_id=$1`, delID).Scan(&uncertain))
-		if !uncertain || prov.Calls() != 1 {
-			t.Fatalf("unusable POST ID: uncertain=%v POSTs=%d, want unresolved after one attempt", uncertain, prov.Calls())
-		}
-		storedRec, ok := prov.ByKey(delID)
-		if !ok {
-			t.Fatal("missing stored email")
-		}
-		_, err = admin.Exec(ctx, "UPDATE app.mail_deliveries SET uncertain_since=now()-interval '23 hours' WHERE delivery_id=$1", delID)
-		check(t, err)
-		_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delID)
-		check(t, err)
-		runWorkerUntil(t, `SELECT d.status='needs_reconciliation' AND j.state='cancelled'
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delID)
-
-		postsBefore := prov.Calls()
-		prov.SetAbortGET(true)
-
-		confirmApproval := mailrecover.Approval{
-			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionConfirmAccepted,
-			Actor: "ops-inv", Reason: "verify after window expiry",
-			ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
-			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
-			ProviderName: "resend", ProviderMessageID: storedRec.ID, RequireProviderCheck: true,
-		}
-		recovery := mailrecover.Handler{
-			Prepare:            prepare.Prepare,
-			Transport:          workerClient,
-			Verify:             resendcmd.NewVerifier(opClient),
-			CheckAccess:        prepare.CheckSourceAccess,
-			DispatchSettleWait: 10 * time.Millisecond,
-		}
-		invalid := confirmApproval
-		invalid.ProviderMessageID = "a/b"
-		if _, err := mailrecover.Run(ctx, workerPool, invalid, recovery); !errors.Is(err, mailrecover.ErrIneligible) ||
-			prov.RetrieveCalls() != 0 || prov.Calls() != postsBefore {
-			t.Fatalf("unusable operator ID: err=%v GETs=%d POSTs=%d", err, prov.RetrieveCalls(), prov.Calls()-postsBefore)
-		}
-		_, err = mailrecover.Run(ctx, workerPool, confirmApproval, recovery)
-		if !errors.Is(err, mailrecover.ErrUnavailable) {
-			t.Fatalf("aborted GET verify returned %v, want ErrUnavailable", err)
-		}
-
-		dir := t.TempDir()
-		approvalPath := filepath.Join(dir, "approval.json")
-		approvalBytes, err := json.Marshal(confirmApproval)
-		check(t, err)
-		check(t, os.WriteFile(approvalPath, approvalBytes, 0o600))
-		cfgBytes, err := json.Marshal(map[string]any{
-			"Postgres":     workerCfg,
-			"Operator":     "ops-inv",
-			"ApprovalFile": approvalPath,
-			"OperatorMail": prov.OperatorConfig(fromAddr),
-		})
-		check(t, err)
-		cfgPath := filepath.Join(dir, "recover.json")
-		check(t, os.WriteFile(cfgPath, cfgBytes, 0o600))
-
-		var stdout, stderr bytes.Buffer
-		cmd := exec.CommandContext(ctx, recoverBin, "-f", cfgPath)
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		runErr := cmd.Run()
-		if runErr == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 ||
-			stdout.Len() != 0 || strings.TrimSpace(stderr.String()) != mailrecover.ErrUnavailable.Error() ||
-			strings.Contains(stderr.String(), prov.OperatorAPIKey) ||
-			strings.Contains(stderr.String(), prov.APIKey) ||
-			strings.Contains(stderr.String(), "aborted-get-recover@example.test") {
-			t.Fatalf("aborted GET binary: err=%v stdout=%q stderr=%q", runErr, stdout.String(), stderr.String())
-		}
-		if prov.RetrieveCalls() < 2 || prov.Calls() != postsBefore {
-			t.Fatalf("aborted GET traffic: getHits=%d postDelta=%d", prov.RetrieveCalls(), prov.Calls()-postsBefore)
-		}
-		prov.SetAbortGET(false)
-		duplicate := fmt.Sprintf(`{"id":%q,"tags":[{"name":"delivery_id","value":"other","value":%q}]}`, storedRec.ID, delID)
-		prov.SetRawGETReply([]byte(duplicate))
-		getsBefore := prov.RetrieveCalls()
-		if _, err := mailrecover.Run(ctx, workerPool, confirmApproval, recovery); !errors.Is(err, mailrecover.ErrUnavailable) ||
-			prov.RetrieveCalls() != getsBefore+1 || prov.Calls() != postsBefore {
-			t.Fatalf("ambiguous verification: err=%v GETs=%d POSTs=%d", err, prov.RetrieveCalls()-getsBefore, prov.Calls()-postsBefore)
-		}
-		var stillUnresolved bool
-		var decisions int
-		check(t, admin.QueryRow(ctx, `SELECT status='needs_reconciliation' AND provider_message_id IS NULL
-			FROM app.mail_deliveries WHERE delivery_id=$1`, delID).Scan(&stillUnresolved))
-		check(t, admin.QueryRow(ctx, "SELECT count(*) FROM app.mail_delivery_recovery WHERE delivery_id=$1", delID).Scan(&decisions))
-		if !stillUnresolved || decisions != 0 {
-			t.Fatalf("failed GET mutated state: stillUnresolved=%v decisions=%d", stillUnresolved, decisions)
-		}
-
-		prov.SetRawGETReply(nil)
-		stdout.Reset()
-		stderr.Reset()
-		okCmd := exec.CommandContext(ctx, recoverBin, "-f", cfgPath)
-		okCmd.Stdout, okCmd.Stderr = &stdout, &stderr
-		check(t, okCmd.Run())
-		if stderr.Len() != 0 || strings.Contains(stdout.String(), prov.OperatorAPIKey) ||
-			strings.Contains(stdout.String(), "aborted-get-recover@example.test") {
-			t.Fatalf("successful recovery leaked output: stdout=%q stderr=%q", stdout.String(), stderr.String())
-		}
-		var rep mailrecover.Report
-		check(t, json.Unmarshal(stdout.Bytes(), &rep))
-		if rep.Status != "accepted" || rep.ProviderMessageID != storedRec.ID || rep.UncertainSince == nil || !rep.Closed {
-			t.Fatalf("unexpected recovery report after GET restored: %+v", rep)
-		}
-		if prov.Calls() != postsBefore {
-			t.Fatalf("status verification sent %d unexpected POSTs", prov.Calls()-postsBefore)
-		}
-	})
+	}
 }

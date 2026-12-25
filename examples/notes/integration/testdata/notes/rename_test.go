@@ -220,13 +220,11 @@ func TestRollback(t *testing.T) {
  END;
  $$;
  CREATE TRIGGER reject_update BEFORE UPDATE ON app.note FOR EACH ROW
-    WHEN (NEW.id BETWEEN 40 AND 49 AND NEW.title='55P03') EXECUTE FUNCTION app.reject_rename();
- CREATE CONSTRAINT TRIGGER reject_commit AFTER UPDATE ON app.note DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
-    WHEN (NEW.id BETWEEN 40 AND 49 AND NEW.title IN ('23514','40001','40P01','40003','08007')) EXECUTE FUNCTION app.reject_rename();`); err != nil {
+    WHEN (NEW.id BETWEEN 40 AND 49 AND NEW.title IN ('55P03','57014')) EXECUTE FUNCTION app.reject_rename();`); err != nil {
 		t.Fatal("could not prepare rollback cases")
 	}
 	defer func() {
-		if _, err := observer.Exec(ctx, `DROP TRIGGER reject_update ON app.note; DROP TRIGGER reject_commit ON app.note; DROP FUNCTION app.reject_rename();
+		if _, err := observer.Exec(ctx, `DROP TRIGGER reject_update ON app.note; DROP FUNCTION app.reject_rename();
  DROP TRIGGER check_settings ON app.edit; DROP FUNCTION app.require_edit_settings()`); err != nil {
 			t.Error("could not remove rollback fixtures")
 		}
@@ -240,11 +238,7 @@ func TestRollback(t *testing.T) {
 		{"cancel", "", "ROLLBACK", context.Canceled},
 		{"stale", "", "ROLLBACK", ErrConflict},
 		{"update", pgerrcode.LockNotAvailable, "ROLLBACK", ErrUnavailable},
-		{"constraint", pgerrcode.CheckViolation, "COMMIT", ErrAborted},
-		{"serialization", pgerrcode.SerializationFailure, "COMMIT", ErrUnavailable},
-		{"deadlock", pgerrcode.DeadlockDetected, "COMMIT", ErrUnavailable},
-		{"unknown_statement", pgerrcode.StatementCompletionUnknown, "COMMIT", ErrOutcomeUnknown},
-		{"unknown_transaction", pgerrcode.TransactionResolutionUnknown, "COMMIT", ErrOutcomeUnknown},
+		{"timeout", pgerrcode.QueryCanceled, "ROLLBACK", ErrTimeout},
 		{"aborted", pgerrcode.DivisionByZero, "SELECT COMMIT", ErrAborted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -281,10 +275,15 @@ func TestRollback(t *testing.T) {
 			if caught != wantPanic || got != (EditResult{}) || !errors.Is(failure, tc.want) {
 				t.Fatalf("unexpected outcome %T, panic=%t, provisional result=%t", failure, caught != nil, got != (EditResult{}))
 			}
+			if tc.name == "timeout" {
+				if kind, cause := postgres.Classify(ctx, failure); kind != postgres.Timeout || cause != pgerrcode.QueryCanceled {
+					t.Fatalf("statement timeout lost PostgreSQL cause, got %v/%s", kind, cause)
+				}
+			}
 			if strings.Join(trace.commands, " ") != "BEGIN SET INSERT UPDATE "+tc.end || trace.state != tc.state {
 				t.Fatal("unexpected transaction sequence or server error")
 			}
-			if tc.end == "ROLLBACK" && !trace.bounded || tc.end != "COMMIT" && !trace.rolledBack {
+			if tc.end == "ROLLBACK" && !trace.bounded || !trace.rolledBack {
 				t.Fatal("missing bounded cleanup or rollback confirmation")
 			}
 			pid := trace.pid

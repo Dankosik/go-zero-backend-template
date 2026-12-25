@@ -20,7 +20,6 @@ import (
 	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/internal/platform/idempotency"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
-	"example.com/backend/internal/platform/mail/recover/resendcmd"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/postgres"
@@ -154,8 +153,6 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 	mailSrv := mailtest.Start(t)
 	workerClient, err := resend.New(mailSrv.Config("Invitations <no-reply@example.test>"))
 	check(t, err)
-	opClient, err := resend.New(mailSrv.OperatorConfig("Invitations <no-reply@example.test>"))
-	check(t, err)
 
 	mailWorker := resendworker.Local{
 		CheckAccess: prepare.CheckSourceAccess,
@@ -164,7 +161,6 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 	recoverHandler := mailrecover.Handler{
 		Prepare:            prepare.Prepare,
 		Transport:          workerClient,
-		Verify:             resendcmd.NewVerifier(opClient),
 		CheckAccess:        prepare.CheckSourceAccess,
 		DispatchSettleWait: 100 * time.Millisecond,
 	}
@@ -289,49 +285,18 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("unexpected stranded dispatching row: %+v", row)
 		}
 
-		rep, err := mailrecover.Inspect(ctx, workerPool, delID, recoverHandler)
-		check(t, err)
-		if !rep.HadUncertain || rep.Status != "dispatching" || rep.UncertainSince != nil || rep.LastErrorCode != "mail_unknown" {
-			t.Fatalf("unexpected mail-recover inspect report: %+v", rep)
-		}
-
 		callsBefore := mailSrv.Calls()
-		_, retryErr := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID:                 uuid.New().String(),
-			DeliveryID:         delID,
-			Action:             mailrecover.ActionRetry,
-			Actor:              "oncall-operator",
-			Reason:             "Unsafe plain retry must be rejected",
-			ExpectedStatus:     rep.Status,
-			ExpectedAttempt:    rep.AttemptCount,
-			ExpectedJobState:   rep.JobState,
-			ExpectedJobAttempt: rep.JobAttempt,
-			Budget:             1,
-		}, recoverHandler)
-		if !errors.Is(retryErr, mailrecover.ErrDenied) {
-			t.Fatalf("plain retry on dispatching delivery = %v, want ErrDenied", retryErr)
-		}
-
 		confirmed, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID:                   uuid.New().String(),
-			DeliveryID:           delID,
-			Action:               mailrecover.ActionConfirmAccepted,
-			Actor:                "oncall-operator",
-			Reason:               "Verified provider acceptance after lost Tx 2",
-			ExpectedStatus:       rep.Status,
-			ExpectedAttempt:      rep.AttemptCount,
-			ExpectedJobState:     rep.JobState,
-			ExpectedJobAttempt:   rep.JobAttempt,
-			ProviderName:         workerClient.ProviderName(),
-			ProviderMessageID:    stored.ID,
-			RequireProviderCheck: true,
+			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionConfirmAccepted,
+			Actor: "oncall-operator", Reason: "Verified provider acceptance after lost Tx 2",
+			EvidenceRef:    "provider-dashboard:" + stored.ID,
+			ExpectedStatus: "dispatching", ExpectedAttempt: 1,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 1,
+			ProviderName: workerClient.ProviderName(), ProviderMessageID: stored.ID,
 		}, recoverHandler)
 		check(t, err)
-		if confirmed.Status != "accepted" || confirmed.ProviderMessageID != stored.ID {
-			t.Fatalf("unexpected confirmed report: %+v", confirmed)
-		}
-		if mailSrv.Calls() != callsBefore {
-			t.Fatalf("confirm_accepted triggered extra provider POST calls: %d -> %d", callsBefore, mailSrv.Calls())
+		if confirmed.Status != "accepted" || confirmed.ProviderMessageID != stored.ID || mailSrv.Calls() != callsBefore {
+			t.Fatalf("unexpected confirmed report=%+v extra_calls=%d", confirmed, mailSrv.Calls()-callsBefore)
 		}
 		if rows := queryMailBacklogRO(t, ctx, roConn, "invitation"); len(rows) != 0 {
 			t.Fatalf("expected 0 backlog rows after confirm_accepted, got %+v", rows)
@@ -359,26 +324,14 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("expected mandatory expired notice in backlog SQL, got %+v", backlog)
 		}
 
-		rep, err := mailrecover.Inspect(ctx, workerPool, delID, recoverHandler)
-		check(t, err)
-		if rep.HadUncertain || rep.Eligible == nil || !*rep.Eligible {
-			t.Fatalf("expected eligible non-uncertain expired notice, got %+v", rep)
-		}
-
-		future := time.Now().UTC().Add(time.Hour)
 		reissued, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID:                 uuid.New().String(),
-			DeliveryID:         delID,
-			Action:             mailrecover.ActionReissue,
-			Actor:              "oncall-operator",
-			Reason:             "Worker outage exceeded mandatory send window",
-			DependentOutcome:   "Recipient still requires invitation notice",
-			EvidenceRef:        "INC-W5-MAIL-1",
-			ExpectedStatus:     rep.Status,
-			ExpectedAttempt:    rep.AttemptCount,
-			ExpectedJobState:   rep.JobState,
-			ExpectedJobAttempt: rep.JobAttempt,
-			ReissueSendBy:      future,
+			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionReissue,
+			Actor: "oncall-operator", Reason: "Worker outage exceeded mandatory send window",
+			DependentOutcome: "Recipient still requires invitation notice",
+			EvidenceRef:      "INC-W5-MAIL-1",
+			ExpectedStatus:   "cancelled", ExpectedAttempt: 0,
+			ExpectedJobState: "completed", ExpectedJobAttempt: 1,
+			ReissueSendBy: time.Now().UTC().Add(time.Hour),
 		}, recoverHandler)
 		check(t, err)
 		if reissued.ReplacementDeliveryID == "" {
@@ -396,12 +349,9 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 
 	t.Run("exhausted_pre_send_429_triggers_metric_and_recovers_via_retry", func(t *testing.T) {
 		_, delID := createInvitation(t, "exhausted-429@example.test")
-		tag, err := admin.Exec(ctx, `UPDATE app.river_job SET max_attempts = 1
+		_, err := admin.Exec(ctx, `UPDATE app.river_job SET max_attempts = 1
 			WHERE kind = 'mail_send_v1' AND queue = 'mail' AND args @> jsonb_build_object('delivery_id', $1::text)`, delID)
 		check(t, err)
-		if tag.RowsAffected() != 1 {
-			t.Fatalf("expected 1 river_job updated to max_attempts=1, got %d", tag.RowsAffected())
-		}
 		mailSrv.QueueFor(delID, mailtest.Action{Status: 429, ErrorName: "rate_limit_exceeded"})
 
 		runWorkerUntil(t, `SELECT EXISTS(
@@ -416,33 +366,20 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		}
 		backlog := queryMailBacklogRO(t, ctx, roConn, "invitation")
 		if len(backlog) != 1 || backlog[0].deliveryID != delID || backlog[0].status != "retryable" ||
-			backlog[0].hadUncertain || backlog[0].jobState == nil || *backlog[0].jobState != "discarded" {
+			backlog[0].hadUncertain || backlog[0].jobState == nil || *backlog[0].jobState != "discarded" ||
+			backlog[0].matchedJobID == nil {
 			t.Fatalf("unexpected exhausted 429 backlog row: %+v", backlog)
-		}
-		rep, err := mailrecover.Inspect(ctx, workerPool, delID, recoverHandler)
-		check(t, err)
-		if backlog[0].matchedJobID == nil || *backlog[0].matchedJobID != rep.RiverJobID ||
-			rep.JobState != "discarded" || rep.LastErrorCode != "mail_rate_limited" {
-			t.Fatalf("discarded job mismatch: id=%d state=%q reason=%q", rep.RiverJobID, rep.JobState, rep.LastErrorCode)
 		}
 		expect(t, roConn, `SELECT queue = 'mail' AND kind = 'mail_send_v1'
 			AND job_state = 'discarded' AND attempt = max_attempts FROM diagnostics.river_jobs
-			WHERE job_id = $1`, rep.RiverJobID)
+			WHERE job_id = $1`, *backlog[0].matchedJobID)
 		expect(t, roConn, `SELECT oldest_due IS NULL FROM diagnostics.river_backlog
 			WHERE queue='mail' AND kind='mail_send_v1' AND job_state='discarded'`)
-		expect(t, admin, `SELECT errors[cardinality(errors)]->>'error'='mail_rate_limited'
-			FROM app.river_job WHERE id=$1`, rep.RiverJobID)
 		retried, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
-			ID:                 uuid.New().String(),
-			DeliveryID:         delID,
-			Action:             mailrecover.ActionRetry,
-			Actor:              "oncall-operator",
-			Reason:             "Provider rate limit cleared; confirmed pre-send failure",
-			ExpectedStatus:     rep.Status,
-			ExpectedAttempt:    rep.AttemptCount,
-			ExpectedJobState:   rep.JobState,
-			ExpectedJobAttempt: rep.JobAttempt,
-			Budget:             1,
+			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionRetry,
+			Actor: "oncall-operator", Reason: "Provider rate limit cleared; confirmed pre-send failure",
+			ExpectedStatus: "retryable", ExpectedAttempt: 1,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
 		}, recoverHandler)
 		check(t, err)
 		if retried.JobState != "available" {

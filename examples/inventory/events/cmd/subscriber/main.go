@@ -20,6 +20,7 @@ func inventorySubscriber() runner.Subscriber {
 	}
 }
 
+//nolint:unused // invoked by tests/adoption/testdata/saga/subscriber_test.go
 func run(ctx context.Context, cfg Config) error {
 	return inventorySubscriber().Run(ctx, cfg)
 }

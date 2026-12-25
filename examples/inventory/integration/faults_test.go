@@ -5,7 +5,6 @@ package integration_test
 import (
 	"context"
 	"encoding/json/v2"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -235,7 +234,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		w.assertConservation(t, tenant, sku, 1, 0)
 	})
 
-	t.Run("reserve_precommit_timeout_leaves_no_rows", func(t *testing.T) {
+	t.Run("reserve_precommit_timeout_returns_504_and_leaves_no_rows", func(t *testing.T) {
 		sku := "TIMEOUT-1"
 		w.seed(t, tenant, sku, 1)
 		blocker, err := pgx.Connect(ctx, w.cluster.AdminDSN("inventory"))
@@ -252,20 +251,159 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		serve := mountStore(t, recoveryStore, actor)
 		reqCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
 		defer cancel()
-		_, _, err = recoveryStore.Reserve(reqCtx, actor, stock.ReserveRequest{
-			OrderID: uuid.NewV7(), SKU: sku, Quantity: 1, Key: uuid.NewV7(),
-		})
-		if !errors.Is(err, stock.ErrDependencyTimeout) && !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("blocked reserve returned %v, want timeout", err)
-		}
-		if errors.Is(err, postgres.ErrCommitUnknown) || errors.Is(err, idempotency.ErrUnresolved) {
-			t.Fatalf("pre-commit timeout misclassified as unknown: %v", err)
+		req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/v1/reservations",
+			strings.NewReader(`{"orderId":"`+uuid.NewV7().String()+`","sku":"`+sku+`","quantity":1}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", `"`+uuid.NewV7().String()+`"`)
+		rec := httptest.NewRecorder()
+		serve(rec, req)
+		if rec.Code != http.StatusGatewayTimeout || strings.Contains(rec.Body.String(), "outcome_unknown") {
+			t.Fatalf("blocked HTTP reserve = %d body=%s, want 504 without outcome_unknown", rec.Code, rec.Body.String())
 		}
 		if err := tx.Rollback(ctx); err != nil {
 			t.Fatal(err)
 		}
 		w.assertConservation(t, tenant, sku, 1, 1)
+	})
+
+	t.Run("busy_single_slot_pool_returns_503_and_recovers", func(t *testing.T) {
+		poolCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		cfg := w.cluster.Config("inventory_app")
+		cfg.MaxConns = 1
+		oneSlot, err := postgres.NewPool(poolCtx, "inventory", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer oneSlot.Close()
+
+		w.seed(t, tenant, "OWN-1", 1)
+		serve := mountStore(t, stock.Store{DB: oneSlot, Authorize: allowAuthorizer}, actor)
+
+		held, err := oneSlot.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		busyReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reservations",
+			strings.NewReader(`{"orderId":"`+uuid.NewV7().String()+`","sku":"OWN-1","quantity":1}`))
+		busyReq.Header.Set("Content-Type", "application/json")
+		busyReq.Header.Set("Idempotency-Key", `"`+uuid.NewV7().String()+`"`)
+		busyRec := httptest.NewRecorder()
+		start := time.Now()
+		serve(busyRec, busyReq)
+		elapsed := time.Since(start)
+		held.Release()
+
+		var problem struct {
+			Code string `json:"code"`
+		}
+		if busyRec.Code != http.StatusServiceUnavailable || elapsed >= 500*time.Millisecond ||
+			json.Unmarshal(busyRec.Body.Bytes(), &problem) != nil || problem.Code != "dependency_unavailable" {
+			t.Fatalf("busy pool HTTP Reserve = %d in %v body=%s, want 503 dependency_unavailable under 500ms",
+				busyRec.Code, elapsed, busyRec.Body.String())
+		}
+		if oneSlot.Stat().AcquiredConns() != 0 {
+			t.Fatalf("busy pool leaked %d connections", oneSlot.Stat().AcquiredConns())
+		}
+
+		orderID := uuid.NewV7()
+		beforeRes := oneSlot.Stat().AcquireCount()
+		resReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reservations",
+			strings.NewReader(`{"orderId":"`+orderID.String()+`","sku":"OWN-1","quantity":1}`))
+		resReq.Header.Set("Content-Type", "application/json")
+		resReq.Header.Set("Idempotency-Key", `"`+uuid.NewV7().String()+`"`)
+		resRec := httptest.NewRecorder()
+		serve(resRec, resReq)
+		if resRec.Code != http.StatusCreated || oneSlot.Stat().AcquireCount()-beforeRes != 1 {
+			t.Fatalf("fresh Reserve = %d acquires=%d body=%s, want 201 and 1 acquire",
+				resRec.Code, oneSlot.Stat().AcquireCount()-beforeRes, resRec.Body.String())
+		}
+		var created stock.Reservation
+		if err := json.Unmarshal(resRec.Body.Bytes(), &created); err != nil {
+			t.Fatal(err)
+		}
+
+		beforeRel := oneSlot.Stat().AcquireCount()
+		relReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reservations/"+created.ID.String()+"/release",
+			strings.NewReader(`{"orderId":"`+orderID.String()+`","reason":"payment_declined","evidenceRef":"pay-own-1"}`))
+		relReq.Header.Set("Content-Type", "application/json")
+		relReq.Header.Set("Idempotency-Key", `"`+uuid.NewV7().String()+`"`)
+		relRec := httptest.NewRecorder()
+		serve(relRec, relReq)
+		if relRec.Code != http.StatusOK || oneSlot.Stat().AcquireCount()-beforeRel != 1 {
+			t.Fatalf("fresh Release = %d acquires=%d body=%s, want 200 and 1 acquire",
+				relRec.Code, oneSlot.Stat().AcquireCount()-beforeRel, relRec.Body.String())
+		}
+		w.assertConservation(t, tenant, "OWN-1", 1, 1)
+	})
+
+	t.Run("authorizer_panic_releases_single_slot_pool", func(t *testing.T) {
+		poolCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		cfg := w.cluster.Config("inventory_app")
+		cfg.MaxConns = 1
+		oneSlot, err := postgres.NewPool(poolCtx, "inventory", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer oneSlot.Close()
+
+		w.seed(t, tenant, "PANIC-1", 1)
+		shouldPanic := true
+		panicStore := stock.Store{
+			DB: oneSlot,
+			Authorize: func(context.Context, idempotency.RowQuerier, stock.Actor, stock.Action, stock.Reservation) error {
+				if shouldPanic {
+					panic("synthetic authorizer panic")
+				}
+				return nil
+			},
+		}
+		expectPanic := func(name string, fn func()) {
+			t.Helper()
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("expected panic during %s", name)
+				}
+			}()
+			fn()
+		}
+		expectPanic("Reserve lookup", func() {
+			_, _, _ = panicStore.Reserve(ctx, actor, stock.ReserveRequest{
+				OrderID: uuid.NewV7(), SKU: "PANIC-1", Quantity: 1, Key: uuid.NewV7(),
+			})
+		})
+		if oneSlot.Stat().AcquiredConns() != 0 {
+			t.Fatalf("leaked connection after Reserve lookup panic: acquired=%d", oneSlot.Stat().AcquiredConns())
+		}
+		shouldPanic = false
+		orderP := uuid.NewV7()
+		resP, _, err := panicStore.Reserve(ctx, actor, stock.ReserveRequest{
+			OrderID: orderP, SKU: "PANIC-1", Quantity: 1, Key: uuid.NewV7(),
+		})
+		if err != nil {
+			t.Fatalf("pool unusable after Reserve panic: %v", err)
+		}
+		shouldPanic = true
+		expectPanic("Release lookup", func() {
+			_, _ = panicStore.Release(ctx, actor, stock.DecisionRequest{
+				ReservationID: resP.ID, OrderID: orderP, Key: uuid.NewV7(),
+				Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-panic",
+			})
+		})
+		if oneSlot.Stat().AcquiredConns() != 0 {
+			t.Fatalf("leaked connection after Release lookup panic: acquired=%d", oneSlot.Stat().AcquiredConns())
+		}
+		shouldPanic = false
+		if _, err := panicStore.Release(ctx, actor, stock.DecisionRequest{
+			ReservationID: resP.ID, OrderID: orderP, Key: uuid.NewV7(),
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-panic",
+		}); err != nil {
+			t.Fatalf("pool unusable after Release panic: %v", err)
+		}
+		w.assertConservation(t, tenant, "PANIC-1", 1, 1)
 	})
 }

@@ -75,7 +75,7 @@ Run [Keycloak and Chrome](../tests/authentication/keycloak/README.md) for browse
 
 ## P2 Deliver an email and reuse the components
 
-[Invitations jobs](../examples/invitations/jobs/README.md), [event mail](../examples/invitations/events/mail/README.md) and [Booking jobs](../examples/booking/jobs/README.md) share River, Resend adapter, worker assembly and [mail recovery](../internal/platform/mail/recover/README.md) against a disposable HTTPS fixture. [Event recovery](../examples/invitations/integration/inbox_mail_boundary_test.go) tests the real subscriber against the mail DB; [Booking adoption](../tests/adoption/booking_delivery_test.go) adds Jobs to an independent module. Live provider acceptance/receipt remain open.
+[Invitations jobs](../examples/invitations/jobs/README.md), [event mail](../examples/invitations/events/mail/README.md) and [Booking jobs](../examples/booking/jobs/README.md) share River, Resend adapter, worker assembly and [mail recovery](../internal/platform/mail/recover/README.md) against a disposable HTTPS fixture. [Event recovery](../examples/invitations/integration/event_mail_recovery_test.go) tests the real subscriber against the mail DB; [Booking adoption](../tests/adoption/booking_delivery_test.go) adds Jobs to an independent module. Live provider acceptance/receipt remain open.
 
 | Task | Technical work | Acceptance |
 | --- | --- | --- |

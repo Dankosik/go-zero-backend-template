@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -386,6 +387,33 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 
 		recoverDelivery(t, p, 2)
 		expectSQL(t, admin, `SELECT NOT EXISTS(TABLE app.inbox_quarantine)`)
+	})
+
+	t.Run("handler_panic_redacts_rolls_back_and_recovers", func(t *testing.T) {
+		p := publish(t)
+		const marker = "sensitive-handler-marker"
+		spec := baseSpec
+		spec.Apply = func(string) (inbox.Apply, error) {
+			return func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
+				if err := consumer.Apply(work, tx, d); err != nil {
+					return err
+				}
+				panic(marker)
+			}, nil
+		}
+		err := spec.Run(ctx, baseCfg)
+		if err == nil || strings.Contains(err.Error(), marker) {
+			t.Fatalf("expected classified error after handler panic, got %v", err)
+		}
+		awaitReleased(t, 0, func(int64) bool { return true })
+		expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox WHERE event_id=$1)
+			AND NOT EXISTS(SELECT FROM app.audit_entry WHERE event_id=$1)`, p.id)
+		info, err := obsCons.Info(ctx)
+		check(t, err)
+		if info.NumAckPending != 1 {
+			t.Fatalf("handler panic lost the delivery: %+v", info)
+		}
+		recoverDelivery(t, p, 2)
 	})
 
 	t.Run("inbox_check_access_branches", func(t *testing.T) {

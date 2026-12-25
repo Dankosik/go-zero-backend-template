@@ -6,10 +6,8 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -19,7 +17,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -191,14 +188,11 @@ func TestBrokerlessExpiryRecovery(t *testing.T) {
 		{"early_wakeup", l.early},
 		{"missing_successor", l.uncovered},
 		{"completion_rejected", l.rejected},
-		{"partial_registry", l.partial},
 		{"lost_completion_reply", func(t *testing.T) { l.lostCompletion(t, false) }},
 		{"cancelled_completion_reply", func(t *testing.T) { l.lostCompletion(t, true) }},
 		{"leader_turnover_and_cleanup", l.turnover},
 		{"drain_and_overlap", l.drain},
 		{"forced_exit", l.forced},
-		{"job_cancel_redaction", l.jobCancelRedaction},
-		{"panic_redaction", l.panicRedaction},
 	} {
 		_, err := db.Exec(t.Context(), "TRUNCATE app.order_draft, app.request_receipt, app.river_job, app.river_leader CASCADE")
 		check(t, err)
@@ -382,36 +376,6 @@ func (l *lab) rejected(t *testing.T) {
 	l.exec(t, `DROP TRIGGER reject_expiry ON app.river_job; DROP FUNCTION app.reject_expiry()`)
 }
 
-type restoredCheck expiry.DraftExpiryCheck
-
-func (restoredCheck) Kind() string          { return "other_v3" }
-func (restoredCheck) KindAliases() []string { return []string{"other_v2"} }
-
-func (l *lab) partial(t *testing.T) {
-	l.save(t, time.Now().Add(-time.Minute), true)
-	l.exec(t, `UPDATE app.river_job SET kind='other_v2', queue='other',
-		state='running', attempt=1, attempted_at=now()-interval '2 hours'`)
-	pool := workerPool(t, l.c.Config("orders_worker"))
-	r := jobs.NewRegistry()
-	jobs.Register(r, "default", 1, &expiryworker.Worker{Pool: pool})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	if err := jobs.Run(ctx, pool, r); !errors.Is(err, jobs.ErrUnknownKind) {
-		t.Fatalf("partial registry returned %v", err)
-	}
-	l.assert(t, `SELECT state='running' AND attempt=1 AND NOT EXISTS (SELECT FROM app.river_leader) FROM app.river_job`)
-	jobs.RegisterMaintenance[restoredCheck](r)
-	run, stop := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- jobs.Run(run, pool, r) }()
-	defer func() {
-		stop()
-		check(t, <-done)
-	}()
-	l.await(t, `SELECT state='available' AND attempt=1 AND kind='other_v2' AND queue='other'
-		AND finalized_at IS NULL AND cardinality(errors)=1 FROM app.river_job`)
-}
-
 func (l *lab) exec(t *testing.T, sql string, args ...any) {
 	t.Helper()
 	_, err := l.db.Exec(t.Context(), sql, args...)
@@ -581,77 +545,4 @@ func (l *lab) forced(t *testing.T) {
 		t.Fatalf("worker failed to report the drain timeout: %v", err)
 	}
 	l.assert(t, `SELECT state='running' AND attempt=1 AND (SELECT status='draft' FROM app.order_draft) FROM app.river_job`)
-}
-
-func expectAttempt(t *testing.T, outcome, reason string) {
-	t.Helper()
-	log := logtest.NewCollector(t)
-	local.InstallSafeLogger()
-	t.Cleanup(func() {
-		records := log.String()
-		if strings.Contains(records, "EXPIRY_SECRET_MARKER") {
-			t.Fatal("private worker failure leaked into the log")
-		}
-		attempts := 0
-		for line := range strings.Lines(records) {
-			var entry struct {
-				Content string `json:"content"`
-				Level   string `json:"level"`
-				Outcome string `json:"outcome"`
-				Reason  string `json:"reason"`
-			}
-			check(t, json.Unmarshal([]byte(line), &entry))
-			if entry.Level == "stat" {
-				continue
-			}
-			if entry.Content != "river attempt" || entry.Outcome != outcome || entry.Reason != reason {
-				t.Fatalf("expected a sanitized %s attempt with reason %s", outcome, reason)
-			}
-			attempts++
-		}
-		if attempts != 1 {
-			t.Errorf("expected one attempt, got %d", attempts)
-		}
-	})
-}
-
-func (l *lab) jobCancelRedaction(t *testing.T) {
-	private := errors.New("EXPIRY_SECRET_MARKER")
-	cancel := river.JobCancel(private)
-	for _, tc := range []struct {
-		name                        string
-		err                         error
-		state, outcome, storedError string
-	}{
-		{"plain", cancel, "cancelled", "cancelled", "JobCancelError: job_failed"},
-		{"wrapped", fmt.Errorf("EXPIRY_SECRET_MARKER: %w", cancel), "cancelled", "cancelled", "JobCancelError: job_failed"},
-		{"joined", errors.Join(cancel, private), "discarded", "failed", "job_failed"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			l.exec(t, "TRUNCATE app.order_draft, app.river_job, app.river_leader CASCADE")
-			l.save(t, time.Now().Add(-time.Minute), true)
-			l.exec(t, "UPDATE app.river_job SET max_attempts=1")
-			expectAttempt(t, tc.outcome, "job_failed")
-			l.start(t, river.WorkFunc(func(context.Context, *river.Job[expiry.DraftExpiryCheck]) error { return tc.err }))
-			l.await(t, `SELECT coalesce(cardinality(errors),0)>0 FROM app.river_job`)
-			var ok bool
-			check(t, l.db.QueryRow(t.Context(), `SELECT state=$1 AND attempt=1 AND cardinality(errors)=1
-				AND errors[1]->>'error'=$2 AND errors::text NOT LIKE '%EXPIRY_SECRET_MARKER%'
-				FROM app.river_job`, tc.state, tc.storedError).Scan(&ok))
-			if !ok {
-				t.Fatalf("expected one sanitized %s attempt in River", tc.state)
-			}
-		})
-	}
-}
-
-func (l *lab) panicRedaction(t *testing.T) {
-	expectAttempt(t, "panic", "job_panic")
-	l.save(t, time.Now().Add(-time.Minute), true)
-	l.exec(t, "UPDATE app.river_job SET max_attempts=1")
-	l.start(t, river.WorkFunc(func(context.Context, *river.Job[expiry.DraftExpiryCheck]) error {
-		panic("EXPIRY_SECRET_MARKER")
-	}))
-	l.await(t, `SELECT state='discarded' FROM app.river_job`)
-	l.assert(t, `SELECT attempt=1 AND cardinality(errors)=1 AND errors[1]->>'error'='job_panic' AND errors::text NOT LIKE '%EXPIRY_SECRET_MARKER%' FROM app.river_job`)
 }

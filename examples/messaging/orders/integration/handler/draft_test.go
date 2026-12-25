@@ -11,8 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,8 +29,6 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/messaging/orders/internal/svc"
 	"example.com/backend/examples/rpc/gen/catalogv1"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -70,48 +68,9 @@ func problem(t *testing.T, w *httptest.ResponseRecorder, status int, code string
 	}
 }
 
-func startCatalog(t *testing.T, dir string) (string, *exec.Cmd) {
-	t.Helper()
-	check(t, exec.CommandContext(t.Context(), "go", "build", "-tags=integration", "-o", dir+"/catalog", "../../../integration/cmd/catalog").Run())
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	check(t, err)
-	addr := listener.Addr().String()
-	check(t, listener.Close())
-	cmd := exec.CommandContext(t.Context(), dir+"/catalog")
-	cmd.Env = append(os.Environ(), "CATALOG_ADDR="+addr, "CATALOG_CALLS="+dir+"/calls")
-	cmd.Stderr = os.Stderr
-	check(t, cmd.Start())
-	t.Cleanup(func() {
-		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	})
-	return addr, cmd
-}
-
 func mount(t *testing.T, cluster *pgtest.Cluster, target, access string) (*svc.ServiceContext, http.HandlerFunc) {
 	t.Helper()
-	config := local.Config{ListenOn: "127.0.0.1:8080", Profile: "local", MaxConcurrent: 32, MaxBytes: 4096, TimeoutMillis: 1800}
-	service, err := svc.New(config, local.Peer{Target: target, TimeoutMillis: 400}, cluster.Config("orders_app"))
-	check(t, err)
-	t.Cleanup(func() { check(t, service.Close()) })
-	server, err := web.New("orders", config, service.Ready)
-	check(t, err)
-	handler.Register(server.Routes, service.Drafts, config.MaxBytes, buyer.Access(access))
-	router, err := rest.NewServerless(server.Routes)
-	check(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	for {
-		_, err := service.Drafts.Catalog.GetOffer(ctx, &catalogv1.GetOfferRequest{ProductId: product})
-		if err == nil {
-			break
-		}
-		check(t, ctx.Err())
-		time.Sleep(20 * time.Millisecond)
-	}
-	return service, router.Serve
+	return mountWithConfig(t, cluster.Config("orders_app"), target, buyer.Access(access))
 }
 
 func pending(t *testing.T, db *pgx.Conn, wait string, count int) {
@@ -141,6 +100,7 @@ type controlledCatalog struct {
 	catalogv1.UnimplementedCatalogServiceServer
 	calls atomic.Int32
 	next  chan func(context.Context) error
+	stop  func()
 }
 
 func (c *controlledCatalog) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) (*catalogv1.GetOfferResponse, error) {
@@ -159,15 +119,18 @@ func serveCatalog(t *testing.T) (*controlledCatalog, string) {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	check(t, err)
-	catalog := &controlledCatalog{next: make(chan func(context.Context) error, 1)}
 	server := grpc.NewServer()
-	catalogv1.RegisterCatalogServiceServer(server, catalog)
 	stopped := make(chan error, 1)
+	catalog := &controlledCatalog{
+		next: make(chan func(context.Context) error, 1),
+		stop: sync.OnceFunc(func() {
+			server.Stop()
+			check(t, <-stopped)
+		}),
+	}
+	catalogv1.RegisterCatalogServiceServer(server, catalog)
 	go func() { stopped <- server.Serve(listener) }()
-	t.Cleanup(func() {
-		server.Stop()
-		check(t, <-stopped)
-	})
+	t.Cleanup(catalog.stop)
 	return catalog, listener.Addr().String()
 }
 
@@ -304,7 +267,7 @@ func TestOrdersReplay(t *testing.T) {
 	defer db.Close(ctx)
 
 	dir := t.TempDir()
-	target, catalog := startCatalog(t, dir)
+	catalog, target := serveCatalog(t)
 	access := dir + "/grant"
 	check(t, os.WriteFile(access, []byte("allow"), 0o600))
 	service, a := mount(t, cluster, target, access)
@@ -320,17 +283,8 @@ func TestOrdersReplay(t *testing.T) {
 	} {
 		problem(t, post(ctx, a, bad, key), 400, "invalid_request")
 	}
-	calls, err := os.ReadFile(dir + "/calls")
-	check(t, err)
-	for _, remaining := range []time.Duration{500 * time.Millisecond, 899 * time.Millisecond, 900 * time.Millisecond} {
-		short, cancel := context.WithTimeout(ctx, remaining)
-		problem(t, post(short, a, body, key), 504, "timeout")
-		cancel()
-	}
-	afterTimeout, err := os.ReadFile(dir + "/calls")
-	check(t, err)
-	if !bytes.Equal(calls, afterTimeout) {
-		t.Fatal("insufficient time for local completion reached catalog")
+	if catalog.calls.Load() != 0 {
+		t.Fatal("invalid request reached catalog")
 	}
 	problem(t, post(ctx, a, strings.Replace(body, "100,", "0,", 1), key), 409, "version_conflict")
 	problem(t, post(ctx, a, strings.Replace(body, "7}", "6}", 1), key), 409, "version_conflict")
@@ -395,8 +349,7 @@ func TestOrdersReplay(t *testing.T) {
 	if tag.RowsAffected() != 1 {
 		t.Fatal("draft missing after commit")
 	}
-	before, err := os.ReadFile(dir + "/calls")
-	check(t, err)
+	before := catalog.calls.Load()
 	problem(t, post(ctx, b, strings.Replace(body, product, uuid.New().String(), 1), key), 403, "forbidden")
 	unread := strings.NewReader(body)
 	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/drafts", unread)
@@ -415,13 +368,10 @@ func TestOrdersReplay(t *testing.T) {
 	if replay := post(ctx, b, body, key); replay.Code != 201 || !bytes.Equal(original.Body.Bytes(), replay.Body.Bytes()) {
 		t.Fatal("expiry changed the historical reply")
 	}
-	after, err := os.ReadFile(dir + "/calls")
-	check(t, err)
-	if len(before) == 0 || !bytes.Equal(before, after) {
+	if before == 0 || catalog.calls.Load() != before {
 		t.Fatal("replay or conflict reached catalog")
 	}
-	check(t, catalog.Process.Kill())
-	_ = catalog.Wait()
+	catalog.stop()
 	start := time.Now()
 	problem(t, post(ctx, b, body, `"`+uuid.New().String()+`"`), 503, "dependency_unavailable")
 	if time.Since(start) > time.Second {

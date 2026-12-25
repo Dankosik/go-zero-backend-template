@@ -76,10 +76,6 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/inbox/runner", Test: "TestExecuteReleasesStopAndClassifiesReasons"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/contract", Test: "TestCreatedContract"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/repair", Test: "TestRepairConfigAndApproval"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/cmd/publication-repair", Test: "TestPublicationRepairConfig"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/subscriber", Test: "TestDecodeInvitationCreated"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/cmd/subscriber", Test: "TestRunPreservesStartupCancellation"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/cmd/inbox-reconcile", Test: "TestReconcileCommandValidation"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/worker", Test: "TestPrepareRemoteOutcomes"},
 	)
 

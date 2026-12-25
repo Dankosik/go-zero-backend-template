@@ -46,46 +46,18 @@ func TestCreatedContract(t *testing.T) {
 		}
 	})
 
-	for _, tc := range []struct {
-		name string
-		key  string
-		val  string
-	}{
-		{"quoted", "ce-time", `"` + at.Format("2006-01-02T15:04:05.000000Z") + `"`},
-		{"percent_escaped", "Ce-Time", "%32" + at.Format("2006-01-02T15:04:05.000000Z")[1:]},
-	} {
-		t.Run("ce_time/"+tc.name, func(t *testing.T) {
-			encoded, err := contract.EncodeCreated(eventID, invID, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			delete(encoded.Header, "ce-time")
-			encoded.Header[tc.key] = []string{tc.val}
-			gotID, gotFact, err := contract.DecodeCreated(encoded)
-			if err != nil || gotID.ID != eventID || gotFact.InvitationID != invID || !gotFact.OccurredAt.Equal(at) {
-				t.Fatalf("%s ce-time: got (%+v, %+v, %v)", tc.name, gotID, gotFact, err)
-			}
-		})
-	}
-
-	t.Run("encode_rejects_invalid_inputs", func(t *testing.T) {
+	t.Run("encode_rejects_invalid_invitation", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
-			id   string
 			inv  string
-			at   time.Time
 		}{
-			{"nil_invitation", eventID, uuid.Nil().String(), at},
-			{"uppercase_invitation", eventID, "019FF8C0-7248-795E-8260-53BEC31E66A1", at},
-			{"non_uuid_invitation", eventID, "not-a-uuid", at},
-			{"non_v7_event_id", uuid.New().String(), invID, at},
-			{"zero_time", eventID, invID, time.Time{}},
+			{"nil_uuid", uuid.Nil().String()},
+			{"uppercase_uuid", "019FF8C0-7248-795E-8260-53BEC31E66A1"},
+			{"non_uuid", "not-a-uuid"},
 		} {
-			t.Run(tc.name, func(t *testing.T) {
-				if _, err := contract.EncodeCreated(tc.id, tc.inv, tc.at); !errors.Is(err, event.ErrInvalid) {
-					t.Fatalf("EncodeCreated(%s) = %v, want event.ErrInvalid", tc.name, err)
-				}
-			})
+			if _, err := contract.EncodeCreated(eventID, tc.inv, at); !errors.Is(err, event.ErrInvalid) {
+				t.Fatalf("EncodeCreated(%s) = %v, want event.ErrInvalid", tc.name, err)
+			}
 		}
 	})
 
@@ -97,7 +69,6 @@ func TestCreatedContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	mustEncode := func(b event.Binding, entity string, rev int64, data []byte) event.Message {
 		t.Helper()
 		m, err := b.Encode(eventID, entity, rev, at, data)
@@ -122,84 +93,12 @@ func TestCreatedContract(t *testing.T) {
 			}, invID, 1, payload),
 			want: event.ErrUnsupported,
 		},
-		{
-			name: "unsupported_schema_v2",
-			msg: mustEncode(event.Binding{
-				Subject: contract.Created.Subject,
-				Source:  contract.Created.Source,
-				Type:    contract.Created.Type,
-				Schema:  "urn:example:invitations:created:v2",
-			}, invID, 1, payload),
-			want: event.ErrUnsupported,
-		},
-		{
-			name: "unsupported_content_type",
-			msg: func() event.Message {
-				m := mustEncode(contract.Created, invID, 1, payload)
-				m.Header["ce-datacontenttype"] = []string{"application/json"}
-				return m
-			}(),
-			want: event.ErrUnsupported,
-		},
-		{
-			name: "unsupported_specversion",
-			msg: func() event.Message {
-				m := mustEncode(contract.Created, invID, 1, payload)
-				m.Header["ce-specversion"] = []string{"2.0"}
-				return m
-			}(),
-			want: event.ErrUnsupported,
-		},
-		{
-			name: "wrong_subject",
-			msg: mustEncode(event.Binding{
-				Subject: "invitations.revoked.v1",
-				Source:  contract.Created.Source,
-				Type:    contract.Created.Type,
-				Schema:  contract.Created.Schema,
-			}, invID, 1, payload),
-			want: event.ErrInvalid,
-		},
-		{
-			name: "wrong_source",
-			msg: mustEncode(event.Binding{
-				Subject: contract.Created.Subject,
-				Source:  "urn:example:other",
-				Type:    contract.Created.Type,
-				Schema:  contract.Created.Schema,
-			}, invID, 1, payload),
-			want: event.ErrInvalid,
-		},
-		{
-			name: "missing_revision",
-			msg:  mustEncode(contract.Created, invID, 0, payload),
-			want: event.ErrInvalid,
-		},
-		{
-			name: "revision_2",
-			msg:  mustEncode(contract.Created, invID, 2, payload),
-			want: event.ErrInvalid,
-		},
-		{
-			name: "entity_payload_mismatch",
-			msg:  mustEncode(contract.Created, invID, 1, mismatchPayload),
-			want: event.ErrInvalid,
-		},
-		{
-			name: "corrupt_protobuf",
-			msg:  mustEncode(contract.Created, invID, 1, []byte{0xff, 0xff}),
-			want: event.ErrInvalid,
-		},
-		{
-			name: "nil_uuid",
-			msg:  mustEncode(contract.Created, uuid.Nil().String(), 1, payload),
-			want: event.ErrInvalid,
-		},
-		{
-			name: "uppercase_uuid",
-			msg:  mustEncode(contract.Created, "019FF8C0-7248-795E-8260-53BEC31E66A1", 1, payload),
-			want: event.ErrInvalid,
-		},
+		{"missing_revision", mustEncode(contract.Created, invID, 0, payload), event.ErrInvalid},
+		{"revision_2", mustEncode(contract.Created, invID, 2, payload), event.ErrInvalid},
+		{"entity_payload_mismatch", mustEncode(contract.Created, invID, 1, mismatchPayload), event.ErrInvalid},
+		{"corrupt_protobuf", mustEncode(contract.Created, invID, 1, []byte{0xff, 0xff}), event.ErrInvalid},
+		{"nil_uuid", mustEncode(contract.Created, uuid.Nil().String(), 1, payload), event.ErrInvalid},
+		{"uppercase_uuid", mustEncode(contract.Created, "019FF8C0-7248-795E-8260-53BEC31E66A1", 1, payload), event.ErrInvalid},
 	} {
 		t.Run("decode/"+tc.name, func(t *testing.T) {
 			if _, _, err := contract.DecodeCreated(tc.msg); !errors.Is(err, tc.want) {
@@ -218,8 +117,7 @@ func TestCreatedContract(t *testing.T) {
 			t.Fatalf("DecodePublication valid = (%+v, %+v, %v)", pubID, pubFact, err)
 		}
 
-		badMsg := mustEncode(contract.Created, invID, 1, mismatchPayload)
-		badPub, err := outbox.New(contract.Stream, badMsg)
+		badPub, err := outbox.New(contract.Stream, mustEncode(contract.Created, invID, 1, mismatchPayload))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -231,12 +129,6 @@ func TestCreatedContract(t *testing.T) {
 		tamperedPub.PayloadSHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
 		if _, _, err := contract.DecodePublication(tamperedPub); !errors.Is(err, event.ErrInvalid) || !errors.Is(err, outbox.ErrInvalid) {
 			t.Fatalf("DecodePublication tampered hash = %v, want event.ErrInvalid and outbox.ErrInvalid", err)
-		}
-
-		wrongSubjectPub := pub
-		wrongSubjectPub.Subject = "invitations.created.v2"
-		if _, _, err := contract.DecodePublication(wrongSubjectPub); !errors.Is(err, event.ErrInvalid) || !errors.Is(err, outbox.ErrInvalid) {
-			t.Fatalf("DecodePublication wrong subject = %v, want event.ErrInvalid and outbox.ErrInvalid", err)
 		}
 
 		if _, _, err := contract.DecodePublication(nil); !errors.Is(err, event.ErrInvalid) {

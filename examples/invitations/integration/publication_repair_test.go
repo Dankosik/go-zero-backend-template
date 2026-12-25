@@ -23,29 +23,15 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/examples/invitations/events/contract"
-	mailsub "example.com/backend/examples/invitations/events/mail/subscriber"
-	mailwkr "example.com/backend/examples/invitations/events/mail/worker"
 	"example.com/backend/examples/invitations/events/producer"
 	eventsrepair "example.com/backend/examples/invitations/events/repair"
 	relayworker "example.com/backend/examples/invitations/events/worker"
-	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
-	"example.com/backend/examples/invitations/rpc/mailserver"
-	"example.com/backend/internal/platform/inbox/consume"
-	"example.com/backend/internal/platform/inbox/runner"
 	"example.com/backend/internal/platform/jetstream"
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
-	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/outbox/record"
 	outboxrepair "example.com/backend/internal/platform/outbox/repair"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/recovery"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/broker"
-	"example.com/backend/tests/fixtures/mailtest"
-	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -55,20 +41,10 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 
 	cluster := pgtest.Start(t)
 	provisionDelivery(t, cluster, "../events")
-	cluster.Prepare(t, "mail", "worker")
-	_, err := migrate.Run(ctx, migrate.Options{
-		Owner: "mail", Roles: []string{"worker"}, River: jobsmigrate.River{},
-		Dir: "../events/mail/migrations", VerifyFile: "../events/mail/verify.sql",
-		Config: cluster.Config("mail_migrator"),
-	})
-	check(t, err)
 
 	invAdmin, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
 	check(t, err)
 	defer invAdmin.Close(t.Context())
-	mailAdmin, err := pgx.Connect(ctx, cluster.AdminDSN("mail"))
-	check(t, err)
-	defer mailAdmin.Close(t.Context())
 
 	invAppPool, err := postgres.NewPool(ctx, "invitations", cluster.Config("invitations_app"))
 	check(t, err)
@@ -76,9 +52,6 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	invWorkerPool, err := postgres.NewWorkerPool(ctx, "invitations", cluster.Config("invitations_worker"))
 	check(t, err)
 	defer invWorkerPool.Close()
-	mailWorkerPool, err := postgres.NewWorkerPool(ctx, "mail", cluster.Config("mail_worker"))
-	check(t, err)
-	defer mailWorkerPool.Close()
 
 	_, err = invAppPool.Exec(ctx, "SELECT 1 FROM app.publication_repair LIMIT 0")
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != pgerrcode.InsufficientPrivilege {
@@ -91,57 +64,11 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	provisioner := connect(t, brokerSrv, broker.Provisioner)
 
 	workDir := t.TempDir()
-	check(t, mtls.WriteServer(workDir, "invitations-mail.test", time.Now(), "mail-worker.test"))
-	rpcAddr := freeAddress(t)
-	sourceBin := filepath.Join(workDir, "mail-source")
 	repairBin := filepath.Join(workDir, "publication-repair")
-	for _, b := range []struct{ out, pkg string }{
-		{sourceBin, "../events/cmd/mail-source"},
-		{repairBin, "../events/cmd/publication-repair"},
-	} {
-		build := exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", b.out, b.pkg)
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("build %s: %v\n%s", b.pkg, err, out)
-		}
+	build := exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", repairBin, "../events/cmd/publication-repair")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build ../events/cmd/publication-repair: %v\n%s", err, out)
 	}
-
-	sourceCfgRaw, err := json.Marshal(mailserver.Config{
-		Postgres: cluster.Config("invitations_app"),
-		RPC: mailserver.ServerConfig{
-			Server: local.Server{ListenOn: rpcAddr, TimeoutMillis: 2000, MaxBytes: 64 << 10, MaxConcurrent: 8, ShutdownWaitMillis: 5000},
-			TLS: peer.TLS{
-				CAFile:   filepath.Join(workDir, "ca.pem"),
-				CertFile: filepath.Join(workDir, "server.pem"),
-				KeyFile:  filepath.Join(workDir, "server.key"),
-			},
-			AllowedPeers: []string{"mail-worker.test"},
-		},
-	})
-	check(t, err)
-	sourceCfgPath := filepath.Join(workDir, "mail-source.yaml")
-	check(t, os.WriteFile(sourceCfgPath, sourceCfgRaw, 0o600))
-	rpcProc := &childProc{cmd: exec.Command(sourceBin, "-f", sourceCfgPath)}
-	rpcProc.cmd.Stdout, rpcProc.cmd.Stderr = &rpcProc.logs, &rpcProc.logs
-	check(t, rpcProc.cmd.Start())
-	t.Cleanup(func() { rpcProc.stop(t) })
-
-	workerConn, err := rpcclient.ConnectWorkerTLS("invitations", 64<<10,
-		rpcclient.Target{Target: rpcAddr, TimeoutMillis: 1500},
-		peer.TLS{
-			CAFile:   filepath.Join(workDir, "ca.pem"),
-			CertFile: filepath.Join(workDir, "mail-worker.test.pem"),
-			KeyFile:  filepath.Join(workDir, "mail-worker.test.key"),
-		},
-		"invitations-mail.test",
-	)
-	check(t, err)
-	defer workerConn.Close()
-	awaitCond(t, ctx, "mail RPC ready", func() bool { return rpcclient.Ready(ctx, workerConn) })
-	sourceClient := invmailv1.NewInvitationsMailServiceClient(workerConn)
-
-	mailSrv := mailtest.Start(t)
-	resendClient, err := resend.New(mailSrv.Config("Invitations <no-reply@example.test>"))
-	check(t, err)
 
 	enqueueEvent, err := producer.New()
 	check(t, err)
@@ -392,48 +319,17 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	check(t, <-relayDone)
 	expect(t, diag, "SELECT NOT EXISTS (SELECT FROM diagnostics.outbox_invitations)")
 
-	mailRunner := runner.Subscriber{
-		Owner:       "mail",
-		ServiceName: "mail-subscriber",
-		Stream:      contract.Stream,
-		Subject:     contract.Created.Subject,
-		CheckAccess: mailsub.CheckAccess,
-		Apply:       func(string) (inbox.Apply, error) { return mailsub.NewApply() },
-	}
-	subCtx, stopSub := context.WithCancel(ctx)
-	subDone := make(chan error, 1)
-	go func() {
-		subDone <- mailRunner.Run(subCtx, runner.Config{
-			Postgres:        cluster.Config("mail_worker"),
-			JetStream:       brokerSrv.Config(broker.MailSubscriber),
-			LogicalConsumer: mailsub.LogicalConsumer,
-			Durable:         mailsub.DefaultDurable,
-			Generation:      "g1",
-		})
-	}()
-	awaitSQL(t, ctx, mailAdmin, `SELECT count(*)=2 FROM app.mail_deliveries WHERE source_id IN ($1,$2)`, acceptedOb.invID, missingOb.invID)
-	stopSub()
-	check(t, <-subDone)
-	mailDiag := pgtest.DiagnosticReader(t, mailAdmin, "inbox_diagnostics.sql", "mail_backlog.sql")
-	expect(t, mailDiag, `SELECT count(*)=2 FROM diagnostics.inbox_receipts
-		WHERE logical_consumer=$1 AND stream_generation='g1' AND stream='INVITATIONS'
-		AND ((event_id=$2 AND stream_sequence=1) OR (event_id=$3 AND stream_sequence=2))`,
-		mailsub.LogicalConsumer, acceptedOb.eventID, missingOb.eventID)
-	expect(t, mailDiag, `SELECT count(*)=2 FROM diagnostics.mail_backlog
-		WHERE source_id IN ($1,$2) AND status='pending'`, acceptedOb.invID, missingOb.invID)
-
-	mailCtx, stopMail := context.WithCancel(ctx)
-	mailDone := make(chan error, 1)
-	go func() {
-		mailDone <- mailwkr.Run(mailCtx, mailWorkerPool, resendClient, sourceClient, 2, 1500*time.Millisecond, 2*time.Second)
-	}()
-	awaitSQL(t, ctx, mailAdmin, `SELECT count(*)=2 FROM app.mail_deliveries WHERE source_id IN ($1,$2) AND status='accepted' AND attempt_count=1`,
-		acceptedOb.invID, missingOb.invID)
-	stopMail()
-	check(t, <-mailDone)
-	expect(t, mailDiag, "SELECT NOT EXISTS (SELECT FROM diagnostics.mail_backlog)")
-	if mailSrv.Calls() != 2 {
-		t.Fatalf("expected exactly 2 delivered emails (1 accepted + 1 repaired), got %d", mailSrv.Calls())
+	invStream, err := recClient.JS.Stream(ctx, contract.Stream)
+	check(t, err)
+	streamInfo, err := invStream.Info(ctx)
+	check(t, err)
+	raw1, err := invStream.GetMsg(ctx, 1)
+	check(t, err)
+	raw2, err := invStream.GetMsg(ctx, 2)
+	check(t, err)
+	if streamInfo.State.Msgs != 2 || raw1.Header.Get("ce-id") != acceptedOb.eventID || raw2.Header.Get("ce-id") != missingOb.eventID {
+		t.Fatalf("stream msgs=%d seq1=%q seq2=%q, want 2 (%q, %q)",
+			streamInfo.State.Msgs, raw1.Header.Get("ce-id"), raw2.Header.Get("ce-id"), acceptedOb.eventID, missingOb.eventID)
 	}
 
 	t.Run("concurrent_stream_growth_refuses_inspection", func(t *testing.T) {
