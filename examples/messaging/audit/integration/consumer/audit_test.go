@@ -8,6 +8,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -22,6 +23,7 @@ import (
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -35,6 +37,11 @@ func check(t *testing.T, err error) {
 	}
 }
 
+func cleanupContext(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+	return context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+}
+
 func database(t *testing.T) (*pgtest.Cluster, *pgxpool.Pool, *pgx.Conn) {
 	t.Helper()
 	cluster := pgtest.Start(t)
@@ -44,7 +51,11 @@ func database(t *testing.T) (*pgtest.Cluster, *pgxpool.Pool, *pgx.Conn) {
 	t.Cleanup(pool.Close)
 	admin, err := pgx.Connect(t.Context(), cluster.AdminDSN("audit"))
 	check(t, err)
-	t.Cleanup(func() { check(t, admin.Close(context.Background())) })
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		check(t, admin.Close(cleanCtx))
+	})
 	return cluster, pool, admin
 }
 
@@ -80,7 +91,11 @@ func TestAuditInbox(t *testing.T) {
 	winner := delivery(t, 1)
 	tx, err := pool.Begin(ctx)
 	check(t, err)
-	defer func() { _ = tx.Rollback(context.Background()) }()
+	var dupWG sync.WaitGroup
+	defer func() {
+		_ = postgres.Rollback(ctx, tx)
+		dupWG.Wait()
+	}()
 	check(t, consumer.Apply(ctx, tx, winner))
 	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox) AND NOT EXISTS(SELECT FROM app.audit_entry)`)
 	duplicate := winner
@@ -88,20 +103,23 @@ func TestAuditInbox(t *testing.T) {
 	duplicate.Message.Header = maps.Clone(winner.Message.Header)
 	duplicate.Message.Header["traceparent"] = []string{"00-fcc31d49bcc1eb725ad9875816378ef5-6d3dbac50ca480ed-01"}
 	result := make(chan error, 1)
-	go func() { result <- inbox.Process(ctx, pool, duplicate, consumer.Apply) }()
+	dupWG.Go(func() { result <- inbox.Process(ctx, pool, duplicate, consumer.Apply) })
 	awaitWaiter(t, admin, "transactionid", 3*time.Second)
 	check(t, tx.Commit(ctx))
 	check(t, <-result)
+	dupWG.Wait()
 	other := winner
 	other.LogicalConsumer = "second.order_drafted"
 	check(t, inbox.Process(ctx, pool, other, consumer.Apply))
 
 	id, payload, err := drafted.Decode(winner.Message)
 	check(t, err)
+	occurredAt, err := id.OccurredAt()
+	check(t, err)
 	changed := winner
 	changed.Sequence = 3
 	payload.AmountMinor = new(int64(501))
-	changed.Message, err = drafted.Encode(id.ID, parseTime(t, id.TimeRaw), payload)
+	changed.Message, err = drafted.Encode(id.ID, occurredAt, payload)
 	check(t, err)
 	quarantine(t, pool, changed)
 	changed = winner
@@ -142,6 +160,11 @@ func TestAuditInbox(t *testing.T) {
 	next := delivery(t, 7)
 	_, err = admin.Exec(ctx, "REVOKE INSERT ON app.audit_entry FROM audit_worker")
 	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_, _ = admin.Exec(cleanCtx, "GRANT INSERT ON app.audit_entry TO audit_worker")
+	})
 	if err := inbox.Process(ctx, pool, next, consumer.Apply); err == nil || errors.Is(err, inbox.ErrQuarantined) {
 		t.Fatal("failed effect accepted")
 	}
@@ -158,21 +181,19 @@ func TestAuditInbox(t *testing.T) {
 		CREATE TRIGGER skip_entry BEFORE INSERT ON app.audit_entry
 		FOR EACH ROW EXECUTE FUNCTION app.skip_entry()`)
 	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_, _ = admin.Exec(cleanCtx, "DROP TRIGGER IF EXISTS skip_entry ON app.audit_entry; DROP FUNCTION IF EXISTS app.skip_entry()")
+	})
 	if err := inbox.Process(ctx, pool, next, consumer.Apply); err == nil || errors.Is(err, inbox.ErrQuarantined) {
 		t.Fatal("zero-row insert counted as an applied effect")
 	}
 	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox WHERE stream_sequence=7)`)
-	_, err = admin.Exec(ctx, "DROP TRIGGER skip_entry ON app.audit_entry")
+	_, err = admin.Exec(ctx, "DROP TRIGGER skip_entry ON app.audit_entry; DROP FUNCTION app.skip_entry()")
 	check(t, err)
 	check(t, inbox.Process(ctx, pool, next, consumer.Apply))
 	expectSQL(t, admin, `SELECT count(*)=3 FROM app.audit_entry`)
-}
-
-func parseTime(t *testing.T, s string) time.Time {
-	t.Helper()
-	at, err := time.Parse(time.RFC3339Nano, s)
-	check(t, err)
-	return at
 }
 
 func quarantine(t *testing.T, pool *pgxpool.Pool, d inbox.Delivery) {
@@ -198,7 +219,7 @@ func TestHandlerCannotForgeQuarantine(t *testing.T) {
 
 	pub, err := jetstream.Open(ctx, b.Config(broker.Publisher))
 	check(t, err)
-	defer pub.Conn.Close()
+	t.Cleanup(pub.Conn.Close)
 	client, sub := subscriber(t, b)
 	runner, err := inbox.NewSubscriber(ctx, pool)
 	check(t, err)
@@ -209,11 +230,16 @@ func TestHandlerCannotForgeQuarantine(t *testing.T) {
 
 	firstCtx, stopFirst := context.WithTimeout(ctx, 5*time.Second)
 	defer stopFirst()
+	handled := false
 	err = runner.Run(firstCtx, sub, logical, "g1", func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
+		handled = true
 		stopFirst()
 		return forged(work, tx, d)
 	})
 	check(t, err)
+	if !handled {
+		t.Fatal("subscriber returned without delivering message to forged handler")
+	}
 	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox_quarantine) AND NOT EXISTS(SELECT FROM app.audit_entry)`)
 	info, err := sub.Info(ctx)
 	check(t, err)

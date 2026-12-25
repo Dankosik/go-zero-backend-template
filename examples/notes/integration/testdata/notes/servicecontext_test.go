@@ -5,6 +5,7 @@ package notes
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,22 @@ func TestCloseClients(t *testing.T) {
 	if err != nil {
 		t.Fatal("client setup failed")
 	}
+	closeDone := make(chan struct{})
+	var closeErr error
+	startClose := sync.OnceFunc(func() {
+		go func() {
+			closeErr = s.Close()
+			close(closeDone)
+		}()
+	})
+	waitClose := sync.OnceValue(func() error {
+		startClose()
+		<-closeDone
+		return closeErr
+	})
+	t.Cleanup(func() {
+		_ = waitClose()
+	})
 	pool, cache := s.Notes.DB, s.cache
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
@@ -46,19 +63,19 @@ func TestCloseClients(t *testing.T) {
 	if err != nil {
 		t.Fatal("expected an active lease")
 	}
-	defer lease.Release()
+	releaseLease := sync.OnceFunc(lease.Release)
+	defer releaseLease()
 	next, err := pool.Acquire(ctx)
 	if err != nil {
 		t.Fatal("expected spare pool capacity")
 	}
 	next.Release()
-	done := make(chan error, 1)
-	go func() { done <- s.Close() }()
+	startClose()
 	pending := errors.New("pool still admitting")
 	_, err = backoff.Retry(ctx, func() (struct{}, error) {
 		select {
-		case err := <-done:
-			t.Fatalf("close returned while the database lease was active (success=%t)", err == nil)
+		case <-closeDone:
+			t.Fatalf("close returned while the database lease was active (success=%t)", closeErr == nil)
 		default:
 		}
 		if next, acquireErr := pool.Acquire(ctx); acquireErr == nil {
@@ -78,14 +95,14 @@ func TestCloseClients(t *testing.T) {
 		t.Fatal("client shutdown interrupted an active lease")
 	}
 	select {
-	case err := <-done:
-		t.Fatalf("close returned before release (success=%t)", err == nil)
+	case <-closeDone:
+		t.Fatalf("close returned before release (success=%t)", closeErr == nil)
 	default:
 	}
-	lease.Release()
+	releaseLease()
 	select {
-	case err := <-done:
-		if err != nil || pool.Stat().TotalConns() != 0 {
+	case <-closeDone:
+		if closeErr != nil || pool.Stat().TotalConns() != 0 {
 			t.Fatal("service failed to release clients")
 		}
 	case <-ctx.Done():

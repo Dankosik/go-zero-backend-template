@@ -3,7 +3,6 @@
 package booking_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json/v2"
@@ -13,10 +12,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 	"uuid"
@@ -36,34 +33,33 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/peer/rpcclient"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/tlsroots"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 const bookingPortalSecret = "booking-portal-secret-canary"
 
-type bookingChild struct {
-	cmd    *exec.Cmd
-	cancel context.CancelFunc
-	logs   bytes.Buffer
-}
-
-func (p *bookingChild) stop(t *testing.T) string {
-	t.Helper()
-	if p.cmd == nil || p.cmd.Process == nil {
-		return p.logs.String()
-	}
-	p.cancel()
-	cmd := p.cmd
-	p.cmd = nil
-	err := cmd.Wait()
-	if err != nil && (!errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !cmd.ProcessState.Success()) {
-		t.Fatalf("child process exited with error: %v\n%s", err, p.logs.String())
-	}
-	return p.logs.String()
+type bookingDelegationEnv struct {
+	owner         *pgxpool.Pool
+	provider      *identitytest.Provider
+	role          string
+	dir           string
+	rpcAddr       string
+	portalAddr    string
+	rpcProc       *probe.Process
+	portalProc    *probe.Process
+	httpsClient   *http.Client
+	empToken      string
+	managerToken  string
+	readOnlyToken string
+	visitorToken  string
+	inactiveToken string
+	resID         string
 }
 
 func bookingFreeAddr(t *testing.T) string {
@@ -203,16 +199,8 @@ func serveBookingPortalChild(t *testing.T) {
 	check(t, server.Serve(t.Context()))
 }
 
-func TestBookingDelegation(t *testing.T) {
-	switch os.Getenv("TEST_BKG_ROLE") {
-	case "booking":
-		serveBookingRPCChild(t)
-		return
-	case "portal":
-		serveBookingPortalChild(t)
-		return
-	}
-
+func newBookingDelegationEnv(t *testing.T) *bookingDelegationEnv {
+	t.Helper()
 	setupDatabase(t)
 	ctx := t.Context()
 	owner := identitytest.Pool(t)
@@ -241,9 +229,9 @@ func TestBookingDelegation(t *testing.T) {
 		"; GRANT INSERT ON reservations TO "+role)
 	check(t, err)
 	t.Cleanup(func() {
-		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_, err := owner.Exec(c, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+		_, err := owner.Exec(cleanCtx, "DROP OWNED BY "+role+"; DROP ROLE "+role)
 		check(t, err)
 	})
 
@@ -251,24 +239,12 @@ func TestBookingDelegation(t *testing.T) {
 	check(t, mtls.Write(dir, "portal.test", "probe.test"))
 	check(t, os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: provider.Certificate().Raw}), 0o600))
 
-	startChild := func(env ...string) *bookingChild {
-		procCtx, cancel := context.WithCancel(t.Context())
-		cmd := exec.CommandContext(procCtx, os.Args[0], "-test.run=^TestBookingDelegation$")
-		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-		cmd.WaitDelay = 6 * time.Second
-		p := &bookingChild{cmd: cmd, cancel: cancel}
-		p.cmd.Env = append(os.Environ(), env...)
-		p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
-		if err := p.cmd.Start(); err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if p.cmd != nil {
-				p.stop(t)
-			}
-		})
-		return p
+	startChild := func(env ...string) *probe.Process {
+		t.Helper()
+		return probe.StartProcess(t, probe.ProcessConfig{
+			Env:       append(os.Environ(), env...),
+			WaitDelay: 6 * time.Second,
+		}, os.Args[0], "-test.run=^TestBookingDelegation$")
 	}
 
 	rpcAddr := bookingFreeAddr(t)
@@ -297,270 +273,357 @@ func TestBookingDelegation(t *testing.T) {
 		Timeout:   5 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "server.test", MinVersion: tls.VersionTLS13}},
 	}
-	defer httpsClient.CloseIdleConnections()
+	t.Cleanup(httpsClient.CloseIdleConnections)
 
 	waitBookingReady(t, httpsClient, portalAddr)
 
-	dialRPC := func(clientRole string) *grpc.ClientConn {
-		t.Helper()
-		c := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
-		files := peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, clientRole+".pem"), KeyFile: filepath.Join(dir, clientRole+".key")}
-		conn, err := rpcclient.ConnectTLS("booking", c, rpcclient.Target{Target: rpcAddr, TimeoutMillis: 2000}, files, "server.test")
-		check(t, err)
-		t.Cleanup(func() { conn.Close() })
-		return conn
+	return &bookingDelegationEnv{
+		owner:         owner,
+		provider:      provider,
+		role:          role,
+		dir:           dir,
+		rpcAddr:       rpcAddr,
+		portalAddr:    portalAddr,
+		rpcProc:       rpcProc,
+		portalProc:    portalProc,
+		httpsClient:   httpsClient,
+		empToken:      provider.Access(t, "employee", "sess-b1", "booking-portal"),
+		managerToken:  provider.SignAccess(t, map[string]any{"sub": "manager", "sid": "sess-m1", "aud": "booking-portal", "scope": "booking.read"}),
+		readOnlyToken: provider.SignAccess(t, map[string]any{"sub": "employee", "sid": "sess-ro", "aud": "booking-portal", "scope": "booking.read"}),
+		visitorToken:  provider.Access(t, "visitor", "sess-v1", "booking-portal"),
+		inactiveToken: provider.Access(t, "inactive", "sess-i1", "booking-portal"),
+	}
+}
+
+func (e *bookingDelegationEnv) dialRPC(t *testing.T, clientRole string) *grpc.ClientConn {
+	t.Helper()
+	c := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
+	files := peer.TLS{
+		CAFile:   filepath.Join(e.dir, "ca.pem"),
+		CertFile: filepath.Join(e.dir, clientRole+".pem"),
+		KeyFile:  filepath.Join(e.dir, clientRole+".key"),
+	}
+	conn, err := rpcclient.ConnectTLS("booking", c, rpcclient.Target{Target: e.rpcAddr, TimeoutMillis: 2000}, files, "server.test")
+	check(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func (e *bookingDelegationEnv) postTo(t *testing.T, token, path, key, room string) (int, http.Header, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+e.portalAddr+path, strings.NewReader(`{"room":"`+room+`"}`))
+	check(t, err)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", `"`+key+`"`)
+	resp, err := e.httpsClient.Do(req)
+	check(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	check(t, err)
+	return resp.StatusCode, resp.Header, raw
+}
+
+func (e *bookingDelegationEnv) post(t *testing.T, token, key, room string) (int, http.Header, []byte) {
+	t.Helper()
+	return e.postTo(t, token, reservations, key, room)
+}
+
+func (e *bookingDelegationEnv) get(t *testing.T, token, path string) (int, http.Header, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+e.portalAddr+path, http.NoBody)
+	check(t, err)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := e.httpsClient.Do(req)
+	check(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	check(t, err)
+	return resp.StatusCode, resp.Header, raw
+}
+
+func (e *bookingDelegationEnv) delegatedWriteCtx(t *testing.T) context.Context {
+	t.Helper()
+	tok := e.provider.SignAccess(t, map[string]any{
+		"sub": "employee", "sid": "sess-b1", "aud": "booking-rpc",
+		"client_id": "booking-portal", "azp": "booking-portal", "scope": "booking.read booking.write",
+	})
+	return metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+tok))
+}
+
+func checkDelegatedProblem(t *testing.T, st int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
+	t.Helper()
+	var p struct {
+		Status int    `json:"status"`
+		Code   string `json:"code"`
+	}
+	if st != wantStatus || json.Unmarshal(body, &p) != nil || p.Status != wantStatus || p.Code != wantCode ||
+		h.Get("Cache-Control") != "no-store" || h.Get("Content-Type") != "application/problem+json" || h.Get("Location") != "" {
+		t.Fatalf("got HTTP %d %s (loc=%q), want %d %s", st, string(body), h.Get("Location"), wantStatus, wantCode)
+	}
+	for _, s := range hidden {
+		if s != "" && (strings.Contains(string(body), s) || strings.Contains(h.Get("Location"), s)) {
+			t.Fatalf("response exposed %q", s)
+		}
+	}
+}
+
+func stopChildCleanly(t *testing.T, p *probe.Process, label string) string {
+	t.Helper()
+	if err := p.Stop(); err != nil {
+		t.Fatalf("%s exited with error: %v\n%s", label, err, p.Output())
+	}
+	return p.Output()
+}
+
+func (e *bookingDelegationEnv) testDelegationScopes(t *testing.T) {
+	ctx := t.Context()
+	rpcReq := &bookingv1.CreateReservationRequest{RequestKey: new(requestKey), Room: new("R1")}
+	portalRPC := bookingv1.NewBookingServiceClient(e.dialRPC(t, "portal.test"))
+	for _, scope := range []string{"booking.read", "booking.write"} {
+		tok := e.provider.SignAccess(t, map[string]any{
+			"sub": "employee", "sid": "sess-b1", "aud": "booking-rpc",
+			"client_id": "booking-portal", "azp": "booking-portal", "scope": scope,
+		})
+		if _, err := portalRPC.CreateReservation(
+			metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+tok)), rpcReq,
+		); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("delegated token with scope %q returned %v, want PermissionDenied", scope, err)
+		}
+	}
+	var rows int
+	check(t, e.owner.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&rows))
+	if rows != 0 {
+		t.Fatalf("missing-scope delegated RPC persisted %d rows", rows)
+	}
+}
+
+func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
+	ctx := t.Context()
+	beforeExchanges := e.provider.TokenExchanges()
+	st, h, body := e.post(t, e.readOnlyToken, requestKey, "R1")
+	checkDelegatedProblem(t, st, h, body, http.StatusForbidden, "forbidden")
+	st, h, body = e.postTo(t, e.readOnlyToken, reservations+"?room=R2", requestKey, "R1")
+	checkDelegatedProblem(t, st, h, body, http.StatusForbidden, "forbidden")
+	if e.provider.TokenExchanges() != beforeExchanges {
+		t.Fatal("read-only scope contacted token exchange")
 	}
 
-	postTo := func(addr, token, path, key, room string) (int, http.Header, []byte) {
-		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+path, strings.NewReader(`{"room":"`+room+`"}`))
-		check(t, err)
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", `"`+key+`"`)
-		resp, err := httpsClient.Do(req)
-		check(t, err)
-		defer resp.Body.Close()
-		raw, err := io.ReadAll(resp.Body)
-		check(t, err)
-		return resp.StatusCode, resp.Header, raw
+	st, h, body = e.postTo(t, e.empToken, reservations+"?room=R2", requestKey, "R1")
+	var rows int
+	check(t, e.owner.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&rows))
+	if exchanges := e.provider.TokenExchanges() - beforeExchanges; rows != 0 || exchanges != 0 {
+		t.Fatalf("POST with query returned HTTP %d, created %d reservations and exchanged %d tokens", st, rows, exchanges)
 	}
-	post := func(token, key, room string) (int, http.Header, []byte) {
-		return postTo(portalAddr, token, reservations, key, room)
-	}
-	get := func(token, path string) (int, http.Header, []byte) {
-		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+portalAddr+path, http.NoBody)
-		check(t, err)
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := httpsClient.Do(req)
-		check(t, err)
-		defer resp.Body.Close()
-		raw, err := io.ReadAll(resp.Body)
-		check(t, err)
-		return resp.StatusCode, resp.Header, raw
-	}
+	checkDelegatedProblem(t, st, h, body, http.StatusBadRequest, "invalid_request")
 
-	checkProblem := func(st int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
-		t.Helper()
-		var p struct {
-			Status int    `json:"status"`
-			Code   string `json:"code"`
+	st, h, body = e.post(t, e.empToken, requestKey, "R1")
+	if exchanges := e.provider.TokenExchanges() - beforeExchanges; st != http.StatusCreated || h.Get("Cache-Control") != "no-store" || exchanges != 1 {
+		t.Fatalf("delegated reserve exchanged %d tokens, returned HTTP %d: %s", exchanges, st, string(body))
+	}
+	var created struct {
+		ID uuid.UUID `json:"id"`
+	}
+	check(t, json.Unmarshal(body, &created))
+	location := h.Get("Location")
+	if created.ID == uuid.Nil() || location != reservations+"/"+created.ID.String() {
+		t.Fatalf("unexpected created response: %+v loc=%q", created, location)
+	}
+	e.resID = created.ID.String()
+
+	for _, tok := range []string{e.empToken, e.readOnlyToken, e.managerToken} {
+		st, h, body = e.get(t, tok, location)
+		var got struct {
+			ID   string `json:"id"`
+			Room string `json:"room"`
 		}
-		if st != wantStatus || json.Unmarshal(body, &p) != nil || p.Status != wantStatus || p.Code != wantCode ||
-			h.Get("Cache-Control") != "no-store" || h.Get("Content-Type") != "application/problem+json" || h.Get("Location") != "" {
-			t.Fatalf("got HTTP %d %s (loc=%q), want %d %s", st, string(body), h.Get("Location"), wantStatus, wantCode)
-		}
-		for _, s := range hidden {
-			if s != "" && (strings.Contains(string(body), s) || strings.Contains(h.Get("Location"), s)) {
-				t.Fatalf("response exposed %q", s)
-			}
+		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" ||
+			json.Unmarshal(body, &got) != nil || got.ID != e.resID || got.Room != "R1" {
+			t.Fatalf("GET Location HTTP %d %s", st, string(body))
 		}
 	}
+	st, h, body = e.get(t, e.visitorToken, location)
+	checkDelegatedProblem(t, st, h, body, http.StatusNotFound, "not_found", e.resID, "R1")
 
-	empToken := provider.Access(t, "employee", "sess-b1", "booking-portal")
-	managerToken := provider.SignAccess(t, map[string]any{"sub": "manager", "sid": "sess-m1", "aud": "booking-portal", "scope": "booking.read"})
-	readOnlyToken := provider.SignAccess(t, map[string]any{"sub": "employee", "sid": "sess-ro", "aud": "booking-portal", "scope": "booking.read"})
-	visitorToken := provider.Access(t, "visitor", "sess-v1", "booking-portal")
-	inactiveToken := provider.Access(t, "inactive", "sess-i1", "booking-portal")
+	st, h, body = e.post(t, e.empToken, uuid.New().String(), "R1")
+	checkDelegatedProblem(t, st, h, body, http.StatusConflict, "conflict", e.resID, "R1")
 
-	t.Run("BookingDelegationScopes", func(t *testing.T) {
-		rpcReq := &bookingv1.CreateReservationRequest{RequestKey: new(requestKey), Room: new("R1")}
-		portalRPC := bookingv1.NewBookingServiceClient(dialRPC("portal.test"))
-		for _, scope := range []string{"booking.read", "booking.write"} {
-			tok := provider.SignAccess(t, map[string]any{
-				"sub": "employee", "sid": "sess-b1", "aud": "booking-rpc",
-				"client_id": "booking-portal", "azp": "booking-portal", "scope": scope,
-			})
-			if _, err := portalRPC.CreateReservation(
-				metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+tok)), rpcReq,
-			); status.Code(err) != codes.PermissionDenied {
-				t.Fatalf("delegated token with scope %q returned %v, want PermissionDenied", scope, err)
-			}
-		}
-		var rows int
-		check(t, owner.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&rows))
-		if rows != 0 {
-			t.Fatalf("missing-scope delegated RPC persisted %d rows", rows)
-		}
+	st, h, body = e.post(t, e.visitorToken, requestKey, "R1")
+	checkDelegatedProblem(t, st, h, body, http.StatusForbidden, "forbidden", e.resID, "R1")
+	st, h, body = e.post(t, e.inactiveToken, requestKey, "R1")
+	checkDelegatedProblem(t, st, h, body, http.StatusForbidden, "forbidden", e.resID, "R1")
+
+	_, err := e.owner.Exec(ctx, `UPDATE office_staff SET rooms = '{R2}'
+		WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
+	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = e.owner.Exec(cleanCtx, `UPDATE office_staff SET rooms = '{R1,R2}'
+			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
+	})
+	for _, room := range []string{"R1", "R2"} {
+		st, h, body = e.post(t, e.empToken, requestKey, room)
+		checkDelegatedProblem(t, st, h, body, http.StatusForbidden, "forbidden", e.resID, "R1")
+	}
+	st, h, body = e.get(t, e.empToken, location)
+	checkDelegatedProblem(t, st, h, body, http.StatusNotFound, "not_found", e.resID, "R1")
+
+	_, err = e.owner.Exec(ctx, `UPDATE office_staff SET rooms = '{R1,R2}'
+		WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
+	check(t, err)
+	st, h, body = e.get(t, e.empToken, location)
+	if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET after room restore HTTP %d: %s", st, string(body))
+	}
+	_, err = e.owner.Exec(ctx, "REVOKE INSERT ON reservations FROM "+e.role)
+	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = e.owner.Exec(cleanCtx, "GRANT INSERT ON reservations TO "+e.role)
 	})
 
-	t.Run("DistinctBookingPolicyAndRevocation", func(t *testing.T) {
-		beforeExchanges := provider.TokenExchanges()
-		st, h, body := post(readOnlyToken, requestKey, "R1")
-		checkProblem(st, h, body, http.StatusForbidden, "forbidden")
-		st, h, body = postTo(portalAddr, readOnlyToken, reservations+"?room=R2", requestKey, "R1")
-		checkProblem(st, h, body, http.StatusForbidden, "forbidden")
-		if provider.TokenExchanges() != beforeExchanges {
-			t.Fatal("read-only scope contacted token exchange")
-		}
+	st, h, body = e.post(t, e.empToken, requestKey, "R1")
+	var replayed struct {
+		ID string `json:"id"`
+	}
+	if st != http.StatusCreated || json.Unmarshal(body, &replayed) != nil || replayed.ID != e.resID || h.Get("Location") != reservations+"/"+e.resID {
+		t.Fatalf("replay recovery returned HTTP %d %s (loc=%q), want %s", st, string(body), h.Get("Location"), e.resID)
+	}
+	st, h, body = e.post(t, e.empToken, requestKey, "R2")
+	checkDelegatedProblem(t, st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", e.resID, "R1")
+	_, err = e.owner.Exec(ctx, "GRANT INSERT ON reservations TO "+e.role)
+	check(t, err)
+}
 
-		st, h, body = postTo(portalAddr, empToken, reservations+"?room=R2", requestKey, "R1")
-		var rows int
-		check(t, owner.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&rows))
-		if exchanges := provider.TokenExchanges() - beforeExchanges; rows != 0 || exchanges != 0 {
-			t.Fatalf("POST with query returned HTTP %d, created %d reservations and exchanged %d tokens", st, rows, exchanges)
-		}
-		checkProblem(st, h, body, http.StatusBadRequest, "invalid_request")
+func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T) {
+	ctx := t.Context()
+	_, err := e.owner.Exec(ctx, `CREATE FUNCTION fail_bkg_57014() RETURNS trigger LANGUAGE plpgsql AS $$
+	BEGIN
+		RAISE EXCEPTION 'canceling statement due to statement timeout' USING ERRCODE = '57014';
+	END $$;
+	CREATE TRIGGER trg_fail_bkg_57014 BEFORE INSERT ON reservations
+	FOR EACH ROW EXECUTE FUNCTION fail_bkg_57014()`)
+	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = e.owner.Exec(cleanCtx, `DROP TRIGGER IF EXISTS trg_fail_bkg_57014 ON reservations; DROP FUNCTION IF EXISTS fail_bkg_57014()`)
+	})
+	st, h, body := e.post(t, e.empToken, uuid.New().String(), "R2")
+	checkDelegatedProblem(t, st, h, body, http.StatusGatewayTimeout, "timeout", e.resID, "R1")
+	_, err = e.owner.Exec(ctx, `DROP TRIGGER trg_fail_bkg_57014 ON reservations; DROP FUNCTION fail_bkg_57014()`)
+	check(t, err)
 
-		st, h, body = post(empToken, requestKey, "R1")
-		if exchanges := provider.TokenExchanges() - beforeExchanges; st != http.StatusCreated || h.Get("Cache-Control") != "no-store" || exchanges != 1 {
-			t.Fatalf("delegated reserve exchanged %d tokens, returned HTTP %d: %s", exchanges, st, string(body))
-		}
-		var created struct {
-			ID uuid.UUID `json:"id"`
-		}
-		check(t, json.Unmarshal(body, &created))
-		location := h.Get("Location")
-		if created.ID == uuid.Nil() || location != reservations+"/"+created.ID.String() {
-			t.Fatalf("unexpected created response: %+v loc=%q", created, location)
-		}
-		resID := created.ID.String()
+	portalRPC := bookingv1.NewBookingServiceClient(e.dialRPC(t, "portal.test"))
 
-		for _, tok := range []string{empToken, readOnlyToken, managerToken} {
-			st, h, body = get(tok, location)
-			var got struct {
-				ID   string `json:"id"`
-				Room string `json:"room"`
-			}
-			if st != http.StatusOK || h.Get("Cache-Control") != "no-store" ||
-				json.Unmarshal(body, &got) != nil || got.ID != resID || got.Room != "R1" {
-				t.Fatalf("GET Location HTTP %d %s", st, string(body))
-			}
-		}
-		st, h, body = get(visitorToken, location)
-		checkProblem(st, h, body, http.StatusNotFound, "not_found", resID, "R1")
+	_, err = e.owner.Exec(ctx, `CREATE FUNCTION fail_bkg_unclassified() RETURNS trigger LANGUAGE plpgsql AS $$
+	BEGIN
+		RAISE EXCEPTION 'unclassified trigger failure' USING ERRCODE = '23514';
+	END $$;
+	CREATE TRIGGER trg_fail_bkg_unclassified BEFORE INSERT ON reservations
+	FOR EACH ROW EXECUTE FUNCTION fail_bkg_unclassified()`)
+	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = e.owner.Exec(cleanCtx, `DROP TRIGGER IF EXISTS trg_fail_bkg_unclassified ON reservations; DROP FUNCTION IF EXISTS fail_bkg_unclassified()`)
+	})
+	var unclassifiedTrailer metadata.MD
+	_, unclassifiedErr := portalRPC.CreateReservation(e.delegatedWriteCtx(t), &bookingv1.CreateReservationRequest{
+		RequestKey: new(uuid.New().String()),
+		Room:       new("R2"),
+	}, grpc.Trailer(&unclassifiedTrailer))
+	if status.Code(unclassifiedErr) != codes.Internal || delegation.Uncommitted(unclassifiedTrailer) {
+		t.Fatalf("unclassified RPC error = %v trailer=%v, want Internal without uncommitted", unclassifiedErr, unclassifiedTrailer)
+	}
+	st, h, body = e.post(t, e.empToken, uuid.New().String(), "R2")
+	checkDelegatedProblem(t, st, h, body, http.StatusInternalServerError, "outcome_unknown", e.resID, "R1")
+	_, err = e.owner.Exec(ctx, `DROP TRIGGER trg_fail_bkg_unclassified ON reservations; DROP FUNCTION fail_bkg_unclassified()`)
+	check(t, err)
 
-		st, h, body = post(empToken, uuid.New().String(), "R1")
-		checkProblem(st, h, body, http.StatusConflict, "conflict", resID, "R1")
-
-		st, h, body = post(visitorToken, requestKey, "R1")
-		checkProblem(st, h, body, http.StatusForbidden, "forbidden", resID, "R1")
-		st, h, body = post(inactiveToken, requestKey, "R1")
-		checkProblem(st, h, body, http.StatusForbidden, "forbidden", resID, "R1")
-
-		_, err := owner.Exec(ctx, `UPDATE office_staff SET rooms = '{R2}'
-			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
-		check(t, err)
-		for _, room := range []string{"R1", "R2"} {
-			st, h, body = post(empToken, requestKey, room)
-			checkProblem(st, h, body, http.StatusForbidden, "forbidden", resID, "R1")
-		}
-		st, h, body = get(empToken, location)
-		checkProblem(st, h, body, http.StatusNotFound, "not_found", resID, "R1")
-
-		_, err = owner.Exec(ctx, `UPDATE office_staff SET rooms = '{R1,R2}'
-			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
-		check(t, err)
-		st, h, body = get(empToken, location)
-		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
-			t.Fatalf("GET after room restore HTTP %d: %s", st, string(body))
-		}
-		_, err = owner.Exec(ctx, "REVOKE INSERT ON reservations FROM "+role)
-		check(t, err)
-
-		st, h, body = post(empToken, requestKey, "R1")
-		var replayed struct {
-			ID string `json:"id"`
-		}
-		if st != http.StatusCreated || json.Unmarshal(body, &replayed) != nil || replayed.ID != resID || h.Get("Location") != reservations+"/"+resID {
-			t.Fatalf("replay recovery returned HTTP %d %s (loc=%q), want %s", st, string(body), h.Get("Location"), resID)
-		}
-		st, h, body = post(empToken, requestKey, "R2")
-		checkProblem(st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", resID, "R1")
-
-		_, err = owner.Exec(ctx, "GRANT INSERT ON reservations TO "+role)
-		check(t, err)
-		_, err = owner.Exec(ctx, `CREATE FUNCTION fail_bkg_57014() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN
-			RAISE EXCEPTION 'canceling statement due to statement timeout' USING ERRCODE = '57014';
-		END $$;
-		CREATE TRIGGER trg_fail_bkg_57014 BEFORE INSERT ON reservations
-		FOR EACH ROW EXECUTE FUNCTION fail_bkg_57014()`)
-		check(t, err)
-		st, h, body = post(empToken, uuid.New().String(), "R2")
-		checkProblem(st, h, body, http.StatusGatewayTimeout, "timeout", resID, "R1")
-		_, err = owner.Exec(ctx, `DROP TRIGGER trg_fail_bkg_57014 ON reservations; DROP FUNCTION fail_bkg_57014()`)
-		check(t, err)
-
-		portalRPC := bookingv1.NewBookingServiceClient(dialRPC("portal.test"))
-		delegWriteCtx := func() context.Context {
-			tok := provider.SignAccess(t, map[string]any{
-				"sub": "employee", "sid": "sess-b1", "aud": "booking-rpc",
-				"client_id": "booking-portal", "azp": "booking-portal", "scope": "booking.read booking.write",
-			})
-			return metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+tok))
-		}
-
-		_, err = owner.Exec(ctx, `CREATE FUNCTION fail_bkg_unclassified() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN
-			RAISE EXCEPTION 'unclassified trigger failure' USING ERRCODE = '23514';
-		END $$;
-		CREATE TRIGGER trg_fail_bkg_unclassified BEFORE INSERT ON reservations
-		FOR EACH ROW EXECUTE FUNCTION fail_bkg_unclassified()`)
-		check(t, err)
-		var unclassifiedTrailer metadata.MD
-		_, unclassifiedErr := portalRPC.CreateReservation(delegWriteCtx(), &bookingv1.CreateReservationRequest{
-			RequestKey: new(uuid.New().String()),
-			Room:       new("R2"),
-		}, grpc.Trailer(&unclassifiedTrailer))
-		if status.Code(unclassifiedErr) != codes.Internal || delegation.Uncommitted(unclassifiedTrailer) {
-			t.Fatalf("unclassified RPC error = %v trailer=%v, want Internal without uncommitted", unclassifiedErr, unclassifiedTrailer)
-		}
-		st, h, body = post(empToken, uuid.New().String(), "R2")
-		checkProblem(st, h, body, http.StatusInternalServerError, "outcome_unknown", resID, "R1")
-		_, err = owner.Exec(ctx, `DROP TRIGGER trg_fail_bkg_unclassified ON reservations; DROP FUNCTION fail_bkg_unclassified()`)
-		check(t, err)
-
-		_, err = owner.Exec(ctx, `ALTER TABLE reservations ALTER CONSTRAINT
-			reservations_customer_id_fkey DEFERRABLE INITIALLY DEFERRED`)
-		check(t, err)
-		holdTx, err := owner.Begin(ctx)
-		check(t, err)
-		_, err = holdTx.Exec(ctx, "SELECT FROM customers WHERE subject = 'employee' FOR UPDATE")
-		check(t, err)
-		var commitTrailer metadata.MD
-		_, commitErr := portalRPC.CreateReservation(delegWriteCtx(), &bookingv1.CreateReservationRequest{
-			RequestKey: new(uuid.New().String()),
-			Room:       new("R2"),
-		}, grpc.Trailer(&commitTrailer))
-		if status.Code(commitErr) != codes.Internal || delegation.Uncommitted(commitTrailer) {
-			_ = holdTx.Rollback(ctx)
-			t.Fatalf("commit-unknown RPC = %v trailer=%v, want Internal without uncommitted", commitErr, commitTrailer)
-		}
-		st, h, body = post(empToken, uuid.New().String(), "R2")
-		checkProblem(st, h, body, http.StatusInternalServerError, "outcome_unknown", resID, "R1")
-		check(t, holdTx.Rollback(ctx))
-		_, err = owner.Exec(ctx, `ALTER TABLE reservations ALTER CONSTRAINT
+	_, err = e.owner.Exec(ctx, `ALTER TABLE reservations ALTER CONSTRAINT
+		reservations_customer_id_fkey DEFERRABLE INITIALLY DEFERRED`)
+	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = e.owner.Exec(cleanCtx, `ALTER TABLE reservations ALTER CONSTRAINT
 			reservations_customer_id_fkey NOT DEFERRABLE`)
-		check(t, err)
+	})
+	holdTx, err := e.owner.Begin(ctx)
+	check(t, err)
+	defer func() { _ = postgres.Rollback(ctx, holdTx) }()
+	_, err = holdTx.Exec(ctx, "SELECT FROM customers WHERE subject = 'employee' FOR UPDATE")
+	check(t, err)
+	var commitTrailer metadata.MD
+	_, commitErr := portalRPC.CreateReservation(e.delegatedWriteCtx(t), &bookingv1.CreateReservationRequest{
+		RequestKey: new(uuid.New().String()),
+		Room:       new("R2"),
+	}, grpc.Trailer(&commitTrailer))
+	if status.Code(commitErr) != codes.Internal || delegation.Uncommitted(commitTrailer) {
+		t.Fatalf("commit-unknown RPC = %v trailer=%v, want Internal without uncommitted", commitErr, commitTrailer)
+	}
+	st, h, body = e.post(t, e.empToken, uuid.New().String(), "R2")
+	checkDelegatedProblem(t, st, h, body, http.StatusInternalServerError, "outcome_unknown", e.resID, "R1")
+	check(t, holdTx.Rollback(ctx))
+	_, err = e.owner.Exec(ctx, `ALTER TABLE reservations ALTER CONSTRAINT
+		reservations_customer_id_fkey NOT DEFERRABLE`)
+	check(t, err)
 
-		var count int
-		check(t, owner.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&count))
-		if count != 1 {
-			t.Fatalf("got %d reservations, want 1", count)
-		}
+	var count int
+	check(t, e.owner.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&count))
+	if count != 1 {
+		t.Fatalf("got %d reservations, want 1", count)
+	}
+}
 
-		_, err = owner.Exec(ctx, "REVOKE UPDATE (lock_anchor) ON office_staff FROM "+role)
-		check(t, err)
-		if rpcclient.Ready(ctx, dialRPC("probe.test")) {
-			t.Fatal("booking RPC reported ready without lock_anchor UPDATE grant")
-		}
-		_, err = owner.Exec(ctx, "GRANT UPDATE (lock_anchor) ON office_staff TO "+role)
-		check(t, err)
-		if !rpcclient.Ready(ctx, dialRPC("probe.test")) {
-			t.Fatal("booking RPC did not recover readiness")
-		}
+func (e *bookingDelegationEnv) testReadinessAndShutdownLogs(t *testing.T) {
+	ctx := t.Context()
+	_, err := e.owner.Exec(ctx, "REVOKE UPDATE (lock_anchor) ON office_staff FROM "+e.role)
+	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = e.owner.Exec(cleanCtx, "GRANT UPDATE (lock_anchor) ON office_staff TO "+e.role)
+	})
+	if rpcclient.Ready(ctx, e.dialRPC(t, "probe.test")) {
+		t.Fatal("booking RPC reported ready without lock_anchor UPDATE grant")
+	}
+	_, err = e.owner.Exec(ctx, "GRANT UPDATE (lock_anchor) ON office_staff TO "+e.role)
+	check(t, err)
+	if !rpcclient.Ready(ctx, e.dialRPC(t, "probe.test")) {
+		t.Fatal("booking RPC did not recover readiness")
+	}
 
-		rpcLogs := rpcProc.stop(t)
-		portalLogs := portalProc.stop(t)
-		for _, secret := range []string{bookingPortalSecret, empToken, visitorToken, inactiveToken, resID, requestKey} {
-			if strings.Contains(rpcLogs, secret) || strings.Contains(portalLogs, secret) {
-				t.Fatalf("logs exposed private marker %q", secret)
-			}
+	rpcLogs := stopChildCleanly(t, e.rpcProc, "booking rpc")
+	portalLogs := stopChildCleanly(t, e.portalProc, "booking portal")
+	for _, secret := range []string{bookingPortalSecret, e.empToken, e.visitorToken, e.inactiveToken, e.resID, requestKey} {
+		if secret != "" && (strings.Contains(rpcLogs, secret) || strings.Contains(portalLogs, secret)) {
+			t.Fatalf("logs exposed private marker %q", secret)
 		}
-		if !strings.Contains(rpcLogs, `"caller_kind":"delegated"`) || !strings.Contains(rpcLogs, `"access_reason":"resource_denied"`) {
-			t.Fatalf("missing expected access reasons in booking RPC logs:\n%s", rpcLogs)
-		}
+	}
+	if !strings.Contains(rpcLogs, `"caller_kind":"delegated"`) || !strings.Contains(rpcLogs, `"access_reason":"resource_denied"`) {
+		t.Fatalf("missing expected access reasons in booking RPC logs:\n%s", rpcLogs)
+	}
+}
+
+func TestBookingDelegation(t *testing.T) {
+	switch os.Getenv("TEST_BKG_ROLE") {
+	case "booking":
+		serveBookingRPCChild(t)
+		return
+	case "portal":
+		serveBookingPortalChild(t)
+		return
+	}
+
+	env := newBookingDelegationEnv(t)
+	t.Run("BookingDelegationScopes", env.testDelegationScopes)
+	t.Run("DistinctBookingPolicyAndRevocation", func(t *testing.T) {
+		t.Run("PolicyAndReplay", env.testPolicyAndRevocation)
+		t.Run("ErrorTranslationAndCommitUnknown", env.testErrorTranslationAndCommitUnknown)
+		t.Run("ReadinessAndShutdownLogs", env.testReadinessAndShutdownLogs)
 	})
 }
