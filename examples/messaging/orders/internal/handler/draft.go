@@ -10,7 +10,7 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/logic"
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
@@ -130,7 +130,7 @@ func cancelDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			CanOrder:    buyer.CanOrder,
 		}
 		opRef := req.Scope().Ref()
-		ctx := local.WithOperationRef(r.Context(), opRef)
+		ctx := correlation.WithOperationRef(r.Context(), opRef)
 		var body cancelBody
 		if !web.Decode(w, r, limit, &body) {
 			return
@@ -153,7 +153,7 @@ func cancelDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			web.JSON(w, http.StatusOK, result, "")
 			return
 		}
-		slog.InfoContext(ctx, "cancel draft", slog.String("op_outcome", string(repository.CancelOperationOutcome(err))))
+		slog.InfoContext(ctx, "cancel draft", slog.String("op_outcome", repository.CancelOperationOutcome(err)))
 		switch {
 		case errors.Is(err, repository.ErrUnknown), errors.Is(err, idempotency.ErrUnresolved):
 			web.OutcomeUnknown(w)

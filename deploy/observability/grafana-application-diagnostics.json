@@ -317,7 +317,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Idempotent write outcomes by service and outcome (created, replayed, replayed_race, mismatch, denied, unknown, unavailable, timeout).",
+      "description": "Idempotent write outcomes by service, operation, and outcome (created, replayed, replayed_race, mismatch, denied, unknown, in_progress, aborted).",
       "fieldConfig": {
         "defaults": {
           "unit": "ops"
@@ -346,8 +346,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, op_outcome) (rate(idempotency_outcomes_total{job=~\"$job\"}[$__rate_interval]))",
-          "legendFormat": "{{job}} {{op_outcome}}",
+          "expr": "sum by (job, operation, op_outcome) (rate(idempotency_outcomes_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{operation}} {{op_outcome}}",
           "refId": "A"
         }
       ],
@@ -414,7 +414,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Unary gRPC server non-OK calls. Separates PermissionDenied/Unauthenticated (access refusal), ResourceExhausted (admission overload, uncommitted), and Unavailable/DeadlineExceeded/Internal (drain, source outage, or dependency failure).",
+      "description": "Unary gRPC server non-OK calls. Separates PERMISSION_DENIED/UNAUTHENTICATED (access refusal), RESOURCE_EXHAUSTED (admission overload, uncommitted), and UNAVAILABLE/DEADLINE_EXCEEDED/INTERNAL (drain, source outage, or dependency failure).",
       "fieldConfig": {
         "defaults": {
           "unit": "ops"
@@ -443,8 +443,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, rpc_service, rpc_method, rpc_grpc_status_code, access_reason) (rate(rpc_server_calls_total{job=~\"$job\", rpc_grpc_status_code!=\"OK\"}[$__rate_interval]))",
-          "legendFormat": "{{job}} {{rpc_method}} {{rpc_grpc_status_code}} {{access_reason}}",
+          "expr": "sum by (job, rpc_method, rpc_status_code) (rate(rpc_server_call_duration_seconds_count{job=~\"$job\", rpc_status_code!=\"OK\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{rpc_method}} {{rpc_status_code}}",
           "refId": "A"
         }
       ],
@@ -456,7 +456,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Outbound unary RPC failures by peer and outcome: denied (access), overloaded (ResourceExhausted), unavailable, timeout, budget_exhausted (caller reserve spent before dial), canceled, failed.",
+      "description": "Outbound unary RPC failures by peer, method, and gRPC status code (UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED, PERMISSION_DENIED, CANCELLED). Inspect sanitized rpc client WARN logs for pre-dial budget_exhausted rejections.",
       "fieldConfig": {
         "defaults": {
           "unit": "ops"
@@ -485,12 +485,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, rpc_peer, rpc_method, rpc_outcome) (rate(rpc_client_calls_total{job=~\"$job\", rpc_outcome!=\"ok\"}[$__rate_interval]))",
-          "legendFormat": "{{job}} -> {{rpc_peer}}/{{rpc_method}} ({{rpc_outcome}})",
+          "expr": "sum by (job, rpc_peer, rpc_method, rpc_status_code) (rate(rpc_client_call_duration_seconds_count{job=~\"$job\", rpc_status_code!=\"OK\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} -> {{rpc_peer}}/{{rpc_method}} ({{rpc_status_code}})",
           "refId": "A"
         }
       ],
-      "title": "RPC Client Failures by Peer and Outcome",
+      "title": "RPC Client Failures by Peer and Status",
       "type": "timeseries"
     },
     {
@@ -527,7 +527,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (job, rpc_method, le) (rate(rpc_server_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (job, rpc_method, le) (rate(rpc_server_call_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "server p95 {{job}} {{rpc_method}}",
           "refId": "A"
         },
@@ -536,7 +536,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (job, rpc_peer, rpc_method, le) (rate(rpc_client_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (job, rpc_peer, rpc_method, le) (rate(rpc_client_call_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "client p95 {{job}} -> {{rpc_peer}}/{{rpc_method}}",
           "refId": "B"
         }
@@ -897,7 +897,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values({__name__=~\"http_server_request_duration_seconds_count|rpc_server_calls_total|rpc_client_calls_total|db_pool_connections|jobs_attempts_total\"}, job)",
+        "definition": "label_values({__name__=~\"http_server_request_duration_seconds_count|rpc_server_call_duration_seconds_count|rpc_client_call_duration_seconds_count|db_pool_connections|jobs_attempts_total\"}, job)",
         "hide": 0,
         "includeAll": true,
         "label": "Service (job)",
@@ -906,7 +906,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values({__name__=~\"http_server_request_duration_seconds_count|rpc_server_calls_total|rpc_client_calls_total|db_pool_connections|jobs_attempts_total\"}, job)",
+          "query": "label_values({__name__=~\"http_server_request_duration_seconds_count|rpc_server_call_duration_seconds_count|rpc_client_call_duration_seconds_count|db_pool_connections|jobs_attempts_total\"}, job)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,

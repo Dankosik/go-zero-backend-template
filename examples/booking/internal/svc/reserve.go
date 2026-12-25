@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	OperationReserve     = "booking.reserve"
 	acquireTimeout       = 50 * time.Millisecond
 	slowAcquireThreshold = 10 * time.Millisecond
 	readTimeout          = 450 * time.Millisecond
@@ -106,6 +107,11 @@ func CountReservations(parent context.Context, pool *pgxpool.Pool, member Staff)
 		member.ID, member.Office)
 }
 
+type reserveResult struct {
+	id      string
+	outcome idempotency.Outcome
+}
+
 func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room string, afterReserve func(context.Context, pgx.Tx, string) error) (string, error) {
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
@@ -117,48 +123,67 @@ func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room
 		return "", err
 	}
 	defer conn.Release()
-	return postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (string, bool, error) {
+	res, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
 		var rooms []string
 		err := tx.QueryRow(ctx, `SELECT rooms FROM office_staff
 			WHERE customer_id = $1 AND office = $2 FOR UPDATE`, member.ID, member.Office).Scan(&rooms)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return "", false, ErrRoomDenied
+			return reserveResult{}, false, ErrRoomDenied
 		}
 		if err != nil {
-			return "", false, err
+			return reserveResult{}, false, err
 		}
 		if !slices.Contains(rooms, room) {
-			return "", false, ErrRoomDenied
+			return reserveResult{}, false, ErrRoomDenied
 		}
 		var id, original string
 		err = tx.QueryRow(ctx, `SELECT reservation_id, room FROM reservations
 			WHERE customer_id = $1 AND office = $2 AND request_key = $3`, member.ID, member.Office, key).Scan(&id, &original)
 		if err == nil {
 			if !slices.Contains(rooms, original) {
-				return "", false, ErrRoomDenied
+				return reserveResult{}, false, ErrRoomDenied
 			}
 			if original != room {
-				return "", false, idempotency.ErrMismatch
+				return reserveResult{}, false, idempotency.ErrMismatch
 			}
-			return id, false, nil
+			return reserveResult{id: id, outcome: idempotency.OutcomeReplayed}, false, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
-			return "", false, err
+			return reserveResult{}, false, err
 		}
 		err = tx.QueryRow(ctx, `INSERT INTO reservations (customer_id, office, request_key, room)
 			VALUES ($1, $2, $3, $4) ON CONFLICT (office, room) DO NOTHING RETURNING reservation_id`,
 			member.ID, member.Office, key, room).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return "", false, ErrOccupied
+			return reserveResult{}, false, ErrOccupied
 		}
 		if err != nil {
-			return "", false, err
+			return reserveResult{}, false, err
 		}
 		if afterReserve != nil {
 			if err := afterReserve(ctx, tx, id); err != nil {
-				return "", false, err
+				return reserveResult{}, false, err
 			}
 		}
-		return id, true, nil
+		return reserveResult{id: id, outcome: idempotency.OutcomeCreated}, true, nil
 	})
+	if err != nil {
+		recordReserveOutcome(parent, err)
+		return "", err
+	}
+	idempotency.RecordOutcome(parent, OperationReserve, res.outcome)
+	return res.id, nil
+}
+
+func recordReserveOutcome(ctx context.Context, err error) {
+	switch {
+	case errors.Is(err, postgres.ErrCommitUnknown):
+		idempotency.RecordOutcome(ctx, OperationReserve, idempotency.OutcomeUnknown)
+	case errors.Is(err, idempotency.ErrMismatch):
+		idempotency.RecordOutcome(ctx, OperationReserve, idempotency.OutcomeMismatch)
+	case errors.Is(err, ErrRoomDenied):
+		idempotency.RecordOutcome(ctx, OperationReserve, idempotency.OutcomeDenied)
+	case errors.Is(err, postgres.ErrCommitAborted):
+		idempotency.RecordOutcome(ctx, OperationReserve, idempotency.OutcomeAborted)
+	}
 }

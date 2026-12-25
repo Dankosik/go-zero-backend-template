@@ -15,8 +15,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-
-	"example.com/backend/internal/platform/runtime/otelcache"
 )
 
 const dbScopeName = "example.com/backend/internal/platform/postgres"
@@ -27,20 +25,17 @@ type dbMetrics struct {
 	commitOutcome metric.Int64Counter
 }
 
-var cachedDBMetrics otelcache.Cache[dbMetrics]
-
 func dbInstruments() dbMetrics {
-	return cachedDBMetrics.Get(dbScopeName, func(meter metric.Meter) dbMetrics {
-		operations, _ := meter.Int64Counter("db_operations_total")
-		duration, _ := meter.Float64Histogram("db_operation_duration_seconds",
-			metric.WithExplicitBucketBoundaries(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
-		commitOutcome, _ := meter.Int64Counter("db_commit_outcomes_total")
-		return dbMetrics{
-			operations:    operations,
-			duration:      duration,
-			commitOutcome: commitOutcome,
-		}
-	})
+	meter := otel.GetMeterProvider().Meter(dbScopeName)
+	operations, _ := meter.Int64Counter("db_operations_total")
+	duration, _ := meter.Float64Histogram("db_operation_duration_seconds",
+		metric.WithExplicitBucketBoundaries(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
+	commitOutcome, _ := meter.Int64Counter("db_commit_outcomes_total")
+	return dbMetrics{
+		operations:    operations,
+		duration:      duration,
+		commitOutcome: commitOutcome,
+	}
 }
 
 type Kind uint8

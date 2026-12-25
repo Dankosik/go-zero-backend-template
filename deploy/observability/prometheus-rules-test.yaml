@@ -15,11 +15,11 @@ tests:
         values: '0+2x10'
       - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="403", error_type="forbidden"}'
         values: '0+2x10'
-      - series: 'rpc_server_calls_total{job="invitations-rpc", instance="r1", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="OK", access_reason="allowed"}'
+      - series: 'rpc_server_call_duration_seconds_count{job="invitations-rpc", instance="r1", rpc_system_name="grpc", rpc_method="invitations.v1.InvitationsService/Create", rpc_status_code="OK"}'
         values: '0+5x10'
-      - series: 'rpc_server_calls_total{job="invitations-rpc", instance="r1", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="PermissionDenied", access_reason="action_denied"}'
+      - series: 'rpc_server_call_duration_seconds_count{job="invitations-rpc", instance="r1", rpc_system_name="grpc", rpc_method="invitations.v1.InvitationsService/Create", rpc_status_code="PERMISSION_DENIED"}'
         values: '0+1x10'
-      - series: 'rpc_client_calls_total{job="portal", instance="p1", rpc_peer="invitations", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="PermissionDenied", rpc_outcome="denied"}'
+      - series: 'rpc_client_call_duration_seconds_count{job="portal", instance="p1", rpc_system_name="grpc", rpc_peer="invitations", rpc_method="invitations.v1.InvitationsService/Create", rpc_status_code="PERMISSION_DENIED", error_type="PERMISSION_DENIED"}'
         values: '0+1x10'
       - series: 'db_operations_total{job="invitations", instance="a1", db_phase="write", db_outcome="ok", db_cause="none"}'
         values: '0+10x10'
@@ -234,11 +234,11 @@ tests:
   - name: rpc_overload_and_client_dependency_failure_fire_and_resolve
     interval: 1m
     input_series:
-      - series: 'rpc_server_calls_total{job="invitations-rpc", instance="r1", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="ResourceExhausted"}'
+      - series: 'rpc_server_call_duration_seconds_count{job="invitations-rpc", instance="r1", rpc_system_name="grpc", rpc_method="invitations.v1.InvitationsService/Create", rpc_status_code="RESOURCE_EXHAUSTED"}'
         values: '0 0 2 4 4 4 4 4 4 4 4 4 4'
-      - series: 'rpc_server_calls_total{job="invitations-rpc", instance="r1", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="Unavailable", access_reason="source_timeout"}'
+      - series: 'auth_source_errors_total{job="invitations-rpc", instance="r1", access_reason="source_timeout"}'
         values: '0 0 1 2 2 2 2 2 2 2 2 2 2'
-      - series: 'rpc_client_calls_total{job="portal", instance="p1", rpc_peer="invitations", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="DeadlineExceeded", rpc_outcome="timeout"}'
+      - series: 'rpc_client_call_duration_seconds_count{job="portal", instance="p1", rpc_system_name="grpc", rpc_peer="invitations", rpc_method="invitations.v1.InvitationsService/Create", rpc_status_code="DEADLINE_EXCEEDED", error_type="DEADLINE_EXCEEDED"}'
         values: '0 0 2 3 3 3 3 3 3 3 3 3 3'
     alert_rule_test:
       - eval_time: 3m
@@ -246,13 +246,12 @@ tests:
         exp_alerts:
           - exp_labels:
               job: invitations-rpc
-              rpc_service: invitations.v1.InvitationsService
-              rpc_method: Create
+              rpc_method: invitations.v1.InvitationsService/Create
               signal_class: capacity
               tuning_required: product
             exp_annotations:
               summary: "RPC admission overload in invitations-rpc invitations.v1.InvitationsService/Create"
-              description: "invitations-rpc rejected unary RPC calls with ResourceExhausted (concurrency limit reached before handler entry, write-outcome=uncommitted), distinct from PermissionDenied and Unavailable. Tune threshold and for-duration to your product traffic."
+              description: "invitations-rpc rejected unary RPC calls on invitations.v1.InvitationsService/Create with RESOURCE_EXHAUSTED (concurrency limit reached before handler entry, write-outcome=uncommitted), distinct from PERMISSION_DENIED and UNAVAILABLE. Tune threshold and for-duration to your product traffic."
               runbook_section: "docs/operations/README.md#http-and-rpc-failures"
       - eval_time: 3m
         alertname: BackendAccessSourceUnavailable
@@ -272,12 +271,12 @@ tests:
           - exp_labels:
               job: portal
               rpc_peer: invitations
-              rpc_outcome: timeout
+              rpc_status_code: DEADLINE_EXCEEDED
               signal_class: availability
               tuning_required: product
             exp_annotations:
-              summary: "Outbound RPC failure from portal to invitations (timeout)"
-              description: "Outbound RPC calls from portal to peer invitations reported timeout. Distinguish budget_exhausted (caller had no reserve left before dialing) from timeout/unavailable/overloaded at the peer. Tune threshold and for-duration to your product traffic."
+              summary: "Outbound RPC failure from portal to invitations (DEADLINE_EXCEEDED)"
+              description: "Outbound RPC calls from portal to peer invitations reported DEADLINE_EXCEEDED. Inspect sanitized rpc client logs to distinguish caller budget_exhausted warnings from peer UNAVAILABLE, DEADLINE_EXCEEDED, or RESOURCE_EXHAUSTED responses. Tune threshold and for-duration to your product traffic."
               runbook_section: "docs/operations/README.md#http-and-rpc-failures"
       - eval_time: 11m
         alertname: BackendRPCOverload

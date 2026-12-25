@@ -46,9 +46,11 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 
 	saved, found, err := s.lookupReservation(work, db, conn, actor, req)
 	if err != nil {
+		recordInventoryReserveOutcome(parent, err)
 		return Reservation{}, "", err
 	}
 	if found {
+		idempotency.RecordOutcome(parent, string(ActionReserve), idempotency.OutcomeReplayed)
 		return saved, idempotency.OutcomeReplayed, nil
 	}
 	result, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
@@ -67,9 +69,24 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 		return reserveResult{reservation: res, outcome: idempotency.OutcomeCreated}, true, nil
 	})
 	if err != nil {
+		recordInventoryReserveOutcome(parent, err)
 		return Reservation{}, "", err
 	}
+	idempotency.RecordOutcome(parent, string(ActionReserve), result.outcome)
 	return result.reservation, result.outcome, nil
+}
+
+func recordInventoryReserveOutcome(ctx context.Context, err error) {
+	switch {
+	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+		idempotency.RecordOutcome(ctx, string(ActionReserve), idempotency.OutcomeUnknown)
+	case errors.Is(err, idempotency.ErrMismatch):
+		idempotency.RecordOutcome(ctx, string(ActionReserve), idempotency.OutcomeMismatch)
+	case errors.Is(err, ErrForbidden):
+		idempotency.RecordOutcome(ctx, string(ActionReserve), idempotency.OutcomeDenied)
+	case errors.Is(err, postgres.ErrCommitAborted):
+		idempotency.RecordOutcome(ctx, string(ActionReserve), idempotency.OutcomeAborted)
+	}
 }
 
 func ReserveTx(ctx context.Context, tx pgx.Tx, actor Actor, req ReserveRequest, authorize Authorizer) (Reservation, bool, error) {

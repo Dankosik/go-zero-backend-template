@@ -8,7 +8,6 @@ import (
 
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 )
 
 var errQuery = errors.New("invitation query failed")
@@ -57,25 +56,25 @@ func mapError(ctx context.Context, err error) postgres.Result {
 	}
 }
 
-func OperationOutcome(err error) local.OperationOutcome {
+func OperationOutcome(err error) string {
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return local.OutcomeUnknown
+		return string(idempotency.OutcomeUnknown)
 	case errors.Is(err, idempotency.ErrMismatch):
-		return local.OutcomeMismatch
+		return string(idempotency.OutcomeMismatch)
 	case errors.Is(err, ErrInProgress):
-		return local.OutcomeInProgress
+		return string(idempotency.OutcomeInProgress)
 	case errors.Is(err, ErrReplayDenied), errors.Is(err, ErrForbidden):
-		return local.OutcomeDenied
+		return string(idempotency.OutcomeDenied)
 	case errors.Is(err, postgres.ErrCommitAborted):
-		return local.OutcomeAborted
+		return string(idempotency.OutcomeAborted)
 	case errors.Is(err, ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
-		return local.OutcomeTimeout
+		return "timeout"
 	case errors.Is(err, ErrDependencyUnavailable):
-		return local.OutcomeUnavailable
+		return "unavailable"
 	case errors.Is(err, context.Canceled):
-		return local.OutcomeCanceled
+		return "canceled"
 	default:
-		return local.OutcomeFailed
+		return "failed"
 	}
 }

@@ -98,3 +98,16 @@ func IntSumPoints(t testing.TB, metrics map[string]metricdata.Metrics, name stri
 	}
 	return sum.DataPoints
 }
+
+func HistogramPoints(t testing.TB, metrics map[string]metricdata.Metrics, name string) []metricdata.HistogramDataPoint[float64] {
+	t.Helper()
+	m, ok := metrics[name]
+	if !ok {
+		t.Fatalf("missing float64 histogram metric %s", name)
+	}
+	hist, ok := m.Data.(metricdata.Histogram[float64])
+	if !ok {
+		t.Fatalf("unexpected %s data type %T", name, m.Data)
+	}
+	return hist.DataPoints
+}

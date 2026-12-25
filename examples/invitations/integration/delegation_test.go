@@ -672,8 +672,9 @@ func TestInvitationsDelegation(t *testing.T) {
 				t.Fatalf("replica logs exposed private marker %q", private)
 			}
 		}
-		if !strings.Contains(inv2Logs, `"caller_kind":"delegated"`) || !strings.Contains(inv2Logs, `"access_reason":"replay_denied"`) || !strings.Contains(inv2Logs, `"access_reason":"action_denied"`) || !strings.Contains(inv2Logs, `"access_reason":"resource_denied"`) {
-			t.Fatalf("missing expected access reasons in inv2 logs:\n%s", inv2Logs)
+		requireRPCOutcome(t, inv2Logs, ref, "denied")
+		if !strings.Contains(inv2Logs, `"msg":"rpc"`) || !strings.Contains(inv2Logs, `"code":"PermissionDenied"`) || !strings.Contains(inv2Logs, `"code":"FailedPrecondition"`) || !strings.Contains(inv2Logs, `"code":"Unavailable"`) {
+			t.Fatalf("missing expected RPC outcomes in inv2 logs:\n%s", inv2Logs)
 		}
 	})
 
@@ -782,7 +783,7 @@ func requireRPCOutcome(t *testing.T, logs, ref, outcome string) {
 			Ref     string `json:"op_ref"`
 			Outcome string `json:"op_outcome"`
 		}
-		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "rpc" && ref != "" && event.Ref == ref && event.Outcome == outcome {
+		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "create invitation" && ref != "" && event.Ref == ref && event.Outcome == outcome {
 			return
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
@@ -30,6 +31,7 @@ import (
 	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 type syncLogBuffer struct {
@@ -361,18 +363,34 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	unknownCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+unknownKeyRaw))
 
 	t.Run("receiver_jwks_outage", func(t *testing.T) {
+		reader := oteltest.RecordMetrics(t)
 		t.Cleanup(func() { iss.SetCertsHandler(nil) })
 		iss.Clock.Add(5)
 		iss.SetCertsHandler(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		})
+		logs.Reset()
 		var trailer metadata.MD
 		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&trailer)); status.Code(err) != codes.Unavailable || !peer.Uncommitted(trailer) {
 			t.Fatalf("receiver JWKS outage returned %v trailer=%v, want Unavailable+uncommitted", err, trailer)
 		}
+		var unavailableCount int64
+		for _, dp := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "auth_source_errors_total") {
+			if reason, ok := dp.Attributes.Value(attribute.Key("access.reason")); ok && reason.AsString() == "source_unavailable" {
+				unavailableCount += dp.Value
+			}
+		}
+		if unavailableCount != 1 {
+			t.Fatalf("auth_source_errors_total{access.reason=source_unavailable} = %d, want 1", unavailableCount)
+		}
+		outageLogs := logs.String()
+		if !strings.Contains(outageLogs, `"msg":"delegated authentication"`) || !strings.Contains(outageLogs, `"outcome":"source_unavailable"`) {
+			t.Fatalf("receiver JWKS outage missing delegated source_unavailable log: %s", outageLogs)
+		}
 	})
 
 	t.Run("receiver_jwks_timeout", func(t *testing.T) {
+		reader := oteltest.RecordMetrics(t)
 		t.Cleanup(func() { iss.SetCertsHandler(nil) })
 		iss.Clock.Add(5)
 		iss.SetCertsHandler(func(_ http.ResponseWriter, r *http.Request) {
@@ -386,8 +404,17 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&timeoutTrailer)); status.Code(err) != codes.DeadlineExceeded || !peer.Uncommitted(timeoutTrailer) {
 			t.Fatalf("receiver JWKS timeout returned %v trailer=%v, want DeadlineExceeded+uncommitted", err, timeoutTrailer)
 		}
+		var timeoutCount int64
+		for _, dp := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "auth_source_errors_total") {
+			if reason, ok := dp.Attributes.Value(attribute.Key("access.reason")); ok && reason.AsString() == "source_timeout" {
+				timeoutCount += dp.Value
+			}
+		}
+		if timeoutCount != 1 {
+			t.Fatalf("auth_source_errors_total{access.reason=source_timeout} = %d, want 1", timeoutCount)
+		}
 		timeoutLogs := logs.String()
-		if !strings.Contains(timeoutLogs, `"access_reason":"source_timeout"`) || !strings.Contains(timeoutLogs, `"caller_kind":"delegated"`) {
+		if !strings.Contains(timeoutLogs, `"msg":"delegated authentication"`) || !strings.Contains(timeoutLogs, `"outcome":"source_timeout"`) {
 			t.Fatalf("receiver JWKS timeout missing delegated source_timeout log: %s", timeoutLogs)
 		}
 	})

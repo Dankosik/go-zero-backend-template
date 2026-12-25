@@ -2,6 +2,7 @@ package svc
 
 import (
 	"context"
+	"errors"
 	"time"
 	"uuid"
 
@@ -11,7 +12,6 @@ import (
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
@@ -21,7 +21,7 @@ const (
 	readTimeout          = 450 * time.Millisecond
 	writeTimeout         = 1350 * time.Millisecond
 	commitReserve        = 550 * time.Millisecond
-	WriteReserve         = commitReserve + local.CallerReserve
+	WriteReserve         = commitReserve + correlation.CallerReserve
 )
 
 type Invitations struct {
@@ -114,7 +114,7 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 	}
 	scope := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(CreateInvitation), Key: key}
 	if correlation.OperationRef(parent) == "" {
-		parent = local.WithOperationRef(parent, scope.Ref())
+		parent = correlation.WithOperationRef(parent, scope.Ref())
 	}
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
@@ -130,17 +130,36 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 
 	if saved, found, err := inv.lookup(work, db, conn, actor, scope, email); err != nil || found {
 		if err != nil {
+			recordInvitationOutcome(parent, err)
 			return types.Created{}, "", err
 		}
+		idempotency.RecordOutcome(parent, string(CreateInvitation), idempotency.OutcomeReplayed)
 		return saved, idempotency.OutcomeReplayed, nil
 	}
 	result, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (createResult, bool, error) {
 		return inv.save(ctx, db, tx, actor, scope, email)
 	})
 	if err != nil {
+		recordInvitationOutcome(parent, err)
 		return types.Created{}, "", err
 	}
+	idempotency.RecordOutcome(parent, string(CreateInvitation), result.outcome)
 	return result.created, result.outcome, nil
+}
+
+func recordInvitationOutcome(ctx context.Context, err error) {
+	switch {
+	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+		idempotency.RecordOutcome(ctx, string(CreateInvitation), idempotency.OutcomeUnknown)
+	case errors.Is(err, idempotency.ErrMismatch):
+		idempotency.RecordOutcome(ctx, string(CreateInvitation), idempotency.OutcomeMismatch)
+	case errors.Is(err, ErrInProgress):
+		idempotency.RecordOutcome(ctx, string(CreateInvitation), idempotency.OutcomeInProgress)
+	case errors.Is(err, ErrReplayDenied), errors.Is(err, ErrForbidden):
+		idempotency.RecordOutcome(ctx, string(CreateInvitation), idempotency.OutcomeDenied)
+	case errors.Is(err, postgres.ErrCommitAborted):
+		idempotency.RecordOutcome(ctx, string(CreateInvitation), idempotency.OutcomeAborted)
+	}
 }
 
 func (inv Invitations) save(ctx context.Context, db postgres.Observer, tx pgx.Tx, actor Actor, scope idempotency.Scope, email string) (createResult, bool, error) {

@@ -566,8 +566,8 @@ func TestBookingDelegation(t *testing.T) {
 				t.Fatalf("logs exposed private marker %q", secret)
 			}
 		}
-		if !strings.Contains(rpcLogs, `"caller_kind":"delegated"`) || !strings.Contains(rpcLogs, `"access_reason":"resource_denied"`) {
-			t.Fatalf("missing expected access reasons in booking RPC logs:\n%s", rpcLogs)
+		if !strings.Contains(rpcLogs, `"msg":"rpc"`) || !strings.Contains(rpcLogs, `"code":"PermissionDenied"`) {
+			t.Fatalf("missing expected RPC denial logs in booking RPC logs:\n%s", rpcLogs)
 		}
 	})
 }

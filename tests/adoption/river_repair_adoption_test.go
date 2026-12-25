@@ -37,7 +37,6 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		"recovery",
 		"regfile",
 		"runtime/correlation",
-		"runtime/otelcache",
 		"runtime/strict",
 		"secretfile",
 		"tlsroots",

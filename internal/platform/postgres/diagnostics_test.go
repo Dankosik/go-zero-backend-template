@@ -340,3 +340,34 @@ func TestObservePoolAndOperationMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestObserveIsolatesConsecutiveMeterProviders(t *testing.T) {
+	discardLogs(t)
+	ctx, cfg, _ := testConfig(t)
+	pool, err := postgres.NewPool(ctx, "ledger2", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	for _, outcome := range []string{"ok", "outcome_unknown"} {
+		t.Run(outcome, func(t *testing.T) {
+			reader := oteltest.RecordMetrics(t)
+			postgres.Observe(ctx, pool, postgres.Observation{
+				Message: "ledger postgres",
+				Phase:   "commit",
+				Elapsed: time.Millisecond,
+				Outcome: outcome,
+				Cause:   "none",
+			})
+			points := oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "db_commit_outcomes_total")
+			if len(points) != 1 || points[0].Value != 1 {
+				t.Fatalf("db_commit_outcomes_total = %+v, want single point", points)
+			}
+			got, _ := points[0].Attributes.Value("db.outcome")
+			if got.AsString() != outcome {
+				t.Fatalf("db.outcome = %q, want %q", got.AsString(), outcome)
+			}
+		})
+	}
+}

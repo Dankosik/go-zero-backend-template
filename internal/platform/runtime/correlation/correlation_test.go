@@ -1,8 +1,10 @@
 package correlation_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -137,5 +139,31 @@ func TestStartAttemptChildLinkAndNewRoot(t *testing.T) {
 	}
 	if ended[2].Parent().IsValid() || len(ended[2].Links()) != 0 {
 		t.Fatalf("invalid parent span parent=%+v links=%+v", ended[2].Parent(), ended[2].Links())
+	}
+}
+
+func TestWithOperationRefValidationAndLogging(t *testing.T) {
+	const valid = "0123456789abcdef"
+	const marker = "private-marker-1"
+	var logs bytes.Buffer
+	logger := correlation.NewLogger(&logs)
+	ctx := correlation.WithOperationRef(t.Context(), valid)
+	if got := correlation.OperationRef(ctx); got != valid {
+		t.Fatalf("OperationRef = %q, want %q", got, valid)
+	}
+	logger.InfoContext(ctx, "operation step")
+	if !strings.Contains(logs.String(), `"op_ref":"`+valid+`"`) {
+		t.Fatalf("missing op_ref in log: %s", logs.String())
+	}
+	logs.Reset()
+	for _, invalid := range []string{"", "0123456789abcde", "0123456789abcdef0", "0123456789ABCDEF", marker} {
+		ctx := correlation.WithOperationRef(t.Context(), invalid)
+		if got := correlation.OperationRef(ctx); got != "" {
+			t.Fatalf("accepted invalid ref %q -> %q", invalid, got)
+		}
+		logger.InfoContext(ctx, "ignored step")
+	}
+	if strings.Contains(logs.String(), "op_ref") || strings.Contains(logs.String(), marker) {
+		t.Fatalf("invalid op_ref leaked into logs: %s", logs.String())
 	}
 }

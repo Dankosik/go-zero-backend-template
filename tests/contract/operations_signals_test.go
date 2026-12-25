@@ -28,8 +28,11 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.yaml.in/yaml/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/jobs/jobstest"
 	"example.com/backend/internal/platform/peer"
@@ -303,6 +306,7 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 
 	emitWebMetrics(t)
 	emitRPCMetrics(t)
+	idempotency.RecordOutcome(t.Context(), "invitations.create", idempotency.OutcomeCreated)
 	jobstest.EmitAttemptMetrics(t.Context())
 	stopPool := emitPostgresMetrics(t)
 	defer stopPool()
@@ -374,10 +378,10 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 		"http_server_request_duration_seconds_bucket",
 		"auth_source_errors_total",
 		"idempotency_outcomes_total",
-		"rpc_server_calls_total",
-		"rpc_server_duration_seconds_bucket",
-		"rpc_client_calls_total",
-		"rpc_client_duration_seconds_bucket",
+		"rpc_server_call_duration_seconds_count",
+		"rpc_server_call_duration_seconds_bucket",
+		"rpc_client_call_duration_seconds_count",
+		"rpc_client_call_duration_seconds_bucket",
 		"db_operations_total",
 		"db_operation_duration_seconds_bucket",
 		"db_commit_outcomes_total",
@@ -389,6 +393,14 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 	} {
 		if schema[required] == nil {
 			t.Fatalf("live platform emission did not produce %s", required)
+		}
+	}
+
+	for metricName, labels := range schema {
+		for _, forbidden := range []string{"server_address", "server_port", "network_peer_address", "network_peer_port", "client_address", "client_port"} {
+			if labels[forbidden] {
+				t.Fatalf("live metric %s leaked high-cardinality label %s", metricName, forbidden)
+			}
 		}
 	}
 
@@ -433,8 +445,10 @@ func emitRPCMetrics(t *testing.T) {
 		MaxBytes:      4096,
 		MaxConcurrent: 4,
 	}, func(*grpc.Server) {}, peer.WithUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
-		peer.ObserveAccess(ctx, local.CallerService, local.AccessSourceUnavailable)
-		peer.ObserveOperation(ctx, "0123456789abcdef", local.OutcomeUnknown)
+		if check, ok := req.(*healthpb.HealthCheckRequest); ok && check.GetService() == "fail" {
+			identity.RecordAuthSourceError(ctx, "source_timeout")
+			return nil, status.Error(codes.Unavailable, "unavailable")
+		}
 		return handle(ctx, req)
 	}))
 	if err != nil {
@@ -455,13 +469,18 @@ func emitRPCMetrics(t *testing.T) {
 	}
 	defer conn.Close()
 
-	resp, checkErr := healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+	client := healthpb.NewHealthClient(conn)
+	resp, checkErr := client.Check(t.Context(), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+	_, failErr := client.Check(t.Context(), &healthpb.HealthCheckRequest{Service: "fail"})
 	srv.Stop()
 	if err := <-serveErr; err != nil {
 		t.Fatalf("peer server stopped with error: %v", err)
 	}
 	if checkErr != nil || resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
 		t.Fatalf("rpc health check failed: resp=%v err=%v", resp, checkErr)
+	}
+	if status.Code(failErr) != codes.Unavailable {
+		t.Fatalf("rpc failing health check = %v, want Unavailable", failErr)
 	}
 }
 
