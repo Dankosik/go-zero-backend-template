@@ -456,8 +456,12 @@ func TestConfigCustomAndInvalidTimeouts(t *testing.T) {
 	}
 	defer migPool.Close()
 	migParams := migPool.Config().ConnConfig.RuntimeParams
-	if migParams["lock_timeout"] != "150ms" || migParams["statement_timeout"] != "1500ms" {
-		t.Fatalf("migration params=%v", migParams)
+	wantMigParams := map[string]string{
+		"lock_timeout":      "150ms",
+		"statement_timeout": "1500ms",
+	}
+	if !maps.Equal(migParams, wantMigParams) {
+		t.Fatalf("migration params=%v, want %v", migParams, wantMigParams)
 	}
 
 	for _, tc := range []struct {

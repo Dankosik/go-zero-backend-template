@@ -63,6 +63,13 @@ type writeTimeouts struct {
 	statementMillis int
 }
 
+type poolTimeouts struct {
+	lockMillis      int
+	statementMillis int
+	idleInTxMillis  int
+	write           writeTimeouts
+}
+
 var (
 	ErrConfig         = errors.New("postgres_config")
 	ErrTarget         = errors.New("postgres_target")
@@ -79,6 +86,23 @@ func resolveMillis(val, def, maxVal int) (int, bool) {
 		return 0, false
 	}
 	return val, true
+}
+
+func resolveTimeouts(cfg Config, lockDefault, statementDefault int) (poolTimeouts, error) {
+	lock, lockOK := resolveMillis(cfg.LockTimeoutMillis, lockDefault, maxLockTimeoutMillis)
+	stmt, stmtOK := resolveMillis(cfg.StatementTimeoutMillis, statementDefault, maxStatementTimeoutMillis)
+	idle, idleOK := resolveMillis(cfg.IdleInTxTimeoutMillis, defaultIdleInTxTimeoutMillis, maxIdleInTxTimeoutMillis)
+	writeLock, writeLockOK := resolveMillis(cfg.WriteLockTimeoutMillis, defaultWriteLockTimeoutMs, maxLockTimeoutMillis)
+	writeStmt, writeStmtOK := resolveMillis(cfg.WriteStatementTimeoutMillis, defaultWriteStatementMs, maxStatementTimeoutMillis)
+	if !lockOK || !stmtOK || !idleOK || !writeLockOK || !writeStmtOK {
+		return poolTimeouts{}, ErrConfig
+	}
+	return poolTimeouts{
+		lockMillis:      lock,
+		statementMillis: stmt,
+		idleInTxMillis:  idle,
+		write:           writeTimeouts{lockMillis: writeLock, statementMillis: writeStmt},
+	}, nil
 }
 
 func formatPGMillis(ms int) string {
@@ -184,22 +208,18 @@ func acquireError(ctx, wait context.Context) error {
 }
 
 func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool.Pool, error) {
-	lockMs, ok1 := resolveMillis(cfg.LockTimeoutMillis, defaultLockTimeoutMillis, maxLockTimeoutMillis)
-	stmtMs, ok2 := resolveMillis(cfg.StatementTimeoutMillis, defaultStatementTimeoutMs, maxStatementTimeoutMillis)
-	idleMs, ok3 := resolveMillis(cfg.IdleInTxTimeoutMillis, defaultIdleInTxTimeoutMillis, maxIdleInTxTimeoutMillis)
-	writeLockMs, ok4 := resolveMillis(cfg.WriteLockTimeoutMillis, defaultWriteLockTimeoutMs, maxLockTimeoutMillis)
-	writeStmtMs, ok5 := resolveMillis(cfg.WriteStatementTimeoutMillis, defaultWriteStatementMs, maxStatementTimeoutMillis)
-	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
-		return nil, ErrConfig
+	timeouts, err := resolveTimeouts(cfg, defaultLockTimeoutMillis, defaultStatementTimeoutMs)
+	if err != nil {
+		return nil, err
 	}
 	poolCfg, err := connectionConfig(ctx, owner, login, cfg)
 	if err != nil {
 		return nil, err
 	}
 	params := poolCfg.ConnConfig.RuntimeParams
-	params["lock_timeout"] = formatPGMillis(lockMs)
-	params["statement_timeout"] = formatPGMillis(stmtMs)
-	params["idle_in_transaction_session_timeout"] = formatPGMillis(idleMs)
+	params["lock_timeout"] = formatPGMillis(timeouts.lockMillis)
+	params["statement_timeout"] = formatPGMillis(timeouts.statementMillis)
+	params["idle_in_transaction_session_timeout"] = formatPGMillis(timeouts.idleInTxMillis)
 	var verified atomic.Bool
 	check := checkTarget(owner, login, false)
 	poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
@@ -216,7 +236,7 @@ func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool
 	if err != nil {
 		return nil, err
 	}
-	recordWriteTimeouts(pool, writeTimeouts{lockMillis: writeLockMs, statementMillis: writeStmtMs})
+	recordWriteTimeouts(pool, timeouts.write)
 	return pool, nil
 }
 
@@ -224,21 +244,17 @@ func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.P
 	if cfg.MaxConns != 1 {
 		return nil, ErrConfig
 	}
-	lockMs, ok1 := resolveMillis(cfg.LockTimeoutMillis, defaultMigrationLockMs, maxLockTimeoutMillis)
-	stmtMs, ok2 := resolveMillis(cfg.StatementTimeoutMillis, defaultMigrationStatementMs, maxStatementTimeoutMillis)
-	_, ok3 := resolveMillis(cfg.IdleInTxTimeoutMillis, defaultIdleInTxTimeoutMillis, maxIdleInTxTimeoutMillis)
-	_, ok4 := resolveMillis(cfg.WriteLockTimeoutMillis, defaultWriteLockTimeoutMs, maxLockTimeoutMillis)
-	_, ok5 := resolveMillis(cfg.WriteStatementTimeoutMillis, defaultWriteStatementMs, maxStatementTimeoutMillis)
-	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
-		return nil, ErrConfig
+	timeouts, err := resolveTimeouts(cfg, defaultMigrationLockMs, defaultMigrationStatementMs)
+	if err != nil {
+		return nil, err
 	}
 	pool, err := connectionConfig(ctx, owner, owner+"_migrator", cfg)
 	if err != nil {
 		return nil, err
 	}
 	params := pool.ConnConfig.RuntimeParams
-	params["lock_timeout"] = formatPGMillis(lockMs)
-	params["statement_timeout"] = formatPGMillis(stmtMs)
+	params["lock_timeout"] = formatPGMillis(timeouts.lockMillis)
+	params["statement_timeout"] = formatPGMillis(timeouts.statementMillis)
 	var opened atomic.Bool
 	pool.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
 		if opened.Load() {

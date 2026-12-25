@@ -125,16 +125,11 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 	if err != nil {
 		return api.Created{}, "", err
 	}
-	defer func() {
-		if conn != nil {
-			conn.Release()
-		}
-	}()
+	defer conn.Release()
 
 	start := time.Now()
 	if saved, found, err := inv.lookup(work, conn, actor, scope, email); err != nil || found {
 		conn.Release()
-		conn = nil
 		if err := db.Observe(work, "replay", start, err); err != nil {
 			recordInvitationOutcome(parent, err)
 			return api.Created{}, "", err
@@ -142,9 +137,7 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 		idempotency.RecordOutcome(parent, string(CreateInvitation), idempotency.OutcomeReplayed)
 		return saved, idempotency.OutcomeReplayed, nil
 	}
-	writeConn := conn
-	conn = nil
-	result, err := postgres.Write(op, writeConn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (createResult, bool, error) {
+	result, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (createResult, bool, error) {
 		return inv.save(ctx, db, tx, actor, scope, email)
 	})
 	if err != nil {

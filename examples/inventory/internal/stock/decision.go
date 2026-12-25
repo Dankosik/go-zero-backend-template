@@ -57,25 +57,18 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 	if err != nil {
 		return Decision{}, err
 	}
-	defer func() {
-		if conn != nil {
-			conn.Release()
-		}
-	}()
+	defer conn.Release()
 
 	start := time.Now()
 	saved, found, err := readDecision(work, conn, actor, outcome, req, s.Authorize)
 	if err != nil || found {
 		conn.Release()
-		conn = nil
 		if err := db.Observe(work, "replay", start, err); err != nil {
 			return Decision{}, err
 		}
 		return saved, nil
 	}
-	writeConn := conn
-	conn = nil
-	return postgres.Write(op, writeConn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
+	return postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
 		dec, changed, err := decideTx(ctx, tx, actor, outcome, req, s.Authorize)
 		if err != nil {
 			return Decision{}, false, err

@@ -41,17 +41,12 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 	if err != nil {
 		return Reservation{}, "", err
 	}
-	defer func() {
-		if conn != nil {
-			conn.Release()
-		}
-	}()
+	defer conn.Release()
 
 	start := time.Now()
 	saved, found, err := s.lookupReservation(work, conn, actor, req)
 	if err != nil || found {
 		conn.Release()
-		conn = nil
 		if err := db.Observe(work, "replay", start, err); err != nil {
 			recordInventoryReserveOutcome(parent, err)
 			return Reservation{}, "", err
@@ -59,9 +54,7 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 		idempotency.RecordOutcome(parent, string(ActionReserve), idempotency.OutcomeReplayed)
 		return saved, idempotency.OutcomeReplayed, nil
 	}
-	writeConn := conn
-	conn = nil
-	result, err := postgres.Write(op, writeConn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
+	result, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
 		res, changed, err := ReserveTx(ctx, tx, actor, req, s.Authorize)
 		if err != nil {
 			return reserveResult{}, false, err
