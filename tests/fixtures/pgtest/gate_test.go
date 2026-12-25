@@ -58,6 +58,11 @@ func TestGateHoldReleaseRepeatAndDrop(t *testing.T) {
 	gotCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 	var wg sync.WaitGroup
+	defer func() {
+		gate.Drop()
+		_ = conn.Close()
+		wg.Wait()
+	}()
 	wg.Go(func() {
 		if _, err := conn.Write([]byte("held1")); err != nil {
 			errCh <- err

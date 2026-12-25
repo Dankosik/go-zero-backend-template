@@ -332,10 +332,12 @@ func TestInvitationsCollectorOutage(t *testing.T) {
 		close(release)
 		mu.Lock()
 		closed = true
-		for _, conn := range conns {
+		active := conns
+		conns = nil
+		mu.Unlock()
+		for _, conn := range active {
 			_ = conn.Close()
 		}
-		mu.Unlock()
 		wg.Wait()
 	})
 	t.Log("collector endpoint ready")

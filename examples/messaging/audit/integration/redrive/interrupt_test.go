@@ -149,7 +149,7 @@ func execAdmin(t *testing.T, admin *pgx.Conn, sql string) {
 	check(t, err)
 }
 
-func revokeAuditInsert(t *testing.T, admin *pgx.Conn) func() {
+func revokeAuditInsert(t *testing.T, admin *pgx.Conn) {
 	t.Helper()
 	execAdmin(t, admin, "REVOKE INSERT ON app.audit_entry FROM audit_worker")
 	restore := sync.OnceFunc(func() {
@@ -158,7 +158,6 @@ func revokeAuditInsert(t *testing.T, admin *pgx.Conn) func() {
 		_, _ = admin.Exec(cleanCtx, "GRANT INSERT ON app.audit_entry TO audit_worker")
 	})
 	t.Cleanup(restore)
-	return restore
 }
 
 func TestRedriveInterruption(t *testing.T) {

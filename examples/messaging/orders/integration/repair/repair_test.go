@@ -223,7 +223,11 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	evidence := checkRetryEvidence(t, ctx, db, cfg.JetStream, before, accepted, cancelled)
 	conn, err := pgx.Connect(ctx, c.DSN("orders_worker"))
 	check(t, err)
-	defer conn.Close(ctx)
+	defer func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_ = conn.Close(cleanCtx)
+	}()
 	tx, err := conn.Begin(ctx)
 	check(t, err)
 	check(t, repaircmd.Record(ctx, tx, interrupted, evidence))
@@ -280,7 +284,7 @@ func checkRetryEvidence(t *testing.T, ctx context.Context, db *pgx.Conn, cfg jet
 		t.Run(name, func(t *testing.T) {
 			tx, err := db.Begin(ctx)
 			check(t, err)
-			defer func() { check(t, tx.Rollback(ctx)) }()
+			defer func() { _ = postgres.Rollback(ctx, tx) }()
 			c, err := repair.Lock(ctx, tx, job)
 			check(t, err)
 			if alter != nil {

@@ -317,12 +317,19 @@ func authEvents(t *testing.T, raw string) []authEvent {
 	t.Helper()
 	var events []authEvent
 	for line := range strings.Lines(raw) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
 		var entry struct {
 			Content string `json:"content"`
 			Action  string `json:"action"`
 			Outcome string `json:"outcome"`
 		}
-		if json.Unmarshal([]byte(line), &entry) == nil && entry.Content == "browser authentication" {
+		if err := json.Unmarshal([]byte(trimmed), &entry); err != nil {
+			t.Fatalf("invalid structured log line %q: %v", trimmed, err)
+		}
+		if entry.Content == "browser authentication" {
 			events = append(events, authEvent{Action: entry.Action, Outcome: entry.Outcome})
 		}
 	}

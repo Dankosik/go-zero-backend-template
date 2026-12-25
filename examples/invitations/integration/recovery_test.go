@@ -386,7 +386,7 @@ func (s *dispatchSuite) testSchemaAndAccessGuards(t *testing.T) {
 		t.Fatal("expected enqueue failure without send_by INSERT privilege")
 	}
 	check(t, tx.Rollback(ctx))
-	s.assertSQL(t, "SELECT NOT EXISTS(SELECT FROM app.invitations WHERE id=$1) AND NOT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1)", rollbackID)
+	s.assertSQL(t, "SELECT NOT EXISTS(SELECT FROM app.invitations WHERE id=$1) AND NOT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1) AND NOT EXISTS(TABLE app.river_job)", rollbackID)
 	s.exec(t, "GRANT INSERT (send_by) ON app.mail_deliveries TO invitations_app")
 
 	s.exec(t, "REVOKE UPDATE (provider_message_id) ON app.mail_deliveries FROM invitations_worker")

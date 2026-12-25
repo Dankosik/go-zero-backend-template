@@ -336,17 +336,19 @@ func (s *Server) handleInquiryByID(w http.ResponseWriter, r *http.Request) {
 		&wc.ID, &wc.MerchantRef, &wc.ReservationRef, &wc.AmountMinor, &wc.Currency, &wc.Status, &wc.DeclineCode, &settledAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		s.recordAudit(r.Context(), "status_inquiry", accountID, chargeID, "", "", http.StatusNotFound)
 		if hasAct && act.HoldUntilDisconnect != nil {
+			s.recordAudit(r.Context(), "status_inquiry", accountID, chargeID, "", "", http.StatusNotFound)
 			close(act.HoldUntilDisconnect)
 			<-r.Context().Done()
 			return
 		}
 		if hasAct && act.RawReply != "" {
+			s.recordAudit(r.Context(), "status_inquiry", accountID, chargeID, "", "", http.StatusOK)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, act.RawReply)
 			return
 		}
+		s.recordAudit(r.Context(), "status_inquiry", accountID, chargeID, "", "", http.StatusNotFound)
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"code":"not_found"}`))
 		return
@@ -598,7 +600,7 @@ func finishChargeReply(w http.ResponseWriter, r *http.Request, wc wireCharge, re
 		}
 	}
 	if hasAct && act.DropAfterCommit {
-		panic(http.ErrAbortHandler)
+		providerstub.AbortConn(w)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if replayed {

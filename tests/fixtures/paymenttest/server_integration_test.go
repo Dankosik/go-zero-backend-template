@@ -98,6 +98,10 @@ func TestServerReplayAndInquiryByIDActions(t *testing.T) {
 	srv.QueueCharge("idem-1", paymenttest.ChargeAction{HoldCommittedAttempt: heldAttempt})
 	holdCtx, cancelHold := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
+	defer func() {
+		cancelHold()
+		wg.Wait()
+	}()
 	holdErr := make(chan error, 1)
 	wg.Go(func() {
 		r, err := postCharge(holdCtx, "idem-1", "att-replay-hold")
@@ -112,8 +116,6 @@ func TestServerReplayAndInquiryByIDActions(t *testing.T) {
 			t.Fatalf("HoldCommittedAttempt = %q, want att-replay-hold", gotAttempt)
 		}
 	case <-time.After(3 * time.Second):
-		cancelHold()
-		wg.Wait()
 		t.Fatal("timed out waiting for replay HoldCommittedAttempt")
 	}
 	cancelHold()

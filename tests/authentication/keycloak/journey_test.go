@@ -211,13 +211,13 @@ func TestKeycloak(t *testing.T) {
 	identitytest.Apply(t, pool, sql+"schema.sql", sql+"attempts.sql", "examples/browser-confirm/migrations/00001_browser_confirm.sql")
 
 	cluster := &replicaCluster{}
-	t.Cleanup(cluster.closeAll)
 
 	env := &journeyEnv{pool: pool, cluster: cluster}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", env.serveMux)
 
 	k := start(t, mux)
+	t.Cleanup(cluster.closeAll)
 	env.k = k
 	env.subject = k.provision(t)
 	env.account = uuid.New()

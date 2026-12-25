@@ -72,9 +72,10 @@ func TestLostPublishConfirmation(t *testing.T) {
 	first := jobs.NewRegistry()
 	rehearsal.RegisterExpiry(first, worker)
 	entered := make(chan struct{})
+	signalEntered := sync.OnceFunc(func() { close(entered) })
 	jobs.Register(first, outbox.Queue, 1, &relay.Worker{
 		Authorize: func(ctx context.Context, _ int64, _ outbox.PublishEventV1) error {
-			close(entered)
+			signalEntered()
 			<-ctx.Done()
 			return fmt.Errorf("private-marker: %w", ctx.Err())
 		},

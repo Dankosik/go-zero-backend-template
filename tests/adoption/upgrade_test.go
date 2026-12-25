@@ -228,12 +228,14 @@ func (l *lab) upgrade(t *testing.T) {
 			{"INSERT INTO migrations.goose_db_version(version_id,is_applied) VALUES(4,true)", "DELETE FROM migrations.goose_db_version WHERE version_id=4"},
 			{"ALTER TABLE migrations.goose_db_version RENAME TO missing", "ALTER TABLE migrations.missing RENAME TO goose_db_version"},
 		} {
-			l.psql(t, "notes", change.apply+";")
-			got := expectExit(t, l.releaseJob(t, d), 1)
-			l.psql(t, "notes", change.restore+";")
-			if got != "migration_history" {
-				t.Fatal("corrupt migration prefix did not block release")
-			}
+			func() {
+				l.psql(t, "notes", change.apply+";")
+				defer l.psql(t, "notes", change.restore+";")
+				got := expectExit(t, l.releaseJob(t, d), 1)
+				if got != "migration_history" {
+					t.Fatal("corrupt migration prefix did not block release")
+				}
+			}()
 		}
 		if expectExit(t, l.releaseJob(t, d), 0) != "applied=0" {
 			t.Fatal("restored snapshot did not verify")
@@ -248,12 +250,14 @@ func (l *lab) upgrade(t *testing.T) {
 			{"ALTER TABLE app.note DROP CONSTRAINT note_pkey, ADD PRIMARY KEY (space_id,id,title)", "ALTER TABLE app.note DROP CONSTRAINT note_pkey, ADD PRIMARY KEY (space_id,id)"},
 			{"ALTER TABLE app.edit DROP CONSTRAINT edit_pkey, ADD PRIMARY KEY (space_id,actor,op,note_id)", "ALTER TABLE app.edit DROP CONSTRAINT edit_pkey, ADD PRIMARY KEY (space_id,actor,op)"},
 		} {
-			l.psql(t, "notes", change.apply+";")
-			got := expectExit(t, l.releaseJob(t, d), 1)
-			l.psql(t, "notes", change.restore+";")
-			if got != "migration_postconditions" {
-				t.Fatal("empty Up hid a grant or primary-key change")
-			}
+			func() {
+				l.psql(t, "notes", change.apply+";")
+				defer l.psql(t, "notes", change.restore+";")
+				got := expectExit(t, l.releaseJob(t, d), 1)
+				if got != "migration_postconditions" {
+					t.Fatal("empty Up hid a grant or primary-key change")
+				}
+			}()
 		}
 		if expectExit(t, l.releaseJob(t, d), 0) != "applied=0" {
 			t.Fatal("repaired deployment did not verify")

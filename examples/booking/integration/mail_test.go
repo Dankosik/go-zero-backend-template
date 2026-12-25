@@ -529,7 +529,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	rpcDone := make(chan error, 1)
 	go func() { rpcDone <- rpcServer.Serve(serveCtx) }()
 	t.Cleanup(func() {
-		stopServe()
+		defer stopServe()
 		rpcServer.Stop()
 		if err := <-rpcDone; err != nil {
 			t.Errorf("booking RPC serve: %v", err)

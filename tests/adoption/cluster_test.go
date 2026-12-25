@@ -112,7 +112,10 @@ func docker(t *testing.T, args ...string) string {
 func assertLogsRedacted(t *testing.T, logs string, forbidden ...string) {
 	t.Helper()
 	for _, secret := range forbidden {
-		if secret != "" && strings.Contains(logs, secret) {
+		if secret == "" {
+			t.Fatal("empty forbidden secret in redaction check")
+		}
+		if strings.Contains(logs, secret) {
 			t.Fatal("sensitive value leaked in process logs")
 		}
 	}

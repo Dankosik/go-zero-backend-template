@@ -77,19 +77,18 @@ func barrier(t *testing.T, db *pgx.Conn, table string, commit bool) func() {
 		_, err := db.Exec(ctx, "DROP TRIGGER IF EXISTS hold_insert ON app."+table+"; DROP FUNCTION IF EXISTS app.hold_insert()")
 		return err
 	}
-	t.Cleanup(func() {
+	release := func() {
+		t.Helper()
 		once.Do(func() {
 			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
 			defer cancel()
-			_ = drop(cleanCtx)
-		})
-	})
-	return func() {
-		t.Helper()
-		once.Do(func() {
-			check(t, drop(t.Context()))
+			if err := drop(cleanCtx); err != nil && !t.Failed() {
+				t.Fatal(err)
+			}
 		})
 	}
+	t.Cleanup(release)
+	return release
 }
 
 func blocked(t *testing.T, db *pgx.Conn, login string, commit bool) {

@@ -237,7 +237,11 @@ func startBackground(t *testing.T, ctx context.Context, fn func(context.Context)
 			t.Errorf("background runner exit: %v", err)
 		}
 	})
-	return done, func() error { return runErr }, stopAndWait
+	errFn := func() error {
+		<-done
+		return runErr
+	}
+	return done, errFn, stopAndWait
 }
 
 func awaitSQLOrDone(t *testing.T, ctx context.Context, db *pgx.Conn, done <-chan struct{}, errFn func() error, timeout, interval time.Duration, query string, args ...any) {

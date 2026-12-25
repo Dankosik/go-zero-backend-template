@@ -259,7 +259,11 @@ func (l *lab) startProbe(t *testing.T, name string, opts ...probeOption) string 
 
 func (l *lab) prepareProbe(t *testing.T, name string, opts ...probeOption) string {
 	t.Helper()
-	return l.createProbe(t, name, l.buildProbeSpec(opts...))
+	spec := l.buildProbeSpec(opts...)
+	if len(spec.subtests) > 0 {
+		t.Fatal("withSubtests is only supported by probe()")
+	}
+	return l.createProbe(t, name, spec)
 }
 
 func (l *lab) createProbe(t *testing.T, name string, spec probeSpec) string {

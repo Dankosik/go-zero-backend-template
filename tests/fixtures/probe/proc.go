@@ -51,12 +51,12 @@ func StartProcess(t testing.TB, cfg ProcessConfig, name string, args ...string) 
 		done:   make(chan struct{}),
 	}
 	if cfg.Stdout != nil {
-		cmd.Stdout = cfg.Stdout
+		cmd.Stdout = io.MultiWriter(cfg.Stdout, &p.stdout, &p.output)
 	} else {
 		cmd.Stdout = io.MultiWriter(&p.stdout, &p.output)
 	}
 	if cfg.Stderr != nil {
-		cmd.Stderr = cfg.Stderr
+		cmd.Stderr = io.MultiWriter(cfg.Stderr, &p.stderr, &p.output)
 	} else {
 		cmd.Stderr = io.MultiWriter(&p.stderr, &p.output)
 	}

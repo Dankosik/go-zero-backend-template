@@ -62,7 +62,6 @@ func TestRecoveryCommands(t *testing.T) {
 		defer stop()
 		err := proc.WaitContext(waitCtx)
 		if errors.Is(err, context.DeadlineExceeded) {
-			_ = proc.Stop()
 			t.Fatalf("%s timed out: stdout %q, stderr %q", name, proc.Stdout(), proc.Stderr())
 		}
 		stdout, stderr := proc.Stdout(), proc.Stderr()
@@ -90,6 +89,10 @@ func TestRecoveryCommands(t *testing.T) {
 		release := barrier(t, db, table, commit)
 		return gatedCfg, func(p *probe.Process) {
 			t.Helper()
+			defer func() {
+				gate.Drop()
+				release()
+			}()
 			blocked(t, db, login, commit)
 			gate.Hold()
 			release()
@@ -158,6 +161,7 @@ func TestRecoveryCommands(t *testing.T) {
 	cfg["ApprovalFile"] = config(t, decision)
 	release := barrier(t, orders, "publication_repair", false)
 	invoke("orders-repair", cfg, uncertain, func(p *probe.Process) {
+		t.Cleanup(release)
 		blocked(t, orders, "orders_worker", false)
 		check(t, p.Signal(syscall.SIGTERM))
 	})

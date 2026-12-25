@@ -228,12 +228,13 @@ func testRefreshSurvivesCallerCancellationAfterClaim(t *testing.T) {
 	cookie := f.login(t, a, "device-a")
 	f.provider.Advance(6 * time.Minute)
 	rotated := rotatedPair(t, f.provider)
-	arrived := make(chan struct{}, 1)
+	arrived := make(chan struct{})
+	signalArrived := sync.OnceFunc(func() { close(arrived) })
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	var canceledByBrowser atomic.Bool
 	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
-		arrived <- struct{}{}
+		signalArrived()
 		select {
 		case <-release:
 			_ = json.MarshalWrite(w, rotated)

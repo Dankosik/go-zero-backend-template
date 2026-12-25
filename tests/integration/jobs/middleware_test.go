@@ -1012,13 +1012,14 @@ func (e *middlewareEnv) testJobCancelTx(t *testing.T) {
 	tel := captureAttemptTelemetry(t)
 	runID := e.enqueueMWJob(t, "cancel_running", 5, nil)
 	entered := make(chan struct{})
+	signalEntered := sync.OnceFunc(func() { close(entered) })
 	var causeMu sync.Mutex
 	var gotCause error
 	var runCalls atomic.Int32
 	stopRun := startWorker(t, e.workerPool, &testWorker[mwArgs]{
 		work: func(ctx context.Context, _ *river.Job[mwArgs]) error {
 			runCalls.Add(1)
-			close(entered)
+			signalEntered()
 			<-ctx.Done()
 			causeMu.Lock()
 			gotCause = context.Cause(ctx)
