@@ -504,7 +504,7 @@ func TestBookingDelegation(t *testing.T) {
 			RequestKey: new(uuid.New().String()),
 			Room:       new("R2"),
 		}, grpc.Trailer(&unclassifiedTrailer))
-		if status.Code(unclassifiedErr) != codes.Internal || delegation.Uncommitted(unclassifiedTrailer) {
+		if status.Code(unclassifiedErr) != codes.Internal || peer.Uncommitted(unclassifiedTrailer) {
 			t.Fatalf("unclassified RPC error = %v trailer=%v, want Internal without uncommitted", unclassifiedErr, unclassifiedTrailer)
 		}
 		st, h, body = post(empToken, uuid.New().String(), "R2")
@@ -524,7 +524,7 @@ func TestBookingDelegation(t *testing.T) {
 			RequestKey: new(uuid.New().String()),
 			Room:       new("R2"),
 		}, grpc.Trailer(&commitTrailer))
-		if status.Code(commitErr) != codes.Internal || delegation.Uncommitted(commitTrailer) {
+		if status.Code(commitErr) != codes.Internal || peer.Uncommitted(commitTrailer) {
 			_ = holdTx.Rollback(ctx)
 			t.Fatalf("commit-unknown RPC = %v trailer=%v, want Internal without uncommitted", commitErr, commitTrailer)
 		}

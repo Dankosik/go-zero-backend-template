@@ -619,11 +619,11 @@ func unaryServer(limit int, timeout time.Duration, draining, procDone <-chan str
 		}()
 
 		if isClosed(draining) || isClosed(procDone) {
-			_ = grpc.SetTrailer(ctx, metadata.Pairs("write-outcome", "uncommitted"))
+			MarkUncommitted(ctx)
 			return nil, status.Error(codes.Unavailable, "shutting down")
 		}
 		if !slots.TryBorrow() {
-			_ = grpc.SetTrailer(ctx, metadata.Pairs("write-outcome", "uncommitted"))
+			MarkUncommitted(ctx)
 			return nil, status.Error(codes.ResourceExhausted, "busy")
 		}
 		defer func() { _ = slots.Return() }()

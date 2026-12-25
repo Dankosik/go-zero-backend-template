@@ -85,7 +85,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, poo
 
 func (h *Handler) authorizeStaff(ctx context.Context, required string, extra ...string) (svc.Staff, error) {
 	if h == nil || h.pool == nil {
-		delegation.MarkUncommitted(ctx)
+		peer.MarkUncommitted(ctx)
 		return svc.Staff{}, status.Error(codes.Unavailable, "unavailable")
 	}
 	d, ok := delegation.Caller(ctx)
@@ -181,11 +181,11 @@ func rpcError(ctx context.Context, err error) error {
 		return status.Error(codes.Canceled, "canceled")
 	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
 		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceTimeout)
-		delegation.MarkUncommitted(ctx)
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case kind == postgres.Unavailable || kind == postgres.Target || aborted:
 		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceUnavailable)
-		delegation.MarkUncommitted(ctx)
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	default:
 		return status.Error(codes.Internal, "internal")

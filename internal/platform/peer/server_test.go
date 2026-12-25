@@ -150,8 +150,7 @@ func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
 			if status.Code(err) != want {
 				t.Errorf("got %v, want %s", err, want)
 			}
-			gotUncommitted := len(stream.trailer.Get("write-outcome")) == 1 && stream.trailer.Get("write-outcome")[0] == "uncommitted"
-			if gotUncommitted != wantUncommitted {
+			if gotUncommitted := Uncommitted(stream.trailer); gotUncommitted != wantUncommitted {
 				t.Errorf("%s uncommitted trailer = %t, want %t (trailer=%v)", want, gotUncommitted, wantUncommitted, stream.trailer)
 			}
 		}
@@ -160,7 +159,7 @@ func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
 		if err := <-result; status.Code(err) != codes.DeadlineExceeded {
 			t.Errorf("got %v for late reply", err)
 		}
-		if len(lateStream.trailer.Get("write-outcome")) != 0 {
+		if Uncommitted(lateStream.trailer) {
 			t.Errorf("late handler expiry unexpectedly set uncommitted trailer: %v", lateStream.trailer)
 		}
 		check(t.Context(), codes.OK, false)
@@ -823,14 +822,14 @@ func TestServerDrainPreservesInFlightAndRefusesNew(t *testing.T) {
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("new RPC during drain = %v, want Unavailable", err)
 	}
-	if vals := trailer.Get("write-outcome"); len(vals) != 1 || vals[0] != "uncommitted" {
+	if !Uncommitted(trailer) {
 		t.Fatalf("drain refusal trailer = %v, want write-outcome=uncommitted", trailer)
 	}
 	var healthTrailer metadata.MD
 	if _, err := healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{}, grpc.Trailer(&healthTrailer)); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Health/Check during drain = %v, want Unavailable", err)
 	}
-	if vals := healthTrailer.Get("write-outcome"); len(vals) != 1 || vals[0] != "uncommitted" {
+	if !Uncommitted(healthTrailer) {
 		t.Fatalf("Health/Check drain trailer = %v, want write-outcome=uncommitted", healthTrailer)
 	}
 	if probeCalls.Load() != beforeDrainProbes {
@@ -1190,7 +1189,7 @@ func TestServerMaxConcurrentStreamsAndOverload(t *testing.T) {
 		t.Fatal("first RPC did not enter handler")
 	}
 	var trailer metadata.MD
-	if err := conn.Invoke(t.Context(), workRunFullMethod, &healthpb.HealthCheckRequest{}, new(healthpb.HealthCheckResponse), grpc.Trailer(&trailer)); status.Code(err) != codes.ResourceExhausted || !strings.Contains(strings.Join(trailer.Get("write-outcome"), ","), "uncommitted") {
+	if err := conn.Invoke(t.Context(), workRunFullMethod, &healthpb.HealthCheckRequest{}, new(healthpb.HealthCheckResponse), grpc.Trailer(&trailer)); status.Code(err) != codes.ResourceExhausted || !Uncommitted(trailer) {
 		t.Fatalf("second concurrent RPC = (%v, %v), want ResourceExhausted + uncommitted", err, trailer)
 	}
 	unblock()

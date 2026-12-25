@@ -18,7 +18,6 @@ import (
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
-	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
@@ -55,7 +54,7 @@ func TestCommitFailureTrailer(t *testing.T) {
 			stream := new(commitStream)
 			ctx := grpc.NewContextWithServerTransportStream(t.Context(), stream)
 			err := rpcError(ctx, tc.err)
-			if status.Code(err) != tc.code || delegation.Uncommitted(stream.trailer) != tc.uncommitted {
+			if status.Code(err) != tc.code || peer.Uncommitted(stream.trailer) != tc.uncommitted {
 				t.Fatalf("got %v and trailer %v, want %s, uncommitted=%t", err, stream.trailer, tc.code, tc.uncommitted)
 			}
 		})
@@ -67,7 +66,7 @@ func TestCanceledCallerBeforeCommit(t *testing.T) {
 	ctx, cancel := context.WithCancel(grpc.NewContextWithServerTransportStream(t.Context(), stream))
 	cancel()
 	err := rpcError(ctx, errors.Join(postgres.ErrCommitAborted, context.Canceled))
-	if status.Code(err) != codes.Canceled || delegation.Uncommitted(stream.trailer) {
+	if status.Code(err) != codes.Canceled || peer.Uncommitted(stream.trailer) {
 		t.Fatalf("caller cancellation got %v and trailer %v", err, stream.trailer)
 	}
 }
@@ -169,7 +168,7 @@ func TestRPCErrorSourceAccessObservation(t *testing.T) {
 			stub.setErr(tc.err)
 			var trailer metadata.MD
 			_, err := client.CreateInvitation(t.Context(), &invitationsv1.CreateInvitationRequest{}, grpc.Trailer(&trailer))
-			if status.Code(err) != tc.wantCode || delegation.Uncommitted(trailer) != tc.uncommitted {
+			if status.Code(err) != tc.wantCode || peer.Uncommitted(trailer) != tc.uncommitted {
 				t.Fatalf("CreateInvitation = (%v, trailer=%v), want code=%s uncommitted=%t", err, trailer, tc.wantCode, tc.uncommitted)
 			}
 			gotKind := spanAttr("access.caller_kind")

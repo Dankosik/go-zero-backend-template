@@ -163,11 +163,11 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 				return nil, status.Error(codes.Canceled, "canceled")
 			case errors.Is(err, context.DeadlineExceeded):
 				peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceTimeout)
-				MarkUncommitted(ctx)
+				peer.MarkUncommitted(ctx)
 				return nil, status.Error(codes.DeadlineExceeded, "deadline exceeded")
 			case errors.Is(err, identity.ErrUnavailable):
 				peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceUnavailable)
-				MarkUncommitted(ctx)
+				peer.MarkUncommitted(ctx)
 				return nil, status.Error(codes.Unavailable, "unavailable")
 			default:
 				peer.ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)

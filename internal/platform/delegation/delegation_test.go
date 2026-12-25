@@ -317,7 +317,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		})
 		var trailer metadata.MD
-		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&trailer)); status.Code(err) != codes.Unavailable || !delegation.Uncommitted(trailer) {
+		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&trailer)); status.Code(err) != codes.Unavailable || !peer.Uncommitted(trailer) {
 			t.Fatalf("receiver JWKS outage returned %v trailer=%v, want Unavailable+uncommitted", err, trailer)
 		}
 	})
@@ -333,7 +333,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		})
 		logs.Reset()
 		var timeoutTrailer metadata.MD
-		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&timeoutTrailer)); status.Code(err) != codes.DeadlineExceeded || !delegation.Uncommitted(timeoutTrailer) {
+		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&timeoutTrailer)); status.Code(err) != codes.DeadlineExceeded || !peer.Uncommitted(timeoutTrailer) {
 			t.Fatalf("receiver JWKS timeout returned %v trailer=%v, want DeadlineExceeded+uncommitted", err, timeoutTrailer)
 		}
 		timeoutLogs := logs.String()

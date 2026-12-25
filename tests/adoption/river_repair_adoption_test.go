@@ -35,6 +35,7 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		"postgres",
 		"providerhttp",
 		"recovery",
+		"regfile",
 		"runtime/correlation",
 		"runtime/otelcache",
 		"runtime/safelog",

@@ -5,15 +5,16 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
-	"io"
-	"os"
 	"slices"
 	"time"
 
 	"google.golang.org/grpc/credentials"
 
 	"example.com/backend/internal/platform/endpoint"
+	"example.com/backend/internal/platform/regfile"
 )
+
+const maxTLSFileBytes int64 = 4 << 20
 
 type TLS struct {
 	CAFile   string `json:"CAFile" yaml:"CAFile"`
@@ -96,22 +97,22 @@ func (f TLS) credentials(peers []string, usage x509.ExtKeyUsage) (credentials.Tr
 	if f.CAFile == "system" {
 		return nil, errors.New("RPC requires an explicit CA file")
 	}
-	ca, err := readRegularFile(f.CAFile)
+	ca, err := regfile.Read(f.CAFile, maxTLSFileBytes)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("RPC requires mounted TLS files")
 	}
 	now := time.Now()
 	roots := trustBundle(ca, now)
 	if roots == nil {
 		return nil, errors.New("invalid RPC trust bundle")
 	}
-	certPEM, err := readRegularFile(f.CertFile)
+	certPEM, err := regfile.Read(f.CertFile, maxTLSFileBytes)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("RPC requires mounted TLS files")
 	}
-	keyPEM, err := readRegularFile(f.KeyFile)
+	keyPEM, err := regfile.Read(f.KeyFile, maxTLSFileBytes)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("RPC requires mounted TLS files")
 	}
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil || pair.Leaf == nil {
@@ -140,28 +141,4 @@ func (f TLS) credentials(peers []string, usage x509.ExtKeyUsage) (credentials.Tr
 		cfg.RootCAs = roots
 	}
 	return credentials.NewTLS(cfg), nil
-}
-
-func readRegularFile(path string) ([]byte, error) {
-	if path == "" {
-		return nil, errors.New("RPC requires mounted TLS files")
-	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("RPC requires mounted TLS files")
-	}
-	file, err := os.Open(path) //nolint:gosec // G304: operator-configured RPC TLS file path
-	if err != nil {
-		return nil, errors.New("RPC requires mounted TLS files")
-	}
-	defer func() { _ = file.Close() }()
-	info, err = file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("RPC requires mounted TLS files")
-	}
-	data, err := io.ReadAll(io.LimitReader(file, info.Size()+1))
-	if err != nil || int64(len(data)) != info.Size() {
-		return nil, errors.New("cannot read RPC TLS file")
-	}
-	return data, nil
 }

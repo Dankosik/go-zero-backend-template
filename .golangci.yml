@@ -353,6 +353,9 @@ linters:
           - revive
         path: (_test\.go$|^tests/)
         text: (argument-limit|function-result-limit|confusing-results|unexported-return)
+      - linters:
+          - contextcheck
+        text: 'ParseTraceparent` should pass the context parameter'
 formatters:
   enable:
     - gci

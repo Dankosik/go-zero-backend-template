@@ -542,7 +542,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		Room:       new("R3"),
 	}, grpc.Trailer(&trailer))
 	stopShort()
-	if status.Code(shortErr) != codes.DeadlineExceeded || !delegation.Uncommitted(trailer) {
+	if status.Code(shortErr) != codes.DeadlineExceeded || !peer.Uncommitted(trailer) {
 		t.Fatalf("short caller deadline returned %v, want uncommitted DeadlineExceeded", shortErr)
 	}
 

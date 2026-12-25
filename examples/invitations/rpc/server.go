@@ -67,7 +67,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv
 
 func (h *Handler) authorize(ctx context.Context, action svc.Action) (svc.Actor, error) {
 	if h == nil || !strict.ValidUUID(h.teamID) || h.inv.DB == nil {
-		delegation.MarkUncommitted(ctx)
+		peer.MarkUncommitted(ctx)
 		return svc.Actor{}, status.Error(codes.Unavailable, "unavailable")
 	}
 	d, ok := delegation.Caller(ctx)
@@ -165,13 +165,13 @@ func rpcError(ctx context.Context, err error) error {
 		if errors.Is(err, svc.ErrSourceTimeout) {
 			peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceTimeout)
 		}
-		delegation.MarkUncommitted(ctx)
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case errors.Is(err, svc.ErrDependencyUnavailable), aborted:
 		if errors.Is(err, svc.ErrSourceUnavailable) {
 			peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceUnavailable)
 		}
-		delegation.MarkUncommitted(ctx)
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	default:
 		return status.Error(codes.Internal, "internal")
