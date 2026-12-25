@@ -33,6 +33,41 @@ const (
 	JobStateMissing = "missing"
 )
 
+type paymentStatus string
+
+const (
+	statusPending             paymentStatus = "pending"
+	statusRetryable           paymentStatus = "retryable"
+	statusDispatching         paymentStatus = "dispatching"
+	statusReconciling         paymentStatus = "reconciling"
+	statusUncertain           paymentStatus = "uncertain"
+	statusProcessing          paymentStatus = "processing"
+	statusSucceeded           paymentStatus = "succeeded"
+	statusDeclined            paymentStatus = "declined"
+	statusNeedsReconciliation paymentStatus = "needs_reconciliation"
+)
+
+func (s paymentStatus) isPreDispatch() bool {
+	return s == statusPending || s == statusRetryable
+}
+
+func (s paymentStatus) isUncertain() bool {
+	switch s {
+	case statusDispatching, statusReconciling, statusUncertain, statusNeedsReconciliation:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s paymentStatus) isPostDispatch() bool {
+	return s.isUncertain() || s == statusProcessing
+}
+
+func (s paymentStatus) isTerminal() bool {
+	return s == statusSucceeded || s == statusDeclined
+}
+
 type Approval struct {
 	ID                    string `json:"decision_id"`
 	PaymentID             string `json:"payment_id"`
@@ -91,7 +126,7 @@ func (a Approval) validateInspect() error {
 }
 
 func (a Approval) validateRequeueInquiry() error {
-	if !isPostDispatchStatus(a.ExpectedStatus) ||
+	if !paymentStatus(a.ExpectedStatus).isPostDispatch() ||
 		a.ExpectedDispatchCount < 1 || !requeueableJobState(rivertype.JobState(a.ExpectedJobState)) || a.Budget <= 0 ||
 		a.RiskAcknowledged || a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
 		return ErrDenied
@@ -100,7 +135,7 @@ func (a Approval) validateRequeueInquiry() error {
 }
 
 func (a Approval) validateRetryPreDispatch() error {
-	if (a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable") ||
+	if !paymentStatus(a.ExpectedStatus).isPreDispatch() ||
 		!requeueableJobState(rivertype.JobState(a.ExpectedJobState)) || a.Budget <= 0 ||
 		a.RiskAcknowledged || a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
 		return ErrDenied
@@ -109,7 +144,8 @@ func (a Approval) validateRetryPreDispatch() error {
 }
 
 func (a Approval) validateConfirmSucceeded() error {
-	if (!isPostDispatchStatus(a.ExpectedStatus) && a.ExpectedStatus != "succeeded") ||
+	status := paymentStatus(a.ExpectedStatus)
+	if (!status.isPostDispatch() && status != statusSucceeded) ||
 		a.ExpectedDispatchCount < 1 || !nonRunningJobState(a.ExpectedJobState) ||
 		!provider.ValidNameForOutcome(a.ProviderName) || !strict.CleanBounded(a.ProviderChargeID, provider.MaxProviderChargeIDBytes) ||
 		(!a.RequireProviderCheck && strings.TrimSpace(a.EvidenceRef) == "") ||
@@ -120,13 +156,14 @@ func (a Approval) validateConfirmSucceeded() error {
 }
 
 func (a Approval) validateConfirmDeclined() error {
-	if (!isPostDispatchStatus(a.ExpectedStatus) && a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable" && a.ExpectedStatus != "declined") ||
+	status := paymentStatus(a.ExpectedStatus)
+	if (!status.isPostDispatch() && !status.isPreDispatch() && status != statusDeclined) ||
 		!nonRunningJobState(a.ExpectedJobState) ||
 		!strict.CleanBounded(a.DeclineCode, provider.MaxDeclineCodeBytes) || a.Budget != 0 {
 		return ErrDenied
 	}
 	if a.RequireProviderCheck {
-		if (a.ExpectedStatus == "pending" || a.ExpectedStatus == "retryable") ||
+		if status.isPreDispatch() ||
 			!provider.ValidNameForOutcome(a.ProviderName) || !strict.CleanBounded(a.ProviderChargeID, provider.MaxProviderChargeIDBytes) {
 			return ErrDenied
 		}
@@ -142,15 +179,6 @@ func (a Approval) validateConfirmDeclined() error {
 		return ErrDenied
 	}
 	return nil
-}
-
-func isPostDispatchStatus(s string) bool {
-	switch s {
-	case "uncertain", "processing", "dispatching", "reconciling", "needs_reconciliation":
-		return true
-	default:
-		return false
-	}
 }
 
 func requeueableJobState(s rivertype.JobState) bool {

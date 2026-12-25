@@ -113,6 +113,63 @@ func TestPressureRequestChecksFreshnessIndependently(t *testing.T) {
 	if g.observe(now, current, "").Limit == 0 || g.Allow() || g.PermitCommit() {
 		t.Fatal("stalled sampler left a live permit")
 	}
+	if g.status.Reason != "stale" {
+		t.Fatalf("stale permit left reason %q, want %q", g.status.Reason, "stale")
+	}
+}
+
+func TestPressureFaultPreservesLastKnownGoodBaseline(t *testing.T) {
+	t.Run("database_fault_preserves_wal_baseline", func(t *testing.T) {
+		now := time.Now().Add(-10 * time.Millisecond)
+		g, current := newFixture(now)
+		if state := g.observe(now, current, ""); state.Limit == 0 {
+			t.Fatalf("expected open gate on baseline, got %+v", state)
+		}
+
+		now = now.Add(time.Millisecond)
+		faulted := g.observe(now, sample{SampledAt: now}, "database")
+		if faulted.Reason != "database" || faulted.Limit != 0 || faulted.ProbeErrors != 1 {
+			t.Fatalf("unexpected fault state: %+v", faulted)
+		}
+		if faulted.LSNBytes != current.LSNBytes || faulted.FreeBytes != current.FreeBytes {
+			t.Fatalf("fault overwrote baseline sample: %+v", faulted.sample)
+		}
+
+		now = now.Add(time.Millisecond)
+		next := current
+		next.ObservedAt = now
+		next.SampledAt = now
+		next.LSNBytes += g.policy.WALMarginBytes
+		recovered := g.observe(now, next, "")
+		if recovered.Reason != "wal" || recovered.Limit != 0 {
+			t.Fatalf("WAL surge across database fault was missed: %+v", recovered)
+		}
+	})
+
+	t.Run("probe_fault_preserves_disk_baseline", func(t *testing.T) {
+		now := time.Now().Add(-10 * time.Millisecond)
+		g, current := newFixture(now)
+		current.FreeBytes = 15000
+		if state := g.observe(now, current, ""); state.Limit == 0 {
+			t.Fatalf("expected open gate on baseline, got %+v", state)
+		}
+
+		now = now.Add(time.Millisecond)
+		faulted := g.observe(now, sample{SampledAt: now}, "probe")
+		if faulted.Reason != "probe" || faulted.Limit != 0 {
+			t.Fatalf("unexpected probe fault state: %+v", faulted)
+		}
+
+		now = now.Add(time.Millisecond)
+		next := current
+		next.ObservedAt = now
+		next.SampledAt = now
+		next.FreeBytes -= g.policy.MarginBytes
+		recovered := g.observe(now, next, "")
+		if recovered.Reason != "disk" || recovered.Limit != 0 {
+			t.Fatalf("disk loss across probe fault was missed: %+v", recovered)
+		}
+	})
 }
 
 func TestPressureOptionalProbeStillBoundsConcurrentMisses(t *testing.T) {

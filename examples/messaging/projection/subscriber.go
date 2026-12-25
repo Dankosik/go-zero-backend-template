@@ -14,7 +14,20 @@ import (
 	"example.com/backend/internal/platform/inbox/consume"
 )
 
+func validConsumer(consumer js.Consumer) bool {
+	if consumer == nil {
+		return false
+	}
+	info := consumer.CachedInfo()
+	return info != nil && info.Config.MaxDeliver >= 1 &&
+		info.Config.MaxRequestMaxBytes > 0 && info.Config.MaxRequestExpires > 0
+}
+
 func (s *Store) Run(ctx context.Context, consumer js.Consumer, logical, generation string) error {
+	if s == nil || s.pool == nil || s.inserter == nil || !validConsumer(consumer) ||
+		!inbox.ValidSubscriptionName(logical) || !inbox.ValidSubscriptionName(generation) {
+		return inbox.ErrConfig
+	}
 	subscriber, err := inbox.NewSubscriber(ctx, s.pool)
 	if err != nil {
 		return err
@@ -30,12 +43,18 @@ func (s *Store) Run(ctx context.Context, consumer js.Consumer, logical, generati
 }
 
 func (s *Store) repairLoop(ctx context.Context, logical string) error {
+	return repairLoopWith(ctx, func(work context.Context) (bool, error) {
+		return s.Repair(work, logical)
+	})
+}
+
+func repairLoopWith(ctx context.Context, repair func(context.Context) (bool, error)) error {
 	for ctx.Err() == nil {
 		work, cancel := context.WithTimeout(ctx, inbox.HandlerBudget)
-		progress, err := s.Repair(work, logical)
+		progress, err := repair(work)
 		cancel()
 		if err != nil {
-			if ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, inbox.ErrUncertain)) {
+			if shutdownRepairError(ctx, err) {
 				return nil
 			}
 			if !retryRepair(err) {
@@ -52,6 +71,17 @@ func (s *Store) repairLoop(ctx context.Context, logical string) error {
 		}
 	}
 	return nil
+}
+
+func shutdownRepairError(ctx context.Context, err error) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	if errors.Is(err, ctx.Err()) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, inbox.ErrUncertain) || errors.Is(err, pgconn.ErrConnClosed) {
+		return true
+	}
+	pg, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && pg.Code == pgerrcode.QueryCanceled
 }
 
 func retryRepair(err error) bool {

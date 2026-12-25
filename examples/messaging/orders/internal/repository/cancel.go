@@ -278,9 +278,6 @@ func authorizeSavedDraft(ctx context.Context, db idempotency.RowQuerier, req Can
 
 func mapCancelCommit(err error) postgres.Result {
 	_, cause := postgres.Classify(context.Background(), err)
-	if errors.Is(err, postgres.ErrCommitUnknown) {
-		return postgres.Result{Outcome: "outcome_unknown", Cause: cause, Err: errors.Join(ErrUnknown, err)}
-	}
 	if errors.Is(err, postgres.ErrCommitAborted) {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return postgres.Result{Outcome: "aborted", Cause: cause, Err: err}

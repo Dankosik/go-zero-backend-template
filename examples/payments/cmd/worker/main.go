@@ -23,17 +23,22 @@ type Config struct {
 }
 
 func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
+	settleWait, ok := payworker.ParseDispatchConfig(cfg.DispatchSettleWaitMillis, cfg.MaxDispatchAttempts)
+	if !ok {
+		return jobs.ErrConfig
+	}
 	client, err := httpprovider.New(cfg.Provider)
 	if err != nil {
 		return err
 	}
 	defer client.CloseIdleConnections()
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := payworker.CheckAccess(startup, pool); err != nil {
-		return err
+	err = payworker.CheckAccess(startup, pool)
+	if err == nil {
+		err = payworker.CheckFactAccess(startup, pool)
 	}
-	if err := payworker.CheckFactAccess(startup, pool); err != nil {
+	cancel()
+	if err != nil {
 		return err
 	}
 	r := jobs.NewRegistry()
@@ -43,7 +48,7 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 		Provider:            client,
 		OnSettledTx:         payworker.RecordFactTx,
 		CallTimeout:         client.Timeout(),
-		DispatchSettleWait:  time.Duration(cfg.DispatchSettleWaitMillis) * time.Millisecond,
+		DispatchSettleWait:  settleWait,
 		MaxDispatchAttempts: cfg.MaxDispatchAttempts,
 	})
 	return jobs.Run(ctx, pool, r)

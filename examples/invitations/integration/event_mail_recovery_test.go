@@ -86,7 +86,7 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 	t.Run("pending_to_accepted_and_job_cleanup_race", func(t *testing.T) {
 		eventID := uuid.NewV7()
 		invID := uuid.NewV7().String()
-		msg, err := producer.Created(eventID.String(), invID, time.Now().UTC())
+		msg, err := contract.EncodeCreated(eventID.String(), invID, time.Now().UTC())
 		check(t, err)
 		d := inbox.Delivery{
 			LogicalConsumer: mailsub.LogicalConsumer, Stream: contract.Stream, Generation: "g1", Sequence: 1, Message: msg,
@@ -158,7 +158,7 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 	t.Run("concurrent_delivery_between_inbox_and_mail_read", func(t *testing.T) {
 		eventID := uuid.NewV7()
 		invID := uuid.NewV7().String()
-		msg, err := producer.Created(eventID.String(), invID, time.Now().UTC())
+		msg, err := contract.EncodeCreated(eventID.String(), invID, time.Now().UTC())
 		check(t, err)
 		d := inbox.Delivery{
 			LogicalConsumer: mailsub.LogicalConsumer, Stream: contract.Stream, Generation: "g1", Sequence: 2, Message: msg,
@@ -197,7 +197,7 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 		check(t, err)
 
 		eventID := uuid.NewV7()
-		msg, err := producer.Created(eventID.String(), invID, time.Now().UTC())
+		msg, err := contract.EncodeCreated(eventID.String(), invID, time.Now().UTC())
 		check(t, err)
 		d := inbox.Delivery{
 			LogicalConsumer: mailsub.LogicalConsumer, Stream: contract.Stream, Generation: "g1", Sequence: 3, Message: msg, Final: true,
@@ -592,7 +592,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 
 	check(t, inbox.Process(ctx, mailWorkerPool, deliv2, applyFn))
 	dupEvt2 := uuid.NewV7()
-	dupMsg2, err := producer.Created(dupEvt2.String(), inv2, time.Now().UTC().Add(time.Minute))
+	dupMsg2, err := contract.EncodeCreated(dupEvt2.String(), inv2, time.Now().UTC().Add(time.Minute))
 	check(t, err)
 	check(t, inbox.Transact(ctx, mailWorkerPool, func(tx pgx.Tx) error {
 		return inbox.CaptureTx(ctx, tx, inbox.Delivery{

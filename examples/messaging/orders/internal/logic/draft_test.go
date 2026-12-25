@@ -41,27 +41,41 @@ func (c *catalog) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) 
 	}, nil
 }
 
+func startCatalog(t *testing.T, stub *catalog) (*grpc.ClientConn, func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	catalogv1.RegisterCatalogServiceServer(server, stub)
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Serve(listener)
+	}()
+	stopServer := func() {
+		server.Stop()
+		if err := <-done; err != nil {
+			t.Errorf("catalog server exit: %v", err)
+		}
+	}
+	caller := rpcclient.Caller{ListenOn: "127.0.0.1:8080", MaxBytes: 4096, TimeoutMillis: 1800}
+	conn, err := rpcclient.ConnectLocal("catalog", caller, rpcclient.Target{Target: listener.Addr().String(), TimeoutMillis: 400})
+	if err != nil {
+		stopServer()
+		t.Fatal(err)
+	}
+	return conn, func() {
+		_ = conn.Close()
+		stopServer()
+	}
+}
+
 func TestCatalogBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		listener, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
 		budgets := make(chan time.Duration, 2)
-		server := grpc.NewServer()
-		catalogv1.RegisterCatalogServiceServer(server, &catalog{budgets: budgets})
-		go func() {
-			if err := server.Serve(listener); err != nil {
-				t.Error(err)
-			}
-		}()
-		defer server.Stop()
-		caller := rpcclient.Caller{ListenOn: "127.0.0.1:8080", MaxBytes: 4096, TimeoutMillis: 1800}
-		conn, err := rpcclient.ConnectLocal("catalog", caller, rpcclient.Target{Target: listener.Addr().String(), TimeoutMillis: 400})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
+		conn, stop := startCatalog(t, &catalog{budgets: budgets})
+		defer stop()
 		d := Drafts{Catalog: catalogv1.NewCatalogServiceClient(conn)}
 		intent := repository.Intent{ProductID: "product", AmountMinor: 100, Currency: "USD", OfferRevision: 7}
 		for _, tc := range []struct {
@@ -103,26 +117,9 @@ func TestCatalogBudget(t *testing.T) {
 }
 
 func TestCatalogOfferClassification(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	stub := &catalog{}
-	server := grpc.NewServer()
-	catalogv1.RegisterCatalogServiceServer(server, stub)
-	go func() {
-		if err := server.Serve(listener); err != nil {
-			t.Error(err)
-		}
-	}()
-	defer server.Stop()
-
-	caller := rpcclient.Caller{ListenOn: "127.0.0.1:8080", MaxBytes: 4096, TimeoutMillis: 1800}
-	conn, err := rpcclient.ConnectLocal("catalog", caller, rpcclient.Target{Target: listener.Addr().String(), TimeoutMillis: 400})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn, stop := startCatalog(t, stub)
+	defer stop()
 
 	d := Drafts{Catalog: catalogv1.NewCatalogServiceClient(conn)}
 	intent := repository.Intent{ProductID: "product", AmountMinor: 100, Currency: "USD", OfferRevision: 7}

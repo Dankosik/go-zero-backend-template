@@ -86,10 +86,12 @@ func TestHandlersRejectUnauthorizedAndBadKeysBeforeBodyRead(t *testing.T) {
 		{"get_nil_authenticator", nilAuth, "/v1/reservations/" + id},
 		{"get_invalid_actor", invalidActor, "/v1/reservations/" + id},
 	} {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
-		w := httptest.NewRecorder()
-		tc.serve(w, req)
-		expectProblem(t, w, http.StatusUnauthorized, "unauthorized")
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
+			w := httptest.NewRecorder()
+			tc.serve(w, req)
+			expectProblem(t, w, http.StatusUnauthorized, "unauthorized")
+		})
 	}
 
 	actor := stock.Actor{TenantID: uuid.NewV7(), PrincipalID: uuid.NewV7()}

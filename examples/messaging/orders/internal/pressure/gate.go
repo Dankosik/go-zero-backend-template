@@ -118,6 +118,7 @@ func (g *Gate) permit() bool {
 	if g.status.Limit > 0 && g.policy.FreshMS > 0 {
 		now := time.Now()
 		if !g.status.fresh(now, g.policy.FreshMS) {
+			g.status.Reason = "stale"
 			g.status.Limit, g.status.Remaining = 0, 0
 			g.closedAt = now
 		}
@@ -130,6 +131,13 @@ func (g *Gate) observe(now time.Time, next sample, fault string) status {
 	defer g.mu.Unlock()
 	s, p := &g.status, g.policy
 	if s.Reason == "stopped" {
+		return *s
+	}
+	if fault != "" {
+		s.Reason = fault
+		s.ProbeErrors++
+		s.Limit, s.Remaining = 0, 0
+		g.closedAt = now
 		return *s
 	}
 	prev := s.sample
@@ -145,9 +153,6 @@ func (g *Gate) observe(now time.Time, next sample, fault string) status {
 	age := max(s.OldestMS, s.OverdueMS)
 	diskRoom, walRoom := s.FreeBytes-p.ReserveBytes, p.MaxWALBytes-s.WALBytes
 	switch {
-	case fault != "":
-		s.Reason = fault
-		s.ProbeErrors++
 	case !s.fresh(now, p.FreshMS):
 		s.Reason = "stale"
 		s.ProbeErrors++

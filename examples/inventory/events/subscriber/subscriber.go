@@ -137,10 +137,7 @@ func Decode(msg event.Message) (event.Identity, Outcome, error) {
 	evidence := pb.GetEvidenceSource()
 	switch pb.GetStatus() {
 	case v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_SUCCEEDED:
-		if !isProviderEvidence(evidence) ||
-			!strict.CleanBounded(pb.GetProviderName(), maxProviderNameOutcomeBytes) ||
-			!strict.CleanBounded(pb.GetProviderChargeId(), maxProviderChargeIDBytes) ||
-			pb.GetDeclineCode() != "" {
+		if !isProviderEvidence(evidence) || !validProviderProof(&pb) || pb.GetDeclineCode() != "" {
 			return event.Identity{}, Outcome{}, inbox.ErrInvalid
 		}
 		out.Outcome = stock.OutcomeConfirmed
@@ -151,7 +148,7 @@ func Decode(msg event.Message) (event.Identity, Outcome, error) {
 		}
 		switch {
 		case isProviderEvidence(evidence):
-			if !strict.CleanBounded(pb.GetProviderName(), maxProviderNameOutcomeBytes) || !strict.CleanBounded(pb.GetProviderChargeId(), maxProviderChargeIDBytes) {
+			if !validProviderProof(&pb) {
 				return event.Identity{}, Outcome{}, inbox.ErrInvalid
 			}
 			out.Reason = stock.ReasonPaymentDeclined
@@ -286,4 +283,9 @@ func CheckStockAccess(ctx context.Context, pool *pgxpool.Pool) error {
 
 func isProviderEvidence(s string) bool {
 	return s == "provider_direct" || s == "provider_inquiry" || s == "operator_verified"
+}
+
+func validProviderProof(pb *v1.PaymentOutcome) bool {
+	return strict.CleanBounded(pb.GetProviderName(), maxProviderNameOutcomeBytes) &&
+		strict.CleanBounded(pb.GetProviderChargeId(), maxProviderChargeIDBytes)
 }

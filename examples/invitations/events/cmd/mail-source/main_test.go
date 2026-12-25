@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"example.com/backend/internal/platform/peer"
 )
@@ -23,6 +24,10 @@ func TestFailureCauseRedactsAndMaps(t *testing.T) {
 		{peer.ErrServe, peer.ErrServe.Error()},
 		{context.Canceled, "startup_canceled"},
 		{context.DeadlineExceeded, "startup_timeout"},
+		{errors.Join(errPostgres, context.Canceled), "startup_canceled"},
+		{errors.Join(errPostgres, context.DeadlineExceeded), "startup_timeout"},
+		{errors.Join(errStartup, context.Canceled), "startup_canceled"},
+		{errors.Join(errStartup, context.DeadlineExceeded), "startup_timeout"},
 		{secret, "unexpected_error"},
 	} {
 		got := failureCause(errors.Join(tc.err, secret))
@@ -35,6 +40,18 @@ func TestFailureCauseRedactsAndMaps(t *testing.T) {
 	err := run(missing)
 	if !errors.Is(err, errConfig) || failureCause(err) != "configuration_invalid" || strings.Contains(err.Error(), missing) {
 		t.Fatalf("run(missing) = %v, want redacted errConfig", err)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := runWithContext(canceled, "source.yaml"); !errors.Is(err, errPostgres) || !errors.Is(err, context.Canceled) || failureCause(err) != "startup_canceled" {
+		t.Fatalf("runWithContext(canceled) = %v (cause=%q), want errPostgres + context.Canceled -> startup_canceled", err, failureCause(err))
+	}
+
+	expired, stopExpired := context.WithDeadline(t.Context(), time.Unix(0, 0))
+	defer stopExpired()
+	if err := runWithContext(expired, "source.yaml"); !errors.Is(err, errPostgres) || !errors.Is(err, context.DeadlineExceeded) || failureCause(err) != "startup_timeout" {
+		t.Fatalf("runWithContext(expired) = %v (cause=%q), want errPostgres + context.DeadlineExceeded -> startup_timeout", err, failureCause(err))
 	}
 }
 

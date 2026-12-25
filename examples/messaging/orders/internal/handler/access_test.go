@@ -15,6 +15,49 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/handler"
 )
 
+func mountBuyer(t *testing.T, buyer handler.Buyer) http.HandlerFunc {
+	t.Helper()
+	server, err := rest.NewServer(rest.RestConf{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.Register(server, nil, 4096, func(*http.Request) handler.Buyer { return buyer })
+	router, err := rest.NewServerless(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return router.Serve
+}
+
+func checkProblem(t *testing.T, w *httptest.ResponseRecorder, wantStatus int, wantCode string) {
+	t.Helper()
+	var p struct {
+		Code string `json:"code"`
+	}
+	if w.Code != wantStatus || w.Header().Get("Content-Type") != "application/problem+json" ||
+		json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != wantCode {
+		t.Fatalf("got %d %s, want %d %s", w.Code, w.Body.String(), wantStatus, wantCode)
+	}
+}
+
+func postValidationCase(t *testing.T, serve http.HandlerFunc, path string, keys []string, ctype, body string, unread bool, wantStatus int, wantCode string) {
+	t.Helper()
+	reader := strings.NewReader(body)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, reader)
+	if ctype != "" {
+		r.Header.Set("Content-Type", ctype)
+	}
+	for _, k := range keys {
+		r.Header.Add("Idempotency-Key", k)
+	}
+	w := httptest.NewRecorder()
+	serve(w, r)
+	checkProblem(t, w, wantStatus, wantCode)
+	if unread && reader.Len() != len(body) {
+		t.Fatal("rejected request read body")
+	}
+}
+
 func TestDraftRequiresBuyerScope(t *testing.T) {
 	for _, tc := range []struct {
 		buyer  handler.Buyer
@@ -24,17 +67,9 @@ func TestDraftRequiresBuyerScope(t *testing.T) {
 		{handler.Buyer{TenantID: uuid.New(), CanOrder: func(uuid.UUID) bool { return true }}, http.StatusUnauthorized},
 		{handler.Buyer{TenantID: uuid.New(), PrincipalID: uuid.New()}, http.StatusForbidden},
 	} {
-		server, err := rest.NewServer(rest.RestConf{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		handler.Register(server, nil, 4096, func(*http.Request) handler.Buyer { return tc.buyer })
-		router, err := rest.NewServerless(server)
-		if err != nil {
-			t.Fatal(err)
-		}
+		serve := mountBuyer(t, tc.buyer)
 		w := httptest.NewRecorder()
-		router.Serve(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/drafts", nil))
+		serve(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/drafts", nil))
 		if w.Code != tc.status {
 			t.Errorf("status %d, want %d", w.Code, tc.status)
 		}
@@ -50,15 +85,7 @@ func TestCreateDraftValidation(t *testing.T) {
 		PrincipalID: uuid.MustParse("20000000-0000-4000-8000-000000000009"),
 		CanOrder:    func(id uuid.UUID) bool { return id.String() == productID },
 	}
-	server, err := rest.NewServer(rest.RestConf{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler.Register(server, nil, 4096, func(*http.Request) handler.Buyer { return validBuyer })
-	router, err := rest.NewServerless(server)
-	if err != nil {
-		t.Fatal(err)
-	}
+	serve := mountBuyer(t, validBuyer)
 	for _, tc := range []struct {
 		name   string
 		keys   []string
@@ -191,24 +218,7 @@ func TestCreateDraftValidation(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reader := strings.NewReader(tc.body)
-			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/drafts", reader)
-			r.Header.Set("Content-Type", tc.ctype)
-			for _, k := range tc.keys {
-				r.Header.Add("Idempotency-Key", k)
-			}
-			w := httptest.NewRecorder()
-			router.Serve(w, r)
-			var p struct {
-				Code string `json:"code"`
-			}
-			if w.Code != tc.status || w.Header().Get("Content-Type") != "application/problem+json" ||
-				json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.code {
-				t.Fatalf("got %d %s, want %d %s", w.Code, w.Body.String(), tc.status, tc.code)
-			}
-			if tc.unread && reader.Len() != len(tc.body) {
-				t.Fatal("rejected request read body")
-			}
+			postValidationCase(t, serve, "/v1/drafts", tc.keys, tc.ctype, tc.body, tc.unread, tc.status, tc.code)
 		})
 	}
 }
@@ -221,28 +231,6 @@ func TestCancelAccessAndValidation(t *testing.T) {
 		TenantID:    uuid.MustParse("10000000-0000-4000-8000-000000000001"),
 		PrincipalID: uuid.MustParse("20000000-0000-4000-8000-000000000009"),
 		CanOrder:    func(uuid.UUID) bool { return true },
-	}
-	serve := func(buyer handler.Buyer) http.HandlerFunc {
-		server, err := rest.NewServer(rest.RestConf{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		handler.Register(server, nil, 4096, func(*http.Request) handler.Buyer { return buyer })
-		router, err := rest.NewServerless(server)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return router.Serve
-	}
-	checkProblem := func(t *testing.T, w *httptest.ResponseRecorder, wantStatus int, wantCode string) {
-		t.Helper()
-		var p struct {
-			Code string `json:"code"`
-		}
-		if w.Code != wantStatus || w.Header().Get("Content-Type") != "application/problem+json" ||
-			json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != wantCode {
-			t.Fatalf("got %d %s, want %d %s", w.Code, w.Body.String(), wantStatus, wantCode)
-		}
 	}
 	for _, tc := range []struct {
 		name   string
@@ -433,20 +421,7 @@ func TestCancelAccessAndValidation(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reader := strings.NewReader(tc.body)
-			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.path, reader)
-			if tc.ctype != "" {
-				r.Header.Set("Content-Type", tc.ctype)
-			}
-			for _, k := range tc.keys {
-				r.Header.Add("Idempotency-Key", k)
-			}
-			w := httptest.NewRecorder()
-			serve(tc.buyer)(w, r)
-			checkProblem(t, w, tc.status, tc.code)
-			if tc.unread && reader.Len() != len(tc.body) {
-				t.Fatal("rejected request read body")
-			}
+			postValidationCase(t, mountBuyer(t, tc.buyer), tc.path, tc.keys, tc.ctype, tc.body, tc.unread, tc.status, tc.code)
 		})
 	}
 }

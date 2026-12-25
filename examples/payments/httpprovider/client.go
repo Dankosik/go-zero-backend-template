@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -34,6 +35,7 @@ const (
 	minTimeoutMillis         = 100
 	maxTimeoutMillis         = 7000
 	maxBaseURLLen            = 360
+	maxDurationMillis        = math.MaxInt64 / int64(time.Millisecond)
 )
 
 var accountPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -104,22 +106,20 @@ func New(cfg Config) (*Client, error) {
 	if cfg.MaxWorkers != 0 && (cfg.MaxWorkers < 1 || cfg.MaxWorkers > maxWorkersLimit) {
 		return nil, jobs.ErrConfig
 	}
-	if cfg.IdempotencyWindowMillis < 0 || cfg.LookupLagGraceMillis < 0 {
+	idemWindow, ok := parseOptionalMillis(cfg.IdempotencyWindowMillis, defaultIdempotencyWindow)
+	if !ok {
+		return nil, jobs.ErrConfig
+	}
+	if cfg.DisableIdempotency {
+		idemWindow = 0
+	}
+	lagGrace, ok := parseOptionalMillis(cfg.LookupLagGraceMillis, defaultLookupLagGrace)
+	if !ok {
 		return nil, jobs.ErrConfig
 	}
 	apiKey, err := secretfile.Read(cfg.APIKeyFile)
 	if err != nil || !strict.CleanText(apiKey) {
 		return nil, jobs.ErrConfig
-	}
-	idemWindow := defaultIdempotencyWindow
-	if cfg.DisableIdempotency {
-		idemWindow = 0
-	} else if cfg.IdempotencyWindowMillis > 0 {
-		idemWindow = time.Duration(cfg.IdempotencyWindowMillis) * time.Millisecond
-	}
-	lagGrace := defaultLookupLagGrace
-	if cfg.LookupLagGraceMillis > 0 {
-		lagGrace = time.Duration(cfg.LookupLagGraceMillis) * time.Millisecond
 	}
 	timeout := cfg.Timeout()
 	httpClient, err := providerhttp.NewClient(providerhttp.ClientConfig{
@@ -140,6 +140,16 @@ func New(cfg Config) (*Client, error) {
 		lookupLagGrace:    lagGrace,
 		http:              httpClient,
 	}, nil
+}
+
+func parseOptionalMillis(raw int64, fallback time.Duration) (time.Duration, bool) {
+	if raw < 0 || raw > maxDurationMillis {
+		return 0, false
+	}
+	if raw == 0 {
+		return fallback, true
+	}
+	return time.Duration(raw) * time.Millisecond, true
 }
 
 func (c *Client) Timeout() time.Duration {
@@ -178,14 +188,13 @@ type chargePayload struct {
 }
 
 type wireCharge struct {
-	ID             string `json:"id"`
-	MerchantRef    string `json:"merchant_ref"`
-	ReservationRef string `json:"reservation_ref"`
-	AmountMinor    int64  `json:"amount_minor"`
-	Currency       string `json:"currency"`
-	Status         string `json:"status"`
-	DeclineCode    string `json:"decline_code"`
-	SettledAt      string `json:"settled_at"`
+	ID          string `json:"id"`
+	MerchantRef string `json:"merchant_ref"`
+	AmountMinor int64  `json:"amount_minor"`
+	Currency    string `json:"currency"`
+	Status      string `json:"status"`
+	DeclineCode string `json:"decline_code"`
+	SettledAt   string `json:"settled_at"`
 }
 
 type listChargesResponse struct {

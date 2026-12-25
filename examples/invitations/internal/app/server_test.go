@@ -82,3 +82,21 @@ func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 		t.Fatalf("invalid telemetry config was not rejected before opening PostgreSQL: %v", err)
 	}
 }
+
+func TestLoadConfigRejectsDuplicateFlag(t *testing.T) {
+	const cfgPath = "../../cmd/api/invitations.yaml"
+	if _, err := app.LoadConfig([]string{"-f", cfgPath}); err != nil {
+		t.Fatalf("LoadConfig valid yaml = %v", err)
+	}
+	for _, args := range [][]string{
+		nil,
+		{"-f", ""},
+		{"-f", "   "},
+		{"-f", cfgPath, "-f", cfgPath},
+		{"-f", cfgPath, "extra"},
+	} {
+		if _, err := app.LoadConfig(args); !errors.Is(err, app.ErrConfig) {
+			t.Fatalf("LoadConfig(%v) = %v, want app.ErrConfig", args, err)
+		}
+	}
+}

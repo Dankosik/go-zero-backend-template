@@ -60,10 +60,11 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 	}
 	defer conn.Release()
 
-	if saved, found, err := s.lookupDecision(work, db, conn, actor, outcome, req); err != nil || found {
-		if err != nil {
-			return Decision{}, err
-		}
+	saved, found, err := s.lookupDecision(work, db, conn, actor, outcome, req)
+	if err != nil {
+		return Decision{}, err
+	}
+	if found {
 		return saved, nil
 	}
 	return postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
@@ -143,16 +144,14 @@ func decideTx(ctx context.Context, tx pgx.Tx, actor Actor, outcome Outcome, req 
 func (s Store) lookupDecision(ctx context.Context, db postgres.Observer, conn *pgxpool.Conn, actor Actor, outcome Outcome, req DecisionRequest) (Decision, bool, error) {
 	start := time.Now()
 	saved, found, err := readDecision(ctx, conn, actor, outcome, req, s.Authorize)
-	if err != nil {
-		conn.Release()
-		return Decision{}, false, db.Observe(ctx, "replay", start, err)
+	if err == nil && !found {
+		return Decision{}, false, nil
 	}
-	if found {
-		conn.Release()
-		_ = db.Observe(ctx, "replay", start, nil)
-		return saved, true, nil
+	conn.Release()
+	if err := db.Observe(ctx, "replay", start, err); err != nil {
+		return Decision{}, false, err
 	}
-	return Decision{}, false, nil
+	return saved, true, nil
 }
 
 func lookupDecisionByKey(ctx context.Context, db idempotency.RowQuerier, actor Actor, outcome Outcome, action Action, req DecisionRequest, authorize Authorizer) (Decision, bool, error) {

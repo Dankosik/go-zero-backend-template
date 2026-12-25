@@ -71,6 +71,9 @@ type Store struct {
 }
 
 func New(pool *pgxpool.Pool) (*Store, error) {
+	if pool == nil {
+		return nil, inbox.ErrConfig
+	}
 	client, err := enqueue.NewInserter()
 	if err != nil {
 		return nil, err

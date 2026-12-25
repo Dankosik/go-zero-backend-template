@@ -2,6 +2,7 @@ package expiryworker
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -13,12 +14,47 @@ import (
 
 func Main(register func(river.Worker[expiry.DraftExpiryCheck]) *jobs.Registry) {
 	jobs.Main("orders", "examples/messaging/orders/etc/orders-jobs.yaml", func(ctx context.Context, pool *pgxpool.Pool) error {
-		worker := &Worker{Pool: pool}
-		startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		if err := worker.CheckPermissions(startup); err != nil {
-			return jobs.ErrAccess
-		}
-		return jobs.Run(ctx, pool, register(worker))
+		return run(ctx, pool, register)
 	})
+}
+
+func run(ctx context.Context, pool *pgxpool.Pool, register func(river.Worker[expiry.DraftExpiryCheck]) *jobs.Registry) error {
+	if register == nil || pool == nil {
+		return jobs.ErrRegistry
+	}
+	worker := &Worker{Pool: pool}
+	return runWith(
+		ctx,
+		worker.CheckPermissions,
+		func(sctx context.Context) error { return jobs.CheckWorkerAccess(sctx, pool) },
+		func(rctx context.Context) error { return jobs.Run(rctx, pool, register(worker)) },
+	)
+}
+
+func runWith(
+	ctx context.Context,
+	checkPermissions func(context.Context) error,
+	checkWorkerAccess func(context.Context) error,
+	runJobs func(context.Context) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	err := checkPermissions(startup)
+	if err == nil {
+		err = checkWorkerAccess(startup)
+	}
+	startupErr := startup.Err()
+	cancel()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(startupErr, context.DeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		return jobs.ErrAccess
+	}
+	return runJobs(ctx)
 }

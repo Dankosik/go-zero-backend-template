@@ -38,6 +38,10 @@ func prepareSagaPayment(_ context.Context, _ pgx.Tx, p payworker.Payment) (paywo
 }
 
 func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
+	settleWait, ok := payworker.ParseDispatchConfig(cfg.DispatchSettleWaitMillis, cfg.MaxDispatchAttempts)
+	if !ok {
+		return jobs.ErrConfig
+	}
 	client, err := httpprovider.New(cfg.Provider)
 	if err != nil {
 		return err
@@ -65,7 +69,7 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 		PrepareTx:           prepareSagaPayment,
 		OnSettledTx:         onSettled,
 		CallTimeout:         client.Timeout(),
-		DispatchSettleWait:  time.Duration(cfg.DispatchSettleWaitMillis) * time.Millisecond,
+		DispatchSettleWait:  settleWait,
 		MaxDispatchAttempts: cfg.MaxDispatchAttempts,
 	})
 	return jobs.Run(ctx, pool, r)
