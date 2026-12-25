@@ -67,10 +67,9 @@ func (o Options) Main() {
 		}
 		return
 	}
-	if len(os.Args) == 2 && os.Args[1] == "--check" {
-		data, err := io.ReadAll(os.Stdin)
-		if _, ok := validateUp(data); err != nil || !ok {
-			fmt.Fprintln(os.Stderr, "migration_sources")
+	if len(os.Args) >= 2 && os.Args[1] == "--check" {
+		if err := checkInputs(os.Stdin, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
@@ -264,4 +263,27 @@ func migrationFiles(dir string) (files fstest.MapFS, sources []Source, err error
 		previous = version
 	}
 	return files, sources, nil
+}
+
+func checkInputs(stdin io.Reader, paths []string) error {
+	if len(paths) == 0 {
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			return errSources
+		}
+		if _, ok := validateUp(data); !ok {
+			return errSources
+		}
+		return nil
+	}
+	for _, path := range paths {
+		data, err := os.ReadFile(path) //nolint:gosec // G304: caller-supplied migration file path
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, errSources)
+		}
+		if _, ok := validateUp(data); !ok {
+			return fmt.Errorf("%s: %w", path, errSources)
+		}
+	}
+	return nil
 }
