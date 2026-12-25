@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	grpcpeer "google.golang.org/grpc/peer"
+	"google.golang.org/grpc/resolver/dns"
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/rpc/gen/ratesv1"
@@ -198,6 +199,7 @@ func TestPeerAddressChange(t *testing.T) {
 	}
 	server, before := routeResponder(t, old, dir)
 	_, after := routeResponder(t, replacement, dir)
+	dns.SetMinResolutionInterval(50 * time.Millisecond)
 	ipv6 := routeDNS(t)
 	caller := rpcclient.Caller{ListenOn: address(t), TimeoutMillis: 2000, MaxBytes: 4096}
 	p := rpcclient.Target{Target: net.JoinHostPort(ratesRoute, port), TimeoutMillis: 1000}
