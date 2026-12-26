@@ -14,9 +14,10 @@ func CheckEventsMode(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 func checkMode(ctx context.Context, pool *pgxpool.Pool, mode string) error {
-	return jobs.CheckAccess(ctx, pool, `SELECT (SELECT mode FROM app.settlement_mode) = $1
+	return jobs.CheckAccess(ctx, pool, `SELECT count(*) = 1 AND count(*) FILTER (WHERE mode = $1) = 1
 		AND NOT has_any_column_privilege('app.settlement_mode', 'INSERT,UPDATE')
-		AND NOT has_table_privilege('app.settlement_mode', 'DELETE,TRUNCATE')`, mode)
+		AND NOT has_table_privilege('app.settlement_mode', 'DELETE,TRUNCATE')
+		FROM app.settlement_mode`, mode)
 }
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
