@@ -103,11 +103,14 @@ func New(pool *pgxpool.Pool) (*Service, error) {
 	return &Service{Pool: pool, Inserter: inserter}, nil
 }
 
-func (s *Service) db() postgres.Observer {
-	return postgres.Observer{
-		Pool:     s.Pool,
-		Message:  "payments postgres",
-		MapError: mapPaymentError,
+func (s *Service) db() postgres.Operation {
+	return postgres.Operation{
+		Pool:                 s.Pool,
+		Message:              "payments postgres",
+		MapError:             mapPaymentError,
+		AcquireTimeout:       acquireTimeout,
+		SlowAcquireThreshold: slowAcquireThreshold,
+		CommitReserve:        commitReserve,
 	}
 }
 
@@ -162,35 +165,23 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	}
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	work, stop := postgres.WorkContext(op, commitReserve)
-	defer stop()
-
 	db := s.db()
-	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return AcceptedPayment{}, "", err
-	}
-	defer conn.Release()
-
-	lookupStart := time.Now()
-	if saved, err := idempotency.Lookup(work, conn, scope); err == nil {
-		replayed, err := s.replay(work, conn, actor, saved, req)
-		if err := db.ReleaseAndObserveReplay(work, conn, lookupStart, err); err != nil {
-			recordPaymentOutcome(parent, err)
-			return AcceptedPayment{}, "", err
+	lookup := func(ctx context.Context, conn *pgx.Conn) (startResult, bool, error) {
+		saved, err := idempotency.Lookup(ctx, conn, scope)
+		if errors.Is(err, pgx.ErrNoRows) {
+			if req.OrderID == "" {
+				return startResult{}, false, ErrInvalid
+			}
+			return startResult{}, false, nil
 		}
-		idempotency.RecordOutcome(parent, OperationStartPayment, idempotency.OutcomeReplayed)
-		return replayed, idempotency.OutcomeReplayed, nil
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		conn.Release()
-		return AcceptedPayment{}, "", db.Observe(work, "lookup", lookupStart, err)
+		if err != nil {
+			return startResult{}, false, err
+		}
+		replayed, err := s.replay(ctx, conn, actor, saved, req)
+		return startResult{accepted: replayed, outcome: idempotency.OutcomeReplayed}, true, err
 	}
-
-	if req.OrderID == "" {
-		return AcceptedPayment{}, "", ErrInvalid
-	}
-	res, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (startResult, bool, error) {
-		return s.startPaymentTx(ctx, db, tx, actor, scope, req)
+	res, err := db.Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (startResult, bool, error) {
+		return s.startPaymentTx(ctx, db.Observer, tx, actor, scope, req)
 	})
 	if err != nil {
 		recordPaymentOutcome(parent, err)
@@ -274,32 +265,20 @@ func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID stri
 	}
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
-	db := s.db()
-	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return PaymentView{}, err
-	}
-	defer conn.Release()
-	var (
-		v        PaymentView
-		dbStatus string
-	)
-	v.PaymentID = paymentID
-	start := time.Now()
-	err = conn.QueryRow(ctx, `SELECT reservation_id::text, COALESCE(order_id::text, ''), amount_minor, currency, status,
+	return s.db().Read(ctx, "read", func(conn *pgx.Conn) (PaymentView, error) {
+		v := PaymentView{PaymentID: paymentID}
+		var dbStatus string
+		err := conn.QueryRow(ctx, `SELECT reservation_id::text, COALESCE(order_id::text, ''), amount_minor, currency, status,
 			COALESCE(decline_code, ''), created_at, finalized_at
 		FROM app.payments
 		WHERE payment_id = $1 AND tenant_id = $2 AND principal_id = $3`,
-		paymentID, actor.TenantID, actor.PrincipalID).Scan(
-		&v.ReservationID, &v.OrderID, &v.AmountMinor, &v.Currency, &dbStatus,
-		&v.DeclineCode, &v.CreatedAt, &v.FinalizedAt,
-	)
-	conn.Release()
-	if err := db.Observe(ctx, "read", start, err); err != nil {
-		return PaymentView{}, err
-	}
-	v.Status = publicStatus(dbStatus)
-	return v, nil
+			paymentID, actor.TenantID, actor.PrincipalID).Scan(
+			&v.ReservationID, &v.OrderID, &v.AmountMinor, &v.Currency, &dbStatus,
+			&v.DeclineCode, &v.CreatedAt, &v.FinalizedAt,
+		)
+		v.Status = publicStatus(dbStatus)
+		return v, err
+	})
 }
 
 func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, req StartRequest) (AcceptedPayment, error) {

@@ -38,6 +38,79 @@ type writeConn interface {
 	Release()
 }
 
+// Operation runs short requests on the observer's pool. The caller supplies
+// the operation deadline. AcquireTimeout must be positive. A zero
+// SlowAcquireThreshold observes every checkout. CommitReserve only applies
+// to writes and leaves the full deadline for Commit.
+type Operation struct {
+	Observer
+	AcquireTimeout       time.Duration
+	SlowAcquireThreshold time.Duration
+	CommitReserve        time.Duration
+}
+
+// Read runs query without a transaction and releases the connection before
+// reporting the phase. Finish scanning all rows before returning from query.
+func (db Operation) Read[T any](ctx context.Context, phase string, query func(*pgx.Conn) (T, error)) (T, error) {
+	var zero T
+	conn, err := db.Acquire(ctx, db.AcquireTimeout, db.SlowAcquireThreshold)
+	if err != nil {
+		return zero, err
+	}
+	start := time.Now()
+	if err := ctx.Err(); err != nil {
+		conn.Release()
+		return zero, db.Observe(ctx, "before_"+phase, start, err)
+	}
+	value, err := func() (T, error) {
+		defer conn.Release()
+		return query(conn.Conn())
+	}()
+	if err := db.Observe(ctx, phase, start, err); err != nil {
+		return zero, err
+	}
+	return value, nil
+}
+
+// Write checks out one connection for the entire operation. An optional
+// lookup can replay a result without opening a transaction. On a miss, save
+// must recheck mutable preconditions in its READ COMMITTED transaction.
+// Only a successful save returning changed=true commits. Errors return zero.
+func (db Operation) Write[T any](op context.Context,
+	lookup func(ctx context.Context, conn *pgx.Conn) (value T, found bool, err error),
+	save func(ctx context.Context, tx pgx.Tx) (value T, changed bool, err error),
+) (T, error) {
+	var zero T
+	work, stop := WorkContext(op, db.CommitReserve)
+	defer stop()
+	conn, err := db.Acquire(work, db.AcquireTimeout, db.SlowAcquireThreshold)
+	if err != nil {
+		return zero, err
+	}
+	if lookup != nil {
+		defer conn.Release()
+		start := time.Now()
+		value, found, err := lookup(work, conn.Conn())
+		if err != nil || found {
+			conn.Release()
+			phase := "replay"
+			if !found {
+				phase = "lookup"
+			}
+			if err := db.Observe(work, phase, start, err); err != nil {
+				return zero, err
+			}
+			return value, nil
+		}
+	}
+	return write(op, work, conn, connectionTimeouts(conn), db.Observer, save)
+}
+
+func connectionTimeouts(conn *pgxpool.Conn) writeTimeouts {
+	wt, _ := conn.Conn().PgConn().CustomData()[writeTimeoutsKey].(writeTimeouts)
+	return wt
+}
+
 // Write executes save inside a READ COMMITTED transaction on conn, reserving
 // commitReserve from op's deadline for Commit. The local lock and statement
 // timeouts follow the borrowed connection. Connections without configured write
@@ -55,17 +128,16 @@ func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Dur
 	if conn == nil {
 		return result, ErrTarget
 	}
-	wt, _ := conn.Conn().PgConn().CustomData()[writeTimeoutsKey].(writeTimeouts)
-	return write(op, conn, commitReserve, wt, obs, save)
+	work, stop := WorkContext(op, commitReserve)
+	defer stop()
+	return write(op, work, conn, connectionTimeouts(conn), obs, save)
 }
 
-func write[T any](op context.Context, conn writeConn, commitReserve time.Duration,
+func write[T any](op, work context.Context, conn writeConn,
 	wt writeTimeouts,
 	obs Observer,
 	save func(context.Context, pgx.Tx) (T, bool, error),
 ) (result T, err error) {
-	work, stop := WorkContext(op, commitReserve)
-	defer stop()
 	var tx pgx.Tx
 	var committed bool
 	phase, start := "begin", time.Now()
