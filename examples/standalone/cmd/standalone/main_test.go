@@ -1,14 +1,13 @@
-package config_test
+package main_test
 
 import (
 	"testing"
 
-	"example.com/backend/examples/standalone/internal/config"
 	"example.com/backend/internal/platform/runtime"
 )
 
 func TestLoadsCheckedInConfig(t *testing.T) {
-	var c config.Config
+	var c local.Config
 	if err := local.Load("../../etc/standalone.yaml", &c); err != nil {
 		t.Fatalf("load standalone.yaml: %v", err)
 	}

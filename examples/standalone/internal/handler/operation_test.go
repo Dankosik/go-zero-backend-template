@@ -7,14 +7,12 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/backend/examples/standalone/internal/svc"
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestHTTPOperation(t *testing.T) {
-	s := &svc.ServiceContext{}
-	s.Config.MaxBytes = 4096
 	mux := http.NewServeMux()
-	Mount(mux, s)
+	Mount(mux, local.Config{MaxBytes: 4096})
 
 	for _, tc := range []struct {
 		name string
