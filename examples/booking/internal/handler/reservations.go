@@ -18,21 +18,23 @@ import (
 )
 
 type server struct {
-	svc           *svc.ServiceContext
-	reads, writes *web.ActorPolicy[svc.Staff]
+	svc              *svc.ServiceContext
+	requireReadStaff func(http.ResponseWriter, *http.Request) (svc.Staff, bool)
+	writes           *web.ActorPolicy[svc.Staff]
 }
 
 func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
+	reads := staffPolicy(s, svc.ReadScopes())
 	srv := &server{
-		svc:    s,
-		reads:  staffPolicy(s, svc.ReadScopes()),
-		writes: staffPolicy(s, svc.CreateScopes()),
+		svc:              s,
+		requireReadStaff: reads.RequireActor,
+		writes:           staffPolicy(s, svc.CreateScopes()),
 	}
 	routes := api.ServerInterfaceWrapper{
 		Handler:          srv,
 		ErrorHandlerFunc: web.BindingError,
 	}
-	read := srv.reads.Route()
+	read := reads.Route()
 	routes.Register(web.MustProtect(mux, map[string]web.RoutePolicy{
 		api.OperationCountReservations: read,
 		api.OperationGetReservation:    read,
@@ -62,23 +64,25 @@ func lookupStaff(ctx context.Context, s *svc.ServiceContext) (svc.Staff, error) 
 	if err != nil {
 		return svc.Staff{}, err
 	}
-	return svc.OfficeStaff(ctx, s.Pool, id)
+	return s.OfficeStaff(ctx, id)
 }
 
-func (s *server) readStaff(w http.ResponseWriter, r *http.Request) (svc.Staff, bool) {
-	if s.reads != nil {
-		return s.reads.RequireActor(w, r)
+func newBrowserReadServer(s *svc.ServiceContext) *server {
+	return &server{
+		svc: s,
+		requireReadStaff: func(w http.ResponseWriter, r *http.Request) (svc.Staff, bool) {
+			member, err := lookupStaff(r.Context(), s)
+			if err != nil {
+				problem(r.Context(), w, err)
+				return svc.Staff{}, false
+			}
+			return member, true
+		},
 	}
-	member, err := lookupStaff(r.Context(), s.svc)
-	if err != nil {
-		problem(r.Context(), w, err)
-		return svc.Staff{}, false
-	}
-	return member, true
 }
 
 func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
-	return (&server{svc: s}).getReservation
+	return newBrowserReadServer(s).getReservation
 }
 
 func (s *server) GetReservation(w http.ResponseWriter, r *http.Request, _ uuid.UUID) {
@@ -86,7 +90,7 @@ func (s *server) GetReservation(w http.ResponseWriter, r *http.Request, _ uuid.U
 }
 
 func (s *server) getReservation(w http.ResponseWriter, r *http.Request) {
-	member, ok := s.readStaff(w, r)
+	member, ok := s.requireReadStaff(w, r)
 	if !ok || !web.NoBody(w, r) {
 		return
 	}
@@ -96,7 +100,7 @@ func (s *server) getReservation(w http.ResponseWriter, r *http.Request) {
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
-	room, err := svc.GetReservation(r.Context(), s.svc.Pool, member, id)
+	room, err := s.svc.GetReservation(r.Context(), member, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		web.Problem(w, http.StatusNotFound)
 		return

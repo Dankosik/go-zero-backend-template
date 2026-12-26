@@ -465,7 +465,7 @@ func TestBookingContention(t *testing.T) {
 			t.Fatalf("canceled Reserve returned %v, want context.Canceled", cancelErr)
 		}
 		readStart := time.Now()
-		_, readErr := bookingsvc.OfficeStaff(ctx, oneSlot, custID)
+		_, readErr := service.OfficeStaff(ctx, custID)
 		readElapsed := time.Since(readStart)
 		releaseHeld()
 		if !errors.Is(readErr, postgres.ErrAcquireTimeout) || readElapsed >= 500*time.Millisecond {
@@ -478,7 +478,7 @@ func TestBookingContention(t *testing.T) {
 		if err != nil || id == "" {
 			t.Fatalf("follow-up Reserve failed: (%q, %v)", id, err)
 		}
-		gotRoom, err := bookingsvc.GetReservation(ctx, oneSlot, member, uuid.MustParse(id))
+		gotRoom, err := service.GetReservation(ctx, member, uuid.MustParse(id))
 		if err != nil || gotRoom != "R1" || oneSlot.Stat().AcquiredConns() != 0 {
 			t.Fatalf("follow-up GetReservation = (%q, %v) acquired=%d", gotRoom, err, oneSlot.Stat().AcquiredConns())
 		}

@@ -38,7 +38,7 @@ type Handler struct {
 	reservations svc.Reservations
 }
 
-func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool) (*peer.Server, func(), error) {
+func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool) (server *peer.Server, closeResources func(), err error) {
 	if err := cfg.Server.Validate(); err != nil {
 		return nil, nil, err
 	}
@@ -71,7 +71,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, poo
 		resources.Close()
 		return nil, nil, err
 	}
-	server, err := peer.NewTLSServer(cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
+	server, err = peer.NewTLSServer(cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
 		bookingv1.RegisterBookingServiceServer(g, handler)
 	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
 		return (trust == nil || trust.Ready(ctx) == nil) && resources.CheckAccess(ctx) == nil
@@ -106,7 +106,7 @@ func (h *Handler) authorizeStaff(ctx context.Context, required []string) (svc.St
 	if err != nil {
 		return svc.Staff{}, rpcError(ctx, err)
 	}
-	member, err := svc.OfficeStaff(ctx, h.reservations.Pool, customerID)
+	member, err := h.reservations.OfficeStaff(ctx, customerID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return deny()
 	}
@@ -143,7 +143,7 @@ func (h *Handler) GetReservation(ctx context.Context, req *bookingv1.GetReservat
 	if !ok {
 		return nil, status.Error(codes.InvalidArgument, "invalid_request")
 	}
-	room, err := svc.GetReservation(ctx, h.reservations.Pool, member, id)
+	room, err := h.reservations.GetReservation(ctx, member, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, status.Error(codes.NotFound, "not_found")
 	}

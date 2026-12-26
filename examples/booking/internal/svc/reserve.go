@@ -83,21 +83,21 @@ func queryRow[T any](parent context.Context, pool *pgxpool.Pool, sql string, arg
 	})
 }
 
-func OfficeStaff(parent context.Context, pool *pgxpool.Pool, customerID uuid.UUID) (Staff, error) {
-	office, err := queryRow[string](parent, pool, "SELECT office FROM office_staff WHERE customer_id = $1", customerID)
+func (s Reservations) OfficeStaff(parent context.Context, customerID uuid.UUID) (Staff, error) {
+	office, err := queryRow[string](parent, s.Pool, "SELECT office FROM office_staff WHERE customer_id = $1", customerID)
 	if err != nil {
 		return Staff{}, err
 	}
 	return Staff{ID: customerID, Office: office}, nil
 }
 
-func GetReservation(parent context.Context, pool *pgxpool.Pool, member Staff, reservationID uuid.UUID) (string, error) {
-	return queryRow[string](parent, pool, "SELECT r.room "+visibleReservationSQL+" AND r.reservation_id = $3",
+func (s Reservations) GetReservation(parent context.Context, member Staff, reservationID uuid.UUID) (string, error) {
+	return queryRow[string](parent, s.Pool, "SELECT r.room "+visibleReservationSQL+" AND r.reservation_id = $3",
 		member.ID, member.Office, reservationID)
 }
 
-func CountReservations(parent context.Context, pool *pgxpool.Pool, member Staff) (int64, error) {
-	return queryRow[int64](parent, pool, "SELECT count(*) "+visibleReservationSQL+" AND r.customer_id = $1",
+func (s Reservations) CountReservations(parent context.Context, member Staff) (int64, error) {
+	return queryRow[int64](parent, s.Pool, "SELECT count(*) "+visibleReservationSQL+" AND r.customer_id = $1",
 		member.ID, member.Office)
 }
 
