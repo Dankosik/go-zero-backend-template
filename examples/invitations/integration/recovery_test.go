@@ -97,7 +97,9 @@ func TestInvitationRequiresNewMail(t *testing.T) {
 	defer func() {
 		cleanCtx, cleanCancel := cleanupCtx(t)
 		defer cleanCancel()
-		_, _ = admin.Exec(cleanCtx, "DROP INDEX IF EXISTS app.one_notice_per_kind")
+		if _, err := admin.Exec(cleanCtx, "DROP INDEX IF EXISTS app.one_notice_per_kind"); err != nil {
+			t.Errorf("restore test database: %v", err)
+		}
 	}()
 	next := uuid.New().String()
 	reader := oteltest.RecordMetrics(t)
@@ -176,7 +178,9 @@ func (s *dispatchSuite) execCleanup(t *testing.T, query string, args ...any) {
 	t.Helper()
 	cleanCtx, cancel := cleanupCtx(t)
 	defer cancel()
-	_, _ = s.admin.Exec(cleanCtx, query, args...)
+	if _, err := s.admin.Exec(cleanCtx, query, args...); err != nil {
+		t.Errorf("restore test database: %v", err)
+	}
 }
 
 func (s *dispatchSuite) assertSQL(t *testing.T, query string, args ...any) {

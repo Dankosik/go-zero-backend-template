@@ -42,7 +42,7 @@ func startAdopted(t *testing.T, dir, binDir, name string, cfg hostProcConfig, se
 	return startHostProc(t, cfg, filepath.Join(binDir, name), "-f", path)
 }
 
-func consumeAndReplay(t *testing.T, brk *broker.Server, stream, durable string, start func() *probe.Process, verify func()) {
+func consumeAndReplay(t *testing.T, brk *broker.Server, stream, durable string, start func() *probe.Process, verify func(), forbidden ...string) {
 	t.Helper()
 	ctx := t.Context()
 	provisioner, err := jetstream.Open(ctx, brk.Config(broker.Provisioner))
@@ -60,6 +60,9 @@ func consumeAndReplay(t *testing.T, brk *broker.Server, stream, durable string, 
 		}
 		sub := start()
 		_, err = backoff.Retry(ctx, func() (bool, error) {
+			if _, exited := sub.ExitCode(); exited {
+				return false, backoff.Permanent(errors.New("subscriber exited before acknowledgement"))
+			}
 			info, err := consumer.Info(ctx)
 			if err != nil {
 				return false, backoff.Permanent(err)
@@ -70,7 +73,7 @@ func consumeAndReplay(t *testing.T, brk *broker.Server, stream, durable string, 
 			return true, nil
 		}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(15*time.Second))
 		check(t, err)
-		stopHostProc(t, sub, durable)
+		stopHostProc(t, sub, durable, forbidden...)
 		verify()
 	}
 }

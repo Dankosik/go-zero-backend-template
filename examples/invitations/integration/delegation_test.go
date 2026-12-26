@@ -378,7 +378,9 @@ func (s *delegationSuite) execRestore(t *testing.T, sql string, args ...any) {
 	t.Helper()
 	cleanCtx, cancel := cleanupCtx(t)
 	defer cancel()
-	_, _ = s.site.Admin.Exec(cleanCtx, sql, args...)
+	if _, err := s.site.Admin.Exec(cleanCtx, sql, args...); err != nil {
+		t.Errorf("restore test database: %v", err)
+	}
 }
 
 func checkDelegationProblem(t *testing.T, statusCode int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
@@ -392,8 +394,18 @@ func checkDelegationProblem(t *testing.T, statusCode int, h http.Header, body []
 		t.Fatalf("got HTTP %d %s (loc=%q), want %d %s", statusCode, string(body), h.Get("Location"), wantStatus, wantCode)
 	}
 	for _, secret := range hidden {
-		if secret != "" && (strings.Contains(string(body), secret) || strings.Contains(h.Get("Location"), secret)) {
-			t.Fatalf("response exposed %q", secret)
+		if secret == "" {
+			continue
+		}
+		if strings.Contains(string(body), secret) {
+			t.Fatal("response body exposed a private value")
+		}
+		for name, values := range h {
+			for _, value := range values {
+				if strings.Contains(value, secret) {
+					t.Fatalf("response header %s exposed a private value", name)
+				}
+			}
 		}
 	}
 }

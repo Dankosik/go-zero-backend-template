@@ -190,6 +190,8 @@ func awaitSQLOrDone(t *testing.T, ctx context.Context, conn *pgx.Conn, done <-ch
 
 func awaitCondOrDone(t *testing.T, ctx context.Context, desc string, done <-chan struct{}, errFn func() error, checkFn func() bool) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	pending := errors.New("condition not yet satisfied")
 	if _, err := backoff.Retry(ctx, func() (struct{}, error) {
 		select {
@@ -205,7 +207,7 @@ func awaitCondOrDone(t *testing.T, ctx context.Context, desc string, done <-chan
 		}
 		return struct{}{}, pending
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(25*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
-		t.Fatalf("timed out waiting for %s: %v", desc, err)
+		t.Fatalf("waiting for %s: %v", desc, err)
 	}
 }
 

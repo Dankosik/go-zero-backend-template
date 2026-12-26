@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -315,12 +316,10 @@ func TestBookingMailDelivery(t *testing.T) {
 		t.Fatal("booking mail verify.sql failed")
 	}
 
-	var resR1, delR1, delR2, delR3, delR4 string
-
-	t.Run("AtomicEnqueueAndRollback", func(t *testing.T) {
+	t.Run("AtomicEnqueueRollbackAndDelivery", func(t *testing.T) {
 		ctx := t.Context()
 		keyR1 := uuid.New().String()
-		resR1 = env.postRoom(t, "R1", keyR1, http.StatusCreated)
+		resR1 := env.postRoom(t, "R1", keyR1, http.StatusCreated)
 		if replayID := env.postRoom(t, "R1", keyR1, http.StatusCreated); replayID != resR1 {
 			t.Fatalf("replay returned %q, want %q", replayID, resR1)
 		}
@@ -329,7 +328,9 @@ func TestBookingMailDelivery(t *testing.T) {
 		t.Cleanup(func() {
 			cleanCtx, cancel := cleanupContext(t)
 			defer cancel()
-			_, _ = env.admin.Exec(cleanCtx, "DROP INDEX IF EXISTS app.one_notice_per_kind")
+			if _, err := env.admin.Exec(cleanCtx, "DROP INDEX IF EXISTS app.one_notice_per_kind"); err != nil {
+				t.Errorf("restore mail indexes: %v", err)
+			}
 		})
 		keyR2 := uuid.New().String()
 		env.postRoom(t, "R2", keyR2, http.StatusServiceUnavailable)
@@ -358,27 +359,25 @@ func TestBookingMailDelivery(t *testing.T) {
 			t.Fatal("expected four booking confirmation mail obligations with 1h window")
 		}
 
-		delR1 = env.deliveryIDFor(t, resR1)
-		delR2 = env.deliveryIDFor(t, resR2)
-		delR3 = env.deliveryIDFor(t, resR3)
-		delR4 = env.deliveryIDFor(t, resR4)
+		delR1 := env.deliveryIDFor(t, resR1)
+		delR2 := env.deliveryIDFor(t, resR2)
+		delR3 := env.deliveryIDFor(t, resR3)
+		delR4 := env.deliveryIDFor(t, resR4)
 
 		_, err = env.admin.Exec(ctx, "UPDATE app.office_staff SET rooms = ARRAY['R1','R3','R4','R5','R6','R7']")
 		check(t, err)
 		_, err = env.admin.Exec(ctx, "DELETE FROM app.reservations WHERE reservation_id=$1", resR3)
 		check(t, err)
-	})
-
-	t.Run("WorkerDeliveryCancellationReplayAndRateLimit", func(t *testing.T) {
-		ctx := t.Context()
 		env.mailSrv.queue(delR4, stubAction{dropAfterAccept: true})
 
-		_, err := env.admin.Exec(ctx, "REVOKE SELECT ON app.booking_mail_source FROM booking_worker")
+		_, err = env.admin.Exec(ctx, "REVOKE SELECT ON app.booking_mail_source FROM booking_worker")
 		check(t, err)
 		t.Cleanup(func() {
 			cleanCtx, cancel := cleanupContext(t)
 			defer cancel()
-			_, _ = env.admin.Exec(cleanCtx, "GRANT SELECT ON app.booking_mail_source TO booking_worker")
+			if _, err := env.admin.Exec(cleanCtx, "GRANT SELECT ON app.booking_mail_source TO booking_worker"); err != nil {
+				t.Errorf("restore booking worker grant: %v", err)
+			}
 		})
 		if err := env.mailWorker.Run(ctx, env.workerPool, env.client, 1, time.Second); !errors.Is(err, jobs.ErrAccess) {
 			t.Fatalf("missing booking mail source grant: %v", err)
@@ -395,7 +394,7 @@ func TestBookingMailDelivery(t *testing.T) {
 			t.Fatal("R1 confirmation was not marked sent")
 		}
 		storedR1, found := env.mailSrv.byKey(delR1)
-		if !found || storedR1.To[0] != "employee@example.test" ||
+		if !found || !slices.Equal(storedR1.To, []string{"employee@example.test"}) ||
 			storedR1.Subject != "Booking confirmed: west / R1" ||
 			!strings.Contains(storedR1.Text, resR1) || !strings.Contains(storedR1.HTML, resR1) {
 			t.Fatalf("unexpected R1 email: %+v", storedR1)
@@ -438,10 +437,14 @@ func TestBookingMailDelivery(t *testing.T) {
 		delR6 := env.deliveryIDFor(t, resR6)
 		env.mailSrv.queue(delR6, stubAction{retryAfter: "1"})
 		env.runWorkerUntil(t, 2, `SELECT status='sent' AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$1`, delR6)
+		if _, ok := env.mailSrv.byKey(delR6); !ok || env.mailSrv.count() != 3 {
+			t.Fatal("expected exactly R1, R4 and R6 after the rate limit retry")
+		}
 	})
 
 	t.Run("MissingContactRetriedThenDelivered", func(t *testing.T) {
 		ctx := t.Context()
+		accepted := env.mailSrv.count()
 		resR5 := env.postRoom(t, "R5", uuid.New().String(), http.StatusCreated)
 		delR5 := env.deliveryIDFor(t, resR5)
 		_, err := env.admin.Exec(ctx, "DELETE FROM app.booking_contacts")
@@ -460,7 +463,7 @@ func TestBookingMailDelivery(t *testing.T) {
 		check(t, err)
 		env.runWorkerUntil(t, 2, `SELECT status='sent' AND last_error_code IS NULL FROM app.mail_deliveries WHERE delivery_id=$1`, delR5)
 		storedR5, foundR5 := env.mailSrv.byKey(delR5)
-		if !foundR5 || storedR5.To[0] != "restored@example.test" || storedR5.Subject != "Booking confirmed: west / R5" {
+		if !foundR5 || env.mailSrv.count() != accepted+1 || !slices.Equal(storedR5.To, []string{"restored@example.test"}) || storedR5.Subject != "Booking confirmed: west / R5" {
 			t.Fatalf("unexpected R5 email: %+v", storedR5)
 		}
 	})
@@ -478,8 +481,8 @@ func TestBookingMailDelivery(t *testing.T) {
 		if env.mailSrv.calls.Load() != callsBeforeR7 {
 			t.Fatalf("removed staff delivery made %d HTTP calls, want 0", env.mailSrv.calls.Load()-callsBeforeR7)
 		}
-		if env.mailSrv.count() != 4 {
-			t.Fatalf("expected exactly 4 distinct emails accepted (R1, R4, R6, R5), got %d", env.mailSrv.count())
+		if _, ok := env.mailSrv.byKey(delR7); ok {
+			t.Fatal("provider accepted a confirmation after staff removal")
 		}
 	})
 }
@@ -584,6 +587,13 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		ctx := t.Context()
 		_, err := env.admin.Exec(ctx, "REVOKE INSERT ON app.reservations FROM booking_app")
 		check(t, err)
+		t.Cleanup(func() {
+			cleanCtx, cancel := cleanupContext(t)
+			defer cancel()
+			if _, err := env.admin.Exec(cleanCtx, "GRANT INSERT ON app.reservations TO booking_app"); err != nil {
+				t.Errorf("restore reservation grant: %v", err)
+			}
+		})
 		expect(t, env.httpServe, get(t, "/readyz", nil), http.StatusServiceUnavailable)
 		if rpcclient.Ready(ctx, conn) {
 			t.Fatal("RPC reported ready without reservation INSERT")
@@ -604,7 +614,9 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		t.Cleanup(func() {
 			cleanCtx, cancel := cleanupContext(t)
 			defer cancel()
-			_, _ = env.admin.Exec(cleanCtx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
+			if _, err := env.admin.Exec(cleanCtx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app"); err != nil {
+				t.Errorf("restore mail grant: %v", err)
+			}
 		})
 		expect(t, env.httpServe, get(t, "/readyz", nil), http.StatusServiceUnavailable)
 		if _, _, err := bookingrpc.NewServer(ctx, rpcCfg, env.trust, env.appPool); !errors.Is(err, postgres.ErrTarget) {

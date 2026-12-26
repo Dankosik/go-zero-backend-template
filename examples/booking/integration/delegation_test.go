@@ -87,12 +87,18 @@ func loadBookingTrust(t *testing.T, issuerURL, caFile string) *identity.Trust {
 	return trust
 }
 
-func waitBookingReady(t *testing.T, client *http.Client, addr string) {
+func waitBookingReady(t *testing.T, client *http.Client, addr string, rpc, portal *probe.Process) {
 	t.Helper()
 	waitCtx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	pending := errors.New("not ready")
 	if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
+		if _, exited := rpc.ExitCode(); exited {
+			return struct{}{}, backoff.Permanent(errors.New("booking RPC exited during startup"))
+		}
+		if _, exited := portal.ExitCode(); exited {
+			return struct{}{}, backoff.Permanent(errors.New("booking portal exited during startup"))
+		}
 		req, err := http.NewRequestWithContext(waitCtx, http.MethodGet, "https://"+addr+"/readyz", http.NoBody)
 		if err != nil {
 			return struct{}{}, backoff.Permanent(err)
@@ -284,7 +290,7 @@ func newBookingDelegationEnv(t *testing.T) *bookingDelegationEnv {
 	}
 	t.Cleanup(httpsClient.CloseIdleConnections)
 
-	waitBookingReady(t, httpsClient, portalAddr)
+	waitBookingReady(t, httpsClient, portalAddr, rpcProc, portalProc)
 
 	return &bookingDelegationEnv{
 		owner:         owner,
@@ -468,8 +474,10 @@ func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
 	t.Cleanup(func() {
 		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_, _ = e.owner.Exec(cleanCtx, `UPDATE office_staff SET rooms = '{R1,R2}'
-			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
+		if _, err := e.owner.Exec(cleanCtx, `UPDATE office_staff SET rooms = '{R1,R2}'
+			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`); err != nil {
+			t.Errorf("restore test database: %v", err)
+		}
 	})
 	for _, room := range []string{"R1", "R2"} {
 		st, h, body = e.post(t, e.empToken, requestKey, room)
@@ -490,7 +498,9 @@ func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
 	t.Cleanup(func() {
 		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_, _ = e.owner.Exec(cleanCtx, "GRANT INSERT ON reservations TO "+e.role)
+		if _, err := e.owner.Exec(cleanCtx, "GRANT INSERT ON reservations TO "+e.role); err != nil {
+			t.Errorf("restore test database: %v", err)
+		}
 	})
 
 	probe := e.dialRPC(t, "probe.test")
@@ -525,7 +535,9 @@ func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T
 	t.Cleanup(func() {
 		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_, _ = e.owner.Exec(cleanCtx, `DROP TRIGGER IF EXISTS trg_fail_bkg_57014 ON reservations; DROP FUNCTION IF EXISTS fail_bkg_57014()`)
+		if _, err := e.owner.Exec(cleanCtx, `DROP TRIGGER IF EXISTS trg_fail_bkg_57014 ON reservations; DROP FUNCTION IF EXISTS fail_bkg_57014()`); err != nil {
+			t.Errorf("restore test database: %v", err)
+		}
 	})
 	st, h, body := e.post(t, e.empToken, uuid.New().String(), "R2")
 	checkDelegatedProblem(t, st, h, body, http.StatusGatewayTimeout, "timeout", e.resID, "R1")
@@ -544,7 +556,9 @@ func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T
 	t.Cleanup(func() {
 		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_, _ = e.owner.Exec(cleanCtx, `DROP TRIGGER IF EXISTS trg_fail_bkg_unclassified ON reservations; DROP FUNCTION IF EXISTS fail_bkg_unclassified()`)
+		if _, err := e.owner.Exec(cleanCtx, `DROP TRIGGER IF EXISTS trg_fail_bkg_unclassified ON reservations; DROP FUNCTION IF EXISTS fail_bkg_unclassified()`); err != nil {
+			t.Errorf("restore test database: %v", err)
+		}
 	})
 	var unclassifiedTrailer metadata.MD
 	rejectedKey := uuid.New().String()
@@ -571,8 +585,10 @@ func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T
 	t.Cleanup(func() {
 		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_, _ = e.owner.Exec(cleanCtx, `ALTER TABLE reservations ALTER CONSTRAINT
-			reservations_customer_id_fkey NOT DEFERRABLE`)
+		if _, err := e.owner.Exec(cleanCtx, `ALTER TABLE reservations ALTER CONSTRAINT
+			reservations_customer_id_fkey NOT DEFERRABLE`); err != nil {
+			t.Errorf("restore test database: %v", err)
+		}
 	})
 	holdTx, err := e.owner.Begin(ctx)
 	check(t, err)
@@ -608,7 +624,9 @@ func (e *bookingDelegationEnv) testReadinessAndShutdownLogs(t *testing.T) {
 	t.Cleanup(func() {
 		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_, _ = e.owner.Exec(cleanCtx, "GRANT UPDATE (lock_anchor) ON office_staff TO "+e.role)
+		if _, err := e.owner.Exec(cleanCtx, "GRANT UPDATE (lock_anchor) ON office_staff TO "+e.role); err != nil {
+			t.Errorf("restore test database: %v", err)
+		}
 	})
 	if rpcclient.Ready(ctx, e.dialRPC(t, "probe.test")) {
 		t.Fatal("booking RPC reported ready without lock_anchor UPDATE grant")
@@ -642,10 +660,8 @@ func TestBookingDelegation(t *testing.T) {
 	}
 
 	env := newBookingDelegationEnv(t)
-	t.Run("BookingDelegationScopes", env.testDelegationScopes)
-	t.Run("DistinctBookingPolicyAndRevocation", func(t *testing.T) {
-		t.Run("PolicyAndReplay", env.testPolicyAndRevocation)
-		t.Run("ErrorTranslationAndCommitUnknown", env.testErrorTranslationAndCommitUnknown)
-		t.Run("ReadinessAndShutdownLogs", env.testReadinessAndShutdownLogs)
-	})
+	env.testDelegationScopes(t)
+	env.testPolicyAndRevocation(t)
+	env.testErrorTranslationAndCommitUnknown(t)
+	env.testReadinessAndShutdownLogs(t)
 }

@@ -559,6 +559,7 @@ func runAdoptedMigrate(t *testing.T, binary, workdir string, cfg postgres.Config
 	)
 	out, err := cmd.CombinedOutput()
 	got := strings.TrimSpace(string(out))
+	assertLogsRedacted(t, got, string(read(t, cfg.PasswordFile)))
 	wantErr := !strings.HasPrefix(expect, "applied=")
 	if (err != nil) != wantErr || got != expect {
 		t.Fatalf("%s got %q (err=%v), want %q", filepath.Base(binary), got, err, expect)

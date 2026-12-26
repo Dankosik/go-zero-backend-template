@@ -244,7 +244,9 @@ func (e *runnerEnv) testRevokedDBGrants(t *testing.T) {
 			t.Cleanup(func() {
 				cleanCtx, stop := cleanupContext(t)
 				defer stop()
-				_, _ = e.admin.Exec(cleanCtx, tc.grant)
+				if _, err := e.admin.Exec(cleanCtx, tc.grant); err != nil {
+					t.Errorf("restore test database: %v", err)
+				}
 			})
 			_, pgBefore := e.pgSessions(t, ctx)
 			_, natsBefore := e.natsProxy.Stats()
@@ -307,7 +309,13 @@ func (e *runnerEnv) testCancelDuringPartialStartup(t *testing.T) {
 			wg.Wait()
 		}()
 		wg.Go(func() { done <- spec.Run(runCtx, e.baseCfg) })
-		<-entered
+		select {
+		case <-entered:
+		case err := <-done:
+			t.Fatalf("subscriber exited before access check: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("subscriber did not start access check")
+		}
 		stopRun()
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancel during CheckAccess = %v, want context.Canceled", err)
@@ -471,9 +479,11 @@ func (e *runnerEnv) testLostAckAfterCommit(t *testing.T) {
 	t.Cleanup(func() {
 		cleanCtx, stop := cleanupContext(t)
 		defer stop()
-		_, _ = e.admin.Exec(cleanCtx, `SELECT pg_advisory_unlock_all();
+		if _, err := e.admin.Exec(cleanCtx, `SELECT pg_advisory_unlock_all();
 			DROP TRIGGER IF EXISTS hold_runner_commit ON app.audit_entry;
-			DROP FUNCTION IF EXISTS app.hold_runner_commit()`)
+			DROP FUNCTION IF EXISTS app.hold_runner_commit()`); err != nil {
+			t.Errorf("restore test database: %v", err)
+		}
 	})
 
 	dropProxy := probe.StartCountingProxy(t, e.brokerHost)
@@ -488,7 +498,9 @@ func (e *runnerEnv) testLostAckAfterCommit(t *testing.T) {
 		stopRun()
 		cleanCtx, stop := cleanupContext(t)
 		defer stop()
-		_, _ = e.admin.Exec(cleanCtx, "SELECT pg_advisory_unlock_all()")
+		if _, err := e.admin.Exec(cleanCtx, "SELECT pg_advisory_unlock_all()"); err != nil {
+			t.Errorf("restore test database: %v", err)
+		}
 		runWG.Wait()
 	}()
 	runWG.Go(func() { done <- e.baseSpec.Run(runCtx, proxyCfg) })
@@ -580,7 +592,9 @@ func (e *runnerEnv) testInboxCheckAccessBranches(t *testing.T) {
 		t.Cleanup(func() {
 			cleanCtx, stop := cleanupContext(t)
 			defer stop()
-			_, _ = e.admin.Exec(cleanCtx, "GRANT SELECT ON app.audit_entry TO audit_worker")
+			if _, err := e.admin.Exec(cleanCtx, "GRANT SELECT ON app.audit_entry TO audit_worker"); err != nil {
+				t.Errorf("restore test database: %v", err)
+			}
 		})
 		if err := inbox.CheckAccess(ctx, pool, "SELECT EXISTS(SELECT FROM app.audit_entry)"); !errors.Is(err, inbox.ErrAccess) {
 			t.Fatalf("42501 CheckAccess = %v, want inbox.ErrAccess", err)
