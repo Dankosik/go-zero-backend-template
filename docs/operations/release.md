@@ -18,6 +18,10 @@ Authenticate every release package before promotion and halt on missing scope, f
 * **Serialized append-only history:** Lint migration DDL statically in CI and execute embedded release migrations serially under one verified session holding the migration lock. Verify applied migration versions, filenames, and SQL checksums against persisted history before running any DDL, and preserve applied history immutably—append higher versions rather than editing history or running automatic down migrations.
 * **Postconditions and interruption recovery:** Verify schema, privilege, and constraint postconditions on every release (including no-op runs). After an interrupted migration, confirm the prior session and lock are clear, verify ledger and catalog consistency before resuming an identical package, and inspect any interrupted concurrent index explicitly before dropping or rebuilding it.
 
+Before upgrading an unmarked Payments database, have the release owner [declare the settlement mode](README.md#payments-settlement-mode). Fence older executors that can claim work without checking it. Inventory requires the event-producing profile, compatible maintenance leaders and a relay. Verify a reservation decision through the subscriber before reopening intake.
+
+For local invitation mail, apply the resend migration and verify application and worker grants before exposing the extra operation. Keep readers for existing creation receipts and pending deliveries. A rollback must still let callers recover accepted sends and workers finish queued mail.
+
 ## Rollout, rollback, and forward repair
 
 * **Expand-contract order:** Apply additive schema changes first, deploy compatible readers (including maintenance leaders and subscribers) next, enable new writers only after coexistence is verified, and contract old schemas or decoders only after rollback, backlog, quarantine, and restore windows close.

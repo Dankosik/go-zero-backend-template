@@ -24,6 +24,8 @@ Exchange restricted, sanitized owner exports (keeping raw payloads and credentia
 | Source history expired before capture | Record the exact unverified sequence range, owner, and evidence; close only on surviving proof from the producer or explicit owner disposition. |
 | External provider acknowledgement lost | Provider owner inquires under the saved provider reference while dispatch stays fenced and dependent holds (such as stock reservations) remain intact until a verified terminal outcome is recorded. |
 
+For Payments, verify the restored [settlement mode](README.md#payments-settlement-mode) against the release decision before starting any worker. Reconciliation can query status and record a proven result with its required publication. It cannot initiate a charge. Only the execution worker can [resume an eligible attempt](README.md#overdue-payments). If the fact and publication survived, trace the original event through the Inventory inbox and verify the corresponding reservation decision.
+
 ### Example when only Mail rolls back
 
 Suppose the provider accepted an invitation email and Mail is restored to just before it consumed the event. Invitations and JetStream still have the event. The restored database has neither the inbox receipt nor the delivery. Replaying even the original bytes can allocate a fresh delivery ID and send a second email under a different provider key.
@@ -31,6 +33,8 @@ Suppose the provider accepted an invitation email and Mail is restored to just b
 1. Keep pulls, redrive and sends stopped. Match the retained event and invitation to the original delivery ID using a later backup or verified journal. Check the [replay and retention limits](../architecture/messaging.md#when-can-evidence-expire) against the original timeline.
 2. With verified acceptance, recover the inbox receipt and completed delivery together and verify that no pending job can resend it. Resume only work proven outstanding and still eligible under the original identity.
 3. If the reference is missing, provider evidence is unavailable or the result is ambiguous, record an unresolved case with its owner. Keep affected work fenced for manual reconciliation. An expired key or empty lookup cannot establish that the original send failed.
+
+The same risk applies to local mail after a database restore. One invitation can have multiple legitimate deliveries. Match the creation and each requested resend to its own receipt, delivery and provider evidence. Never request another send to resolve uncertainty about an earlier one.
 
 ## Verify and reopen
 
