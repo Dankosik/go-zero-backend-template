@@ -34,6 +34,9 @@ const (
 	writeTimeout         = 2 * time.Second
 	commitReserve        = 550 * time.Millisecond
 	WriteReserve         = commitReserve + correlation.CallerReserve
+
+	comparisonV1 = 1
+	responseV1   = 1
 )
 
 var (
@@ -66,19 +69,19 @@ func (a Actor) StartPaymentScope(key string) idempotency.Scope {
 }
 
 type StartRequest struct {
-	ReservationID string `json:"reservation_id"`
-	OrderID       string `json:"order_id,omitzero"`
-	AmountMinor   int64  `json:"amount_minor"`
-	Currency      string `json:"currency"`
-	PaymentToken  string `json:"payment_token"`
-	PayBySeconds  int64  `json:"pay_by_seconds,omitzero"`
+	ReservationID string
+	OrderID       string
+	AmountMinor   int64
+	Currency      string
+	PaymentToken  string
+	PayBySeconds  int64
 }
 
 type AcceptedPayment struct {
-	PaymentID     string `json:"payment_id"`
-	ReservationID string `json:"reservation_id"`
-	OrderID       string `json:"order_id,omitzero"`
-	Status        string `json:"status"`
+	PaymentID     string                    `json:"payment_id"`
+	ReservationID string                    `json:"reservation_id"`
+	OrderID       string                    `json:"order_id,omitzero"`
+	Status        api.AcceptedPaymentStatus `json:"status"`
 }
 
 type PaymentView struct {
@@ -173,7 +176,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 			PaymentID:     uuid.NewV7().String(),
 			ReservationID: req.ReservationID,
 			OrderID:       req.OrderID,
-			Status:        "pending",
+			Status:        api.AcceptedPaymentStatusPending,
 		}
 		candidateReceipt, err := marshalReceipt(req, accepted)
 		if err != nil {
@@ -244,21 +247,18 @@ func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID stri
 			&v.ReservationID, &v.OrderID, &v.AmountMinor, &v.Currency, &dbStatus,
 			&markedForReview, &v.CreatedAt, &v.FinalizedAt,
 		)
-		v.Status = publicStatus(dbStatus, markedForReview)
+		v.Status = publicStatus(paymentstate.Status(dbStatus), markedForReview)
 		return v, err
 	})
 }
 
 func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, req StartRequest) (AcceptedPayment, error) {
-	var accepted AcceptedPayment
-	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusAccepted ||
-		json.Unmarshal(saved.Response, &accepted, json.RejectUnknownMembers(true)) != nil ||
-		!strict.ValidUUID(accepted.PaymentID) || !strict.ValidUUID(accepted.ReservationID) ||
-		accepted.Status != "pending" || (accepted.OrderID != "" && !strict.ValidUUID(accepted.OrderID)) {
-		return AcceptedPayment{}, idempotency.ErrUnresolved
+	accepted, err := decodeAcceptedPayment(saved)
+	if err != nil {
+		return AcceptedPayment{}, err
 	}
 	var ownerExists bool
-	err := db.QueryRow(ctx, `SELECT EXISTS (
+	err = db.QueryRow(ctx, `SELECT EXISTS (
 		SELECT FROM app.payments
 		WHERE payment_id = $1 AND tenant_id = $2 AND principal_id = $3
 	)`, accepted.PaymentID, actor.TenantID, actor.PrincipalID).Scan(&ownerExists)
@@ -269,18 +269,33 @@ func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Act
 		return AcceptedPayment{}, ErrForbidden
 	}
 	_, err = saved.Match(func(version int, raw jsontext.Value) (bool, error) {
-		var orig storedIntent
-		if version != 1 || json.Unmarshal(raw, &orig, json.RejectUnknownMembers(true)) != nil ||
-			orig.ReservationID != accepted.ReservationID || orig.OrderID != accepted.OrderID ||
-			orig.AmountMinor <= 0 || !payenqueue.ValidCurrency(orig.Currency) {
-			return false, idempotency.ErrUnresolved
-		}
-		return orig == req.storedIntent(), nil
+		return matchStoredIntent(version, raw, accepted, req)
 	})
 	if err != nil {
 		return AcceptedPayment{}, err
 	}
 	return accepted, nil
+}
+
+func decodeAcceptedPayment(saved idempotency.Receipt) (AcceptedPayment, error) {
+	var accepted AcceptedPayment
+	if saved.ResponseVersion != responseV1 || saved.HTTPStatus != http.StatusAccepted ||
+		json.Unmarshal(saved.Response, &accepted, json.RejectUnknownMembers(true)) != nil ||
+		!strict.ValidUUID(accepted.PaymentID) || !strict.ValidUUID(accepted.ReservationID) ||
+		accepted.Status != api.AcceptedPaymentStatusPending || (accepted.OrderID != "" && !strict.ValidUUID(accepted.OrderID)) {
+		return AcceptedPayment{}, idempotency.ErrUnresolved
+	}
+	return accepted, nil
+}
+
+func matchStoredIntent(version int, raw jsontext.Value, accepted AcceptedPayment, req StartRequest) (bool, error) {
+	var orig storedIntent
+	if version != comparisonV1 || json.Unmarshal(raw, &orig, json.RejectUnknownMembers(true)) != nil ||
+		orig.ReservationID != accepted.ReservationID || orig.OrderID != accepted.OrderID ||
+		orig.AmountMinor <= 0 || !payenqueue.ValidCurrency(orig.Currency) {
+		return false, idempotency.ErrUnresolved
+	}
+	return orig == req.storedIntent(), nil
 }
 
 func (req StartRequest) storedIntent() storedIntent {
@@ -302,23 +317,23 @@ func marshalReceipt(req StartRequest, accepted AcceptedPayment) (idempotency.Rec
 		return idempotency.Receipt{}, err
 	}
 	return idempotency.Receipt{
-		ComparisonVersion: 1,
+		ComparisonVersion: comparisonV1,
 		Intent:            intent,
-		ResponseVersion:   1,
+		ResponseVersion:   responseV1,
 		HTTPStatus:        http.StatusAccepted,
 		Response:          resp,
 	}, nil
 }
 
-func publicStatus(dbStatus string, markedForReview bool) api.PaymentStatus {
+func publicStatus(dbStatus paymentstate.Status, markedForReview bool) api.PaymentStatus {
 	switch dbStatus {
-	case "pending":
+	case paymentstate.StatusPending:
 		return api.PaymentStatusPending
-	case "succeeded":
+	case paymentstate.StatusSucceeded:
 		return api.PaymentStatusSucceeded
-	case "declined":
+	case paymentstate.StatusDeclined:
 		return api.PaymentStatusDeclined
-	case "uncertain", "processing":
+	case paymentstate.StatusUncertain, paymentstate.StatusProcessing:
 		if !markedForReview {
 			return api.PaymentStatusProcessing
 		}

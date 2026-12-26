@@ -1,7 +1,6 @@
 package payworker
 
 import (
-	"cmp"
 	"context"
 	"errors"
 
@@ -35,16 +34,14 @@ func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) e
 	}
 	// Hand off to Payments review before I/O. Even a crash leaves a visible
 	// obligation, without automatically polling the same payment forever.
-	payment, err := w.claimForReview(ctx, id)
+	payment, err := w.beginReviewInquiry(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.CallTimeout, defaultCallTimeout))
-	res, found, err := w.Gateway.Status(callCtx, payment.id)
-	cancel()
+	res, found, err := w.inquire(ctx, payment.id)
 	if err != nil || !found {
 		return river.JobCancel(ErrUnconfirmed)
 	}
@@ -57,8 +54,8 @@ func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) e
 	return w.settleTx(ctx, payment, res, EvidenceProviderInquiry, settlementWrite{})
 }
 
-func (w *Worker) claimForReview(ctx context.Context, id string) (paymentIdentity, error) {
-	const reconcilableStatusesSQL = "('uncertain', 'processing')"
+func (w *Worker) beginReviewInquiry(ctx context.Context, id string) (paymentIdentity, error) {
+	const reconcilableStatusesSQL = "('" + string(paymentstate.StatusUncertain) + "', '" + string(paymentstate.StatusProcessing) + "')"
 	var payment paymentIdentity
 	err := w.Pool.QueryRow(ctx, `UPDATE app.payments
 		SET last_error_code = '`+paymentstate.ReviewCode+`', inquiry_count = inquiry_count + 1
