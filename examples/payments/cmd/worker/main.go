@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -23,13 +22,7 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err = payworker.CheckAccess(startup, pool)
-	if err == nil {
-		err = payworker.CheckFactAccess(startup, pool)
-	}
-	cancel()
-	if err != nil {
+	if err := payworker.CheckStartupAccess(ctx, pool, payworker.CheckFactAccess); err != nil {
 		return err
 	}
 	// Real products plug their payment SDK adapter implementing payworker.Gateway here.

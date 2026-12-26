@@ -55,7 +55,7 @@ func Encode(o payworker.Outcome) (event.Message, error) {
 	}
 	switch o.EvidenceSource {
 	case payworker.EvidenceProviderDirect, payworker.EvidenceProviderInquiry, payworker.EvidenceOperatorVerified:
-		if !payworker.ValidProviderName(o.ProviderName) || !strict.CleanBounded(o.ProviderChargeID, payworker.MaxProviderChargeIDBytes) {
+		if !payworker.ValidProviderProof(o.ProviderName, o.ProviderChargeID) {
 			return event.Message{}, ErrInvalid
 		}
 	case payworker.EvidencePreSendRejected, payworker.EvidenceOperatorAsserted:
