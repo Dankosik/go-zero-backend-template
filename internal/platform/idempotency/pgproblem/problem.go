@@ -12,6 +12,9 @@ import (
 )
 
 func Handle(ctx context.Context, w http.ResponseWriter, err error) bool {
+	if err == nil {
+		return false
+	}
 	kind, _ := postgres.Classify(context.WithoutCancel(ctx), err)
 	switch {
 	case command.IsOutcomeUnknown(err):

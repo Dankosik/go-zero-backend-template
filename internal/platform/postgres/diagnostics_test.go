@@ -99,6 +99,9 @@ func TestClassify(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
+	if kind, cause := postgres.Classify(ctx, nil); kind != postgres.Other || cause != "none" {
+		t.Fatalf("cancellation changed successful result to %v/%s", kind, cause)
+	}
 	if kind, cause := postgres.Classify(ctx, pgconn.ErrConnClosed); kind != postgres.Canceled || cause != "canceled" {
 		t.Fatal("connection error masked caller cancellation")
 	}

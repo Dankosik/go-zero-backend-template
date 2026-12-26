@@ -17,6 +17,9 @@ func TestCanceledCaller(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	w := httptest.NewRecorder()
+	if pgproblem.Handle(ctx, w, nil) {
+		t.Fatal("cancellation consumed a successful result")
+	}
 	if !pgproblem.Handle(ctx, w, context.Canceled) || w.Body.Len() != 0 {
 		t.Fatal("canceled caller should stop the handler without another write")
 	}

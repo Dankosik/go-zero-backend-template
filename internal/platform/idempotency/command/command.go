@@ -88,7 +88,7 @@ func ErrorOutcome(err, denied error) idempotency.Outcome {
 		return idempotency.OutcomeUnknown
 	case errors.Is(err, idempotency.ErrMismatch):
 		return idempotency.OutcomeMismatch
-	case errors.Is(err, denied):
+	case denied != nil && errors.Is(err, denied):
 		return idempotency.OutcomeDenied
 	case errors.Is(err, postgres.ErrCommitAborted):
 		return idempotency.OutcomeAborted

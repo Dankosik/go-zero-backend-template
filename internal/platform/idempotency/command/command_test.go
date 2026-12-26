@@ -11,6 +11,9 @@ import (
 )
 
 func TestErrorOutcome(t *testing.T) {
+	if got := command.ErrorOutcome(nil, nil); got != "" {
+		t.Fatalf("no error classified as %q", got)
+	}
 	denied := errors.New("access denied")
 	for _, tc := range []struct {
 		err  error
