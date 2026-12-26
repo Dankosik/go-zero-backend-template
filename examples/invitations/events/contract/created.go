@@ -3,8 +3,6 @@ package contract
 import (
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/runtime/strict"
@@ -28,34 +26,20 @@ func EncodeCreated(id, invitation string, at time.Time) (event.Message, error) {
 	if !strict.ValidUUID(invitation) {
 		return event.Message{}, event.ErrInvalid
 	}
-	data, err := proto.Marshal(&v1.InvitationCreated{InvitationId: invitation})
-	if err != nil {
-		return event.Message{}, event.ErrInvalid
-	}
-	return Created.Encode(id, invitation, 1, at, data)
+	return Created.EncodeProto(id, invitation, 1, at, &v1.InvitationCreated{InvitationId: invitation})
 }
 
 func DecodeCreated(msg event.Message) (event.Identity, InvitationCreated, error) {
-	id, err := Created.Parse(msg)
+	id, data, err := Created.DecodeProto[v1.InvitationCreated](msg)
 	if err != nil {
 		return event.Identity{}, InvitationCreated{}, err
 	}
-	fact, err := decodePayload(id, msg.Data)
-	if err != nil {
-		return event.Identity{}, InvitationCreated{}, err
-	}
-	return id, fact, nil
-}
-
-func decodePayload(id event.Identity, raw []byte) (InvitationCreated, error) {
-	var data v1.InvitationCreated
-	if id.Revision != 1 || !strict.ValidUUID(id.Entity) ||
-		proto.Unmarshal(raw, &data) != nil || data.GetInvitationId() != id.Entity {
-		return InvitationCreated{}, event.ErrInvalid
+	if id.Revision != 1 || !strict.ValidUUID(id.Entity) || data.GetInvitationId() != id.Entity {
+		return event.Identity{}, InvitationCreated{}, event.ErrInvalid
 	}
 	occurredAt, err := id.OccurredAt()
 	if err != nil {
-		return InvitationCreated{}, event.ErrInvalid
+		return event.Identity{}, InvitationCreated{}, event.ErrInvalid
 	}
-	return InvitationCreated{InvitationID: data.GetInvitationId(), OccurredAt: occurredAt}, nil
+	return id, InvitationCreated{InvitationID: data.GetInvitationId(), OccurredAt: occurredAt}, nil
 }

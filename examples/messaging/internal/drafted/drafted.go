@@ -26,11 +26,7 @@ func Encode(id string, at time.Time, payload *v1.OrderDrafted) (event.Message, e
 	if err := Validate(payload); err != nil {
 		return event.Message{}, err
 	}
-	data, err := proto.Marshal(payload)
-	if err != nil {
-		return event.Message{}, event.ErrInvalid
-	}
-	return binding.Encode(id, payload.GetDraftId(), 1, at, data)
+	return binding.EncodeProto(id, payload.GetDraftId(), 1, at, payload)
 }
 
 func Decode(m event.Message) (event.Identity, *v1.OrderDrafted, error) {

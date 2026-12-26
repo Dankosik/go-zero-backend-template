@@ -6,7 +6,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/payments/events/contract"
 	v1 "example.com/backend/examples/payments/events/gen/events/payments/v1"
@@ -65,7 +64,7 @@ func Encode(o payworker.Outcome) (event.Message, error) {
 	default:
 		return event.Message{}, ErrInvalid
 	}
-	data, err := proto.Marshal(&v1.PaymentOutcome{
+	msg, err := contract.Outcome.EncodeProto(o.EventID, o.ReservationID, 1, o.DecidedAt, &v1.PaymentOutcome{
 		TenantId:         o.TenantID,
 		PaymentId:        o.PaymentID,
 		ReservationId:    o.ReservationID,
@@ -76,10 +75,6 @@ func Encode(o payworker.Outcome) (event.Message, error) {
 		ProviderChargeId: o.ProviderChargeID,
 		DeclineCode:      o.DeclineCode,
 	})
-	if err != nil {
-		return event.Message{}, err
-	}
-	msg, err := contract.Outcome.Encode(o.EventID, o.ReservationID, 1, o.DecidedAt, data)
 	if errors.Is(err, event.ErrInvalid) {
 		return event.Message{}, ErrInvalid
 	}
