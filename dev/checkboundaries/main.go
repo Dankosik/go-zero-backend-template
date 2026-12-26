@@ -55,7 +55,7 @@ var (
 		"examples/rpc/rates/cmd/rates",
 	}
 	backgroundSuffixes = []string{"/cmd/worker", "/cmd/relay", "/cmd/subscriber", "-worker", "-jobs"}
-	allowedBuildTags   = []string{"integration", "keycloak", "unix", "linux", "darwin"}
+	allowedBuildTags   = []string{"integration", "keycloak", "typescript", "unix", "linux", "darwin"}
 )
 
 type listedPackage struct {
@@ -103,7 +103,7 @@ func checkTarget(ctx context.Context, modulePrefix string, target []string) erro
 	if len(target) > 0 {
 		label = strings.Join(target, " ")
 	}
-	cmd := exec.CommandContext(ctx, "go", "list", "-tags=integration,keycloak", "-deps", "-test",
+	cmd := exec.CommandContext(ctx, "go", "list", "-tags=integration,keycloak,typescript", "-deps", "-test",
 		"-json=ImportPath,ForTest,Imports,Deps", "./internal/...", "./examples/...")
 	cmd.Env = append(os.Environ(), target...)
 	cmd.Stderr = os.Stderr

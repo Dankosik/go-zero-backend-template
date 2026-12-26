@@ -42,6 +42,12 @@ Exercise the selected binaries on a fresh database before release. For event del
    * For custom lifecycles, unwind partial startup in reverse order. After a successful drain, release clients and trust, flush telemetry and close storage pools last under a deadline. If handlers outlive the drain budget, exit with a failure while their dependencies remain available.
 4. **Keep business handlers strictly about business logic:** Inside each handler, check resource permissions, decode the body strictly after authentication, run atomic database transactions (never holding transactions open across remote calls), and map domain outcomes to uniform RFC 9457 problems or explicit unknown-outcome responses. Do not scatter manual telemetry, audit, or shutdown hooks through handlers—those belong to automatic middleware and platform bricks.
 
+### Optional TypeScript client
+
+With Node and npm available, run `just generate-typescript <openapi.yaml> <client.d.ts>` for your service and use the generated paths with `openapi-fetch`. Regenerate when the service contract changes. The generator and compiler install in a temporary directory. Go builds and ordinary Go checks remain independent of Node. Run `just check-typescript` with local Docker to verify the examples against their HTTP services.
+
+The examples keep requests in memory through a lost reply. A product owns authentication, recovery across restarts, the receipt window and the waiting budget. Preserve the original caller, key and intent securely. Keep credentials and payment tokens out of logs and persisted client state. If the original request cannot be recovered safely, retain the operation reference for reconciliation. Treat generated types as compile-time checks. Reject monetary values outside JavaScript’s safe integer range or use an exact representation end to end.
+
 ## 4. Morning handoff checklist
 
 Before declaring a backend ready for frontend integration and deployment ([ADR 007](decisions/007-release.md)), deliver:
