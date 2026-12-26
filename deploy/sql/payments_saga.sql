@@ -17,7 +17,7 @@ SELECT
     p.inquiry_count,
     p.uncertain_since,
     p.pay_by,
-    p.river_job_id AS payment_job_id,
+    pj.id AS payment_job_id,
     pj.state::text AS payment_job_state,
     pj.attempt AS payment_job_attempt,
     pj.max_attempts AS payment_job_max_attempts,
@@ -34,8 +34,17 @@ SELECT
             THEN oj.metadata -> 'publication' ->> 'sequence'
     END AS outbox_sequence
 FROM app.payments AS p
-LEFT JOIN app.river_job AS pj
-    ON pj.id = p.river_job_id AND pj.kind = 'payment_settle_v1' AND pj.queue = 'payments'
+-- Before the first attempt use the newest matching job. Once the worker
+-- records an ID, a later enqueue must never stand in for a pruned job.
+LEFT JOIN LATERAL (
+    SELECT j.id, j.state, j.attempt, j.max_attempts, j.metadata
+    FROM app.river_job AS j
+    WHERE j.kind = 'payment_settle_v1' AND j.queue = 'payments'
+        AND (p.river_job_id IS NULL OR j.id = p.river_job_id)
+        AND j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+    ORDER BY j.id DESC
+    LIMIT 1
+) AS pj ON true
 LEFT JOIN app.payment_facts AS f
     ON f.payment_id = p.payment_id AND f.tenant_id = p.tenant_id
     AND f.reservation_id = p.reservation_id AND f.order_id = p.order_id
