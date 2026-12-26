@@ -149,6 +149,7 @@ func (s *Server) serveBound(ctx context.Context, server *http.Server, listener n
 	}
 	serveCtx := ctx
 	s.serveCtx.Store(&serveCtx)
+	local.LogRuntime(ctx, "http")
 
 	serveDone := make(chan struct{})
 	stopped := make(chan error, 1)

@@ -1,10 +1,12 @@
-# Product vision
+# The nilshift vision
 
 [Building a service](building-a-service.md) · [Source ownership](decisions/003-distribution.md) · [Backend handoff](decisions/007-release.md) · [Architecture](architecture/README.md)
 
-**Give an AI agent this repository and a product brief tonight. By morning, deliver a working production backend ready for frontend integration and deployment.**
+**Your first commit should be a feature.**
 
-This repository is a personal backend factory built for autonomous AI agents shipping real commercial products. In a new product, the agent should focus exclusively on domain rules—contracts, schemas, permissions, contention races, and cancellation semantics—while reusing proven, fail-closed platform bricks for serving, sign-in, reliable writes, durable background work, messaging, and common external integrations.
+The name nilshift captures a change in where development starts. Give a coding agent a product brief and a working foundation tonight. The goal is to have a backend ready for frontend integration and deployment review by morning.
+
+The product team owns the Go source and decides how users, permissions, data, and business rules fit together. nilshift provides reusable components for serving requests, signing users in, committing writes, running background jobs, and delivering events.
 
 ## What we solve once
 
@@ -67,4 +69,4 @@ Handle commercial failures: bound waits, serialize concurrent writes, survive re
 
 ## What to build and what to remove
 
-Build reusable bricks proactively for future products, but subject every mechanism to the **overnight-agent test**: keep a brick only if an agent building a new product would otherwise have to write that technical plumbing itself or would silently miss a production failure mode. Otherwise delete code, config, tests, CI rules, and docs completely. The template carries no compatibility promise; deployed products own their data, pending work, and client obligations.
+Build reusable bricks proactively for future products, but subject every mechanism to the **overnight-agent test**: keep a brick only if an agent building a new product would otherwise have to write that technical plumbing itself or would silently miss a production failure mode. Otherwise delete code, config, tests, CI rules, and docs completely. nilshift can change between copies. Deployed products own their data, pending work, and client obligations.

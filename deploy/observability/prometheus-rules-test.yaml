@@ -31,6 +31,20 @@ tests:
         values: '0x10'
       - series: 'jobs_attempts_total{job="invitations-jobs", instance="w1", job_queue="mail", job_kind="mail_send_v1", job_outcome="success", job_exhausted="false"}'
         values: '0+5x10'
+      - series: 'go_gc_limiter_last_enabled_cycle{job="invitations", instance="a1"}'
+        values: '0x10'
+      - series: 'go_memory_used_bytes{job="invitations", instance="a1", go_memory_type="stack"}'
+        values: '8388608x10'
+      - series: 'go_memory_used_bytes{job="invitations", instance="a1", go_memory_type="other"}'
+        values: '134217728x10'
+      - series: 'go_memory_limit_bytes{job="invitations", instance="a1"}'
+        values: '402653184x10'
+      - series: 'go_schedule_duration_seconds_bucket{job="invitations", instance="a1", le="0.001048576"}'
+        values: '0+100x10'
+      - series: 'go_schedule_duration_seconds_bucket{job="invitations", instance="a1", le="0.050331648"}'
+        values: '0+100x10'
+      - series: 'go_schedule_duration_seconds_bucket{job="invitations", instance="a1", le="+Inf"}'
+        values: '0+100x10'
     alert_rule_test:
       - eval_time: 5m
         alertname: BackendCommitOutcomeUnknown
@@ -67,6 +81,15 @@ tests:
         exp_alerts: []
       - eval_time: 5m
         alertname: BackendDBOperationErrors
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendGoGCLimiterTriggered
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendGoMemoryNearLimit
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendGoSchedulerLatencyHigh
         exp_alerts: []
 
   - name: commit_unknown_and_http_unknown_fire_and_resolve
@@ -381,3 +404,126 @@ tests:
       - expr: ALERTS
         eval_time: 17m
         exp_samples: []
+
+  - name: go_runtime_memory_gc_limiter_and_scheduler_latency_fire_and_resolve
+    interval: 1m
+    input_series:
+      - series: 'go_gc_limiter_last_enabled_cycle{job="invitations", instance="a1"}'
+        values: '0 0 42 42 42 42 42 42 42 42 55 55 55 55 55 55 55 0 0 0 0'
+      - series: 'go_memory_used_bytes{job="invitations", instance="a1", go_memory_type="stack"}'
+        values: '100 100 100 100 100 100 100 100 50 50 50 50 50 50 50 50 50 50 50 50 50'
+      - series: 'go_memory_used_bytes{job="invitations", instance="a1", go_memory_type="other"}'
+        values: '850 850 850 850 850 850 850 850 400 400 400 400 400 400 400 400 400 400 400 400 400'
+      - series: 'go_memory_limit_bytes{job="invitations", instance="a1"}'
+        values: '1000x21'
+      - series: 'go_memory_used_bytes{job="invitations", instance="a3", go_memory_type="other"}'
+        values: '999999999x21'
+      - series: 'go_schedule_duration_seconds_bucket{job="invitations", instance="a1", le="0.050331648"}'
+        values: '0 0 0 0 0 0 0 0 0 500 1000 1500 2000 2500 3000 3500 4000 4500 5000 5500 6000'
+      - series: 'go_schedule_duration_seconds_bucket{job="invitations", instance="a1", le="0.100663296"}'
+        values: '0 100 200 300 400 500 600 700 800 1300 1800 2300 2800 3300 3800 4300 4800 5300 5800 6300 6800'
+      - series: 'go_schedule_duration_seconds_bucket{job="invitations", instance="a1", le="+Inf"}'
+        values: '0 100 200 300 400 500 600 700 800 1300 1800 2300 2800 3300 3800 4300 4800 5300 5800 6300 6800'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BackendGoGCLimiterTriggered
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: BackendGoGCLimiterTriggered
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              instance: a1
+              signal_class: capacity
+              tuning_required: "no"
+            exp_annotations:
+              summary: "Go GC CPU limiter triggered in invitations (a1)"
+              description: "The Go GC CPU limiter tripped in invitations instance a1, meaning GC hit its CPU cap trying to defend GOMEMLIMIT and is allowing heap growth toward OOMKill. Compare live heap, Go-managed memory, GOMEMLIMIT, and container RSS."
+              runbook_section: "docs/operations/README.md#go-runtime-and-container-resources"
+      - eval_time: 8m
+        alertname: BackendGoGCLimiterTriggered
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BackendGoGCLimiterTriggered
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              instance: a1
+              signal_class: capacity
+              tuning_required: "no"
+            exp_annotations:
+              summary: "Go GC CPU limiter triggered in invitations (a1)"
+              description: "The Go GC CPU limiter tripped in invitations instance a1, meaning GC hit its CPU cap trying to defend GOMEMLIMIT and is allowing heap growth toward OOMKill. Compare live heap, Go-managed memory, GOMEMLIMIT, and container RSS."
+              runbook_section: "docs/operations/README.md#go-runtime-and-container-resources"
+      - eval_time: 16m
+        alertname: BackendGoGCLimiterTriggered
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: BackendGoGCLimiterTriggered
+        exp_alerts: []
+      - eval_time: 19m
+        alertname: BackendGoGCLimiterTriggered
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: BackendGoMemoryNearLimit
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: BackendGoMemoryNearLimit
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              instance: a1
+              signal_class: capacity
+              tuning_required: product
+            exp_annotations:
+              summary: "Go runtime memory near GOMEMLIMIT in invitations (a1)"
+              description: "Go-managed memory in invitations instance a1 stayed above 90% of GOMEMLIMIT for 5m. Compare live heap, allocation rate, GC CPU share, and container RSS. Tune ratio and for-duration to your product workload."
+              runbook_section: "docs/operations/README.md#go-runtime-and-container-resources"
+      - eval_time: 10m
+        alertname: BackendGoMemoryNearLimit
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendGoSchedulerLatencyHigh
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: BackendGoSchedulerLatencyHigh
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              instance: a1
+              signal_class: capacity
+              tuning_required: product
+            exp_annotations:
+              summary: "Go scheduler p99 latency elevated in invitations (a1)"
+              description: "Runnable goroutines in invitations instance a1 waited over 50ms at p99 for CPU execution. Check container cgroup CPU throttling, GOMAXPROCS, and runnable goroutine depth. Tune threshold and for-duration to your product workload."
+              runbook_section: "docs/operations/README.md#go-runtime-and-container-resources"
+      - eval_time: 14m
+        alertname: BackendGoSchedulerLatencyHigh
+        exp_alerts: []
+
+  - name: first_scrape_gc_limiter_fires_resolves_and_ignores_collector_gap
+    interval: 1m
+    input_series:
+      - series: 'go_gc_limiter_last_enabled_cycle{job="invitations", instance="a2"}'
+        values: '_ _ 9 9 9 9 9 9 9 9 _ _ _ _ _ _ 9 9 9'
+      - series: 'go_gc_limiter_last_enabled_cycle{job="invitations", instance="a4"}'
+        values: '0 0 42 42 42 42 42 42 42 42 _ _ _ _ _ _ 55 55 55'
+    promql_expr_test:
+      - expr: ALERTS{alertname="BackendGoGCLimiterTriggered"}
+        eval_time: 1m
+        exp_samples: []
+      - expr: max by (alertname, instance) (ALERTS{alertname="BackendGoGCLimiterTriggered", alertstate="firing"})
+        eval_time: 2m
+        exp_samples:
+          - labels: '{alertname="BackendGoGCLimiterTriggered", instance="a2"}'
+            value: 1
+          - labels: '{alertname="BackendGoGCLimiterTriggered", instance="a4"}'
+            value: 1
+      - expr: ALERTS{alertname="BackendGoGCLimiterTriggered"}
+        eval_time: 8m
+        exp_samples: []
+      - expr: max by (alertname, instance) (ALERTS{alertname="BackendGoGCLimiterTriggered", alertstate="firing"})
+        eval_time: 17m
+        exp_samples:
+          - labels: '{alertname="BackendGoGCLimiterTriggered", instance="a4"}'
+            value: 1

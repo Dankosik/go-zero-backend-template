@@ -48,9 +48,9 @@ func RecordSpans(t testing.TB, opts ...sdktrace.TracerProviderOption) *tracetest
 	return recorder
 }
 
-func RecordMetrics(t testing.TB) *sdkmetric.ManualReader {
+func RecordMetrics(t testing.TB, opts ...sdkmetric.ManualReaderOption) *sdkmetric.ManualReader {
 	t.Helper()
-	reader := sdkmetric.NewManualReader()
+	reader := sdkmetric.NewManualReader(opts...)
 	provider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithView(local.MetricViews()...),
 		sdkmetric.WithReader(reader),

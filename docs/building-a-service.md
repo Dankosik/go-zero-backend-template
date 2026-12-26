@@ -2,7 +2,7 @@
 
 [Product vision](vision.md) · [Architecture](architecture/README.md) · [Pattern studies](patterns/README.md) · [Technology stack](technology.md) · [Decisions](decisions/README.md)
 
-This guide is the primary assembly path for an AI agent building a new product backend from this repository. The authoritative specification for each brick lives here and in the platform packages themselves; the repository examples exist to verify the platform rather than serve as copy-paste catalogues.
+Use this guide and the nilshift platform packages to build a backend with a coding agent. Start with one user action and decide who can perform it, what must commit together, and what the caller can do after a lost reply. The examples verify these guarantees across the platform.
 
 **Start at Layer 2, drop to Layer 1 only when needed:** Use the platform's thin assembly chassis (process runners, idempotency orchestrators, outbox/inbox runners, migrator entrypoints) as the default path for standard APIs and workers so startup, shutdown, auth, telemetry, and retry safety cannot drift. Drop directly to independent Layer 1 bricks only when a service or endpoint genuinely diverges (for example, a stateless HTTP service without a database, domain-keyed uniqueness instead of separate receipts, or a custom transport flow).
 
@@ -40,7 +40,7 @@ Exercise the selected binaries on a fresh database before release. For event del
    * A stateless local HTTP process can serve its multiplexer directly through the HTTP server brick without database or identity credentials.
    * For a PostgreSQL API, let the shared runner manage the application pool, telemetry and HTTP lifecycle. During startup, check application access, mount routes and configure authentication and readiness. Hand back the trust cleanup function even if mounting fails.
    * For custom lifecycles, unwind partial startup in reverse order. After a successful drain, release clients and trust, flush telemetry and close storage pools last under a deadline. If handlers outlive the drain budget, exit with a failure while their dependencies remain available.
-4. **Keep business handlers strictly about business logic:** Inside each handler, check resource permissions, decode the body strictly after authentication, run atomic database transactions (never holding transactions open across remote calls), and map domain outcomes to uniform RFC 9457 problems or explicit unknown-outcome responses. Do not scatter manual telemetry, audit, or shutdown hooks through handlers—those belong to automatic middleware and platform bricks.
+4. **Keep business handlers strictly about business logic:** Inside each handler, check resource permissions, decode the body strictly after authentication, run atomic database transactions (never holding transactions open across remote calls), and map domain outcomes to uniform RFC 9457 problems or explicit unknown-outcome responses. Do not scatter manual telemetry, audit, or shutdown hooks through handlers—those belong to automatic middleware and platform bricks. Size explicit admission limits, worker concurrency, and connection pools from each service's bottleneck resource (database connection budget, external provider rate limits, per-operation peak memory, or CPU budget) rather than host CPU counts, and never put secrets or personal data into goroutine labels or panic payloads.
 
 ### Optional TypeScript client
 

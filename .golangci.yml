@@ -103,6 +103,10 @@ linters:
               desc: "use standard library errors and fmt.Errorf"
             - pkg: net/http/pprof
               desc: "do not register pprof on http.DefaultServeMux via init"
+            - pkg: go.uber.org/automaxprocs
+              desc: "Go 1.25+ sets and updates GOMAXPROCS from Linux cgroup CPU limits; explicit overrides disable dynamic updates"
+            - pkg: github.com/KimMachineGun/automemlimit
+              desc: "configure GOMEMLIMIT in the deployment environment alongside container memory limits"
             - pkg: crypto/md5
               desc: "use modern cryptographic primitives"
             - pkg: crypto/sha1
@@ -179,6 +183,21 @@ linters:
         - pattern: '^river\.NewClient$'
           pkg: '^github\.com/riverqueue/river$'
           msg: "use internal/platform/jobs or internal/platform/jobs/enqueue instead of calling river.NewClient directly"
+        - pattern: '^runtime\.NumCPU$'
+          pkg: '^runtime$'
+          msg: "use explicit service configuration or runtime.GOMAXPROCS(0); runtime.NumCPU ignores cgroup CPU limits and dynamic updates"
+        - pattern: '^runtime\.ReadMemStats$'
+          pkg: '^runtime$'
+          msg: "runtime.ReadMemStats triggers a Stop-The-World pause; use runtime/metrics instead"
+        - pattern: '^debug\.FreeOSMemory$'
+          pkg: '^runtime/debug$'
+          msg: "manual FreeOSMemory triggers STW GC and fights the runtime scavenger; configure GOMEMLIMIT in deployment instead"
+        - pattern: '^debug\.SetGCPercent$'
+          pkg: '^runtime/debug$'
+          msg: "configure GOGC in the deployment environment; read the current value via runtime/metrics"
+        - pattern: '^debug\.SetMemoryLimit$'
+          pkg: '^runtime/debug$'
+          msg: "configure GOMEMLIMIT in the deployment environment; read the current value via runtime/metrics"
     gocognit:
       min-complexity: 32
     gocritic:
@@ -341,6 +360,10 @@ linters:
           - forbidigo
         path: (_test\.go$|^tests/|/integration/|^internal/platform/jobs/(client|enqueue/client)\.go$)
         text: river\.NewClient
+      - linters:
+          - forbidigo
+        path: _test\.go$
+        text: debug\.(SetMemoryLimit|SetGCPercent)
       - linters:
           - revive
         path: (_test\.go$|^tests/)
