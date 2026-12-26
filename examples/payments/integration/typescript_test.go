@@ -22,7 +22,7 @@ import (
 func TestTypeScriptClient(t *testing.T) {
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "payments", "app,worker")
-	opts := payments.MigrationOptions()
+	opts := payments.LocalMigrations()
 	opts.Config = cluster.Config("payments_migrator")
 	_, err := migrate.Run(t.Context(), opts)
 	check(t, err)

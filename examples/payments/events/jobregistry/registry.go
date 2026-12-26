@@ -1,17 +1,25 @@
 package jobregistry
 
 import (
+	"context"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
+	"example.com/backend/examples/payments/events/outcome"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox/record"
 )
 
-func PaymentWorker(maxWorkers int, worker *payworker.Worker) *jobs.Registry {
-	r := payworker.NewRegistry(maxWorkers, worker)
-	jobs.RegisterMaintenance[outbox.PublishEventV1](r)
-	return r
+func PaymentWorker(ctx context.Context, pool *pgxpool.Pool, maxWorkers int, gateway payworker.Gateway) (*jobs.Registry, error) {
+	return payworker.EventsWorker(ctx, pool, maxWorkers, gateway, func(ctx context.Context, pool *pgxpool.Pool, r *jobs.Registry) (payworker.OnSettledTx, error) {
+		if err := outcome.CheckAccess(ctx, pool); err != nil {
+			return nil, err
+		}
+		jobs.RegisterMaintenance[outbox.PublishEventV1](r)
+		return outcome.NewOnSettledTx()
+	})
 }
 
 func Relay[W river.Worker[outbox.PublishEventV1]](worker W) *jobs.Registry {

@@ -6,7 +6,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/payments/events/jobregistry"
-	"example.com/backend/examples/payments/events/outcome"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
@@ -24,18 +23,10 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	onSettled, err := outcome.NewOnSettledTx()
+	r, err := jobregistry.PaymentWorker(ctx, pool, maxWorkers, payworker.DemoGateway{})
 	if err != nil {
 		return err
 	}
-	if err := payworker.CheckStartupAccess(ctx, pool, outcome.CheckAccess); err != nil {
-		return err
-	}
-	r := jobregistry.PaymentWorker(maxWorkers, &payworker.Worker{
-		Pool:        pool,
-		Gateway:     payworker.DemoGateway{},
-		OnSettledTx: onSettled,
-	})
 	return jobs.Run(ctx, pool, r)
 }
 

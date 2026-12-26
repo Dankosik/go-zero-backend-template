@@ -22,14 +22,10 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if err := payworker.CheckStartupAccess(ctx, pool, payworker.CheckFactAccess); err != nil {
+	r, err := payworker.LocalWorker(ctx, pool, maxWorkers, payworker.DemoGateway{})
+	if err != nil {
 		return err
 	}
-	r := payworker.NewRegistry(maxWorkers, &payworker.Worker{
-		Pool:        pool,
-		Gateway:     payworker.DemoGateway{},
-		OnSettledTx: payworker.RecordFactTx,
-	})
 	return jobs.Run(ctx, pool, r)
 }
 

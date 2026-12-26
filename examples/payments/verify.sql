@@ -31,6 +31,11 @@ AND NOT has_any_column_privilege('payments_worker', 'app.payment_facts', 'UPDATE
 AND NOT has_table_privilege('payments_worker', 'app.payment_facts', 'DELETE,TRUNCATE')
 AND NOT has_any_column_privilege('payments_app', 'app.payment_facts', 'SELECT,INSERT,UPDATE')
 AND NOT has_table_privilege('payments_app', 'app.payment_facts', 'DELETE,TRUNCATE')
+AND has_table_privilege('payments_worker', 'app.settlement_mode', 'SELECT')
+AND NOT has_any_column_privilege('payments_worker', 'app.settlement_mode', 'INSERT,UPDATE')
+AND NOT has_table_privilege('payments_worker', 'app.settlement_mode', 'DELETE,TRUNCATE')
+AND NOT has_any_column_privilege('payments_app', 'app.settlement_mode', 'SELECT,INSERT,UPDATE')
+AND NOT has_table_privilege('payments_app', 'app.settlement_mode', 'DELETE,TRUNCATE')
 AND to_regclass('app.payments_reservation_unique_idx') IS NOT NULL
 AND to_regclass('app.payments_open_idx') IS NOT NULL
 AND to_regclass('app.payment_facts_tenant_reservation_idx') IS NOT NULL

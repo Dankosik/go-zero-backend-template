@@ -28,9 +28,9 @@ Start with what must survive a successful commit. A file importer that finishes 
 | Optional display cache | Valkey direct client for small, public, delay-tolerant reads outside authorization and write correctness |
 | Common external SaaS (email, payments) | Thin provider adapters over official SDKs or standard protocols with explicit delivery and reconciliation rules |
 
-**Choose one settlement mode per Payments database.** Standalone Payments records the outcome locally. When Inventory depends on the outcome, every settlement worker must also enqueue publication in the settlement transaction. Either worker can claim the first payment on a fresh database. Mixing the two can leave a paid reservation on hold even with a healthy relay.
+**Choose one settlement mode per Payments database.** Run the matching migrator and worker. The `local` profile records a payment fact. When Inventory depends on payment outcomes, choose `events` to commit the fact and publication job together and run the relay. Workers and relays check the database mode before starting River. Only the release owner can select the mode for an [existing database](operations/README.md#payments-settlement-mode).
 
-Exercise the selected binaries on a fresh database before release. For event delivery, follow a successful payment through to a confirmed reservation and replay the retained event. The reservation must stay confirmed with a single inbox receipt. During upgrades, deploy readers for every retained job kind to all potential River leaders before enabling new writers. Once publication jobs exist, keep compatible workers through rollback ([ADR 005](decisions/005-delivery-profile.md)).
+Exercise the selected binaries on a fresh database before release. For event delivery, follow a successful payment through to a confirmed reservation and replay the retained event. The reservation must stay confirmed with a single inbox receipt. Every potential River leader must recognize all retained job kinds and schedule payment reconciliation, including during rollback ([ADR 005](decisions/005-delivery-profile.md)).
 
 ## 3. Assemble each executable in four steps
 

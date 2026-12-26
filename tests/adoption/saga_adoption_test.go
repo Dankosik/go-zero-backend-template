@@ -135,7 +135,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		applied string
 	}{
 		{owner: "inventory", applied: "applied=2"},
-		{owner: "payments", applied: "applied=2"},
+		{owner: "payments", applied: "applied=4"},
 	} {
 		cluster.Prepare(t, tc.owner, "app,worker")
 		cfg := cluster.Config(tc.owner + "_migrator")
