@@ -128,11 +128,20 @@ func TestPaymentsSettlementMode(t *testing.T) {
 					apply(opts, 2)
 				}
 				apply(opts, 0)
+				if installation == "upgrade" {
+					tag, err := db.Exec(ctx, `DELETE FROM migrations.applied_checksums
+						WHERE version=(SELECT max(version_id) FROM migrations.goose_db_version)`)
+					check(t, err)
+					if tag.RowsAffected() != 1 {
+						t.Fatal("expected one interrupted checksum write")
+					}
+				}
 				other := tc.opposite
 				other.Config = opts.Config
 				if n, err := migrate.Run(ctx, other); n != 0 || !errors.Is(err, migrate.ErrHistory) {
-					t.Fatalf("opposite profile: applied=%d err=%v", n, err)
+					t.Errorf("opposite profile: applied=%d err=%v", n, err)
 				}
+				apply(opts, 0)
 				refuse(tc.wrong)
 				if tc.worker == local {
 					refuse(relay)
