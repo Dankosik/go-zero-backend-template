@@ -6,13 +6,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/subtle"
-	"encoding/base64"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -23,17 +19,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
-	"golang.org/x/oauth2"
 
 	"example.com/backend/internal/platform/endpoint"
 	identity "example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/web"
 )
 
-const (
-	authCookie          = "__Host-authorization"
-	defaultTokenTimeout = 5 * time.Second
-)
+const defaultTokenTimeout = 5 * time.Second
 
 // ErrForbidden reports that the account callback or required product scope denied access.
 var ErrForbidden = errors.New("account or scope denied")
@@ -94,6 +86,11 @@ func (Server) GoString() string      { return "browser.Server{[redacted]}" }
 func (*Server) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // New validates cfg and constructs a browser BFF Server bound to trust and pool.
+//
+// Handlers check the provider's endpoints at request time. Login requires a discovered
+// authorization URL and the callback requires a discovered token URL. An explicit JWKS
+// URL supplies verification keys only. Local logout is independent of discovery. SSO
+// logout redirects to / when endpoint lookup succeeds without an end-session URL.
 func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Accounts) (*Server, error) {
 	switch {
 	case trust == nil || trust.Issuer() == "":
@@ -171,89 +168,6 @@ func buildAEADs(primary []byte, extras [][]byte) ([]cipher.AEAD, error) {
 		aeads = append(aeads, aead)
 	}
 	return aeads, nil
-}
-
-type authState struct {
-	State                     string `json:"s"`
-	Verifier                  string `json:"v,omitempty"`
-	Nonce                     string `json:"n,omitempty"`
-	Origin                    string `json:"o"`
-	SigningOut                bool   `json:"out,omitempty"`
-	ExpiresAtUnixNano         int64  `json:"exp"`
-	PreviousSessionCookieHash []byte `json:"prev,omitempty"`
-}
-
-func (s *Server) sealState(w http.ResponseWriter, st authState) error {
-	st.Origin = s.cfg.Origin
-	st.ExpiresAtUnixNano = s.cfg.Now().Add(s.cfg.AttemptTTL).UnixNano()
-	raw, err := json.Marshal(st)
-	if err != nil {
-		return err
-	}
-	ct := s.aeads[0].Seal(nil, nil, raw, s.aad) //nolint:gosec // G407: NewGCMWithRandomNonce requires nil nonce and generates a random nonce per Seal
-	maxAge := max(1, int(math.Ceil(s.cfg.AttemptTTL.Seconds())))
-	http.SetCookie(w, hostCookie(authCookie, base64.RawURLEncoding.EncodeToString(ct), maxAge))
-	return nil
-}
-
-func (s *Server) openState(r *http.Request, state string, signingOut bool) (authState, bool) {
-	cookies := r.CookiesNamed(authCookie)
-	if len(cookies) != 1 || cookies[0].Value == "" || state == "" {
-		return authState{}, false
-	}
-	ct, err := base64.RawURLEncoding.DecodeString(cookies[0].Value)
-	if err != nil {
-		return authState{}, false
-	}
-	var plain []byte
-	for _, aead := range s.aeads {
-		if plain, err = aead.Open(nil, nil, ct, s.aad); err == nil {
-			break
-		}
-	}
-	var st authState
-	if plain == nil || json.Unmarshal(plain, &st) != nil {
-		return authState{}, false
-	}
-	if st.SigningOut != signingOut || st.Origin != s.cfg.Origin ||
-		!s.cfg.Now().Before(time.Unix(0, st.ExpiresAtUnixNano)) ||
-		subtle.ConstantTimeCompare([]byte(state), []byte(st.State)) != 1 {
-		return authState{}, false
-	}
-	return st, true
-}
-
-func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request, action string) bool {
-	switch r.Method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		return true
-	}
-	sfs, orig := r.Header.Values("Sec-Fetch-Site"), r.Header.Values("Origin")
-	if len(sfs) > 1 || len(orig) > 1 || (len(sfs) == 0 && len(orig) == 0) ||
-		(len(orig) == 1 && orig[0] != s.cfg.Origin) ||
-		(len(sfs) == 1 && sfs[0] != "same-origin" && sfs[0] != "none") {
-		reject(w, r, action, http.StatusForbidden)
-		return false
-	}
-	return true
-}
-
-func (s *Server) oauthConfig(ep identity.Endpoints) oauth2.Config {
-	scopes := []string{"openid"}
-	if s.cfg.Scope != "" {
-		scopes = append(scopes, s.cfg.Scope)
-	}
-	return oauth2.Config{
-		ClientID:     s.cfg.ClientID,
-		ClientSecret: s.clientSecret,
-		RedirectURL:  s.cfg.Origin + callbackPath,
-		Scopes:       scopes,
-		Endpoint: oauth2.Endpoint{
-			AuthURL:   ep.AuthURL,
-			TokenURL:  ep.TokenURL,
-			AuthStyle: oauth2.AuthStyleInHeader,
-		},
-	}
 }
 
 func validOrigin(raw string) bool {

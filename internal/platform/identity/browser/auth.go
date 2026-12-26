@@ -137,6 +137,21 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, mode idleDead
 	return current, true
 }
 
+func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request, action string) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	sfs, orig := r.Header.Values("Sec-Fetch-Site"), r.Header.Values("Origin")
+	if len(sfs) > 1 || len(orig) > 1 || (len(sfs) == 0 && len(orig) == 0) ||
+		(len(orig) == 1 && orig[0] != s.cfg.Origin) ||
+		(len(sfs) == 1 && sfs[0] != "same-origin" && sfs[0] != "none") {
+		reject(w, r, action, http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	previous, err := sessionCookie(r)
 	if err != nil || r.URL.RawQuery != "" || len(r.CookiesNamed(authCookie)) > 1 {
@@ -214,32 +229,9 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "exchange", code)
 		return
 	}
-	idToken, _ := token.Extra("id_token").(string)
-	if !strings.EqualFold(token.TokenType, "Bearer") || idToken == "" {
-		reject(w, r, "exchange", http.StatusBadRequest)
+	id, ok := s.verifyCallbackTokens(w, r, token, st.Nonce)
+	if !ok {
 		return
-	}
-	id, err := s.trust.VerifyLoginID(ctx, idToken, identity.IDBinding{
-		ClientID: s.cfg.ClientID, Nonce: st.Nonce, AccessToken: token.AccessToken,
-	})
-	if err != nil {
-		rejectErr(w, r, "id_token", err, http.StatusBadRequest)
-		return
-	}
-	if s.cfg.Scope != "" {
-		access, err := s.trust.Access(ctx, token.AccessToken, identity.Profile{ClientID: s.cfg.ClientID, Audience: s.cfg.Audience})
-		if err != nil {
-			rejectErr(w, r, "access_token", err, http.StatusBadRequest)
-			return
-		}
-		if id.Issuer != access.Issuer || id.Subject != access.Subject || (access.SID != "" && access.SID != id.SID) {
-			reject(w, r, "callback", http.StatusBadRequest)
-			return
-		}
-		if !access.HasScope(s.cfg.Scope) {
-			reject(w, r, "scope", http.StatusForbidden)
-			return
-		}
 	}
 	account, err := s.resolveAccount(ctx, AccountQuery{Issuer: id.Issuer, Subject: id.Subject, Provision: true})
 	if err != nil {
@@ -256,6 +248,56 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Location", "/")
 	w.WriteHeader(http.StatusSeeOther)
 	record(ctx, "callback", "accepted")
+}
+
+func (s *Server) verifyCallbackTokens(w http.ResponseWriter, r *http.Request, token *oauth2.Token, nonce string) (identity.Principal, bool) {
+	ctx := r.Context()
+	idToken, _ := token.Extra("id_token").(string)
+	if !strings.EqualFold(token.TokenType, "Bearer") || idToken == "" {
+		reject(w, r, "exchange", http.StatusBadRequest)
+		return identity.Principal{}, false
+	}
+	id, err := s.trust.VerifyLoginID(ctx, idToken, identity.IDBinding{
+		ClientID: s.cfg.ClientID, Nonce: nonce, AccessToken: token.AccessToken,
+	})
+	if err != nil {
+		rejectErr(w, r, "id_token", err, http.StatusBadRequest)
+		return identity.Principal{}, false
+	}
+	if s.cfg.Scope != "" {
+		access, err := s.trust.Access(ctx, token.AccessToken, identity.Profile{ClientID: s.cfg.ClientID, Audience: s.cfg.Audience})
+		if err != nil {
+			rejectErr(w, r, "access_token", err, http.StatusBadRequest)
+			return identity.Principal{}, false
+		}
+		if id.Issuer != access.Issuer || id.Subject != access.Subject || (access.SID != "" && access.SID != id.SID) {
+			reject(w, r, "callback", http.StatusBadRequest)
+			return identity.Principal{}, false
+		}
+		if !access.HasScope(s.cfg.Scope) {
+			reject(w, r, "scope", http.StatusForbidden)
+			return identity.Principal{}, false
+		}
+	}
+	return id, true
+}
+
+func (s *Server) oauthConfig(ep identity.Endpoints) oauth2.Config {
+	scopes := []string{"openid"}
+	if s.cfg.Scope != "" {
+		scopes = append(scopes, s.cfg.Scope)
+	}
+	return oauth2.Config{
+		ClientID:     s.cfg.ClientID,
+		ClientSecret: s.clientSecret,
+		RedirectURL:  s.cfg.Origin + callbackPath,
+		Scopes:       scopes,
+		Endpoint: oauth2.Endpoint{
+			AuthURL:   ep.AuthURL,
+			TokenURL:  ep.TokenURL,
+			AuthStyle: oauth2.AuthStyleInHeader,
+		},
+	}
 }
 
 func (s *Server) endSession(w http.ResponseWriter, r *http.Request) bool {
@@ -379,38 +421,6 @@ func (s *Server) resolveAccount(ctx context.Context, q AccountQuery) (uuid.UUID,
 		return uuid.Nil(), ErrForbidden
 	}
 	return id, nil
-}
-
-func setSessionCookie(w http.ResponseWriter, value string) {
-	http.SetCookie(w, hostCookie(identity.SessionCookie, value, 0))
-}
-
-func clearCookie(w http.ResponseWriter, name string) {
-	http.SetCookie(w, hostCookie(name, "", -1))
-}
-
-func hostCookie(name, value string, maxAge int) *http.Cookie {
-	sameSite := http.SameSiteStrictMode
-	if name == authCookie {
-		sameSite = http.SameSiteLaxMode
-	}
-	return &http.Cookie{ //nolint:gosec // G124: sets Secure, HttpOnly, and SameSite Strict (or Lax for OIDC redirect binding)
-		Name: name, Value: value, Path: "/", HttpOnly: true, Secure: true, SameSite: sameSite, MaxAge: maxAge,
-	}
-}
-
-func sessionCookie(r *http.Request) (string, error) {
-	cookies := r.CookiesNamed(identity.SessionCookie)
-	if len(cookies) > 1 || len(r.Header.Values("Authorization")) != 0 {
-		return "", identity.ErrInvalid
-	}
-	if len(cookies) == 0 {
-		return "", nil
-	}
-	if cookies[0].Value == "" {
-		return "", identity.ErrInvalid
-	}
-	return cookies[0].Value, nil
 }
 
 func one(values []string) string {
