@@ -22,8 +22,9 @@ type Candidate[T any] struct {
 }
 
 // Run looks up a receipt before starting a transaction. On a miss, prepare
-// must recheck mutable preconditions and supply Apply to perform all writes.
-// Run passes the preparing context, transaction, and value to Apply. Both
+// may read and lock rows to recheck mutable preconditions. On success it must
+// supply a non-nil Apply for the winner's business writes. Run passes the
+// preparing context, transaction, and candidate value to Apply. Both
 // fast and racing replays must authorize the saved object before comparing
 // intent. denied identifies the service's permission error for metrics.
 // Any error returns a zero value and empty outcome, including commit uncertainty.

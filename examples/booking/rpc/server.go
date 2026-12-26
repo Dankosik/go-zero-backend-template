@@ -14,6 +14,7 @@ import (
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
@@ -163,7 +164,7 @@ func rpcError(ctx context.Context, err error) error {
 	aborted := errors.Is(err, postgres.ErrCommitAborted)
 	kind, _ := postgres.Classify(ctx, err)
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+	case command.IsOutcomeUnknown(err):
 		return status.Error(codes.Internal, "outcome_unknown")
 	case errors.Is(err, svc.ErrRoomDenied):
 		return status.Error(codes.PermissionDenied, "forbidden")

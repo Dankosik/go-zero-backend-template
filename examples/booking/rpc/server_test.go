@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 )
@@ -37,6 +38,7 @@ func TestRPCErrorCommitClassification(t *testing.T) {
 	}{
 		{"commit_unknown", postgres.ErrCommitUnknown, codes.Internal, "outcome_unknown", false},
 		{"commit_unknown_deadline", errors.Join(postgres.ErrCommitUnknown, context.DeadlineExceeded), codes.Internal, "outcome_unknown", false},
+		{"unresolved_receipt", errors.Join(idempotency.ErrUnresolved, context.DeadlineExceeded), codes.Internal, "outcome_unknown", false},
 		{"unclassified_error", errors.New("unexpected downstream error"), codes.Internal, "internal", true},
 		{"unclassified_pg_error", &pgconn.PgError{Code: pgerrcode.CheckViolation}, codes.Internal, "internal", true},
 		{"canceled_live", context.Canceled, codes.Canceled, "canceled", true},

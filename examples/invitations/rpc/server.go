@@ -13,6 +13,7 @@ import (
 	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
@@ -138,7 +139,7 @@ func (h *Handler) GetInvitation(ctx context.Context, req *invitationsv1.GetInvit
 func rpcError(ctx context.Context, err error) error {
 	aborted := errors.Is(err, postgres.ErrCommitAborted)
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+	case command.IsOutcomeUnknown(err):
 		return status.Error(codes.Internal, "outcome_unknown")
 	case errors.Is(err, idempotency.ErrMismatch):
 		return status.Error(codes.FailedPrecondition, "idempotency_payload_mismatch")
