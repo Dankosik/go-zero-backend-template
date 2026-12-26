@@ -129,7 +129,12 @@ type deliveryRow struct {
 
 func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mailenqueue.Args]) (*readyDelivery, error) {
 	if w.PrepareTx == nil {
-		row, err := loadDelivery(ctx, w.Pool, job.Args.DeliveryID, false)
+		var row deliveryRow
+		err := w.Pool.AcquireFunc(ctx, func(conn *pgxpool.Conn) error {
+			var err error
+			row, err = loadDelivery(ctx, conn, job.Args.DeliveryID, false)
+			return err
+		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, river.JobCancel(mail.ErrPermanent)
 		}

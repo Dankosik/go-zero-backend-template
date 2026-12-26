@@ -208,6 +208,7 @@ func TestInvitationDispatch(t *testing.T) {
 	t.Run("expiresDuringPreparation", s.testExpiresDuringPreparation)
 	t.Run("renderFailureAndInvalidReply", s.testRenderFailureAndInvalidReply)
 	t.Run("prepareCallbackErrors", s.testPrepareCallbackErrors)
+	t.Run("remotePrepareAfterPoolWait", s.testRemotePrepareAfterPoolWait)
 	t.Run("nonFiniteSendBy", s.testNonFiniteSendBy)
 }
 
@@ -309,6 +310,46 @@ func (s *dispatchSuite) testExpiresDuringPreparation(t *testing.T) {
 	}
 	s.assertSQL(t, `SELECT status='cancelled' AND last_error_code='expired' AND attempt_count=0
 		FROM app.mail_deliveries WHERE delivery_id=$1`, id)
+}
+
+func (s *dispatchSuite) testRemotePrepareAfterPoolWait(t *testing.T) {
+	ctx := t.Context()
+	id := s.createInvitation(t, uuid.New().String(), "waiting@example.test")
+	var jobID int64
+	check(t, s.admin.QueryRow(ctx, "SELECT id FROM app.river_job WHERE args->>'delivery_id'=$1", id).Scan(&jobID))
+	cfg := s.pool.Config()
+	cfg.MaxConns = 1
+	var delayed atomic.Bool
+	cfg.PrepareConn = func(ctx context.Context, _ *pgx.Conn) (bool, error) {
+		if delayed.Swap(true) {
+			return true, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(time.Second):
+		}
+		_, err := s.admin.Exec(ctx, "UPDATE app.mail_deliveries SET send_by=clock_timestamp()+interval '500 milliseconds' WHERE delivery_id=$1", id)
+		return true, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	check(t, err)
+	defer pool.Close()
+	w := mailworker.Worker{
+		Pool:   pool,
+		Sender: s.client,
+		Prepare: func(context.Context, mailworker.Delivery) (mailworker.Prepared, error) {
+			if pool.Stat().AcquiredConns() != 0 {
+				t.Fatal("remote preparation holds a database connection")
+			}
+			return mailworker.Retry(mailworker.ErrRecipientMissing), nil
+		},
+	}
+	err = w.Work(ctx, &river.Job[mailenqueue.Args]{JobRow: &rivertype.JobRow{ID: jobID}, Args: mailenqueue.Args{DeliveryID: id}})
+	if !errors.Is(err, mailworker.ErrRecipientMissing) {
+		t.Fatalf("eligible delivery after checkout returned %v, want preparation retry", err)
+	}
+	s.assertSQL(t, "SELECT status='pending' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1", id)
 }
 
 func (s *dispatchSuite) testNonFiniteSendBy(t *testing.T) {
