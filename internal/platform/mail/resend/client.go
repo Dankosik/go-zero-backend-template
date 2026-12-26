@@ -72,8 +72,16 @@ func (Client) GoString() string { return "resend.Client{[redacted]}" }
 func (*Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // New validates cfg and constructs a hardened Resend Sender client.
-// Any failure returns ErrConfig.
+// On failure it logs a redacted diagnostic and returns ErrConfig.
 func New(cfg Config) (*Client, error) {
+	client, err := newClient(cfg)
+	if err != nil {
+		slog.Error("mail sender configuration failed", "provider", providerName, "reason", ErrConfig.Error())
+	}
+	return client, err
+}
+
+func newClient(cfg Config) (*Client, error) {
 	baseURL, err := parseBaseURL(cmp.Or(cfg.BaseURL, defaultBaseURL))
 	if err != nil {
 		return nil, ErrConfig

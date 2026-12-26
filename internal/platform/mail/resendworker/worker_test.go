@@ -1,6 +1,7 @@
 package resendworker_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/pem"
 	"errors"
@@ -250,6 +251,12 @@ MaxWorkers: 2
 	if err := os.WriteFile(badYAML, []byte("Postgres:\n  Address: 127.0.0.1:5432\nUnknownField: 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	badMailYAML := filepath.Join(dir, "bad-mail.yaml")
+	const mailCanary = "SECRET_RESEND_INVALID_SENDER"
+	badMailContent := strings.Replace(validContent, "Test <no-reply@example.test>", mailCanary, 1)
+	if err := os.WriteFile(badMailYAML, []byte(badMailContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	badTelYAML := filepath.Join(dir, "bad-telemetry.yaml")
 	const telSecretMarker = "SECRET_RESEND_OTLP_ENDPOINT"
 	badTelContent := validContent + "Telemetry:\n  Enabled: true\n  Endpoint: https://" + telSecretMarker + ".test:4318\n  SampleRatio: 1\n"
@@ -259,11 +266,12 @@ MaxWorkers: 2
 
 	baseEnv := cleanPGEnv(os.Environ())
 	cases := []struct {
-		name       string
-		mode       string
-		defaultCfg string
-		flagCfg    string
-		wantStderr string
+		name               string
+		mode               string
+		defaultCfg         string
+		flagCfg            string
+		wantStderr         string
+		wantMailDiagnostic int
 	}{
 		{
 			name:       "missing_callbacks_fails_before_loading_valid_config",
@@ -292,6 +300,14 @@ MaxWorkers: 2
 			wantStderr: "test jobs failed job_access_check_failed",
 		},
 		{
+			name:               "invalid_mail_keeps_stderr_and_logs_one_diagnostic",
+			mode:               "flag_f_config",
+			defaultCfg:         validYAML,
+			flagCfg:            badMailYAML,
+			wantStderr:         "test jobs failed worker_config_invalid",
+			wantMailDiagnostic: 1,
+		},
+		{
 			name:       "invalid_enabled_telemetry_fails_before_access_check",
 			mode:       "flag_f_config",
 			defaultCfg: validYAML,
@@ -307,12 +323,19 @@ MaxWorkers: 2
 				"RESENDWORKER_TEST_DEFAULT_CONFIG=" + tc.defaultCfg,
 				"RESENDWORKER_TEST_CONFIG=" + tc.flagCfg,
 			})
-			out, runErr := cmd.CombinedOutput()
-			if runErr == nil || !strings.Contains(string(out), tc.wantStderr) {
-				t.Fatalf("%s: got err=%v out=%q, want stderr containing %q", tc.name, runErr, out, tc.wantStderr)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			stdout, runErr := cmd.Output()
+			if exit, ok := errors.AsType[*exec.ExitError](runErr); !ok || exit.ExitCode() != 1 || stderr.String() != tc.wantStderr+"\n" {
+				t.Fatalf("got err=%v stderr=%q, want exit 1 and %q", runErr, stderr.String(), tc.wantStderr+"\n")
 			}
-			if strings.Contains(string(out), telSecretMarker) {
-				t.Fatalf("%s: output leaked telemetry endpoint secret: %q", tc.name, out)
+			if count := bytes.Count(stdout, []byte("mail sender configuration failed")); count != tc.wantMailDiagnostic {
+				t.Fatalf("got %d mail configuration diagnostics, want %d", count, tc.wantMailDiagnostic)
+			}
+			for _, canary := range []string{mailCanary, telSecretMarker, keyPath, caPath, passPath, "re_test_key", "secret-worker-pass"} {
+				if bytes.Contains(stdout, []byte(canary)) || strings.Contains(stderr.String(), canary) {
+					t.Fatal("worker output leaked a config value")
+				}
 			}
 		})
 	}

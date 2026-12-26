@@ -312,16 +312,18 @@ func (w *Worker) handleSendError(ctx context.Context, deliveryID string, jobID i
 }
 
 func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliveryRow, error) {
-	query := `SELECT delivery_key, source_kind, source_id, template_name, template_version,
+	query := `SELECT source_id, template_name, template_version,
 		send_by, status, (now() > send_by)
 		FROM app.mail_deliveries WHERE delivery_id = $1`
 	if lock {
 		query += ` FOR UPDATE`
 	}
 	row := deliveryRow{delivery: Delivery{ID: id}, found: true}
+	// Decode send_by as time.Time so PostgreSQL infinity is rejected.
+	var sendBy time.Time
 	err := tx.QueryRow(ctx, query, id).Scan(
-		&row.delivery.DeliveryKey, &row.delivery.SourceKind, &row.delivery.SourceID, &row.delivery.TemplateName,
-		&row.delivery.TemplateVersion, &row.delivery.SendBy, &row.status, &row.expired,
+		&row.delivery.SourceID, &row.delivery.TemplateName, &row.delivery.TemplateVersion,
+		&sendBy, &row.status, &row.expired,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return deliveryRow{}, nil

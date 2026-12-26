@@ -35,8 +35,6 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 	const invID = "019ff8c0-7248-795e-8260-53bec31e66a1"
 	delivery := mailworker.Delivery{
 		ID:              "019ff8c0-7248-795e-8260-53bec31e66aa",
-		DeliveryKey:     "invitation:" + invID,
-		SourceKind:      "invitation",
 		SourceID:        invID,
 		TemplateName:    "invitation",
 		TemplateVersion: 1,

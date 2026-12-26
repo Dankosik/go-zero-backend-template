@@ -3,20 +3,16 @@ package mailworker
 import (
 	"cmp"
 	"errors"
-	"time"
 
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 )
 
-// Delivery is the durable delivery intent loaded from app.mail_deliveries.
+// Delivery identifies the durable intent and template for mail preparation.
 type Delivery struct {
 	ID              string
-	DeliveryKey     string
-	SourceKind      string
 	SourceID        string
 	TemplateName    string
 	TemplateVersion int64
-	SendBy          time.Time
 }
 
 type preparedKind uint8

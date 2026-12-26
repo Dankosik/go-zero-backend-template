@@ -61,6 +61,10 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 	if strings.Contains(formatted, apiKey) || strings.Contains(formatted, valid.APIKeyFile) {
 		t.Fatalf("secret leaked in formatted output: %s", formatted)
 	}
+	logBuf.Reset()
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
 	// Default BaseURL + system roots work without error.
 	sysCfg := valid
@@ -71,6 +75,9 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 	} else {
 		c.CloseIdleConnections()
 	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("New emitted diagnostics for a valid config: %s", &logBuf)
+	}
 
 	cases := []struct {
 		name   string
@@ -78,7 +85,7 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 	}{
 		{"http_base_url", func(c *resend.Config) { c.BaseURL = "http://127.0.0.1:8080" }},
 		{"base_url_with_query", func(c *resend.Config) { c.BaseURL += "?x=1" }},
-		{"base_url_with_userinfo", func(c *resend.Config) { c.BaseURL = "https://user:pass@api.resend.com" }},
+		{"base_url_with_userinfo", func(c *resend.Config) { c.BaseURL = "https://user:re_url_canary@api.resend.com" }},
 		{"missing_api_key_file", func(c *resend.Config) { c.APIKeyFile = filepath.Join(t.TempDir(), "missing") }},
 		{"invalid_from", func(c *resend.Config) { c.From = "not-an-email" }},
 		{"invalid_reply_to", func(c *resend.Config) { c.ReplyTo = "bad\r\nheader" }},
@@ -88,10 +95,24 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			logBuf.Reset()
 			cfg := valid
 			tc.mutate(&cfg)
-			if _, err := resend.New(cfg); !errors.Is(err, resend.ErrConfig) {
+			if client, err := resend.New(cfg); client != nil || !errors.Is(err, resend.ErrConfig) {
 				t.Fatalf("New(%s) = %v, want resend.ErrConfig", tc.name, err)
+			}
+			for _, canary := range []string{apiKey, cfg.APIKeyFile, cfg.CAFile, cfg.From, cfg.ReplyTo, "re_url_canary"} {
+				if strings.Contains(logBuf.String(), canary) {
+					t.Fatal("constructor failure diagnostic leaked a config value")
+				}
+			}
+			var entry map[string]string
+			if err := json.Unmarshal(logBuf.Bytes(), &entry); err != nil {
+				t.Fatalf("wanted one JSON diagnostic: %v", err)
+			}
+			if len(entry) != 5 || entry["level"] != "ERROR" || entry["msg"] != "mail sender configuration failed" ||
+				entry["provider"] != "resend" || entry["reason"] != "resend_config" || entry["time"] == "" {
+				t.Fatalf("unexpected constructor failure diagnostic: %v", entry)
 			}
 		})
 	}
