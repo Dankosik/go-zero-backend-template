@@ -546,7 +546,7 @@ type holdWriter struct {
 }
 
 func (h *holdWriter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
-	if strings.HasPrefix(q.SQL, "begin") {
+	if strings.HasPrefix(strings.ToLower(q.SQL), "begin") {
 		select {
 		case h.arrived <- struct{}{}:
 		case <-ctx.Done():
