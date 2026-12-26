@@ -405,9 +405,9 @@ func TestBearerTelemetry(t *testing.T) {
 		{"expired", []string{issuer.signBearer(t, expired)}},
 		{"insufficient_scope", []string{issuer.signBearer(t, denied)}},
 		{"accepted", []string{valid}},
-		{"jwks_unavailable", []string{valid}},
+		{"source_unavailable", []string{valid}},
 	} {
-		if tc.outcome == "jwks_unavailable" {
+		if tc.outcome == "source_unavailable" {
 			issuer.offline()
 			issuer.Clock.Add(120)
 		}
@@ -459,8 +459,60 @@ func TestBearerTelemetry(t *testing.T) {
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	api.server.Config.Handler.ServeHTTP(w, r)
-	if w.Code != http.StatusInternalServerError || strings.Contains(logs.String(), `"outcome":"jwks_unavailable"`) {
+	if w.Code != http.StatusInternalServerError || strings.Contains(logs.String(), `"msg":"bearer authentication"`) {
 		t.Fatalf("canceled request produced status %d and logs %s", w.Code, logs.String())
+	}
+}
+
+func TestBearerDiscoveryUnavailableTelemetry(t *testing.T) {
+	const outcome = "source_unavailable"
+	const providerBody = "private-discovery-response"
+	reader := oteltest.RecordMetrics(t)
+	recorder := oteltest.RecordSpans(t)
+	logs := captureLogs(t)
+	issuer := newBearerIssuer(t)
+	var discoveryRequests atomic.Int32
+	issuer.SetDiscoveryHandler(func(w http.ResponseWriter, _ *http.Request) {
+		discoveryRequests.Add(1)
+		http.Error(w, providerBody, http.StatusServiceUnavailable)
+	})
+	api := mountBearer(t, issuer.Trust(t), "a")
+
+	raw := issuer.Sign(t, issuer.claims("a"))
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items?private-query", strings.NewReader(`{"name":"private-body"}`))
+	r.Header.Set("Authorization", "Bearer "+raw)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	api.server.Config.Handler.ServeHTTP(w, r)
+	checkBearerProblem(t, w.Result(), http.StatusServiceUnavailable, "dependency_unavailable")
+	if discoveryRequests.Load() != 1 || issuer.JWKSRequests.Load() != 0 || api.calls.Load() != 0 {
+		t.Fatalf("requests to discovery, JWKS and operation = %d, %d, %d, want 1, 0, 0", discoveryRequests.Load(), issuer.JWKSRequests.Load(), api.calls.Load())
+	}
+
+	gotLogs := logs.String()
+	if !strings.Contains(gotLogs, `"msg":"bearer authentication"`) || !strings.Contains(gotLogs, `"outcome":"`+outcome+`"`) {
+		t.Errorf("missing %s authentication log", outcome)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 1 || len(spans[0].Events()) != 1 {
+		t.Fatal("expected one span with one authentication event")
+	}
+	span := spans[0]
+	event := span.Events()[0]
+	if event.Name != "bearer authentication" || len(event.Attributes) != 1 ||
+		event.Attributes[0].Key != "outcome" || event.Attributes[0].Value.AsString() != outcome {
+		t.Errorf("expected span event with outcome %s", outcome)
+	}
+	points := oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "auth_source_errors_total")
+	if len(points) != 1 || points[0].Value != 1 {
+		t.Fatalf("expected one auth source error with reason %s", outcome)
+	}
+	if reason, ok := points[0].Attributes.Value("access.reason"); !ok || reason.AsString() != outcome {
+		t.Errorf("expected access.reason %s", outcome)
+	}
+	observed := fmt.Sprint(gotLogs, span.Name(), span.Attributes(), span.Events(), span.Status(), points, w.Header(), w.Body.String())
+	if strings.Contains(observed, "private-") || strings.Contains(observed, raw) || strings.Contains(observed, issuer.URL) {
+		t.Fatal("discovery outage exposed private data in response or telemetry")
 	}
 }
 

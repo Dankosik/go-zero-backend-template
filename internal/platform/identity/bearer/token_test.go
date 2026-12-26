@@ -306,3 +306,33 @@ func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 		t.Fatalf("accepted JWT typ as delegated access: %v", err)
 	}
 }
+
+func TestDelegatedAccessRejectsWhitespaceInMatchingClientID(t *testing.T) {
+	t.Parallel()
+	iss := bearertest.NewIssuer(t)
+	trust := iss.Trust(t)
+	const audience = "invitations rpc"
+	const subject = "user one"
+	for _, tc := range []struct {
+		name     string
+		clientID string
+	}{
+		{name: "ascii_space", clientID: "portal api"},
+		{name: "unicode_space", clientID: "portal\u00a0api"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := iss.Claims("at+jwt")
+			claims["aud"], claims["sub"] = audience, subject
+			claims["client_id"], claims["azp"] = tc.clientID, tc.clientID
+			raw := iss.Sign(t, claims)
+			delegated := identity.DelegatedProfile{DelegatorClientID: tc.clientID, Audience: audience}
+			if got, err := trust.DelegatedAccess(t.Context(), raw, delegated); !errors.Is(err, identity.ErrInvalid) || got != (identity.Access{}) {
+				t.Errorf("DelegatedAccess = (%+v, %v), want zero access and ErrInvalid", got, err)
+			}
+			direct := identity.Profile{ClientID: tc.clientID, Audience: audience}
+			if got, err := trust.Access(t.Context(), raw, direct); err != nil || got.ClientID != tc.clientID || got.Subject != subject {
+				t.Errorf("Access = (%+v, %v), want preserved client ID and subject", got, err)
+			}
+		})
+	}
+}

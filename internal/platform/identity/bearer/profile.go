@@ -28,9 +28,10 @@ type DelegatedProfile struct {
 	Audience          string `yaml:"Audience"`
 }
 
-// Validate checks that DelegatorClientID and Audience are non-empty canonical identifiers.
+// Validate requires a non-empty client ID without whitespace or control characters
+// and a non-empty, trimmed audience without control characters.
 func (p DelegatedProfile) Validate() error {
-	if !validName(p.DelegatorClientID) || !validName(p.Audience) {
+	if !ValidStrictName(p.DelegatorClientID) || !validName(p.Audience) {
 		return fmt.Errorf("delegated identity client and audience are required: %w", ErrConfig)
 	}
 	return nil

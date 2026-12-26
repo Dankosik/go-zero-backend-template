@@ -185,6 +185,42 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 	}
 }
 
+func TestDelegationClientIDValidation(t *testing.T) {
+	t.Parallel()
+	trust := bearertest.NewIssuer(t).Trust(t)
+	for _, tc := range []struct {
+		name     string
+		clientID string
+		wantErr  error
+	}{
+		{name: "accepted", clientID: "Portal-api.1"},
+		{name: "leading_space", clientID: " Portal-api.1", wantErr: identity.ErrConfig},
+		{name: "interior_space", clientID: "Portal api", wantErr: identity.ErrConfig},
+		{name: "interior_unicode_space", clientID: "Portal\u00a0api", wantErr: identity.ErrConfig},
+		{name: "interior_tab", clientID: "Portal\tapi", wantErr: identity.ErrConfig},
+		{name: "trailing_space", clientID: "Portal-api.1 ", wantErr: identity.ErrConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := delegation.NewServer(trust, delegation.ServerConfig{
+				Audience: "invitations rpc",
+				Peers: map[string]delegation.PeerPolicy{
+					"portal.test": {ClientID: tc.clientID, Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}},
+				},
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("NewServer = %v, want %v", err, tc.wantErr)
+			}
+			_, err = delegation.NewExchanger(trust, delegation.ExchangerConfig{
+				ClientID: tc.clientID, ClientSecret: "secret", Timeout: time.Second, MaxBytes: 4096,
+				Targets: map[string]delegation.Target{"inv": {Audience: "invitations rpc"}},
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("NewExchanger = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	iss := bearertest.NewIssuer(t)
 	var gotExchangeScope atomic.Value

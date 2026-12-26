@@ -174,7 +174,7 @@ func authenticateBearer(r *http.Request, trust *Trust, profile Profile, scope st
 	case r.Context().Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
 		return bearerAuth{}, false
 	case errors.Is(err, ErrUnavailable):
-		return bearerAuth{outcome: "jwks_unavailable", status: http.StatusServiceUnavailable}, true
+		return bearerAuth{outcome: string(AuthSourceUnavailable), status: http.StatusServiceUnavailable}, true
 	case errors.Is(err, ErrExpired):
 		return bearerAuth{outcome: "expired", status: http.StatusUnauthorized}, true
 	case err != nil:
