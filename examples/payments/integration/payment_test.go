@@ -172,7 +172,7 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	}
 	var accepted api.AcceptedPayment
 	check(t, json.Unmarshal(body, &accepted, json.RejectUnknownMembers(true)))
-	if accepted.PaymentID != originalID || accepted.Status != "pending" || location != "/v1/payments/"+originalID ||
+	if accepted.PaymentID != originalID || !accepted.Status.Valid() || accepted.Status != "pending" || location != "/v1/payments/"+originalID ||
 		accepted.ReservationID != resID || accepted.OrderID == nil || *accepted.OrderID != orderID {
 		t.Fatalf("recovered acceptance = %+v Location=%q", accepted, location)
 	}
@@ -367,6 +367,38 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	}
 
 	check(t, stopWorker())
+	t.Run("dispatch_deadline", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			value any
+			want  time.Duration
+		}{
+			{"omitted", nil, 15 * time.Minute},
+			{"null", nil, 15 * time.Minute},
+			{"zero", 0, 15 * time.Minute},
+			{"explicit", 120, 2 * time.Minute},
+		} {
+			reservation := uuid.NewV7().String()
+			request := map[string]any{
+				"reservation_id": reservation, "order_id": uuid.NewV7().String(),
+				"amount_minor": 2500, "currency": "USD", "payment_token": "tok_deadline",
+			}
+			if tc.name != "omitted" {
+				request["pay_by_seconds"] = tc.value
+			}
+			before := time.Now().Truncate(time.Microsecond)
+			status, _, _ := postPayment(t, baseURL, uuid.NewV7().String(), request)
+			after := time.Now()
+			if status != http.StatusAccepted {
+				t.Fatalf("%s dispatch deadline returned %d", tc.name, status)
+			}
+			var deadline time.Time
+			check(t, admin.QueryRow(t.Context(), "SELECT pay_by FROM app.payments WHERE reservation_id=$1", reservation).Scan(&deadline))
+			if deadline.Before(before.Add(tc.want)) || deadline.After(after.Add(tc.want)) {
+				t.Fatalf("%s dispatch deadline %v outside [%v, %v]", tc.name, deadline, before.Add(tc.want), after.Add(tc.want))
+			}
+		}
+	})
 	for _, owner := range []svc.Actor{
 		{TenantID: actor.TenantID, PrincipalID: uuid.New().String()},
 		{TenantID: uuid.New().String(), PrincipalID: actor.PrincipalID},
@@ -572,7 +604,7 @@ func assertPayment(t testing.TB, url, status, delay string) {
 	}
 	check(t, json.Unmarshal(body, &view, json.RejectUnknownMembers(true)))
 	final := status == "succeeded" || status == "declined"
-	if resp.StatusCode != http.StatusOK || string(view.Status) != status || resp.Header.Get("Retry-After") != delay ||
+	if resp.StatusCode != http.StatusOK || !view.Status.Valid() || string(view.Status) != status || resp.Header.Get("Retry-After") != delay ||
 		view.PaymentID == "" || req.URL.Path != "/v1/payments/"+view.PaymentID ||
 		view.CreatedAt.IsZero() || view.AmountMinor <= 0 || view.OrderID == "" || view.ReservationID == "" || view.Currency == "" ||
 		(view.FinalizedAt != nil) != final || resp.Header.Get("Cache-Control") != "no-store" {

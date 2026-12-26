@@ -211,10 +211,14 @@ components:
         pay_by_seconds:
           type: integer
           format: int64
+          nullable: true
           minimum: 0
           maximum: 86400
           x-go-type-skip-optional-pointer: true
-          description: Time allowed for dispatch. Omit or send zero for the service default.
+          description: |
+            Seconds allowed for the worker to claim dispatch in the database.
+            Omit this field or send null or zero for the 900-second default.
+            Once authorized, the provider call may start or finish after the deadline.
     AcceptedPayment:
       type: object
       additionalProperties: false
