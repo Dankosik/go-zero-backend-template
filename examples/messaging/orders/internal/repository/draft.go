@@ -106,23 +106,28 @@ func mapDraftCommit(err error) postgres.Result {
 func (s Store) Lookup(ctx context.Context, req Request) (Response, bool, error) {
 	readCtx, cancel := correlation.OperationContext(ctx, draftReadTimeout)
 	defer cancel()
-	var found bool
-	resp, err := s.draftDB().Read(readCtx, "lookup", func(conn *pgx.Conn) (Response, error) {
+	type lookupResult struct {
+		response Response
+		found    bool
+	}
+	result, err := s.draftDB().Read(readCtx, "lookup", func(conn *pgx.Conn) (lookupResult, error) {
 		saved, err := lookup(readCtx, conn, req)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return Response{}, nil
+			return lookupResult{}, nil
 		}
-		found = err == nil
-		return saved, err
+		if err != nil {
+			return lookupResult{}, err
+		}
+		return lookupResult{response: saved, found: true}, nil
 	})
 	if err != nil {
 		recordCreateDraftOutcome(ctx, err)
 		return Response{}, false, err
 	}
-	if found {
+	if result.found {
 		idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeReplayed)
 	}
-	return resp, found, nil
+	return result.response, result.found, nil
 }
 
 func lookup(ctx context.Context, db idempotency.RowQuerier, req Request) (Response, error) {

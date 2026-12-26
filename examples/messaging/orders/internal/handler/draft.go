@@ -86,16 +86,16 @@ func createDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			},
 		}
 		result, err := drafts.Create(r.Context(), req)
+		if err == nil {
+			web.JSON(w, http.StatusCreated, result, "")
+			return
+		}
 		if mismatch, ok := errors.AsType[*repository.MismatchError](err); ok {
 			if !buyer.CanOrder(mismatch.SavedProduct) {
 				web.Problem(w, http.StatusForbidden)
 				return
 			}
 			web.PayloadMismatch(w)
-			return
-		}
-		if err == nil {
-			web.JSON(w, http.StatusCreated, result, "")
 			return
 		}
 		if errors.Is(err, repository.ErrUnknown) {

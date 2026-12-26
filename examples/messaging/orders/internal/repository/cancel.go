@@ -134,7 +134,7 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	}
 	op, cancel := correlation.OperationContext(parent, cancelWriteTimeout)
 	defer cancel()
-	lookup := func(ctx context.Context, conn *pgx.Conn) (cancelWriteOutcome, bool, error) {
+	lookup := func(ctx context.Context, conn *pgx.Conn) (_ cancelWriteOutcome, found bool, _ error) {
 		saved, err := idempotency.Lookup(ctx, conn, scope)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return cancelWriteOutcome{}, false, nil
@@ -145,29 +145,24 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 		resp, err := replayCancel(ctx, conn, req, saved)
 		return cancelWriteOutcome{resp: resp, outcome: idempotency.OutcomeReplayed}, true, err
 	}
-	got, err := s.cancelDB().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (cancelWriteOutcome, bool, error) {
+	got, err := s.cancelDB().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (_ cancelWriteOutcome, shouldCommit bool, _ error) {
 		return cancelTx(ctx, tx, scope, req, candResp, candReceipt)
 	})
 	if err != nil {
-		recordCancelOutcome(parent, err)
+		if outcome := cancelIdempotencyOutcome(err); outcome != "" {
+			idempotency.RecordOutcome(parent, CancelOperation, outcome)
+		}
 		return CancelResponse{}, "", err
 	}
 	idempotency.RecordOutcome(parent, CancelOperation, got.outcome)
 	return got.resp, got.outcome, nil
 }
 
-func cancelIdempotencyOutcome(err error) (idempotency.Outcome, bool) {
+func cancelIdempotencyOutcome(err error) idempotency.Outcome {
 	if errors.Is(err, ErrUnknown) {
-		return idempotency.OutcomeUnknown, true
+		return idempotency.OutcomeUnknown
 	}
-	outcome := command.ErrorOutcome(err, ErrForbidden)
-	return outcome, outcome != ""
-}
-
-func recordCancelOutcome(ctx context.Context, err error) {
-	if outcome, ok := cancelIdempotencyOutcome(err); ok {
-		idempotency.RecordOutcome(ctx, CancelOperation, outcome)
-	}
+	return command.ErrorOutcome(err, ErrForbidden)
 }
 
 func cancelTx(ctx context.Context, tx pgx.Tx, scope idempotency.Scope, req CancelRequest, candResp CancelResponse, candReceipt idempotency.Receipt) (cancelWriteOutcome, bool, error) {
@@ -325,7 +320,7 @@ func mapCancelError(ctx context.Context, err error) postgres.Result {
 }
 
 func CancelOperationOutcome(err error) string {
-	if outcome, ok := cancelIdempotencyOutcome(err); ok {
+	if outcome := cancelIdempotencyOutcome(err); outcome != "" {
 		return string(outcome)
 	}
 	switch {

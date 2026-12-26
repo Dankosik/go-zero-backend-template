@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 
 	"example.com/backend/examples/messaging/orders/internal/logic"
@@ -20,6 +21,7 @@ import (
 type ServiceContext struct {
 	Drafts *logic.Drafts
 	conn   *grpc.ClientConn
+	pool   *pgxpool.Pool
 }
 
 func New(parent context.Context, config local.Config, remote local.Peer, db postgres.Config) (*ServiceContext, error) {
@@ -56,7 +58,7 @@ func New(parent context.Context, config local.Config, remote local.Peer, db post
 		return nil, err
 	}
 	ok = true
-	return &ServiceContext{conn: conn, Drafts: &logic.Drafts{
+	return &ServiceContext{conn: conn, pool: pool, Drafts: &logic.Drafts{
 		Store:   store,
 		Catalog: catalogv1.NewCatalogServiceClient(conn),
 	}}, nil
@@ -72,5 +74,5 @@ func (s *ServiceContext) Close() error {
 	err := s.conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), web.CleanupTimeout)
 	defer cancel()
-	return errors.Join(err, postgres.ClosePool(ctx, s.Drafts.Store.Pool))
+	return errors.Join(err, postgres.ClosePool(ctx, s.pool))
 }
