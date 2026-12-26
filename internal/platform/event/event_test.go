@@ -79,6 +79,20 @@ func TestBinaryProfile(t *testing.T) {
 		}
 	})
 
+	t.Run("case_folded_duplicates_include_extensions", func(t *testing.T) {
+		m := message
+		m.Header = maps.Clone(message.Header)
+		m.Header["X-Delivery"] = []string{"a"}
+		m.Header["X-Other"] = []string{"b"}
+		if got, err := b.Parse(m); err != nil || got != id {
+			t.Fatalf("extension headers changed identity: %+v, %v", got, err)
+		}
+		m.Header["x-delivery"] = []string{"c"}
+		if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
+			t.Fatalf("duplicate extension = %v", err)
+		}
+	})
+
 	t.Run("historical_quoted_and_escaped_headers", func(t *testing.T) {
 		legacy := message
 		legacy.Header = maps.Clone(message.Header)
