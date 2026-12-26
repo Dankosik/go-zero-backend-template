@@ -25,16 +25,16 @@ func (c *Client) Publish(ctx context.Context, stream string, msg *nats.Msg) (*js
 	if stream == "" || msg == nil {
 		return nil, ErrConfig
 	}
-	id := msg.Header.Get(js.MsgIDHeader)
-	if id == "" || id != msg.Header.Get("ce-id") {
+	ids, eventIDs := msg.Header[js.MsgIDHeader], msg.Header["ce-id"]
+	if len(ids) != 1 || len(eventIDs) != 1 || ids[0] == "" || ids[0] != eventIDs[0] {
 		return nil, ErrConfig
 	}
 	if c == nil || c.JS == nil {
 		return nil, ErrUnavailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	publishCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	ack, err := c.JS.PublishMsg(ctx, msg, js.WithExpectStream(stream), js.WithRetryAttempts(0))
+	ack, err := c.JS.PublishMsg(publishCtx, msg, js.WithExpectStream(stream), js.WithRetryAttempts(0))
 	if err != nil {
 		if errors.Is(err, nats.ErrReconnectBufExceeded) || errors.Is(err, js.ErrNoStreamResponse) {
 			return nil, ErrUnavailable

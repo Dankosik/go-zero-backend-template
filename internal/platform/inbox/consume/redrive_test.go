@@ -55,7 +55,7 @@ func TestRedriveTxValidationAndClosedStates(t *testing.T) {
 		}
 	})
 
-	for _, closedState := range []string{"resolved_redriven", "resolved_discarded"} {
+	for _, closedState := range []string{"resolved_redriven", "resolved_discarded", "unknown"} {
 		t.Run("closed_"+closedState, func(t *testing.T) {
 			called := false
 			tx := &stubTx{

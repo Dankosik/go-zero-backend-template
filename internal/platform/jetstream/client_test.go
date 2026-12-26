@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -146,6 +147,15 @@ func TestPublishRequiresStableIdentity(t *testing.T) {
 	if _, err := c.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("zero client Publish got %v, want ErrUnavailable", err)
 	}
+	for _, key := range []string{"ce-id", js.MsgIDHeader} {
+		for _, ids := range [][]string{{"a", "b"}, {}} {
+			msg.Header[key] = ids
+			if _, err := c.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrConfig) {
+				t.Errorf("Publish with %s=%q got %v, want ErrConfig", key, ids, err)
+			}
+		}
+		msg.Header.Set(key, "a")
+	}
 	var nilClient *Client
 	if _, err := nilClient.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("nil client Publish got %v, want ErrUnavailable", err)
@@ -205,6 +215,17 @@ func TestPublishOutcomes(t *testing.T) {
 		return msg
 	}
 
+	t.Run("unconfirmed_after_publish_timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := &Client{JS: &stubJS{publishFn: func(ctx context.Context, _ *nats.Msg, _ ...js.PublishOpt) (*js.PubAck, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}}}
+			if _, err := c.Publish(t.Context(), "SAMPLE", validMsg()); !errors.Is(err, ErrUnconfirmed) {
+				t.Fatalf("Publish returned %v, want ErrUnconfirmed", err)
+			}
+		})
+	})
 	t.Run("valid_ack", func(t *testing.T) {
 		want := &js.PubAck{Stream: "SAMPLE", Sequence: 7}
 		c := &Client{JS: &stubJS{publishFn: func(context.Context, *nats.Msg, ...js.PublishOpt) (*js.PubAck, error) {
@@ -547,9 +568,10 @@ func TestOpenTCPDialAndTLSCancellation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		done := make(chan error, 1)
+		var client *Client
 		go func() {
 			c, err := Open(ctx, cfg)
-			requireNoClient(t, c)
+			client = c
 			done <- err
 		}()
 		select {
@@ -560,6 +582,7 @@ func TestOpenTCPDialAndTLSCancellation(t *testing.T) {
 		start := time.Now()
 		cancel()
 		err := <-done
+		requireNoClient(t, client)
 		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
 			t.Fatalf("TLS cancel = %v, want context.Canceled", err)
 		}

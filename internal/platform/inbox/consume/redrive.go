@@ -27,6 +27,8 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 		return err
 	}
 	d, id := target.delivery, target.identity
+	ctx, span := d.Message.StartRetryAttempt(ctx, "inbox.redrive")
+	defer span.End()
 	matchingReceipt, err := Match(ctx, tx, d.LogicalConsumer, id)
 	if err != nil {
 		return err
@@ -79,7 +81,7 @@ func loadOpenQuarantineForUpdate(ctx context.Context, tx pgx.Tx, quarantineID uu
 	if err != nil {
 		return redriveTarget{}, err
 	}
-	if state == "resolved_redriven" || state == "resolved_discarded" {
+	if state != "investigating" {
 		return redriveTarget{}, ErrQuarantineClosed
 	}
 	hdrs, err := event.UnmarshalHeader(rawHdrs)
