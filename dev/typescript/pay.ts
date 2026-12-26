@@ -2,24 +2,27 @@ import assert from "node:assert/strict";
 import { setTimeout as wait } from "node:timers/promises";
 import createClient from "openapi-fetch";
 import type { components, paths } from "./payments.js";
+import { newIdempotencyParams } from "./idempotency.ts";
 import { nextAction } from "./recovery.ts";
 
 const client = createClient<paths>({ baseUrl: process.argv[2], redirect: "error" });
-const budget = 10_000;
-const signal = AbortSignal.timeout(budget);
+const operationBudgetMs = 10_000;
+const signal = AbortSignal.timeout(operationBudgetMs);
 
-function exactAmount(amount: number) {
-  if (!Number.isSafeInteger(amount) || amount <= 0) throw new RangeError("Invalid minor units");
+function requirePositiveMinorUnits(amount: number) {
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    throw new RangeError("Payment amount in minor units must be a positive safe integer");
+  }
   return amount;
 }
-assert.throws(() => exactAmount(Number.MAX_SAFE_INTEGER + 1), RangeError);
+assert.throws(() => requirePositiveMinorUnits(Number.MAX_SAFE_INTEGER + 1), RangeError);
 
 // One intent, one key. Keep the demo token in memory only.
-const params = { header: { "Idempotency-Key": JSON.stringify(crypto.randomUUID()) } };
+const params = newIdempotencyParams();
 const body: components["schemas"]["StartPaymentRequest"] = {
   reservation_id: crypto.randomUUID(),
   order_id: crypto.randomUUID(),
-  amount_minor: exactAmount(1250),
+  amount_minor: requirePositiveMinorUnits(1250),
   currency: "USD",
   payment_token: crypto.randomUUID(),
   pay_by_seconds: null,
@@ -37,12 +40,14 @@ assert.ok(accepted.data);
 assert.equal(accepted.data.reservation_id, body.reservation_id);
 assert.equal(accepted.data.status, "pending");
 
-// Retain the same-origin Location even when the wait budget expires.
+// A production client should save Location for later reconciliation because
+// the payment can settle after polling stops.
 const location = accepted.response.headers.get("Location");
 assert.equal(location, "/v1/payments/" + accepted.data.payment_id);
-const delay = Number(accepted.response.headers.get("Retry-After"));
-assert.ok(Number.isSafeInteger(delay) && delay > 0 && delay * 1000 <= budget);
-await wait(delay * 1000, undefined, { signal });
+const retryAfterSeconds = Number(accepted.response.headers.get("Retry-After"));
+const retryAfterMs = retryAfterSeconds * 1000;
+assert.ok(Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0 && retryAfterMs <= operationBudgetMs);
+await wait(retryAfterMs, undefined, { signal });
 const current = await client.GET("/v1/payments/{id}", {
   params: { path: { id: location.slice("/v1/payments/".length) } },
   signal,
@@ -50,13 +55,13 @@ const current = await client.GET("/v1/payments/{id}", {
 assert.equal(current.response.status, 200);
 assert.ok(current.data);
 assert.equal(current.data.payment_id, accepted.data.payment_id);
-assert.equal(exactAmount(current.data.amount_minor), body.amount_minor);
+assert.equal(requirePositiveMinorUnits(current.data.amount_minor), body.amount_minor);
 assert.equal(current.data.status, "pending"); // No settlement worker in this test.
 assert.ok(Number(current.response.headers.get("Retry-After")) > 0);
 
 // A competing intent for the same reservation must be reconciled, never retried.
 const conflict = await client.POST("/v1/payments", {
-  params: { header: { "Idempotency-Key": JSON.stringify(crypto.randomUUID()) } },
+  params: newIdempotencyParams(),
   body,
   signal,
 });
