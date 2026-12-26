@@ -5,11 +5,4 @@ Postgres:
   PasswordFile: /run/secrets/payments_worker_password
   CAFile: /run/secrets/postgres_ca.crt
   MaxConns: 8
-Provider:
-  ProviderName: simpay
-  BaseURL: https://127.0.0.1:18443
-  AccountID: merchant-local-01
-  APIKeyFile: /run/secrets/payment_provider_api_key
-  CAFile: /run/secrets/payment_provider_ca.crt
-  RequestTimeoutMillis: 5000
-  MaxWorkers: 2
+MaxWorkers: 2

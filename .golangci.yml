@@ -82,7 +82,7 @@ linters:
             - pkg: math/rand$
               desc: "use math/rand/v2 or crypto/rand"
             - pkg: github.com/golang-jwt/jwt/v4
-              desc: "use github.com/golang-jwt/jwt/v5"
+              desc: "use github.com/coreos/go-oidc/v3 and github.com/go-jose/go-jose/v4"
             - pkg: github.com/gogo/protobuf
               desc: "use google.golang.org/protobuf"
             - pkg: github.com/golang/protobuf
@@ -113,8 +113,27 @@ linters:
               desc: "use modern cryptographic primitives"
             - pkg: github.com/google/uuid
               desc: "use standard library uuid"
-            - pkg: github.com/alicebob/miniredis
-              desc: "test against a minimal RESP boundary or real Valkey instead of miniredis"
+            - pkg: github.com/zeromicro/go-zero
+              desc: "use standard library net/http, log/slog, and platform packages"
+        platform-isolation:
+          files:
+            - "**/internal/platform/**"
+          deny:
+            - pkg: example.com/backend/examples
+              desc: "platform packages must not import examples"
+            - pkg: example.com/backend/tests
+              desc: "platform packages must not import tests"
+            - pkg: example.com/backend/dev
+              desc: "platform packages must not import dev"
+        example-isolation:
+          files:
+            - "**/examples/**"
+            - "!**/examples/**/integration/**"
+          deny:
+            - pkg: example.com/backend/tests
+              desc: "non-integration example packages must not import tests"
+            - pkg: example.com/backend/dev
+              desc: "non-integration example packages must not import dev"
     errcheck:
       check-type-assertions: true
     exhaustive:
@@ -156,7 +175,7 @@ linters:
           msg: "use internal/platform/tlsroots.LoadFile instead of calling AppendCertsFromPEM directly"
         - pattern: '^x509\.SystemCertPool$'
           pkg: '^crypto/x509$'
-          msg: "use internal/platform/tlsroots.LoadFile or providerhttp instead of calling x509.SystemCertPool directly"
+          msg: "use internal/platform/tlsroots.Load instead of calling x509.SystemCertPool directly"
         - pattern: '^river\.NewClient$'
           pkg: '^github\.com/riverqueue/river$'
           msg: "use internal/platform/jobs or internal/platform/jobs/enqueue instead of calling river.NewClient directly"
@@ -316,7 +335,7 @@ linters:
         text: AppendCertsFromPEM
       - linters:
           - forbidigo
-        path: (_test\.go$|^tests/|/integration/|^internal/platform/providerhttp/client\.go$)
+        path: (_test\.go$|^tests/|/integration/|^internal/platform/tlsroots/roots\.go$)
         text: x509\.SystemCertPool
       - linters:
           - forbidigo

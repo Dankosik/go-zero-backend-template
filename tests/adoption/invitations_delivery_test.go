@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -27,17 +26,18 @@ func TestInvitationObligations(t *testing.T) {
 				GRANT USAGE ON SCHEMA app TO invitations_worker;
 				ALTER ROLE invitations_worker IN DATABASE invitations SET search_path = app, pg_temp;
 				COMMIT;`)
-			wantApplied := "applied=3"
+			i.migrate(t, "invitations", "applied=3")
+			extensionRevoke, extensionGrant := "REVOKE SELECT ON app.invitation_mail_source FROM invitations_worker", "GRANT SELECT ON app.invitation_mail_source TO invitations_worker"
 			if profile == "events" {
-				wantApplied = "applied=4"
+				extensionRevoke, extensionGrant = "REVOKE SELECT ON app.river_queue FROM invitations_worker", "GRANT SELECT ON app.river_queue TO invitations_worker"
 			}
-			i.migrate(t, "invitations", wantApplied)
-			for _, checkFile := range []string{"verify.sql", profile + "/verify.sql"} {
-				bad := *i.lab
-				bad.checkout = t.TempDir()
-				check(t, os.CopyFS(bad.checkout+"/"+productService, os.DirFS(i.checkout+"/"+productService)))
-				write(t, bad.checkout+"/"+productService+"/"+checkFile, []byte("SELECT false;"))
-				bad.migrate(t, "invitations", "migration_postconditions")
+			for _, change := range []struct{ revoke, grant string }{
+				{"REVOKE SELECT ON app.invitation_accounts FROM invitations_app", "GRANT SELECT ON app.invitation_accounts TO invitations_app"},
+				{extensionRevoke, extensionGrant},
+			} {
+				i.psql(t, "invitations", change.revoke+";")
+				i.migrate(t, "invitations", "migration_postconditions")
+				i.psql(t, "invitations", change.grant+";")
 			}
 			i.migrate(t, "invitations", "applied=0")
 			i.psql(t, "invitations", "GRANT CONNECT ON DATABASE invitations TO invitations_app")
@@ -100,8 +100,8 @@ func (i *invitations) runDispatch(t *testing.T) {
 	_, err := backoff.Retry(pollCtx, func() (struct{}, error) {
 		if i.psql(t, "invitations", `SELECT count(*) FROM app.mail_deliveries d
 			JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.status='accepted' AND d.provider_name='resend' AND d.provider_message_id='adopt-msg-1'
-				AND d.accepted_at IS NOT NULL AND d.finalized_at IS NOT NULL AND j.state='completed'`) == "1" {
+			WHERE d.status='sent' AND d.provider_name='resend' AND d.provider_message_id='adopt-msg-1'
+				AND d.finalized_at IS NOT NULL AND j.state='completed'`) == "1" {
 			return struct{}{}, nil
 		}
 		if docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
@@ -136,9 +136,7 @@ func (i *invitations) obligation(t *testing.T, profile string) string {
 	} else {
 		query += ` AND j.kind='publish_event_v1' AND j.args->>'destination'='INVITATIONS'
 			AND j.args->>'subject'='invitations.created.v1'
-			AND j.args#>>'{immutable_attributes,ce-subject,0}'=i.id::text
-			AND (SELECT count(*)=1 AND bool_and(job_id=j.id AND event_id::text=j.args->>'event_id')
-				FROM app.outbox_publication)`
+			AND j.args#>>'{immutable_attributes,ce-subject,0}'=i.id::text`
 	}
 	snapshot := i.psql(t, "invitations", query)
 	if snapshot == "" {

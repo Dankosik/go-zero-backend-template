@@ -20,7 +20,6 @@ const productService = "examples/invitations"
 func adoptInvitations(t *testing.T, profile string) *invitations {
 	t.Helper()
 	l := newLab(t)
-	l.extension = profile
 	l.prepareCase(t)
 	l.copyInvitations(t, profile)
 
@@ -56,8 +55,7 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	}
 	if strings.Contains(deps, jobs+"/enqueue") != (profile != "") ||
 		strings.Contains(deps, "example.org/acme/internal/platform/delegation") ||
-		strings.Contains(deps, "example.org/acme/internal/platform/peer") ||
-		strings.Contains(deps, "example.org/acme/internal/platform/providerhttp") {
+		strings.Contains(deps, "example.org/acme/internal/platform/peer") {
 		t.Fatal("unexpected enqueue or delegation dependencies")
 	}
 	if strings.Contains(deps, mailPkg+"/enqueue") != (profile == "jobs") {
@@ -68,7 +66,8 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 		l.compile(t, dir, path, "build", commands+"/"+binary)
 		info := adoptiontest.Binary(t, path)
 		if info.Has("github.com/riverqueue/") != (profile != "") ||
-			info.Has("github.com/nats-io/") || info.Has("golang.org/x/oauth2") ||
+			info.Has("github.com/nats-io/") ||
+			(binary == "migrate" && info.Has("golang.org/x/oauth2")) ||
 			info.Has("github.com/pressly/goose/v3") != (binary == "migrate") {
 			t.Fatalf("unexpected runtime dependencies for %s", binary)
 		}
@@ -82,15 +81,15 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	t.Helper()
 	platform := []string{"endpoint", "regfile", "runtime", "secretfile", "strictyaml", "tlsroots", "telemetry", "web", "postgres", "idempotency", "identity/bearer"}
 	product := []string{"api", "cmd", "internal", "migrations"}
-	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/verify.sql"}
+	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/migrations.go", productService + "/verify.sql"}
 	switch profile {
 	case "jobs":
 		product = append(product, "jobs")
-		platform = append(platform, "jobs", "mail", "providerhttp", "recovery")
+		platform = append(platform, "jobs", "mail", "worker")
 	case "events":
 		product = append(product, "events/cmd/api", "events/cmd/migrate", "events/api", "events/contract", "events/producer", "events/migrations")
 		platform = append(platform, "event", "outbox/record", "jobs/enqueue", "jobs/migrate")
-		files = append(files, productService+"/events/buf.gen.yaml", productService+"/events/verify.sql")
+		files = append(files, productService+"/events/buf.gen.yaml", productService+"/events/migrations.go", productService+"/events/verify.sql")
 	}
 	for _, file := range files {
 		write(t, l.checkout+"/"+file, read(t, l.root+"/"+file))

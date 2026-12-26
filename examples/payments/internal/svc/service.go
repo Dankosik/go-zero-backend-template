@@ -175,8 +175,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	lookupStart := time.Now()
 	if saved, err := idempotency.Lookup(work, conn, scope); err == nil {
 		replayed, err := s.replay(work, conn, actor, saved, req)
-		conn.Release()
-		if err := db.Observe(work, "replay", lookupStart, err); err != nil {
+		if err := db.ReleaseAndObserveReplay(work, conn, lookupStart, err); err != nil {
 			recordPaymentOutcome(parent, err)
 			return AcceptedPayment{}, "", err
 		}
@@ -326,10 +325,7 @@ func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Act
 		if version != 1 || json.Unmarshal(raw, &orig, json.RejectUnknownMembers(true)) != nil {
 			return false, idempotency.ErrUnresolved
 		}
-		return orig.ReservationID == req.ReservationID &&
-			orig.OrderID == req.OrderID &&
-			orig.AmountMinor == req.AmountMinor &&
-			orig.Currency == req.Currency, nil
+		return orig == req.storedIntent(), nil
 	})
 	if err != nil {
 		return AcceptedPayment{}, err
@@ -337,13 +333,17 @@ func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Act
 	return accepted, nil
 }
 
-func marshalReceipt(req StartRequest, accepted AcceptedPayment) (idempotency.Receipt, error) {
-	intent, err := json.Marshal(storedIntent{
+func (req StartRequest) storedIntent() storedIntent {
+	return storedIntent{
 		ReservationID: req.ReservationID,
 		OrderID:       req.OrderID,
 		AmountMinor:   req.AmountMinor,
 		Currency:      req.Currency,
-	})
+	}
+}
+
+func marshalReceipt(req StartRequest, accepted AcceptedPayment) (idempotency.Receipt, error) {
+	intent, err := json.Marshal(req.storedIntent())
 	if err != nil {
 		return idempotency.Receipt{}, err
 	}
@@ -362,9 +362,9 @@ func marshalReceipt(req StartRequest, accepted AcceptedPayment) (idempotency.Rec
 
 func publicStatus(dbStatus string) string {
 	switch dbStatus {
-	case "pending", "retryable":
+	case "pending":
 		return "pending"
-	case "dispatching", "reconciling", "uncertain", "processing":
+	case "uncertain", "processing":
 		return "processing"
 	case "succeeded":
 		return "succeeded"

@@ -53,10 +53,14 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 	auditInvSQL, err := os.ReadFile("../events/audit/00004_invitations.sql")
 	check(t, err)
 	check(t, os.WriteFile(filepath.Join(auditMigDir, "00004_invitations.sql"), auditInvSQL, 0o600))
+	auditVerifySQL, err := os.ReadFile(auditRoot + "/verify.sql")
+	check(t, err)
 	cluster.Prepare(t, "audit", "worker")
 	_, err = migrate.Run(ctx, migrate.Options{
-		Owner: "audit", Roles: []string{"worker"}, Dir: auditMigDir,
-		VerifyFile: auditRoot + "/verify.sql", Config: cluster.Config("audit_migrator"),
+		Owner:  "audit",
+		Roles:  []string{"worker"},
+		Base:   migrate.Input{FS: os.DirFS(auditMigDir), VerifySQL: string(auditVerifySQL)},
+		Config: cluster.Config("audit_migrator"),
 	})
 	check(t, err)
 
@@ -93,7 +97,7 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 		check(t, stopRun())
 	}
 
-	t.Run("revoked_binding_grant_tampered_binding_and_audit_delivery", func(t *testing.T) {
+	t.Run("revoked_worker_grant_and_audit_delivery", func(t *testing.T) {
 		invID, eventID, jobID := enqueueInvitation(t)
 		recovery := connect(t, brokerSrv, broker.Recovery)
 		stream, err := recovery.JS.Stream(ctx, contract.Stream)
@@ -114,45 +118,24 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 			acceptWG.Wait()
 		}()
 
-		_, err = invAdmin.Exec(ctx, "REVOKE SELECT (binding) ON app.outbox_publication FROM invitations_worker")
+		_, err = invAdmin.Exec(ctx, "REVOKE SELECT ON app.river_queue FROM invitations_worker")
 		check(t, err)
 		defer func() {
 			cleanCtx, cleanCancel := cleanupCtx(t)
 			defer cleanCancel()
-			_, _ = invAdmin.Exec(cleanCtx, "GRANT SELECT (binding) ON app.outbox_publication TO invitations_worker")
+			_, _ = invAdmin.Exec(cleanCtx, "GRANT SELECT ON app.river_queue TO invitations_worker")
 		}()
 		deniedCfg := baseCfg
 		deniedCfg.JetStream.URL = "tls://" + ln.Addr().String()
 		if runErr := relayworker.Relay().Run(ctx, deniedCfg); !errors.Is(runErr, jobs.ErrAccess) {
-			t.Fatalf("Run with revoked binding grant = %v, want jobs.ErrAccess", runErr)
+			t.Fatalf("Run with revoked river_queue grant = %v, want jobs.ErrAccess", runErr)
 		}
 		if dialed.Load() {
 			t.Fatal("revoked relay dialed JetStream")
 		}
-		_, err = invAdmin.Exec(ctx, "GRANT SELECT (binding) ON app.outbox_publication TO invitations_worker")
+		_, err = invAdmin.Exec(ctx, "GRANT SELECT ON app.river_queue TO invitations_worker")
 		check(t, err)
 
-		var binding []byte
-		check(t, invAdmin.QueryRow(ctx, "SELECT binding FROM app.outbox_publication WHERE event_id=$1", eventID).Scan(&binding))
-		_, err = invAdmin.Exec(ctx, "UPDATE app.outbox_publication SET binding=$1 WHERE event_id=$2", make([]byte, 32), eventID)
-		check(t, err)
-
-		vetoDone, vetoErrFn, stopVeto := startBackground(t, ctx, func(vetoCtx context.Context) error {
-			return relayworker.Relay().Run(vetoCtx, baseCfg)
-		})
-		awaitSQLOrDone(t, ctx, invAdmin, vetoDone, vetoErrFn, 15*time.Second, 25*time.Millisecond, `SELECT state='retryable' AND errors[1]->>'error'='publication_not_authorized'
-			FROM app.river_job WHERE id=$1`, jobID)
-		check(t, stopVeto())
-		info, err := stream.Info(ctx)
-		check(t, err)
-		if info.State.Msgs != 0 {
-			t.Fatalf("tampered binding published %d messages, want 0", info.State.Msgs)
-		}
-
-		_, err = invAdmin.Exec(ctx, "UPDATE app.outbox_publication SET binding=$1 WHERE event_id=$2", binding, eventID)
-		check(t, err)
-		_, err = invAdmin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE id=$1", jobID)
-		check(t, err)
 		_, err = invAdmin.Exec(ctx, "REVOKE UPDATE (kind, max_attempts) ON app.river_job FROM invitations_worker")
 		check(t, err)
 		defer func() {
@@ -162,10 +145,10 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 			check(t, err)
 		}()
 		deliverAndStop(t, baseCfg, jobID)
-		info, err = stream.Info(ctx)
+		info, err := stream.Info(ctx)
 		check(t, err)
 		if info.State.Msgs != 1 {
-			t.Fatalf("after restoring binding got %d messages, want 1", info.State.Msgs)
+			t.Fatalf("after delivering invitation got %d messages, want 1", info.State.Msgs)
 		}
 
 		auditSub := runner.Subscriber{

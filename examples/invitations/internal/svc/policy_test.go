@@ -22,7 +22,7 @@ func TestInvitationCaller(t *testing.T) {
 	reader.CreateScope = false
 	delegated := user
 	delegated.Kind = svc.Delegated
-	delegated.Peer, delegated.Delegator = "portal", "portal"
+	delegated.Peer = "portal"
 	delegated.PeerAction = svc.CreateInvitation
 	service := svc.Caller{Kind: svc.Service, Peer: "portal", PeerAction: svc.CreateInvitation}
 	want := svc.Actor{TenantID: policyTeam, PrincipalID: policyAccount}
@@ -61,13 +61,11 @@ func TestInvitationCaller(t *testing.T) {
 		{"cannot read result", user, svc.CreateInvitation, func(c *svc.Caller) { c.ReadScope = false }},
 		{"missing get scope", user, svc.GetInvitation, func(c *svc.Caller) { c.ReadScope = false }},
 		{"direct with peer", user, svc.CreateInvitation, func(c *svc.Caller) { c.Peer = "portal" }},
-		{"direct with delegation", user, svc.CreateInvitation, func(c *svc.Caller) { c.Delegator = "portal" }},
 		{"direct with peer grant", user, svc.CreateInvitation, func(c *svc.Caller) { c.PeerAction = svc.CreateInvitation }},
 		{"delegated without user", delegated, svc.CreateInvitation, func(c *svc.Caller) { c.AccountID = "" }},
 		{"unapproved peer", delegated, svc.CreateInvitation, func(c *svc.Caller) { c.PeerAction = "" }},
 		{"peer allowed another action", delegated, svc.GetInvitation, nil},
-		{"peer mismatch", delegated, svc.CreateInvitation, func(c *svc.Caller) { c.Delegator = "worker" }},
-		{"no peer binding", delegated, svc.CreateInvitation, func(c *svc.Caller) { c.Peer, c.Delegator = "", "" }},
+		{"no peer binding", delegated, svc.CreateInvitation, func(c *svc.Caller) { c.Peer = "" }},
 		{"service only", service, svc.CreateInvitation, nil},
 		{"service with user", delegated, svc.CreateInvitation, func(c *svc.Caller) { c.Kind = svc.Service }},
 	} {

@@ -1,14 +1,12 @@
 -- Retained Invitations publications requiring attention. A pruned job has no row here.
 -- Read with SELECT * FROM diagnostics.outbox_invitations.
 -- View owner needs SELECT on these app columns:
---   outbox_publication(job_id, event_id)
---   publication_repair(job_id, action)
 --   river_job(id, queue, kind, state, attempt, max_attempts, created_at,
---     scheduled_at, attempted_at, finalized_at, metadata)
+--     scheduled_at, attempted_at, finalized_at, args, metadata)
 CREATE OR REPLACE VIEW diagnostics.outbox_invitations WITH (security_barrier = true) AS
 SELECT
     j.id AS job_id,
-    p.event_id,
+    CASE WHEN j.args ->> 'event_id' ~ '^[0-9a-f-]{36}$' THEN (j.args ->> 'event_id')::uuid END AS event_id,
     j.state::text AS job_state,
     j.attempt,
     j.max_attempts,
@@ -21,14 +19,10 @@ SELECT
     j.metadata -> 'publication' ->> 'sequence' AS published_sequence,
     j.metadata -> 'publication' ->> 'duplicate' AS published_duplicate
 FROM app.river_job AS j
-JOIN app.outbox_publication AS p ON p.job_id = j.id
 WHERE
     j.queue = 'publish'
     AND j.kind = 'publish_event_v1'
-    AND NOT EXISTS (
-        SELECT FROM app.publication_repair AS r
-        WHERE r.job_id = j.id AND r.action = 'dispose'
-    )
+    AND j.args ->> 'destination' = 'INVITATIONS'
     AND (
         j.state <> 'completed'
         OR j.metadata -> 'publication' ->> 'stream' IS DISTINCT FROM 'INVITATIONS'

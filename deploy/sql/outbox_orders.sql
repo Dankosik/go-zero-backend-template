@@ -2,7 +2,6 @@
 -- Read with SELECT * FROM diagnostics.outbox_orders.
 -- View owner needs SELECT on these app columns:
 --   draft_request(publication_job_id, event_id)
---   publication_repair(job_id, action)
 --   river_job(id, queue, kind, state, attempt, max_attempts, created_at,
 --     scheduled_at, attempted_at, finalized_at, metadata)
 CREATE OR REPLACE VIEW diagnostics.outbox_orders WITH (security_barrier = true) AS
@@ -25,10 +24,6 @@ JOIN app.draft_request AS p ON p.publication_job_id = j.id
 WHERE
     j.queue = 'publish'
     AND j.kind = 'publish_event_v1'
-    AND NOT EXISTS (
-        SELECT FROM app.publication_repair AS r
-        WHERE r.job_id = j.id AND r.action = 'dispose'
-    )
     AND (
         j.state <> 'completed'
         OR j.metadata -> 'publication' ->> 'stream' IS DISTINCT FROM 'ORDERS'

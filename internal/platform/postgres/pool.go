@@ -3,9 +3,11 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -18,16 +20,59 @@ import (
 	"example.com/backend/internal/platform/tlsroots"
 )
 
+// Config configures a fail-closed PostgreSQL connection pool.
+//
+// Pool constructors require ctx to carry a deadline, reject ambient PG* environment
+// variables, and require CAFile to be an explicit PEM regular file path (never "system").
+// Zero timeout fields select platform defaults. Application and worker pools
+// default to 75 ms for LockTimeoutMillis and 250 ms for StatementTimeoutMillis.
+// Migration pools default to 1000 ms and 5000 ms, respectively. Out-of-range
+// timeouts wrap ErrConfig and identify the invalid field.
+// The write timeouts apply to Write on connections borrowed from runtime pools.
+// Transact uses the pool's session timeouts.
 type Config struct {
-	Address      string `json:"Address" yaml:"Address"`
-	Database     string `json:"Database" yaml:"Database"`
-	User         string `json:"User" yaml:"User"`
-	PasswordFile string `json:"PasswordFile" yaml:"PasswordFile"`
-	CAFile       string `json:"CAFile" yaml:"CAFile"`
-	MaxConns     int32  `json:"MaxConns" yaml:"MaxConns"`
+	Address                     string `json:"Address" yaml:"Address"`
+	Database                    string `json:"Database" yaml:"Database"`
+	User                        string `json:"User" yaml:"User"`
+	PasswordFile                string `json:"PasswordFile" yaml:"PasswordFile"`
+	CAFile                      string `json:"CAFile" yaml:"CAFile"`
+	MaxConns                    int32  `json:"MaxConns" yaml:"MaxConns"`
+	ConnectTimeoutMillis        int    `json:"ConnectTimeoutMillis,omitzero" yaml:"ConnectTimeoutMillis,omitempty"`
+	LockTimeoutMillis           int    `json:"LockTimeoutMillis,omitzero" yaml:"LockTimeoutMillis,omitempty"`
+	StatementTimeoutMillis      int    `json:"StatementTimeoutMillis,omitzero" yaml:"StatementTimeoutMillis,omitempty"`
+	IdleInTxTimeoutMillis       int    `json:"IdleInTxTimeoutMillis,omitzero" yaml:"IdleInTxTimeoutMillis,omitempty"`
+	WriteLockTimeoutMillis      int    `json:"WriteLockTimeoutMillis,omitzero" yaml:"WriteLockTimeoutMillis,omitempty"`
+	WriteStatementTimeoutMillis int    `json:"WriteStatementTimeoutMillis,omitzero" yaml:"WriteStatementTimeoutMillis,omitempty"`
 }
 
-const maxPostgresBackends = 1<<18 - 1
+const (
+	maxPostgresBackends          = 1<<18 - 1
+	defaultConnectTimeoutMillis  = 500
+	defaultLockTimeoutMillis     = 75
+	defaultStatementTimeoutMs    = 250
+	defaultIdleInTxTimeoutMillis = 2000
+	defaultWriteLockTimeoutMs    = 650
+	defaultWriteStatementMs      = 750
+	defaultMigrationLockMs       = 1000
+	defaultMigrationStatementMs  = 5000
+	maxConnectTimeoutMillis      = 60000
+	maxLockTimeoutMillis         = 60000
+	maxStatementTimeoutMillis    = 300000
+	maxIdleInTxTimeoutMillis     = 300000
+	writeTimeoutsKey             = "example.com/backend/internal/platform/postgres.writeTimeouts"
+)
+
+type writeTimeouts struct {
+	lockMillis      int
+	statementMillis int
+}
+
+type poolTimeouts struct {
+	lockMillis      int
+	statementMillis int
+	idleInTxMillis  int
+	write           writeTimeouts
+}
 
 var (
 	ErrConfig         = errors.New("postgres_config")
@@ -36,10 +81,64 @@ var (
 	ownerName         = regexp.MustCompile("^[a-z][a-z0-9]{0,30}$")
 )
 
+func resolveMillis(val, def, maxVal int) (int, bool) {
+	if val == 0 {
+		return def, true
+	}
+	if val < 0 || val > maxVal {
+		return 0, false
+	}
+	return val, true
+}
+
+func resolveTimeouts(cfg Config, lockDefault, statementDefault int) (poolTimeouts, error) {
+	lock, ok := resolveMillis(cfg.LockTimeoutMillis, lockDefault, maxLockTimeoutMillis)
+	if !ok {
+		return poolTimeouts{}, fmt.Errorf("LockTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	stmt, ok := resolveMillis(cfg.StatementTimeoutMillis, statementDefault, maxStatementTimeoutMillis)
+	if !ok {
+		return poolTimeouts{}, fmt.Errorf("StatementTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	idle, ok := resolveMillis(cfg.IdleInTxTimeoutMillis, defaultIdleInTxTimeoutMillis, maxIdleInTxTimeoutMillis)
+	if !ok {
+		return poolTimeouts{}, fmt.Errorf("IdleInTxTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	writeLock, ok := resolveMillis(cfg.WriteLockTimeoutMillis, defaultWriteLockTimeoutMs, maxLockTimeoutMillis)
+	if !ok {
+		return poolTimeouts{}, fmt.Errorf("WriteLockTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	writeStmt, ok := resolveMillis(cfg.WriteStatementTimeoutMillis, defaultWriteStatementMs, maxStatementTimeoutMillis)
+	if !ok {
+		return poolTimeouts{}, fmt.Errorf("WriteStatementTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	return poolTimeouts{
+		lockMillis:      lock,
+		statementMillis: stmt,
+		idleInTxMillis:  idle,
+		write:           writeTimeouts{lockMillis: writeLock, statementMillis: writeStmt},
+	}, nil
+}
+
+func formatPGMillis(ms int) string {
+	if ms%1000 == 0 {
+		return strconv.Itoa(ms/1000) + "s"
+	}
+	return strconv.Itoa(ms) + "ms"
+}
+
+// NewPool creates a lazy application pool. It can return before the database
+// target is checked. Use Ping or Acquire to trigger the initial check.
+// New connections may skip the check after its first success in the pool.
+// Concurrent initial connections may each check the target.
 func NewPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	return runtimePool(ctx, owner, owner+"_app", cfg)
 }
 
+// NewWorkerPool creates a lazy worker pool. It can return before the database
+// target is checked. Use Ping or Acquire to trigger the initial check.
+// New connections may skip the check after its first success in the pool.
+// Concurrent initial connections may each check the target.
 func NewWorkerPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	return runtimePool(ctx, owner, owner+"_worker", cfg)
 }
@@ -72,7 +171,7 @@ type poolAcquireError struct {
 func (e poolAcquireError) Error() string { return e.err.Error() }
 func (e poolAcquireError) Unwrap() error { return e.err }
 
-func Acquire(ctx context.Context, pool *pgxpool.Pool, maxWait time.Duration) (*pgxpool.Conn, error) {
+func acquire(ctx context.Context, pool *pgxpool.Pool, maxWait time.Duration) (*pgxpool.Conn, error) {
 	if pool == nil {
 		return nil, ErrTarget
 	}
@@ -109,29 +208,51 @@ func acquireError(ctx, wait context.Context) error {
 }
 
 func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool.Pool, error) {
-	pool, err := connectionConfig(ctx, owner, login, cfg)
+	timeouts, err := resolveTimeouts(cfg, defaultLockTimeoutMillis, defaultStatementTimeoutMs)
 	if err != nil {
 		return nil, err
 	}
-	params := pool.ConnConfig.RuntimeParams
-	params["lock_timeout"] = "75ms"
-	params["statement_timeout"] = "250ms"
-	params["idle_in_transaction_session_timeout"] = "2s"
-	pool.AfterConnect = checkTarget(owner, login, false)
-	return pgxpool.NewWithConfig(ctx, pool)
+	poolCfg, err := connectionConfig(ctx, owner, login, cfg)
+	if err != nil {
+		return nil, err
+	}
+	params := poolCfg.ConnConfig.RuntimeParams
+	params["lock_timeout"] = formatPGMillis(timeouts.lockMillis)
+	params["statement_timeout"] = formatPGMillis(timeouts.statementMillis)
+	params["idle_in_transaction_session_timeout"] = formatPGMillis(timeouts.idleInTxMillis)
+	var verified atomic.Bool
+	check := checkTarget(owner, login, false)
+	poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		conn.PgConn().CustomData()[writeTimeoutsKey] = timeouts.write
+		if verified.Load() {
+			return nil
+		}
+		if err := check(ctx, conn); err != nil {
+			return err
+		}
+		verified.Store(true)
+		return nil
+	}
+	return pgxpool.NewWithConfig(ctx, poolCfg)
 }
 
+// NewMigrationPool requires MaxConns to be 1 and validates the shared pool
+// configuration. It applies the connect, lock, and statement timeouts.
 func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	if cfg.MaxConns != 1 {
 		return nil, ErrConfig
+	}
+	timeouts, err := resolveTimeouts(cfg, defaultMigrationLockMs, defaultMigrationStatementMs)
+	if err != nil {
+		return nil, err
 	}
 	pool, err := connectionConfig(ctx, owner, owner+"_migrator", cfg)
 	if err != nil {
 		return nil, err
 	}
 	params := pool.ConnConfig.RuntimeParams
-	params["lock_timeout"] = "1s"
-	params["statement_timeout"] = "5s"
+	params["lock_timeout"] = formatPGMillis(timeouts.lockMillis)
+	params["statement_timeout"] = formatPGMillis(timeouts.statementMillis)
 	var opened atomic.Bool
 	pool.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
 		if opened.Load() {
@@ -154,8 +275,15 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, ok := ctx.Deadline(); !ok || !ownerName.MatchString(owner) || cfg.Database != owner || cfg.User != user ||
+	connectMs, ok := resolveMillis(cfg.ConnectTimeoutMillis, defaultConnectTimeoutMillis, maxConnectTimeoutMillis)
+	if !ok {
+		return nil, fmt.Errorf("ConnectTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	if !ownerName.MatchString(owner) || cfg.Database != owner || cfg.User != user ||
 		cfg.MaxConns < 1 || cfg.MaxConns > maxPostgresBackends {
+		return nil, ErrConfig
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		return nil, ErrConfig
 	}
 	host, port, err := endpoint.Target(cfg.Address)
@@ -199,9 +327,6 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 		return nil, ErrConfig
 	}
 	conn.TLSConfig.RootCAs = roots
-	if conn.TLSConfig.RootCAs == nil {
-		return nil, ErrConfig
-	}
 	password, err := secretfile.Read(cfg.PasswordFile)
 	if err != nil {
 		return nil, ErrConfig
@@ -210,7 +335,7 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 		return nil, err
 	}
 	conn.Password = password
-	conn.ConnectTimeout = 500 * time.Millisecond
+	conn.ConnectTimeout = time.Duration(connectMs) * time.Millisecond
 	pool.MaxConns = cfg.MaxConns
 	pool.MinConns = 0
 	pool.MinIdleConns = 0

@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -43,7 +42,6 @@ import (
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
-	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/resend"
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
@@ -52,7 +50,6 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/broker"
-	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/mtls"
 	identitytest "example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
@@ -62,7 +59,7 @@ import (
 type eventMailSuite struct {
 	cluster        *pgtest.Cluster
 	brokerSrv      *broker.Server
-	mailSrv        *mailtest.Server
+	mailSrv        *resendStub
 	invAdmin       *pgx.Conn
 	mailAdmin      *pgx.Conn
 	invAppPool     *pgxpool.Pool
@@ -143,8 +140,8 @@ func newEventMailSuite(t *testing.T) *eventMailSuite {
 	})
 
 	brokerSrv := broker.StartInvitations(t)
-	mailSrv := mailtest.Start(t)
-	resendClient := newResendClient(t, mailSrv.Config("Invitations <no-reply@example.test>"))
+	mailSrv := startResendStub(t)
+	resendClient := newResendClient(t, mailSrv.config("Invitations <no-reply@example.test>"))
 
 	s := &eventMailSuite{
 		cluster:        cluster,
@@ -261,7 +258,7 @@ func (s *eventMailSuite) deliveryIDFor(t *testing.T, invID string) string {
 func (s *eventMailSuite) runRelayUntil(t *testing.T, cond string, args ...any) {
 	t.Helper()
 	done, errFn, stopRun := startBackground(t, t.Context(), func(runCtx context.Context) error {
-		return relayworker.Run(runCtx, s.invWorkerPool, s.publisher.Publish)
+		return relayworker.Relay().RunWithPublisher(runCtx, s.invWorkerPool, s.publisher.Publish)
 	})
 	awaitSQLOrDone(t, t.Context(), s.invAdmin, done, errFn, 15*time.Second, 25*time.Millisecond, cond, args...)
 	check(t, stopRun())
@@ -290,7 +287,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	t.Run("schemaAndBoundaryAccess", s.testSchemaAndBoundaryAccess)
 	t.Run("happyPathMatchAndUnlockedPrepare", s.testHappyPathMatchAndUnlockedPrepare)
 	t.Run("specConflictQuarantine", s.testSpecConflictQuarantine)
-	t.Run("sourceOutageAndRecoveryCLI", s.testSourceOutageAndRecoveryCLI)
+	t.Run("sourceOutageRecoversAutomatically", s.testSourceOutageRecoversAutomatically)
 	t.Run("revokedAndMissingInvitations", s.testRevokedAndMissingInvitations)
 	t.Run("subscriberAndWorkerBinaries", s.testSubscriberAndWorkerBinaries)
 }
@@ -482,8 +479,8 @@ func (s *eventMailSuite) testHappyPathMatchAndUnlockedPrepare(t *testing.T) {
 	var prepareSawUnlocked atomic.Bool
 	reg := jobs.NewRegistry()
 	jobs.Register(reg, mailenqueue.Queue, 1, &mailworker.Worker{
-		Pool:      s.mailWorkerPool,
-		Transport: s.resendClient,
+		Pool:   s.mailWorkerPool,
+		Sender: s.resendClient,
 		Prepare: func(pctx context.Context, d mailworker.Delivery) (mailworker.Prepared, error) {
 			lockTx, err := s.mailWorkerPool.Begin(pctx)
 			if err != nil {
@@ -512,7 +509,7 @@ func (s *eventMailSuite) testHappyPathMatchAndUnlockedPrepare(t *testing.T) {
 	outsideDone, outsideErrFn, stopOutside := startBackground(t, ctx, func(runCtx context.Context) error {
 		return jobs.Run(runCtx, s.mailWorkerPool, reg)
 	})
-	awaitSQLOrDone(t, ctx, s.mailAdmin, outsideDone, outsideErrFn, 15*time.Second, 25*time.Millisecond, `SELECT d.status='accepted' AND d.provider_name='resend' AND d.provider_message_id IS NOT NULL
+	awaitSQLOrDone(t, ctx, s.mailAdmin, outsideDone, outsideErrFn, 15*time.Second, 25*time.Millisecond, `SELECT d.status='sent' AND d.provider_name='resend' AND d.provider_message_id IS NOT NULL
 		AND d.attempt_count=1 AND j.state='completed'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, happyDelID)
@@ -520,14 +517,14 @@ func (s *eventMailSuite) testHappyPathMatchAndUnlockedPrepare(t *testing.T) {
 	if !prepareSawUnlocked.Load() {
 		t.Fatal("Prepare did not confirm app.mail_deliveries row was unlocked during Prepare")
 	}
-	sentHappy, ok := s.mailSrv.ByKey(happyDelID)
+	sentHappy, ok := s.mailSrv.byKey(happyDelID)
 	if !ok || len(sentHappy.To) != 1 || sentHappy.To[0] != happyEmail || !strings.Contains(sentHappy.Text, happyID) {
 		t.Fatalf("unexpected happy email: ok=%v msg=%+v", ok, sentHappy)
 	}
 	check(t, pgx.BeginFunc(ctx, s.mailWorkerPool, func(tx pgx.Tx) error {
 		ok, err := mailsub.Match(ctx, tx, happyDelivery)
 		if err != nil || !ok {
-			t.Fatalf("mailsub.Match accepted = (%v, %v), want (true, nil)", ok, err)
+			t.Fatalf("mailsub.Match sent = (%v, %v), want (true, nil)", ok, err)
 		}
 		return nil
 	}))
@@ -553,7 +550,7 @@ func (s *eventMailSuite) testSpecConflictQuarantine(t *testing.T) {
 	expect(t, s.mailAdmin, `SELECT NOT EXISTS(SELECT FROM app.inbox WHERE event_id=$1)`, specConflictEvt.String())
 }
 
-func (s *eventMailSuite) testSourceOutageAndRecoveryCLI(t *testing.T) {
+func (s *eventMailSuite) testSourceOutageRecoversAutomatically(t *testing.T) {
 	ctx := t.Context()
 	const rpcDownEmail = "rpc-down@example.test"
 	rpcDownID := s.postInvitation(t, uuid.New().String(), rpcDownEmail)
@@ -599,63 +596,24 @@ func (s *eventMailSuite) testSourceOutageAndRecoveryCLI(t *testing.T) {
 	s.runSubscriberUntil(t, `SELECT EXISTS(SELECT FROM app.inbox WHERE event_id=$1)
 		AND EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$2 AND status='pending')`, rpcDownEventID, rpcDownID)
 	rpcDownDelID := s.deliveryIDFor(t, rpcDownID)
-	callsBeforeRPCDown := s.mailSrv.Calls()
-	runOutageWorkerUntil(`SELECT d.status='retryable' AND d.uncertain_since IS NULL
-		AND d.last_error_code='mail_source_unavailable' AND d.attempt_count=0
-		AND j.state='retryable'
+	callsBeforeRPCDown := s.mailSrv.callsTotal()
+	runOutageWorkerUntil(`SELECT d.status='pending'
+		AND d.last_error_code='mail_source_unavailable' AND d.attempt_count>=1
+		AND j.state IN ('retryable', 'available')
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, rpcDownDelID)
-	if s.mailSrv.Calls() != callsBeforeRPCDown {
-		t.Fatalf("unavailable owner RPC still contacted mail provider (%d calls)", s.mailSrv.Calls()-callsBeforeRPCDown)
+	if s.mailSrv.callsTotal() != callsBeforeRPCDown {
+		t.Fatalf("unavailable owner RPC still contacted mail provider (%d calls)", s.mailSrv.callsTotal()-callsBeforeRPCDown)
 	}
-
-	recoverBin := buildBinary(t, dir, "mail-recover", "../events/mail/cmd/mail-recover")
-	current, err := mailrecover.Inspect(ctx, s.mailWorkerPool, rpcDownDelID, mailrecover.Handler{})
-	check(t, err)
-	if current.Status != "retryable" || current.JobState != "retryable" || current.JobAttempt < 1 || current.AttemptCount != 0 {
-		t.Fatal("expected a retryable source failure without a send attempt")
-	}
-	approval := mailrecover.Approval{
-		ID: uuid.New().String(), DeliveryID: rpcDownDelID, Action: mailrecover.ActionRetry,
-		Actor: "operator", Reason: "source restored", Budget: 1,
-		ExpectedStatus: current.Status, ExpectedJobState: current.JobState, ExpectedJobAttempt: current.JobAttempt,
-	}
-	approvalFile := writeJSONFile(t, dir, "decision.json", approval)
-	recoveryFile := writeJSONFile(t, dir, "mail-recovery.json", map[string]any{
-		"Postgres": s.cluster.Config("mail_worker"), "ApprovalFile": approvalFile, "Operator": approval.Actor,
-		"Source": map[string]any{"Target": outageAddr, "ServerName": "invitations-mail.test", "TimeoutMillis": 1500},
-		"WorkloadTLS": peer.TLS{
-			CAFile:   filepath.Join(s.certDir, "ca.pem"),
-			CertFile: filepath.Join(s.certDir, "mail-worker.test.pem"), KeyFile: filepath.Join(s.certDir, "mail-worker.test.key"),
-		},
-	})
-	retry := func() ([]byte, error) {
-		return exec.CommandContext(ctx, recoverBin, "-f", recoveryFile).Output()
-	}
-	if _, err := retry(); err == nil {
-		t.Fatal("retry approved without the invitation owner")
-	}
-	expect(t, s.mailAdmin, "SELECT count(*)=0 FROM app.mail_delivery_recovery WHERE decision_id=$1", approval.ID)
 
 	outageProc := probe.StartProcess(t, probe.ProcessConfig{WaitDelay: 6 * time.Second}, s.sourceBin, "-f", outageCfgPath)
 	awaitCondOrDone(t, ctx, "mail RPC recovered", outageProc.Done(), outageProc.Wait, func() bool {
 		return rpcclient.Ready(ctx, outageConn)
 	})
-	for _, repeated := range []bool{false, true} {
-		out, err := retry()
-		if failure, ok := errors.AsType[*exec.ExitError](err); ok {
-			t.Fatalf("recovery failed (replay=%t): %s", repeated, failure.Stderr)
-		}
-		check(t, err)
-		var report mailrecover.Report
-		check(t, json.Unmarshal(out, &report))
-		if report.DeliveryID != rpcDownDelID || report.AlreadyApplied != repeated || bytes.Contains(out, []byte(rpcDownEmail)) {
-			t.Fatal("incorrect mail recovery outcome")
-		}
-	}
-	expect(t, s.mailAdmin, "SELECT count(*)=1 FROM app.mail_delivery_recovery WHERE decision_id=$1", approval.ID)
-	runOutageWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, rpcDownDelID)
-	if sent, ok := s.mailSrv.ByKey(rpcDownDelID); !ok || sent.To[0] != rpcDownEmail {
+	_, err = s.mailAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1 AND state IN ('retryable', 'available')`, rpcDownDelID)
+	check(t, err)
+	runOutageWorkerUntil(`SELECT status='sent' AND last_error_code IS NULL FROM app.mail_deliveries WHERE delivery_id=$1`, rpcDownDelID)
+	if sent, ok := s.mailSrv.byKey(rpcDownDelID); !ok || sent.To[0] != rpcDownEmail {
 		t.Fatalf("rpc-down recovery email missing: ok=%v msg=%+v", ok, sent)
 	}
 }
@@ -677,14 +635,14 @@ func (s *eventMailSuite) testRevokedAndMissingInvitations(t *testing.T) {
 	if revokedReply.GetStatus() != invmailv1.InvitationMailStatus_INVITATION_MAIL_STATUS_REVOKED || revokedReply.RecipientEmail != nil {
 		t.Fatalf("revoked RPC reply leaked email or wrong status: %+v", revokedReply)
 	}
-	callsBeforeRevokedPre := s.mailSrv.Calls()
-	s.runMailWorkerUntil(t, `SELECT d.status='cancelled' AND d.cancel_reason='revoked'
-		AND d.uncertain_since IS NULL AND d.attempt_count=0 AND d.finalized_at IS NOT NULL
+	callsBeforeRevokedPre := s.mailSrv.callsTotal()
+	s.runMailWorkerUntil(t, `SELECT d.status='cancelled' AND d.last_error_code='revoked'
+		AND d.attempt_count=0 AND d.finalized_at IS NOT NULL
 		AND j.state='completed'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, revokedPreDelID)
-	if s.mailSrv.Calls() != callsBeforeRevokedPre {
-		t.Fatalf("revoked invitation contacted mail provider (%d calls)", s.mailSrv.Calls()-callsBeforeRevokedPre)
+	if s.mailSrv.callsTotal() != callsBeforeRevokedPre {
+		t.Fatalf("revoked invitation contacted mail provider (%d calls)", s.mailSrv.callsTotal()-callsBeforeRevokedPre)
 	}
 
 	missingEvtID := uuid.NewV7()
@@ -697,36 +655,14 @@ func (s *eventMailSuite) testRevokedAndMissingInvitations(t *testing.T) {
 	check(t, err)
 	s.runSubscriberUntil(t, `SELECT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1 AND status='pending')`, missingInvID)
 	missingDelID := s.deliveryIDFor(t, missingInvID)
-	callsBeforeMissing := s.mailSrv.Calls()
-	s.runMailWorkerUntil(t, `SELECT d.status='cancelled' AND d.cancel_reason='not_found'
-		AND d.uncertain_since IS NULL AND d.attempt_count=0 AND d.finalized_at IS NOT NULL
+	callsBeforeMissing := s.mailSrv.callsTotal()
+	s.runMailWorkerUntil(t, `SELECT d.status='cancelled' AND d.last_error_code='not_found'
+		AND d.attempt_count=0 AND d.finalized_at IS NOT NULL
 		AND j.state='completed'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, missingDelID)
-	if s.mailSrv.Calls() != callsBeforeMissing {
-		t.Fatalf("missing invitation contacted mail provider (%d calls)", s.mailSrv.Calls()-callsBeforeMissing)
-	}
-
-	const revokedPostEmail = "revoked-post@example.test"
-	revokedPostID := s.postInvitation(t, uuid.New().String(), revokedPostEmail)
-	revokedPostEventID := s.eventIDFor(t, revokedPostID)
-	s.runRelayUntil(t, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, revokedPostEventID)
-	s.runSubscriberUntil(t, `SELECT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1 AND status='pending')`, revokedPostID)
-	revokedPostDelID := s.deliveryIDFor(t, revokedPostID)
-	s.mailSrv.QueueFor(revokedPostDelID, mailtest.Action{DropAfterAccept: true})
-	s.runMailWorkerUntil(t, `SELECT status='uncertain' AND uncertain_since IS NOT NULL AND attempt_count=1
-		FROM app.mail_deliveries WHERE delivery_id=$1`, revokedPostDelID)
-	_, err = s.invAdmin.Exec(ctx, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", revokedPostID)
-	check(t, err)
-	_, err = s.mailAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1`, revokedPostDelID)
-	check(t, err)
-	callsBeforeRevokedPost := s.mailSrv.Calls()
-	s.runMailWorkerUntil(t, `SELECT d.status='needs_reconciliation' AND d.last_error_code='mail_revoked_after_uncertain'
-		AND d.attempt_count=1 AND j.state='cancelled'
-		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-		WHERE d.delivery_id=$1`, revokedPostDelID)
-	if s.mailSrv.Calls() != callsBeforeRevokedPost {
-		t.Fatalf("revoked-after-uncertain made %d extra provider calls, want 0", s.mailSrv.Calls()-callsBeforeRevokedPost)
+	if s.mailSrv.callsTotal() != callsBeforeMissing {
+		t.Fatalf("missing invitation contacted mail provider (%d calls)", s.mailSrv.callsTotal()-callsBeforeMissing)
 	}
 }
 
@@ -785,10 +721,11 @@ func (s *eventMailSuite) testSubscriberAndWorkerBinaries(t *testing.T) {
 			CertFile: filepath.Join(s.certDir, "mail-worker.test.pem"),
 			KeyFile:  filepath.Join(s.certDir, "mail-worker.test.key"),
 		},
-		"Mail": s.mailSrv.Config("Invitations <no-reply@example.test>"),
+		"Mail":       s.mailSrv.config("Invitations <no-reply@example.test>"),
+		"MaxWorkers": 2,
 	})
 	workerProc := probe.StartProcess(t, probe.ProcessConfig{WaitDelay: 6 * time.Second}, workerBin, "-f", workerCfgPath)
-	awaitSQLOrDone(t, ctx, s.mailAdmin, workerProc.Done(), workerProc.Wait, 15*time.Second, 25*time.Millisecond, `SELECT d.status='accepted' AND d.provider_name='resend' AND d.provider_message_id IS NOT NULL
+	awaitSQLOrDone(t, ctx, s.mailAdmin, workerProc.Done(), workerProc.Wait, 15*time.Second, 25*time.Millisecond, `SELECT d.status='sent' AND d.provider_name='resend' AND d.provider_message_id IS NOT NULL
 		AND d.attempt_count=1 AND j.state='completed'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, cmdSubDelID)
@@ -797,7 +734,7 @@ func (s *eventMailSuite) testSubscriberAndWorkerBinaries(t *testing.T) {
 		t.Fatalf("mail-worker binary logs leaked recipient email:\n%s", workerLogs)
 	}
 	expect(t, s.mailAdmin, `SELECT NOT EXISTS (SELECT FROM app.river_leader)`)
-	if sent, ok := s.mailSrv.ByKey(cmdSubDelID); !ok || len(sent.To) != 1 || sent.To[0] != cmdSubEmail {
+	if sent, ok := s.mailSrv.byKey(cmdSubDelID); !ok || len(sent.To) != 1 || sent.To[0] != cmdSubEmail {
 		t.Fatalf("mail-worker binary email missing: ok=%v msg=%+v", ok, sent)
 	}
 }

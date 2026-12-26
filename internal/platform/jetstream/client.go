@@ -1,3 +1,5 @@
+// Package jetstream configures TLS-verified NATS JetStream clients, bounded
+// publishing, and validated durable pull consumer bindings.
 package jetstream
 
 import (
@@ -19,6 +21,11 @@ import (
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
+// Config configures a mutually authenticated TLS JetStream client.
+// URL must specify a single tls:// address with an explicit nonzero port.
+// Address validation lowercases the host and strips leading zeros from the port.
+// CAFile, CertFile, and KeyFile must be regular files, and InboxPrefix must
+// match ^_INBOX\.[a-zA-Z0-9_-]+$.
 type Config struct {
 	URL         string `json:"URL" yaml:"URL"`
 	CAFile      string `json:"CAFile" yaml:"CAFile"`
@@ -27,6 +34,8 @@ type Config struct {
 	InboxPrefix string `json:"InboxPrefix" yaml:"InboxPrefix"`
 }
 
+// Client owns a connected NATS connection and JetStream context.
+// Call Drain during graceful shutdown to flush in-flight operations.
 type Client struct {
 	Conn *nats.Conn
 	JS   js.JetStream
@@ -127,6 +136,10 @@ func openError(parent, startup context.Context, cause error) error {
 	return nil
 }
 
+// startupDialer adapts nats.CustomDialer (whose Dial method takes no context)
+// so initial connect respects Open's startup context and closes any in-flight
+// socket on cancellation, then switches to bounded background dials once
+// Open succeeds and enables reconnects.
 type startupDialer struct {
 	mu        sync.Mutex
 	reconnect bool
@@ -231,4 +244,15 @@ func (c *Client) Drain(ctx context.Context) error {
 		}
 		return nil
 	}
+}
+
+// DrainAfterRun gives Drain one second independently of ctx cancellation.
+// It returns runErr unchanged on success and joins ErrDrain to it on failure.
+func (c *Client) DrainAfterRun(ctx context.Context, runErr error) error {
+	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if c.Drain(drain) != nil {
+		return errors.Join(runErr, ErrDrain)
+	}
+	return runErr
 }

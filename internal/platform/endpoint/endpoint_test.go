@@ -7,6 +7,28 @@ import (
 	"testing"
 )
 
+func TestParsePort(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want uint16
+	}{
+		{"1", 1},
+		{"443", 443},
+		{"65535", 65535},
+		{"", 0},
+		{"0", 0},
+		{"0443", 0},
+		{"+443", 0},
+		{" 443", 0},
+		{"65536", 0},
+	} {
+		port, ok := ParsePort(tc.raw)
+		if port != tc.want || ok != (tc.want != 0) {
+			t.Errorf("ParsePort(%q) = (%d, %t), want (%d, %t)", tc.raw, port, ok, tc.want, tc.want != 0)
+		}
+	}
+}
+
 func TestTarget(t *testing.T) {
 	for _, tc := range []struct {
 		address, host string
@@ -95,7 +117,7 @@ func TestURLHost(t *testing.T) {
 		"https://[::1]/path",
 		"https://[2001:db8::1]:8443/path",
 		"https://localhost/path",
-		"https://auth.example.test/realms/demo",
+		"https://auth.example.test/tenant/demo",
 		"https://peer-2.internal:8443/path",
 	} {
 		u, err := url.Parse(raw)

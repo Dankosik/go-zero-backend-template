@@ -1,7 +1,16 @@
 package main
 
-import "example.com/backend/internal/platform/postgres/migrate"
+import (
+	"example.com/backend/examples/inventory"
+	"example.com/backend/examples/inventory/events"
+	"example.com/backend/internal/platform/postgres/migrate"
+)
 
 func main() {
-	migrate.Options{Owner: "inventory", Roles: []string{"app", "worker"}, Extension: "events"}.Main()
+	migrate.Options{
+		Owner: "inventory",
+		Roles: []string{"app", "worker"},
+		Base:  inventory.Migrations(),
+		Extra: []migrate.Input{{FS: events.MigrationsFS, VerifySQL: events.VerifySQL}},
+	}.Main()
 }

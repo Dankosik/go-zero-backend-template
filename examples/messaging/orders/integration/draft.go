@@ -34,7 +34,7 @@ func Save(ctx context.Context, pool *pgxpool.Pool, key string) error {
 		PrincipalID: "20000000-0000-4000-8000-000000000001",
 		Key:         key,
 		Intent:      Intent{ProductID: "00000000-0000-4000-8000-000000000001", Quantity: 1, AmountMinor: 100, Currency: "USD", OfferRevision: 7},
-	}, func() bool { return true })
+	})
 	return err
 }
 

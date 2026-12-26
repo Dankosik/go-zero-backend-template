@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -19,37 +20,31 @@ import (
 )
 
 type CertSpec struct {
-	Name     string
-	SANs     []string
-	EKU      []x509.ExtKeyUsage
-	KeyUsage x509.KeyUsage
-	IsCA     bool
+	Name       string
+	CommonName string
+	SANs       []string
+	IPs        []net.IP
+	EKU        []x509.ExtKeyUsage
+	KeyUsage   x509.KeyUsage
+	IsCA       bool
 }
 
-func WritePKI(t testing.TB, now time.Time, specs ...CertSpec) string {
-	t.Helper()
-	dir := t.TempDir()
+func WritePKIToDir(dir string, now time.Time, specs ...CertSpec) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	defer func() {
-		if closeErr := root.Close(); closeErr != nil {
-			t.Error(closeErr)
-		}
-	}()
-	write := func(name, kind string, data []byte) {
-		t.Helper()
-		if err := root.WriteFile(name, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	defer func() { _ = root.Close() }()
+	writePEM := func(name, kind string, data []byte) error {
+		return root.WriteFile(name, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600)
 	}
 
 	caPub, caKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	ca := &x509.Certificate{
+		Subject:               pkix.Name{CommonName: "Disposable test CA"},
 		SerialNumber:          big.NewInt(1),
 		NotBefore:             now.Add(-time.Minute),
 		NotAfter:              now.Add(time.Hour),
@@ -59,14 +54,22 @@ func WritePKI(t testing.TB, now time.Time, specs ...CertSpec) string {
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, caPub, caKey)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	write("ca.pem", "CERTIFICATE", caDER)
+	if err := writePEM("ca.pem", "CERTIFICATE", caDER); err != nil {
+		return err
+	}
 
+	seen := make(map[string]bool, len(specs))
 	for i, spec := range specs {
+		if !filepath.IsLocal(spec.Name) || filepath.Base(spec.Name) != spec.Name ||
+			spec.Name == "." || spec.Name == "ca" || seen[spec.Name] {
+			return errors.New("invalid certificate name")
+		}
+		seen[spec.Name] = true
 		pub, key, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
 		ku := spec.KeyUsage
 		if ku == 0 {
@@ -74,9 +77,11 @@ func WritePKI(t testing.TB, now time.Time, specs ...CertSpec) string {
 		}
 		tmpl := &x509.Certificate{
 			SerialNumber:          big.NewInt(int64(i) + 2),
+			Subject:               pkix.Name{CommonName: spec.CommonName},
 			NotBefore:             now.Add(-time.Minute),
 			NotAfter:              now.Add(time.Hour),
 			DNSNames:              spec.SANs,
+			IPAddresses:           spec.IPs,
 			ExtKeyUsage:           spec.EKU,
 			KeyUsage:              ku,
 			IsCA:                  spec.IsCA,
@@ -90,16 +95,29 @@ func WritePKI(t testing.TB, now time.Time, specs ...CertSpec) string {
 		}
 		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, pub, signer)
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
-		write(spec.Name+".pem", "CERTIFICATE", der)
+		if err := writePEM(spec.Name+".pem", "CERTIFICATE", der); err != nil {
+			return err
+		}
 		if !spec.IsCA {
 			keyDER, err := x509.MarshalPKCS8PrivateKey(key)
 			if err != nil {
-				t.Fatal(err)
+				return err
 			}
-			write(spec.Name+".key", "PRIVATE KEY", keyDER)
+			if err := writePEM(spec.Name+".key", "PRIVATE KEY", keyDER); err != nil {
+				return err
+			}
 		}
+	}
+	return nil
+}
+
+func WritePKI(t testing.TB, now time.Time, specs ...CertSpec) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := WritePKIToDir(dir, now, specs...); err != nil {
+		t.Fatal(err)
 	}
 	return dir
 }

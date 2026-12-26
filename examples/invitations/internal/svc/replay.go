@@ -6,14 +6,11 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
@@ -31,18 +28,16 @@ func receipt(created api.Created, email string) (idempotency.Receipt, error) {
 	}, nil
 }
 
-func (Invitations) lookup(ctx context.Context, db postgres.Observer, conn *pgxpool.Conn, actor Actor, scope idempotency.Scope, email string) (api.Created, bool, error) {
-	start := time.Now()
-	saved, err := idempotency.Lookup(ctx, conn, scope)
+func (Invitations) lookup(ctx context.Context, db idempotency.RowQuerier, actor Actor, scope idempotency.Scope, email string) (api.Created, bool, error) {
+	saved, err := idempotency.Lookup(ctx, db, scope)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return api.Created{}, false, nil
 	}
-	var result api.Created
-	if err == nil {
-		result, err = replay(ctx, conn, actor, saved, email)
+	if err != nil {
+		return api.Created{}, false, err
 	}
-	conn.Release()
-	if err := db.Observe(ctx, "replay", start, err); err != nil {
+	result, err := replay(ctx, db, actor, saved, email)
+	if err != nil {
 		return api.Created{}, false, err
 	}
 	return result, true, nil

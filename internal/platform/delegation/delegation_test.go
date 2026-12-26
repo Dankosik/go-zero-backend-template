@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -181,8 +180,43 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 	if !ex.HasTarget("inv") || ex.HasTarget("missing") {
 		t.Fatal("HasTarget did not match configured targets")
 	}
-	if _, err := ex.Exchange(t.Context(), "unknown", "invitations.get"); !errors.Is(err, identity.ErrExchangeDenied) {
+	if _, err := ex.Exchange(t.Context(), "unknown", "invitations.get"); !errors.Is(err, delegation.ErrExchangeDenied) {
 		t.Fatalf("unknown target = %v, want ErrExchangeDenied", err)
+	}
+}
+
+func TestDelegationClientIDValidation(t *testing.T) {
+	trust := bearertest.NewIssuer(t).Trust(t)
+	for _, tc := range []struct {
+		name     string
+		clientID string
+		wantErr  error
+	}{
+		{name: "accepted", clientID: "Portal-api.1"},
+		{name: "leading_space", clientID: " Portal-api.1", wantErr: identity.ErrConfig},
+		{name: "interior_space", clientID: "Portal api", wantErr: identity.ErrConfig},
+		{name: "interior_unicode_space", clientID: "Portal\u00a0api", wantErr: identity.ErrConfig},
+		{name: "interior_tab", clientID: "Portal\tapi", wantErr: identity.ErrConfig},
+		{name: "trailing_space", clientID: "Portal-api.1 ", wantErr: identity.ErrConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := delegation.NewServer(trust, delegation.ServerConfig{
+				Audience: "invitations rpc",
+				Peers: map[string]delegation.PeerPolicy{
+					"portal.test": {ClientID: tc.clientID, Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}},
+				},
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("NewServer = %v, want %v", err, tc.wantErr)
+			}
+			_, err = delegation.NewExchanger(trust, delegation.ExchangerConfig{
+				ClientID: tc.clientID, ClientSecret: "secret", Timeout: time.Second, MaxBytes: 4096,
+				Targets: map[string]delegation.Target{"inv": {Audience: "invitations rpc"}},
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("NewExchanger = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -206,7 +240,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 			}
 		}
 		nowSec := iss.Clock.Load()
-		tok, err := iss.SignToken(jwt.MapClaims{
+		tok, err := iss.SignToken(map[string]any{
 			"iss": iss.URL, "aud": r.PostForm.Get("audience"),
 			"client_id": "portal-api", "azp": "portal-api",
 			"sub": "user-1", "sid": "sess-1", "jti": "jti-2",
@@ -264,7 +298,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 			if id, _ := peer.Identity(ctx); id == "portal.test" {
 				c, ok := delegation.Caller(ctx)
-				if !ok || c.Peer != "portal.test" || c.Delegator != "portal.test" || c.ClientID != "portal-api" || c.Access.Subject != "user-1" || !c.Access.HasScope("items.write") {
+				if !ok || c.Peer != "portal.test" || c.Access.ClientID != "portal-api" || c.Access.Subject != "user-1" || !c.Access.HasScope("items.write") {
 					return nil, status.Error(codes.Internal, "missing verified delegation")
 				}
 			}
@@ -298,7 +332,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	}
 
 	nowSec := iss.Clock.Load()
-	subjectTok := iss.Sign(t, jwt.MapClaims{
+	subjectTok := iss.Sign(t, map[string]any{
 		"iss": iss.URL, "aud": "portal-api", "client_id": "web", "azp": "web",
 		"sub": "user-1", "sid": "sess-1", "jti": "jti-1",
 		"scope": "items.read items.write", "iat": nowSec - 5, "exp": nowSec + 120,
@@ -355,7 +389,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		}
 	})
 
-	unknownKeyRaw := iss.SignWithKID(t, "k-unknown", jwt.MapClaims{
+	unknownKeyRaw := iss.SignWithKID(t, "k-unknown", map[string]any{
 		"iss": iss.URL, "aud": "target-rpc", "client_id": "portal-api", "azp": "portal-api",
 		"sub": "user-1", "sid": "sess-1", "jti": "jti-jwks", "scope": "items.write",
 		"iat": nowSec, "exp": nowSec + 30,
@@ -430,8 +464,12 @@ func TestWriteRPCProblems(t *testing.T) {
 		if w.Code != wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Status != wantHTTP || p.Code != wantCode {
 			t.Fatalf("got HTTP %d status %d %s, want %d %s", w.Code, p.Status, p.Code, wantHTTP, wantCode)
 		}
-		if wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
-			t.Fatal("missing Bearer challenge")
+		wantChallenge := ""
+		if wantHTTP == http.StatusUnauthorized {
+			wantChallenge = "Bearer"
+		}
+		if got := w.Header().Get("WWW-Authenticate"); got != wantChallenge {
+			t.Fatalf("got WWW-Authenticate %q, want %q", got, wantChallenge)
 		}
 	}
 
@@ -441,12 +479,12 @@ func TestWriteRPCProblems(t *testing.T) {
 		wantHTTP int
 		wantCode string
 	}{
-		{"missing_subject", identity.ErrMissingSubject, 500, "internal"},
+		{"missing_subject", delegation.ErrMissingSubject, 500, "internal"},
 		{"expired", identity.ErrExpired, 401, "unauthorized"},
 		{"invalid", identity.ErrInvalid, 401, "unauthorized"},
-		{"scope_denied", identity.ErrScopeDenied, 403, "forbidden"},
-		{"exchange_denied", identity.ErrExchangeDenied, 403, "forbidden"},
-		{"invalid_reply", identity.ErrInvalidReply, 502, "invalid_reply"},
+		{"scope_denied", delegation.ErrScopeDenied, 403, "forbidden"},
+		{"exchange_denied", delegation.ErrExchangeDenied, 403, "forbidden"},
+		{"invalid_reply", delegation.ErrInvalidReply, 502, "invalid_reply"},
 		{"timeout", context.DeadlineExceeded, 504, "timeout"},
 		{"canceled_live_parent", context.Canceled, 503, "dependency_unavailable"},
 		{"unavailable", identity.ErrUnavailable, 503, "dependency_unavailable"},
@@ -472,6 +510,7 @@ func TestWriteRPCProblems(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	liveCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now.Add(time.Minute)}}
 	expiredCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now.Add(-time.Second)}}
+	expiringCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now}}
 	uncommitted := metadata.Pairs("write-outcome", "uncommitted")
 
 	for _, tc := range []struct {
@@ -487,6 +526,8 @@ func TestWriteRPCProblems(t *testing.T) {
 		{"mismatch", liveCreds, nil, status.Error(codes.FailedPrecondition, "FailedPrecondition"), 422, "idempotency_payload_mismatch"},
 		{"unauth_live", liveCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 503, "dependency_unavailable"},
 		{"unauth_expired", expiredCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
+		{"unauth_at_expiry", expiringCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
+		{"unauth_zero", delegation.Credentials{}, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
 		{"unavail_uncommitted", liveCreds, uncommitted, status.Error(codes.Unavailable, "Unavailable"), 503, "dependency_unavailable"},
 		{"unavail_unknown", liveCreds, nil, status.Error(codes.Unavailable, "Unavailable"), 500, "outcome_unknown"},
 		{"exhausted_uncommitted", liveCreds, uncommitted, status.Error(codes.ResourceExhausted, "ResourceExhausted"), 503, "dependency_unavailable"},
@@ -536,6 +577,8 @@ func TestWriteRPCProblems(t *testing.T) {
 		{"not_found", liveCreds, nil, status.Error(codes.NotFound, "NotFound"), 404, "not_found"},
 		{"unauth_live", liveCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 503, "dependency_unavailable"},
 		{"unauth_expired", expiredCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
+		{"unauth_at_expiry", expiringCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
+		{"unauth_zero", delegation.Credentials{}, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
 		{"unavailable", liveCreds, nil, status.Error(codes.Unavailable, "Unavailable"), 503, "dependency_unavailable"},
 		{"exhausted_uncommitted", liveCreds, uncommitted, status.Error(codes.ResourceExhausted, "ResourceExhausted"), 503, "dependency_unavailable"},
 		{"exhausted_oversize", liveCreds, nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), 502, "invalid_reply"},

@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"example.com/backend/examples/invitations/jobs/intent"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
@@ -24,7 +25,7 @@ var templates = mustTemplates()
 
 func mustTemplates() *mailtemplate.Set {
 	set := mailtemplate.New()
-	if err := set.AddFS(templateFiles, "invitation", 1, mailtemplate.Files{
+	if err := set.AddFS(templateFiles, intent.TemplateName, intent.TemplateVersionV1, mailtemplate.Files{
 		Subject: "templates/invitation.v1.subject.txt",
 		Text:    "templates/invitation.v1.txt",
 		HTML:    "templates/invitation.v1.html",
@@ -35,7 +36,7 @@ func mustTemplates() *mailtemplate.Set {
 }
 
 func RenderInvitation(version int64, invitationID string) (mailtemplate.Rendered, error) {
-	return templates.Render("invitation", version, invitationTemplateData{InvitationID: invitationID})
+	return templates.Render(intent.TemplateName, version, invitationTemplateData{InvitationID: invitationID})
 }
 
 func CheckSourceAccess(ctx context.Context, pool *pgxpool.Pool) error {

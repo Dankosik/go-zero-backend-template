@@ -16,7 +16,7 @@ Start from a real user action: an authenticated actor performs a protected write
 | Identity provider integration, fail-closed auth wiring, and transport trust | Accounts, enrollment, organizations, roles, and action permissions |
 | Database pool management, transactions, and safe commit classification | Tables, queries, uniqueness rules, and replay semantics |
 | Durable jobs, transactional outbox publication, and inbox deduplication | Which business changes emit events and how consumers react |
-| Thin provider adapters over official SDKs (email, payment patterns) and recovery hooks | Recipients, templates, billing rules, timing, and cancellation policies |
+| Thin provider adapters over official SDKs and open protocols (transactional email via API or mandatory-TLS SMTP, payment gateway inquiry patterns) | Recipients, templates, billing rules, timing, and cancellation policies |
 
 Ten products can have ten domain models while sharing one proven operational foundation.
 

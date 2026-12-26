@@ -7,7 +7,6 @@ import (
 	"time"
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
-	"example.com/backend/internal/platform/jobs"
 )
 
 func TestSpecValidation(t *testing.T) {
@@ -55,30 +54,5 @@ func TestSpecValidation(t *testing.T) {
 				t.Fatalf("got %v, want ErrInvalid", err)
 			}
 		})
-	}
-}
-
-func TestReasonErrorsImplementJobReason(t *testing.T) {
-	sentinels := []error{
-		payenqueue.ErrRejected,
-		payenqueue.ErrAuthOrConfig,
-		payenqueue.ErrRateLimited,
-		payenqueue.ErrProviderUnavailable,
-		payenqueue.ErrUnconfirmed,
-		payenqueue.ErrInvalidReply,
-		payenqueue.ErrConcurrent,
-		payenqueue.ErrConflict,
-		payenqueue.ErrProcessing,
-		payenqueue.ErrNotFound,
-		payenqueue.ErrInFlight,
-		payenqueue.ErrDeclined,
-		payenqueue.ErrReconciliationRequired,
-		payenqueue.ErrSourceUnavailable,
-	}
-	for _, err := range sentinels {
-		re, ok := errors.AsType[jobs.ReasonError](err)
-		if !ok || re.JobReason() == "" || re.JobReason() != err.Error() {
-			t.Fatalf("sentinel %v does not satisfy jobs.ReasonError cleanly", err)
-		}
 	}
 }

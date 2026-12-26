@@ -21,16 +21,17 @@ import (
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
 
+	"example.com/backend/examples/inventory"
+	inventoryevents "example.com/backend/examples/inventory/events"
 	"example.com/backend/examples/inventory/events/subscriber"
+	"example.com/backend/examples/payments"
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/events/outcome"
 	payrelay "example.com/backend/examples/payments/events/worker"
-	"example.com/backend/examples/payments/provider"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/inbox/runner"
 	"example.com/backend/internal/platform/jetstream"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -46,15 +47,15 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	cluster.Prepare(t, "payments", "app,worker")
 	cluster.Prepare(t, "inventory", "app,worker")
 
-	_, err := migrate.Run(ctx, migrate.Options{
-		Owner: "payments", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
-		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../events",
-		Config: cluster.Config("payments_migrator"),
-	})
+	migrationOpts := payments.MigrationOptions()
+	migrationOpts.Config = cluster.Config("payments_migrator")
+	_, err := migrate.Run(ctx, migrationOpts)
 	check(t, err)
 	_, err = migrate.Run(ctx, migrate.Options{
-		Owner: "inventory", Roles: []string{"app", "worker"},
-		Dir: "../../inventory/migrations", VerifyFile: "../../inventory/verify.sql", Extension: "../../inventory/events",
+		Owner:  "inventory",
+		Roles:  []string{"app", "worker"},
+		Base:   inventory.Migrations(),
+		Extra:  []migrate.Input{{FS: inventoryevents.MigrationsFS, VerifySQL: inventoryevents.VerifySQL}},
 		Config: cluster.Config("inventory_migrator"),
 	})
 	check(t, err)
@@ -93,7 +94,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	tenant := uuid.NewV7()
 	buyerPrincipal := uuid.NewV7()
 
-	recordSettledOutcome := func(t *testing.T, resID, orderID uuid.UUID, status provider.ChargeStatus, declineCode string) (paymentID, eventID string, pubJobID int64) {
+	recordSettledOutcome := func(t *testing.T, resID, orderID uuid.UUID, status payworker.ChargeStatus, declineCode string) (paymentID, eventID string, pubJobID int64) {
 		t.Helper()
 		subCtx := t.Context()
 		paymentID = uuid.NewV7().String()
@@ -108,7 +109,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 			DecidedAt:     time.Now().UTC(),
 		}
 		var provName, provCharge, declCode *string
-		if status == provider.StatusSucceeded {
+		if status == payworker.StatusSucceeded {
 			o.ProviderName = "simpay"
 			o.ProviderChargeID = "chg_" + paymentID[:8]
 			o.EvidenceSource = payworker.EvidenceProviderDirect
@@ -195,7 +196,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 		check(t, err)
 
 		r0, o0 := seedReservation(t)
-		_, _, pubJobID := recordSettledOutcome(t, r0, o0, provider.StatusSucceeded, "")
+		_, _, pubJobID := recordSettledOutcome(t, r0, o0, payworker.StatusSucceeded, "")
 
 		relayProc := probe.StartProcess(t, probe.ProcessConfig{
 			Env:       []string{},
@@ -241,7 +242,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 					brk.Restart(t)
 				}
 			}()
-			_, eventID, jobID := recordSettledOutcome(t, r1, o1, provider.StatusSucceeded, "")
+			_, eventID, jobID := recordSettledOutcome(t, r1, o1, payworker.StatusSucceeded, "")
 			downCfg := relay.Config{
 				Postgres:  cluster.Config("payments_worker"),
 				JetStream: brk.Config(broker.Publisher),
@@ -280,7 +281,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 
 		t.Run("lost_publish_confirmation_retried_with_same_event_and_one_effect", func(t *testing.T) {
 			subCtx := t.Context()
-			_, eventID, jobID := recordSettledOutcome(t, r2, o2, provider.StatusSucceeded, "")
+			_, eventID, jobID := recordSettledOutcome(t, r2, o2, payworker.StatusSucceeded, "")
 			var original outbox.PublishEventV1
 			check(t, payAdmin.QueryRow(subCtx, `SELECT args FROM app.river_job WHERE id=$1`, jobID).Scan(&original))
 			wantMsg, err := original.Message()
@@ -293,7 +294,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 			var sends atomic.Int32
 			var payloadMismatch atomic.Bool
 			relayDone, relayErr, stopRelay := startBackground(t, subCtx, func(runCtx context.Context) error {
-				return payrelay.Run(runCtx, payWorkerPool, func(workCtx context.Context, dst string, m *nats.Msg) (*js.PubAck, error) {
+				return payrelay.Relay().RunWithPublisher(runCtx, payWorkerPool, func(workCtx context.Context, dst string, m *nats.Msg) (*js.PubAck, error) {
 					if dst != original.Destination || m.Subject != wantMsg.Subject || m.Header.Get(js.MsgIDHeader) != eventID || !bytes.Equal(m.Data, wantMsg.Data) {
 						payloadMismatch.Store(true)
 						return nil, outbox.ErrInvalid
@@ -363,7 +364,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 				_, _ = provClient.JS.UpdateStream(restoreCtx, streamCfg)
 			})
 
-			_, eventID, jobID := recordSettledOutcome(t, r3, o3, provider.StatusDeclined, "card_declined")
+			_, eventID, jobID := recordSettledOutcome(t, r3, o3, payworker.StatusDeclined, "card_declined")
 			var original outbox.PublishEventV1
 			check(t, payAdmin.QueryRow(subCtx, `SELECT args FROM app.river_job WHERE id=$1`, jobID).Scan(&original))
 			wantMsg, err := original.Message()
@@ -376,7 +377,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 			var firstSeq uint64
 			firstCtx, interruptFirst := context.WithCancel(subCtx)
 			defer interruptFirst()
-			check(t, payrelay.Run(firstCtx, payWorkerPool, func(workCtx context.Context, dst string, m *nats.Msg) (*js.PubAck, error) {
+			check(t, payrelay.Relay().RunWithPublisher(firstCtx, payWorkerPool, func(workCtx context.Context, dst string, m *nats.Msg) (*js.PubAck, error) {
 				ack, err := pubClient.Publish(workCtx, dst, m)
 				if err != nil {
 					return nil, err

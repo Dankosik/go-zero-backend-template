@@ -3,6 +3,7 @@ package delegation
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -34,55 +35,57 @@ type ServerConfig struct {
 	Peers    map[string]PeerPolicy
 }
 
+// VerifiedCaller carries the authenticated mTLS peer DNS name and verified delegated access token
+// attached by Server.UnaryServerInterceptor for RequiresUser methods.
 type VerifiedCaller struct {
-	Peer      string
-	Delegator string
-	ClientID  string
-	Access    identity.Access
+	Peer   string
+	Access identity.Access
 }
 
 type callerKey struct{}
 
+// Caller returns the verified delegating peer and user access token from ctx.
+// It is populated only for gRPC methods configured with RequiresUser.
 func Caller(ctx context.Context) (VerifiedCaller, bool) {
 	c, ok := ctx.Value(callerKey{}).(VerifiedCaller)
-	return c, ok && c.Peer != "" && c.Delegator != "" && c.ClientID != "" && c.Access.Subject != ""
+	return c, ok && c.Peer != "" && c.Access.ClientID != "" && c.Access.Subject != ""
 }
 
 type frozenPeer struct {
-	clientID string
-	methods  map[string]Grant
+	profile identity.DelegatedProfile
+	methods map[string]Grant
 }
 
+// Server enforces per-peer mTLS authorization and delegated user token binding on gRPC methods.
 type Server struct {
 	trust        *identity.Trust
-	audience     string
 	allowedPeers []string
 	peers        map[string]frozenPeer
-	clientToPeer map[string]string
 }
 
+// NewServer validates cfg and constructs a gRPC delegation Server.
 func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 	if len(cfg.Peers) == 0 {
-		return nil, errors.New("delegation server requires at least one peer policy")
+		return nil, fmt.Errorf("delegation server requires at least one peer policy: %w", identity.ErrConfig)
 	}
 	peers := make(map[string]frozenPeer, len(cfg.Peers))
-	clientToPeer := make(map[string]string)
+	seenClients := make(map[string]struct{})
 	needsTrust := false
 	for peerDNS, policy := range cfg.Peers {
 		if !endpoint.DNSName(peerDNS) {
-			return nil, errors.New("delegation server requires explicit peer DNS names")
+			return nil, fmt.Errorf("delegation peer %q must be an explicit DNS name: %w", peerDNS, identity.ErrConfig)
 		}
 		if len(policy.Methods) == 0 {
-			return nil, errors.New("delegation peer policy requires at least one method grant")
+			return nil, fmt.Errorf("delegation peer %q requires at least one method grant: %w", peerDNS, identity.ErrConfig)
 		}
 		methods := make(map[string]Grant, len(policy.Methods))
 		peerNeedsUser := false
 		for method, grant := range policy.Methods {
 			if !peer.ValidFullMethod(method) {
-				return nil, errors.New("delegation method must be a canonical gRPC full method name")
+				return nil, fmt.Errorf("delegation peer %q method %q must be a canonical gRPC full method name: %w", peerDNS, method, identity.ErrConfig)
 			}
 			if grant != ServiceOnly && grant != RequiresUser {
-				return nil, errors.New("delegation method grant must be ServiceOnly or RequiresUser")
+				return nil, fmt.Errorf("delegation peer %q method %q grant must be ServiceOnly or RequiresUser: %w", peerDNS, method, identity.ErrConfig)
 			}
 			if grant == RequiresUser {
 				peerNeedsUser = true
@@ -90,29 +93,29 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 			}
 			methods[method] = grant
 		}
+		var profile identity.DelegatedProfile
 		if peerNeedsUser {
-			if err := (identity.DelegatedProfile{DelegatorClientID: policy.ClientID, Audience: cfg.Audience}).Validate(); err != nil {
-				return nil, err
+			profile = identity.DelegatedProfile{DelegatorClientID: policy.ClientID, Audience: cfg.Audience}
+			if err := profile.Validate(); err != nil {
+				return nil, fmt.Errorf("delegation peer %q: %w", peerDNS, err)
 			}
-			if _, exists := clientToPeer[policy.ClientID]; exists {
-				return nil, errors.New("delegation client IDs must map uniquely to peer DNS names")
+			if _, exists := seenClients[policy.ClientID]; exists {
+				return nil, fmt.Errorf("delegation peer %q client ID %q duplicates another peer: %w", peerDNS, policy.ClientID, identity.ErrConfig)
 			}
-			clientToPeer[policy.ClientID] = peerDNS
+			seenClients[policy.ClientID] = struct{}{}
 		} else if policy.ClientID != "" {
-			return nil, errors.New("service-only peer policy must not configure a delegation client ID")
+			return nil, fmt.Errorf("service-only delegation peer %q must not configure a client ID: %w", peerDNS, identity.ErrConfig)
 		}
-		peers[peerDNS] = frozenPeer{clientID: policy.ClientID, methods: methods}
+		peers[peerDNS] = frozenPeer{profile: profile, methods: methods}
 	}
 	if needsTrust && (trust == nil || trust.Issuer() == "") {
-		return nil, errors.New("delegation server with RequiresUser methods requires an initialized trust source")
+		return nil, fmt.Errorf("delegation server with RequiresUser methods requires an initialized trust source: %w", identity.ErrConfig)
 	}
 	allowedPeers := slices.Sorted(maps.Keys(peers))
 	return &Server{
 		trust:        trust,
-		audience:     cfg.Audience,
 		allowedPeers: allowedPeers,
 		peers:        peers,
-		clientToPeer: clientToPeer,
 	}, nil
 }
 
@@ -145,13 +148,10 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 		if bearerStatus == identity.BearerMissing {
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
-		if bearerStatus != identity.BearerValid || s.trust == nil || policy.clientID == "" {
+		if bearerStatus != identity.BearerValid {
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
-		access, err := s.trust.DelegatedAccess(ctx, raw, identity.DelegatedProfile{
-			DelegatorClientID: policy.clientID,
-			Audience:          s.audience,
-		})
+		access, err := s.trust.DelegatedAccess(ctx, raw, policy.profile)
 		if err != nil {
 			switch {
 			case ctx.Err() != nil && errors.Is(err, context.Canceled):
@@ -170,15 +170,9 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 				return nil, status.Error(codes.Unauthenticated, "unauthorized")
 			}
 		}
-		delegatorPeer, ok := s.clientToPeer[access.ClientID]
-		if !ok || delegatorPeer != peerDNS {
-			return nil, status.Error(codes.Unauthenticated, "unauthorized")
-		}
 		verified := VerifiedCaller{
-			Peer:      peerDNS,
-			Delegator: delegatorPeer,
-			ClientID:  access.ClientID,
-			Access:    access,
+			Peer:   peerDNS,
+			Access: access,
 		}
 		return handle(context.WithValue(ctx, callerKey{}, verified), req)
 	}

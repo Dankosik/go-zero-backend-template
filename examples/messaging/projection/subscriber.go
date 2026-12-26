@@ -7,24 +7,19 @@ import (
 	"time"
 
 	"github.com/jackc/pgerrcode"
-	"github.com/jackc/pgx/v5/pgconn"
 	js "github.com/nats-io/nats.go/jetstream"
 	"golang.org/x/sync/errgroup"
 
 	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/jetstream"
+	"example.com/backend/internal/platform/postgres"
 )
 
-func validConsumer(consumer js.Consumer) bool {
-	if consumer == nil {
-		return false
-	}
-	info := consumer.CachedInfo()
-	return info != nil && info.Config.MaxDeliver >= 1 &&
-		info.Config.MaxRequestMaxBytes > 0 && info.Config.MaxRequestExpires > 0
-}
-
 func (s *Store) Run(ctx context.Context, consumer js.Consumer, logical, generation string) error {
-	if s == nil || s.pool == nil || s.inserter == nil || !validConsumer(consumer) ||
+	if s == nil || s.pool == nil || s.inserter == nil {
+		return inbox.ErrConfig
+	}
+	if info, _ := jetstream.CheckedPullInfo(consumer); info == nil ||
 		!inbox.ValidSubscriptionName(logical) || !inbox.ValidSubscriptionName(generation) {
 		return inbox.ErrConfig
 	}
@@ -54,14 +49,15 @@ func repairLoopWith(ctx context.Context, repair func(context.Context) (bool, err
 		progress, err := repair(work)
 		cancel()
 		if err != nil {
-			if shutdownRepairError(ctx, err) {
+			action, reason := decideRepairError(ctx, err)
+			switch action {
+			case stopRepair:
 				return nil
-			}
-			reason, ok := retryRepair(err)
-			if !ok {
+			case retryRepair:
+				slog.ErrorContext(ctx, "projection_repair_retry", slog.String("reason", reason))
+			case failRepair:
 				return err
 			}
-			slog.ErrorContext(ctx, "projection_repair_retry", slog.String("reason", reason))
 		}
 		if !progress {
 			select {
@@ -74,31 +70,41 @@ func repairLoopWith(ctx context.Context, repair func(context.Context) (bool, err
 	return nil
 }
 
-func shutdownRepairError(ctx context.Context, err error) bool {
-	if ctx.Err() == nil {
-		return false
-	}
-	if errors.Is(err, ctx.Err()) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, inbox.ErrUncertain) || errors.Is(err, pgconn.ErrConnClosed) {
-		return true
-	}
-	pg, ok := errors.AsType[*pgconn.PgError](err)
-	return ok && pg.Code == pgerrcode.QueryCanceled
-}
+type repairAction uint8
 
-func retryRepair(err error) (string, bool) {
-	switch {
-	case errors.Is(err, inbox.ErrUncertain):
-		return "uncertain", true
-	case errors.Is(err, context.DeadlineExceeded):
-		return "timeout", true
-	case errors.Is(err, pgconn.ErrConnClosed):
-		return "conn_closed", true
+const (
+	failRepair repairAction = iota
+	stopRepair
+	retryRepair
+)
+
+func decideRepairError(ctx context.Context, err error) (repairAction, string) {
+	interrupted := ctx.Err()
+	if interrupted != nil && errors.Is(err, interrupted) {
+		return stopRepair, ""
 	}
-	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
-		switch pg.Code {
-		case pgerrcode.SerializationFailure, pgerrcode.DeadlockDetected, pgerrcode.LockNotAvailable, pgerrcode.QueryCanceled, pgerrcode.TooManyConnections:
-			return pg.Code, true
+	if errors.Is(err, inbox.ErrUncertain) {
+		if interrupted != nil {
+			return stopRepair, ""
 		}
+		return retryRepair, "uncertain"
 	}
-	return "", false
+	kind, cause := postgres.Classify(context.WithoutCancel(ctx), err)
+	switch {
+	case kind == postgres.Timeout, kind == postgres.Unavailable && cause == postgres.CauseConnection:
+		if interrupted != nil {
+			return stopRepair, ""
+		}
+		return retryRepair, cause
+	case kind == postgres.Unavailable:
+		switch cause {
+		case pgerrcode.InsufficientPrivilege, pgerrcode.UndefinedTable, pgerrcode.UndefinedColumn,
+			pgerrcode.InvalidPassword, pgerrcode.InvalidAuthorizationSpecification, pgerrcode.InvalidCatalogName, postgres.CauseTrust:
+			return failRepair, ""
+		default:
+			return retryRepair, cause
+		}
+	default:
+		return failRepair, ""
+	}
 }

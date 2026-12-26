@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"example.com/backend/internal/platform/postgres/postgrestest"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
+	"example.com/backend/internal/platform/worker"
 )
 
 func noopCheckAccess(context.Context, *pgxpool.Pool) error { return nil }
@@ -257,15 +259,21 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		wantReason string
 	}{
 		{"config_error", ErrConfig, ErrConfig.Error()},
-		{"postgres_config", postgres.ErrConfig, ErrConfig.Error()},
+		{"worker_config", worker.ErrConfig, ErrConfig.Error()},
 		{"jetstream_config", jetstream.ErrConfig, ErrConfig.Error()},
-		{"telemetry_config", telemetry.ErrConfig, ErrConfig.Error()},
 		{"access_error", ErrAccess, ErrAccess.Error()},
 		{"jetstream_consumer", errors.Join(jetstream.ErrConsumer, jetstream.ErrDrain), jetstream.ErrConsumer.Error()},
 		{"jetstream_unavailable", errors.Join(jetstream.ErrUnavailable, jetstream.ErrDrain), jetstream.ErrUnavailable.Error()},
 		{"startup_canceled", errors.Join(context.Canceled, jetstream.ErrDrain), "startup_canceled"},
 		{"startup_timeout", context.DeadlineExceeded, "startup_timeout"},
 		{"jetstream_drain", jetstream.ErrDrain, jetstream.ErrDrain.Error()},
+		{"pull_failed", fmt.Errorf("broker tls://user:canary@broker.test: %w", inbox.ErrPull), "inbox_pull_failed"},
+		{"fetch_failed", errors.Join(errors.New("broker tls://user:canary@broker.test"), inbox.ErrFetch), "inbox_fetch_failed"},
+		{"metadata_mismatch", inbox.ErrMetadataMismatch, "inbox_metadata_mismatch"},
+		{"config_over_pull", errors.Join(inbox.ErrPull, ErrConfig), ErrConfig.Error()},
+		{"startup_over_fetch", errors.Join(inbox.ErrFetch, errStartup, jetstream.ErrDrain), "orders_subscriber_failed"},
+		{"drain_over_metadata", errors.Join(inbox.ErrMetadataMismatch, jetstream.ErrDrain), jetstream.ErrDrain.Error()},
+		{"unrecognized_error_with_pull_text", errors.New("inbox pull failed"), "orders_subscriber_failed"},
 		{"unexpected_error_redacted", errors.New("raw sql secret"), "orders_subscriber_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -305,22 +313,39 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		}
 	})
 
-	t.Run("already_done_exits_cleanly", func(t *testing.T) {
+	t.Run("checks_wiring_and_flags_then_context_before_loading", func(t *testing.T) {
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
-		var buf bytes.Buffer
-		wrapped := false
-		code := spec.execute(canceled, execEnv{
-			waitStopNotice: func() { wrapped = true },
-			defaultConfig:  cfgPath,
-			run: func(context.Context, Config) error {
-				t.Fatal("runFn must not run when context is already canceled")
-				return nil
-			},
-			stderr: &buf,
-		})
-		if code != 0 || wrapped || buf.String() != "" {
-			t.Fatalf("already done got code=%d wrapped=%v stderr=%q", code, wrapped, buf.String())
+		expired, expire := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer expire()
+		missingConfig := filepath.Join(t.TempDir(), "missing.yaml")
+		for _, tc := range []struct {
+			name     string
+			ctx      context.Context
+			spec     Subscriber
+			args     []string
+			wantLine string
+		}{
+			{"missing_wiring", canceled, Subscriber{}, nil, "subscriber failed inbox_config_invalid\n"},
+			{"invalid_flags", canceled, spec, []string{"-f"}, "orders subscriber failed inbox_config_invalid\n"},
+			{"canceled", canceled, spec, nil, "orders subscriber failed startup_canceled\n"},
+			{"expired", expired, spec, nil, "orders subscriber failed startup_timeout\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var buf bytes.Buffer
+				code := tc.spec.execute(tc.ctx, execEnv{
+					defaultConfig: missingConfig,
+					args:          tc.args,
+					run: func(context.Context, Config) error {
+						t.Fatal("runFn must not run when context is already done")
+						return nil
+					},
+					stderr: &buf,
+				})
+				if code != 1 || buf.String() != tc.wantLine {
+					t.Fatalf("got code=%d stderr=%q, want code=1 stderr=%q", code, buf.String(), tc.wantLine)
+				}
+			})
 		}
 	})
 }

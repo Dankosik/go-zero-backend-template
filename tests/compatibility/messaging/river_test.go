@@ -20,7 +20,6 @@ import (
 	orders "example.com/backend/examples/messaging/orders/integration"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -193,9 +192,6 @@ func TestRetainedRiverHistory(t *testing.T) {
 						}
 					}
 					first, firstRun = elect(t, db, pool, r)
-					if _, err := repair.Lock(ctx, tx, id); !errors.Is(err, repair.ErrIneligible) {
-						t.Fatalf("publication repair accepted a retired local job: %v", err)
-					}
 					_, err := client.JobRetryTx(ctx, tx, id)
 					return err
 				}))

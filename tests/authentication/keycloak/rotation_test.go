@@ -11,7 +11,7 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 
-	"example.com/backend/internal/platform/identity/bearer"
+	identity "example.com/backend/internal/platform/identity/bearer"
 )
 
 type realmKeys struct {
@@ -38,7 +38,7 @@ func pollUntil(t *testing.T, timeout time.Duration, label string, checkFn func(c
 	}
 }
 
-func (k *realm) rotation(t *testing.T, browser *browserDriver, apps []*replica, first *pair, logout string, expires time.Time) {
+func (k *realm) rotation(t *testing.T, drv *browserDriver, apps []*replica, first *pair, logout string, expires time.Time) {
 	var keys realmKeys
 	k.api(t, "GET", "/p15/keys", nil, &keys)
 	oldKid := keys.Active["RS256"]
@@ -79,7 +79,7 @@ func (k *realm) rotation(t *testing.T, browser *browserDriver, apps []*replica, 
 	pollUntil(t, 3*time.Second, "replica 1 JWKS refresh after key addition", func(ctx context.Context) bool {
 		return apps[1].trust.Ready(ctx) == nil && k.jwksFetches.Load() > beforeFetches
 	})
-	browser.silentLogin(t, 0)
+	drv.silentLogin(t, 0)
 	next := k.tokens.Load()
 	k.outage.Store(true)
 	apps[0].bearer(t, next.Access, 503)

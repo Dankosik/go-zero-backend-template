@@ -14,18 +14,18 @@ type Caller struct {
 	Kind                   CallerKind
 	AccountID, TeamID      string
 	CreateScope, ReadScope bool
-	Peer, Delegator        string
+	Peer                   string
 	PeerAction             Action
 }
 
 func (c Caller) Candidate(action Action) (Actor, error) {
 	switch c.Kind {
 	case User:
-		if c.Peer != "" || c.Delegator != "" || c.PeerAction != "" {
+		if c.Peer != "" || c.PeerAction != "" {
 			return Actor{}, ErrForbidden
 		}
 	case Delegated:
-		if c.Peer == "" || c.Peer != c.Delegator || c.PeerAction != action {
+		if c.Peer == "" || c.PeerAction != action {
 			return Actor{}, ErrForbidden
 		}
 	default:

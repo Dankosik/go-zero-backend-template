@@ -516,13 +516,10 @@ func emitPostgresMetrics(t *testing.T) func() {
 	}
 	t.Cleanup(pool.Close)
 	stopPool := postgres.ObservePool(pool, "app")
-	postgres.Observe(t.Context(), pool, postgres.Observation{
-		Message: "contract postgres",
-		Phase:   "commit",
-		Elapsed: time.Millisecond,
-		Outcome: "outcome_unknown",
-		Cause:   "connection",
-	})
+	_ = (postgres.Observer{Pool: pool, Message: "contract postgres"}).Observe(
+		t.Context(), "commit", time.Now().Add(-time.Millisecond),
+		errors.Join(postgres.ErrCommitUnknown, io.ErrUnexpectedEOF),
+	)
 	return stopPool
 }
 

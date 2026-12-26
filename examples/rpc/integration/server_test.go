@@ -64,7 +64,7 @@ func unverifiedClaims() []metadata.MD {
 func (s *rates) GetRate(ctx context.Context, req *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
 	if s.expectDelegate {
 		d, ok := delegation.Caller(ctx)
-		if !ok || d.Peer != "gateway.test" || d.Delegator != "gateway.test" || d.ClientID != "gateway-api" || d.Access.Subject != "admin" {
+		if !ok || d.Peer != "gateway.test" || d.Access.ClientID != "gateway-api" || d.Access.Subject != "admin" {
 			return nil, status.Error(codes.Internal, "missing verified delegation")
 		}
 	}

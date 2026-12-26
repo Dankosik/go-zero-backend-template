@@ -2,94 +2,160 @@ package identity
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/coreos/go-oidc/v3/oidc"
+	jose "github.com/go-jose/go-jose/v4"
 )
 
+const backchannelLogoutEvent = "http://schemas.openid.net/event/backchannel-logout"
+
+// Principal identifies a verified OIDC subject and session from an ID or logout token.
 type Principal struct {
 	Issuer  string
 	Subject string
 	SID     string
 }
 
+// IDBinding binds a login ID token to the client, nonce, and access token from the callback.
+// AccessToken is required when the ID token contains an at_hash claim.
 type IDBinding struct {
 	ClientID    string
 	Nonce       string
 	AccessToken string
 }
 
+// verifiedPayloadKeySet carries the verified payload for the same raw token
+// passed immediately to one go-oidc Verify call. Verification runs first to
+// preserve Trust errors, since go-oidc formats KeySet errors with %v.
+type verifiedPayloadKeySet []byte
+
+func (p verifiedPayloadKeySet) VerifySignature(context.Context, string) ([]byte, error) {
+	return p, nil
+}
+
+// VerifyLoginID verifies an OIDC login ID token using go-oidc and enforces nonce, at_hash,
+// exact audience, unique JSON fields, and Trust ClockSkew bounds.
 func (t *Trust) VerifyLoginID(ctx context.Context, raw string, want IDBinding) (Principal, error) {
-	return t.verifyID(ctx, raw, want, false)
-}
-
-func (t *Trust) VerifyRefreshID(ctx context.Context, raw string, want IDBinding) (Principal, error) {
-	return t.verifyID(ctx, raw, want, true)
-}
-
-func (t *Trust) verifyID(ctx context.Context, raw string, want IDBinding, refresh bool) (Principal, error) {
-	c, err := t.verifyOIDC(ctx, raw, "JWT", want.ClientID)
+	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
+		return Principal{}, ErrUnavailable
+	}
+	if !ValidStrictName(want.ClientID) || want.Nonce == "" {
+		return Principal{}, ErrInvalid
+	}
+	jws, err := parseJWS(raw, t.allowedAlgs)
+	if err != nil {
+		return Principal{}, ErrInvalid
+	}
+	if rawTyp, present := jws.header.ExtraHeaders[jose.HeaderType]; present {
+		typ, ok := rawTyp.(string)
+		if !ok || (typ != "" && typ != "JWT") {
+			return Principal{}, ErrInvalid
+		}
+	}
+	payload, err := t.verifySignedPayload(ctx, jws)
 	if err != nil {
 		return Principal{}, err
 	}
-	sub, _ := c["sub"].(string)
-	sid, _ := c["sid"].(string)
-	if !validName(sub) || !validName(sid) {
+	// SkipExpiryCheck is set because parseOIDCClaims enforces exp, iat, and nbf
+	// against t.cfg.Now() with t.cfg.ClockSkew leeway.
+	tok, err := oidc.NewVerifier(t.cfg.Issuer, verifiedPayloadKeySet(payload), &oidc.Config{
+		ClientID:             want.ClientID,
+		SupportedSigningAlgs: t.allowedStrings,
+		SkipExpiryCheck:      true,
+	}).Verify(ctx, raw)
+	if err != nil || len(tok.Audience) != 1 || tok.Audience[0] != want.ClientID {
 		return Principal{}, ErrInvalid
 	}
-	if _, present := c["nonce"]; !refresh || present {
-		if want.Nonce == "" || c["nonce"] != want.Nonce {
-			return Principal{}, ErrInvalid
-		}
+	claims, ok := t.parseOIDCClaims(payload, want.ClientID)
+	if !ok {
+		return Principal{}, ErrInvalid
 	}
-	if rawHash, present := c["at_hash"]; present {
-		hash, ok := rawHash.(string)
-		if !ok || hash == "" || want.AccessToken == "" {
-			return Principal{}, ErrInvalid
-		}
-		sum := sha256.Sum256([]byte(want.AccessToken))
-		var wantHash [22]byte
-		base64.RawURLEncoding.Encode(wantHash[:], sum[:len(sum)/2])
-		if subtle.ConstantTimeCompare([]byte(hash), wantHash[:]) != 1 {
+	sub, okSub := stringClaim(claims, "sub")
+	sid, okSID := stringClaim(claims, "sid")
+	nonce, okNonce := stringClaim(claims, "nonce")
+	if !okSub || !okSID || !okNonce || !ValidStrictName(sub) || !ValidStrictName(sid) ||
+		subtle.ConstantTimeCompare([]byte(nonce), []byte(want.Nonce)) != 1 {
+		return Principal{}, ErrInvalid
+	}
+	if _, hasAtHash := claims["at_hash"]; hasAtHash {
+		if atHash, ok := stringClaim(claims, "at_hash"); !ok || atHash == "" || want.AccessToken == "" || tok.VerifyAccessToken(want.AccessToken) != nil {
 			return Principal{}, ErrInvalid
 		}
 	}
 	return Principal{Issuer: t.cfg.Issuer, Subject: sub, SID: sid}, nil
 }
 
+// VerifyLogout verifies an OIDC Back-Channel Logout token (typ == "logout+jwt"),
+// enforcing jti, sid, backchannel-logout event, and absence of nonce.
+// Subject is empty when the sub claim is absent. Session revocation can then
+// match the issuer, client, and SID without a subject check.
 func (t *Trust) VerifyLogout(ctx context.Context, raw, clientID string) (Principal, error) {
-	c, err := t.verifyOIDC(ctx, raw, "logout+jwt", clientID)
+	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
+		return Principal{}, ErrUnavailable
+	}
+	if !ValidStrictName(clientID) {
+		return Principal{}, ErrInvalid
+	}
+	jws, err := parseJWS(raw, t.allowedAlgs)
+	if err != nil {
+		return Principal{}, ErrInvalid
+	}
+	typ, _ := jws.header.ExtraHeaders[jose.HeaderType].(string)
+	if typ != "logout+jwt" {
+		return Principal{}, ErrInvalid
+	}
+	payload, err := t.verifySignedPayload(ctx, jws)
 	if err != nil {
 		return Principal{}, err
 	}
-	if _, hasNonce := c["nonce"]; hasNonce {
+	claims, ok := t.parseOIDCClaims(payload, clientID)
+	if !ok {
 		return Principal{}, ErrInvalid
 	}
-	jti, _ := c["jti"].(string)
-	sid, _ := c["sid"].(string)
-	if !validName(jti) || !validName(sid) {
+	if _, hasNonce := claims["nonce"]; hasNonce {
 		return Principal{}, ErrInvalid
 	}
-	sub, _ := c["sub"].(string)
-	if _, present := c["sub"]; present && !validName(sub) {
+	jti, okJTI := stringClaim(claims, "jti")
+	sid, okSID := stringClaim(claims, "sid")
+	if !okJTI || !okSID || !ValidStrictName(jti) || !ValidStrictName(sid) {
 		return Principal{}, ErrInvalid
 	}
-	events, _ := c["events"].(map[string]any)
-	if _, ok := events["http://schemas.openid.net/event/backchannel-logout"].(map[string]any); !ok {
+	var sub string
+	if _, hasSub := claims["sub"]; hasSub {
+		if sub, ok = stringClaim(claims, "sub"); !ok || !ValidStrictName(sub) {
+			return Principal{}, ErrInvalid
+		}
+	}
+	rawEvents, hasEvents := claims["events"]
+	if !hasEvents || rawEvents.Kind() != '{' {
+		return Principal{}, ErrInvalid
+	}
+	var events map[string]jsontext.Value
+	if err := json.Unmarshal(rawEvents, &events); err != nil {
+		return Principal{}, ErrInvalid
+	}
+	if ev, ok := events[backchannelLogoutEvent]; !ok || ev.Kind() != '{' {
 		return Principal{}, ErrInvalid
 	}
 	return Principal{Issuer: t.cfg.Issuer, Subject: sub, SID: sid}, nil
 }
 
-func (t *Trust) verifyOIDC(ctx context.Context, raw, typ, clientID string) (jwt.MapClaims, error) {
-	tok, err := t.parse(ctx, raw, typ, clientID)
-	if err != nil {
-		return nil, err
+func (t *Trust) parseOIDCClaims(payload []byte, clientID string) (map[string]jsontext.Value, bool) {
+	claims, ok := decodeBoundClaims(payload, t.cfg.Issuer, clientID)
+	if !ok {
+		return nil, false
 	}
-	if tok.expired || !azpMatches(tok.claims, clientID) {
-		return nil, ErrInvalid
+	if _, hasAZP := claims["azp"]; hasAZP {
+		if azp, ok := stringClaim(claims, "azp"); !ok || azp != clientID {
+			return nil, false
+		}
 	}
-	return tok.claims, nil
+	now, skew := t.cfg.Now(), t.cfg.ClockSkew
+	if _, status := evaluateClaimTimes(claims, now, skew); status != claimTimesValid {
+		return nil, false
+	}
+	return claims, true
 }

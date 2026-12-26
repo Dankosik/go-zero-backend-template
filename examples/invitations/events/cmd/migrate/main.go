@@ -1,10 +1,18 @@
 package main
 
 import (
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
+	"example.com/backend/examples/invitations"
+	"example.com/backend/examples/invitations/events"
+	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres/migrate"
 )
 
 func main() {
-	migrate.Options{Owner: "invitations", Roles: []string{"app", "worker"}, River: jobsmigrate.River{}, Extension: "events"}.Main()
+	migrate.Options{
+		Owner: "invitations",
+		Roles: []string{"app", "worker"},
+		Base:  invitations.Migrations(),
+		Extra: []migrate.Input{{FS: events.MigrationsFS, VerifySQL: events.VerifySQL}},
+		River: jobsmigrate.Apply,
+	}.Main()
 }

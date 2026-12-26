@@ -33,14 +33,14 @@ Never treat connection-pool exhaustion as a SQL error, and never raise pool limi
 * **Pool saturation:** Distinguish slow connection construction (TLS/network/authentication stalls) from queries holding all pool slots. Inspect active database sessions and lock blockers before adjusting limits.
 * **Operation and commit errors:** Separate statement/lock timeouts, serialization or deadlock rollbacks (confirmed non-commit), revoked privileges or non-primary targets, transport drops, and post-dispatch commit uncertainty.
 * **Lost commit replies:** Verify durable state over a fresh primary connection using the original scoped idempotency key before retrying or initiating compensating actions.
-* **Optional cache outages:** Keep authoritative writes and readiness serving, bound fallback concurrency to protect the primary database, disable stale reuse if clock trust or history continuity breaks, and rotate cache namespaces after history discontinuities.
+* **Optional cache outages:** Keep authoritative writes and readiness serving, coalesce cache misses to protect the primary database, fail open on cache errors or invalid payloads, and rotate cache namespaces after history discontinuities.
 
 ## Jobs and delivery recovery
 
 Inspect authoritative state before authorizing any repair—never mutate queue rows manually or auto-replay malformed records:
 
 * **Stalled or exhausted local jobs:** Check maintenance leader liveness, overdue queue age, and retained discarded or cancelled rows directly in the owning database. Separate transient pre-dispatch failures from post-dispatch uncertainty.
-* **External provider uncertainty (email, payments):** If a crash or timeout occurs after possible provider dispatch, hold dependent business state (such as reserved stock) and reconcile against the provider under the original stable reference before confirming success, confirming failure, or reissuing.
-* **Outbox and broker delivery:** Verify publisher decision records, retained broker stream history and generation, and subscriber inbox receipts independently. Republishing uses original immutable bytes and event identity only after confirming absence within surviving history.
-* **Subscriber quarantine and reconciliation:** Run independent stream-to-inbox reconciliation to detect lost final deliveries and unverified retention gaps. Fix root causes before authorizing bounded, audited redrive through the affected subscriber's normal inbox path.
+* **External provider uncertainty (email, payments):** Email delivery relies on provider idempotency keys and bounded queue retries—inspect open or failed rows directly when backlog grows. Payment settlement holds dependent business state (such as reserved stock) and queries the gateway under the original stable reference before retrying or confirming settlement.
+* **Outbox and broker delivery:** Verify retained publication jobs, retained broker stream history (using standard NATS stream inspection tooling), and subscriber inbox receipts independently. Republishing uses original immutable bytes and event identity only after confirming absence within surviving history.
+* **Subscriber quarantine and redrive:** Inspect open quarantine rows through read-only diagnostic views and check broker streams and consumer advisories when investigating exhausted or missed final deliveries. Fix root causes before replaying quarantined records transactionally through the affected subscriber's inbox redrive path so business effects, deduplication receipts, and quarantine closure commit atomically.
 * **Independent store rollback:** Whenever any database, broker stream, or durable consumer may have rolled back or diverged in time, stop writers and follow [Independent restore](restore.md).

@@ -5,14 +5,16 @@ package booking_test
 import (
 	"context"
 	"encoding/json/v2"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -27,16 +29,17 @@ import (
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/booking"
+	bookingjobs "example.com/backend/examples/booking/jobs"
 	"example.com/backend/examples/booking/jobs/prepare"
 	"example.com/backend/examples/booking/jobs/producer"
 	bookingrpc "example.com/backend/examples/booking/rpc"
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
+	bookingschema "example.com/backend/examples/booking/schema"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/jobs"
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
+	"example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
-	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/peer"
@@ -44,22 +47,133 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
+type sentEmail struct {
+	ID      string
+	To      []string `json:"to"`
+	Subject string   `json:"subject"`
+	Text    string   `json:"text"`
+	HTML    string   `json:"html"`
+}
+
+type stubAction struct {
+	dropAfterAccept bool
+	retryAfter      string
+}
+
+type resendStub struct {
+	srv      *httptest.Server
+	caPath   string
+	keyPath  string
+	calls    atomic.Int64
+	mu       sync.Mutex
+	actions  map[string][]stubAction
+	accepted map[string]sentEmail
+}
+
+func startResendStub(t *testing.T) *resendStub {
+	t.Helper()
+	st := &resendStub{
+		actions:  make(map[string][]stubAction),
+		accepted: make(map[string]sentEmail),
+	}
+	st.srv = httptest.NewTLSServer(http.HandlerFunc(st.handle))
+	t.Cleanup(st.srv.Close)
+	dir := t.TempDir()
+	st.caPath = filepath.Join(dir, "ca.crt")
+	st.keyPath = filepath.Join(dir, "api.key")
+	check(t, os.WriteFile(st.caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: st.srv.Certificate().Raw}), 0o600))
+	check(t, os.WriteFile(st.keyPath, []byte("re_booking_test_key\n"), 0o600))
+	return st
+}
+
+func (s *resendStub) config(from string) resend.Config {
+	return resend.Config{
+		BaseURL:              s.srv.URL,
+		APIKeyFile:           s.keyPath,
+		CAFile:               s.caPath,
+		From:                 from,
+		RequestTimeoutMillis: 2000,
+	}
+}
+
+func (s *resendStub) queue(key string, act stubAction) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.actions[key] = append(s.actions[key], act)
+}
+
+func (s *resendStub) byKey(key string) (sentEmail, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.accepted[key]
+	return m, ok
+}
+
+func (s *resendStub) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.accepted)
+}
+
+func (s *resendStub) handle(w http.ResponseWriter, r *http.Request) {
+	s.calls.Add(1)
+	if r.Method != http.MethodPost || r.URL.Path != "/emails" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
+	var msg sentEmail
+	if err := json.UnmarshalRead(r.Body, &msg); err != nil || key == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	var act stubAction
+	if q := s.actions[key]; len(q) > 0 {
+		act = q[0]
+		s.actions[key] = q[1:]
+	}
+	if act.retryAfter != "" {
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", act.retryAfter)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"name":"rate_limit_exceeded","message":"slow down"}`))
+		return
+	}
+	stored, exists := s.accepted[key]
+	if !exists {
+		msg.ID = "re_" + uuid.NewV7().String()
+		s.accepted[key] = msg
+		stored = msg
+	}
+	s.mu.Unlock()
+	if act.dropAfterAccept {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprintf(w, `{"id":%q}`, stored.ID)
+}
+
 type bookingMailEnv struct {
 	admin      *pgx.Conn
 	appPool    *pgxpool.Pool
 	workerPool *pgxpool.Pool
-	workerCfg  postgres.Config
 	provider   *identitytest.Provider
 	trust      *identity.Trust
 	delivery   *booking.Delivery
 	httpServe  http.HandlerFunc
-	mailSrv    *mailtest.Server
+	mailSrv    *resendStub
 	client     *resend.Client
 	mailWorker resendworker.Local
 }
@@ -69,8 +183,11 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "booking", "app,worker")
 	applied, err := migrate.Run(t.Context(), migrate.Options{
-		Owner: "booking", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
-		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../jobs",
+		Owner:  "booking",
+		Roles:  []string{"app", "worker"},
+		River:  jobsmigrate.Apply,
+		Base:   bookingschema.Migrations(),
+		Extra:  []migrate.Input{{FS: bookingjobs.MigrationsFS, VerifySQL: bookingjobs.VerifySQL}},
 		Config: cluster.Config("booking_migrator"),
 	})
 	check(t, err)
@@ -90,8 +207,7 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 	appPool, err := postgres.NewPool(ctx, "booking", cluster.Config("booking_app"))
 	check(t, err)
 	t.Cleanup(appPool.Close)
-	workerCfg := cluster.Config("booking_worker")
-	workerPool, err := postgres.NewWorkerPool(ctx, "booking", workerCfg)
+	workerPool, err := postgres.NewWorkerPool(ctx, "booking", cluster.Config("booking_worker"))
 	check(t, err)
 	t.Cleanup(workerPool.Close)
 
@@ -121,15 +237,15 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 	})
 	check(t, err)
 
-	mailSrv := mailtest.Start(t)
-	client, err := resend.New(mailSrv.Config("Booking <no-reply@example.test>"))
+	mailSrv := startResendStub(t)
+	client, err := resend.New(mailSrv.config("Booking <no-reply@example.test>"))
 	check(t, err)
+	t.Cleanup(client.CloseIdleConnections)
 
 	return &bookingMailEnv{
 		admin:      admin,
 		appPool:    appPool,
 		workerPool: workerPool,
-		workerCfg:  workerCfg,
 		provider:   p,
 		trust:      trust,
 		delivery:   delivery,
@@ -205,11 +321,11 @@ func TestBookingMailDelivery(t *testing.T) {
 	var checkedInWorker resendworker.Config
 	check(t, local.Load("../jobs/cmd/worker/worker.yaml", &checkedInWorker))
 	if checkedInWorker.Postgres.Database != "booking" || checkedInWorker.Postgres.User != "booking_worker" ||
-		checkedInWorker.Mail.AccountID != "booking-local" || checkedInWorker.Mail.BaseURL != "https://127.0.0.1:9444" {
+		checkedInWorker.MaxWorkers != 2 || checkedInWorker.Mail.BaseURL != "https://127.0.0.1:9444" {
 		t.Fatalf("unexpected booking worker.yaml config: %+v", checkedInWorker)
 	}
 
-	env := newBookingMailEnv(t, []string{"R1", "R2", "R3", "R4"})
+	env := newBookingMailEnv(t, []string{"R1", "R2", "R3", "R4", "R5", "R6", "R7"})
 
 	verify, err := os.ReadFile("../jobs/verify.sql")
 	check(t, err)
@@ -267,15 +383,15 @@ func TestBookingMailDelivery(t *testing.T) {
 		delR3 = env.deliveryIDFor(t, resR3)
 		delR4 = env.deliveryIDFor(t, resR4)
 
-		_, err = env.admin.Exec(ctx, "UPDATE app.office_staff SET rooms = ARRAY['R1','R3','R4']")
+		_, err = env.admin.Exec(ctx, "UPDATE app.office_staff SET rooms = ARRAY['R1','R3','R4','R5','R6','R7']")
 		check(t, err)
 		_, err = env.admin.Exec(ctx, "DELETE FROM app.reservations WHERE reservation_id=$1", resR3)
 		check(t, err)
 	})
 
-	t.Run("WorkerDeliveryCancellationAndReplay", func(t *testing.T) {
+	t.Run("WorkerDeliveryCancellationReplayAndRateLimit", func(t *testing.T) {
 		ctx := t.Context()
-		env.mailSrv.QueueFor(delR4, mailtest.Action{DropAfterAccept: true})
+		env.mailSrv.queue(delR4, stubAction{dropAfterAccept: true})
 
 		_, err := env.admin.Exec(ctx, "REVOKE SELECT ON app.booking_mail_source FROM booking_worker")
 		check(t, err)
@@ -292,13 +408,13 @@ func TestBookingMailDelivery(t *testing.T) {
 
 		env.runWorkerUntil(t, 2, `SELECT count(*)=4 FROM app.river_job WHERE queue=$1 AND attempt >= 1 AND state <> 'running'`, mailenqueue.Queue)
 
-		var accepted bool
-		check(t, env.admin.QueryRow(ctx, `SELECT status='accepted' AND provider_name='resend' AND provider_replayed=false
-			FROM app.mail_deliveries WHERE delivery_id=$1`, delR1).Scan(&accepted))
-		if !accepted {
-			t.Fatal("R1 confirmation was not accepted")
+		var sent bool
+		check(t, env.admin.QueryRow(ctx, `SELECT status='sent' AND provider_name='resend' AND provider_message_id IS NOT NULL
+			FROM app.mail_deliveries WHERE delivery_id=$1`, delR1).Scan(&sent))
+		if !sent {
+			t.Fatal("R1 confirmation was not marked sent")
 		}
-		storedR1, found := env.mailSrv.ByKey(delR1)
+		storedR1, found := env.mailSrv.byKey(delR1)
 		if !found || storedR1.To[0] != "employee@example.test" ||
 			storedR1.Subject != "Booking confirmed: west / R1" ||
 			!strings.Contains(storedR1.Text, resR1) || !strings.Contains(storedR1.HTML, resR1) {
@@ -306,160 +422,67 @@ func TestBookingMailDelivery(t *testing.T) {
 		}
 
 		var cancelled bool
-		check(t, env.admin.QueryRow(ctx, `SELECT status='cancelled' AND cancel_reason='room_access_revoked'
+		check(t, env.admin.QueryRow(ctx, `SELECT status='cancelled' AND last_error_code='room_access_revoked'
 			FROM app.mail_deliveries WHERE delivery_id=$1`, delR2).Scan(&cancelled))
 		if !cancelled {
 			t.Fatal("R2 was not cancelled on room revocation")
 		}
-		if _, sent := env.mailSrv.ByKey(delR2); sent {
+		if _, exists := env.mailSrv.byKey(delR2); exists {
 			t.Fatal("revoked room R2 contacted provider")
 		}
 
-		check(t, env.admin.QueryRow(ctx, `SELECT status='cancelled' AND cancel_reason='reservation_inactive'
+		check(t, env.admin.QueryRow(ctx, `SELECT status='cancelled' AND last_error_code='reservation_inactive'
 			FROM app.mail_deliveries WHERE delivery_id=$1`, delR3).Scan(&cancelled))
 		if !cancelled {
 			t.Fatal("deleted reservation R3 was not cancelled")
 		}
-		if _, sent := env.mailSrv.ByKey(delR3); sent {
+		if _, exists := env.mailSrv.byKey(delR3); exists {
 			t.Fatal("deleted reservation R3 contacted provider")
 		}
 
-		var uncertain bool
-		check(t, env.admin.QueryRow(ctx, `SELECT status='uncertain' AND uncertain_since IS NOT NULL
-			FROM app.mail_deliveries WHERE delivery_id=$1`, delR4).Scan(&uncertain))
-		if !uncertain {
-			t.Fatal("R4 lost reply was not marked uncertain")
+		var pendingR4 bool
+		check(t, env.admin.QueryRow(ctx, `SELECT status='pending' AND attempt_count=1 AND last_error_code='mail_retryable'
+			FROM app.mail_deliveries WHERE delivery_id=$1`, delR4).Scan(&pendingR4))
+		if !pendingR4 {
+			t.Fatal("R4 lost reply was not left pending with mail_retryable")
 		}
 		_, err = env.admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delR4)
 		check(t, err)
-		env.runWorkerUntil(t, 2, `SELECT status='accepted' AND provider_replayed=true AND attempt_count=2
-			FROM app.mail_deliveries WHERE delivery_id=$1`, delR4)
+		env.runWorkerUntil(t, 2, `SELECT status='sent' AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$1`, delR4)
 
-		if len(env.mailSrv.Accepted()) != 2 {
-			t.Fatalf("expected exactly 2 distinct emails accepted (R1, R4), got %d", len(env.mailSrv.Accepted()))
+		if env.mailSrv.count() != 2 {
+			t.Fatalf("expected exactly 2 distinct emails accepted (R1, R4), got %d", env.mailSrv.count())
 		}
+
+		// Rate limit 429 with Retry-After snoozes and succeeds on retry.
+		resR6 := env.postRoom(t, "R6", uuid.New().String(), http.StatusCreated)
+		delR6 := env.deliveryIDFor(t, resR6)
+		env.mailSrv.queue(delR6, stubAction{retryAfter: "1"})
+		env.runWorkerUntil(t, 2, `SELECT status='sent' AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$1`, delR6)
 	})
 
-	t.Run("MissingContactRecoveryCLI", func(t *testing.T) {
+	t.Run("MissingContactRetriedThenDelivered", func(t *testing.T) {
 		ctx := t.Context()
-		_, err := env.admin.Exec(ctx, "UPDATE app.office_staff SET rooms = ARRAY['R1','R3','R4','R5','R7','R8','R9']")
-		check(t, err)
 		resR5 := env.postRoom(t, "R5", uuid.New().String(), http.StatusCreated)
 		delR5 := env.deliveryIDFor(t, resR5)
-		_, err = env.admin.Exec(ctx, "UPDATE app.river_job SET max_attempts=1 WHERE args @> jsonb_build_object('delivery_id', $1::text)", delR5)
-		check(t, err)
-		_, err = env.admin.Exec(ctx, "DELETE FROM app.booking_contacts")
-		check(t, err)
-		callsBeforeMissing := env.mailSrv.Calls()
-		env.runWorkerUntil(t, 2, `SELECT state='discarded' AND attempt=1 FROM app.river_job WHERE args @> jsonb_build_object('delivery_id', $1::text)`, delR5)
-		if env.mailSrv.Calls() != callsBeforeMissing {
-			t.Fatalf("missing booking contact made %d HTTP calls, want 0", env.mailSrv.Calls()-callsBeforeMissing)
-		}
-		var retryable bool
-		check(t, env.admin.QueryRow(ctx, `SELECT d.status='retryable' AND d.last_error_code='mail_recipient_missing'
-			AND d.attempt_count=0 AND d.cancel_reason IS NULL AND d.finalized_at IS NULL
-			AND j.state='discarded' AND j.errors[1]->>'error'='mail_recipient_missing'
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delR5).Scan(&retryable))
-		if !retryable {
-			t.Fatal("missing contact did not leave reservation delivery retryable with mail_recipient_missing")
-		}
-
-		_, err = env.admin.Exec(ctx, `INSERT INTO app.booking_contacts (customer_id, email)
-			SELECT customer_id, 'restored@example.test' FROM app.office_staff`)
-		check(t, err)
-
-		binDir := t.TempDir()
-		build := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(binDir, "mail-recover"), "../jobs/cmd/mail-recover")
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("build booking mail-recover: %v\n%s", err, out)
-		}
-		approvalPath := filepath.Join(binDir, "approval.json")
-		approvalBytes, err := json.Marshal(mailrecover.Approval{
-			ID: uuid.New().String(), DeliveryID: delR5, Action: mailrecover.ActionRetry,
-			Actor: "ops-booking", Reason: "contact row restored",
-			ExpectedStatus: "retryable", ExpectedAttempt: 0,
-			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
-		})
-		check(t, err)
-		check(t, os.WriteFile(approvalPath, approvalBytes, 0o600))
-		cfgBytes, err := json.Marshal(map[string]any{
-			"Postgres":     env.workerCfg,
-			"Operator":     "ops-booking",
-			"ApprovalFile": approvalPath,
-			"Mail":         env.mailSrv.Config("Booking <no-reply@example.test>"),
-		})
-		check(t, err)
-		cfgPath := filepath.Join(binDir, "recover.json")
-		check(t, os.WriteFile(cfgPath, cfgBytes, 0o600))
-		stdout, err := exec.CommandContext(ctx, filepath.Join(binDir, "mail-recover"), "-f", cfgPath).Output()
-		if err != nil {
-			t.Fatalf("mail-recover failed: %v", err)
-		}
-		if strings.Contains(string(stdout), "@example.test") || strings.Contains(string(stdout), env.mailSrv.CurrentAPIKey()) {
-			t.Fatalf("mail-recover leaked sensitive data: %s", stdout)
-		}
-		var rep mailrecover.Report
-		check(t, json.Unmarshal(stdout, &rep))
-		if rep.JobState != "available" || rep.JobMaxAttempts != 2 || rep.OperatorRetries != 1 {
-			t.Fatalf("unexpected retry report: %+v", rep)
-		}
-
-		env.runWorkerUntil(t, 2, `SELECT d.status='accepted' AND d.attempt_count=1 AND d.last_error_code IS NULL
-			AND j.state='completed' AND j.attempt=2 AND j.max_attempts=2
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delR5)
-		storedR5, foundR5 := env.mailSrv.ByKey(delR5)
-		if !foundR5 || storedR5.To[0] != "restored@example.test" || storedR5.Subject != "Booking confirmed: west / R5" {
-			t.Fatalf("unexpected R5 recovered email: %+v", storedR5)
-		}
-		var single bool
-		check(t, env.admin.QueryRow(ctx, `SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$1`, resR5).Scan(&single))
-		if !single {
-			t.Fatal("expected single logical delivery for recovered contact R5")
-		}
-	})
-
-	t.Run("UncertainContactMissingAndDrift", func(t *testing.T) {
-		ctx := t.Context()
-		resR8 := env.postRoom(t, "R8", uuid.New().String(), http.StatusCreated)
-		delR8 := env.deliveryIDFor(t, resR8)
-		env.mailSrv.QueueFor(delR8, mailtest.Action{DropAfterAccept: true})
-		env.runWorkerUntil(t, 2, `SELECT status='uncertain' AND uncertain_since IS NOT NULL FROM app.mail_deliveries WHERE delivery_id=$1`, delR8)
 		_, err := env.admin.Exec(ctx, "DELETE FROM app.booking_contacts")
 		check(t, err)
-		callsBeforeR8Missing := env.mailSrv.Calls()
-		_, err = env.admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delR8)
-		check(t, err)
-		env.runWorkerUntil(t, 2, `SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_recipient_missing'
-			AND j.attempt=2 AND j.state IN ('available','retryable')
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delR8)
-		if env.mailSrv.Calls() != callsBeforeR8Missing {
-			t.Fatalf("missing contact after uncertain made %d HTTP calls, want 0", env.mailSrv.Calls()-callsBeforeR8Missing)
+		callsBefore := env.mailSrv.calls.Load()
+		env.runWorkerUntil(t, 2, `SELECT d.status='pending' AND d.last_error_code='mail_recipient_missing' AND d.attempt_count=1
+			FROM app.mail_deliveries d WHERE d.delivery_id=$1`, delR5)
+		if env.mailSrv.calls.Load() != callsBefore {
+			t.Fatalf("missing booking contact made %d HTTP calls, want 0", env.mailSrv.calls.Load()-callsBefore)
 		}
+
 		_, err = env.admin.Exec(ctx, `INSERT INTO app.booking_contacts (customer_id, email)
 			SELECT customer_id, 'restored@example.test' FROM app.office_staff`)
 		check(t, err)
-		_, err = env.admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delR8)
+		_, err = env.admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delR5)
 		check(t, err)
-		env.runWorkerUntil(t, 2, `SELECT status='accepted' AND provider_replayed=true AND attempt_count=2
-			FROM app.mail_deliveries WHERE delivery_id=$1`, delR8)
-
-		resR9 := env.postRoom(t, "R9", uuid.New().String(), http.StatusCreated)
-		delR9 := env.deliveryIDFor(t, resR9)
-		env.mailSrv.QueueFor(delR9, mailtest.Action{DropAfterAccept: true})
-		env.runWorkerUntil(t, 2, `SELECT status='uncertain' AND uncertain_since IS NOT NULL FROM app.mail_deliveries WHERE delivery_id=$1`, delR9)
-		_, err = env.admin.Exec(ctx, "UPDATE app.booking_contacts SET email='different@example.test'")
-		check(t, err)
-		callsBeforeR9Drift := env.mailSrv.Calls()
-		_, err = env.admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delR9)
-		check(t, err)
-		env.runWorkerUntil(t, 2, `SELECT d.status='needs_reconciliation' AND d.last_error_code='mail_conflict' AND j.state='cancelled'
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.delivery_id=$1`, delR9)
-		if env.mailSrv.Calls() != callsBeforeR9Drift {
-			t.Fatalf("changed contact email after uncertain made %d HTTP calls, want 0", env.mailSrv.Calls()-callsBeforeR9Drift)
+		env.runWorkerUntil(t, 2, `SELECT status='sent' AND last_error_code IS NULL FROM app.mail_deliveries WHERE delivery_id=$1`, delR5)
+		storedR5, foundR5 := env.mailSrv.byKey(delR5)
+		if !foundR5 || storedR5.To[0] != "restored@example.test" || storedR5.Subject != "Booking confirmed: west / R5" {
+			t.Fatalf("unexpected R5 email: %+v", storedR5)
 		}
 	})
 
@@ -469,15 +492,15 @@ func TestBookingMailDelivery(t *testing.T) {
 		delR7 := env.deliveryIDFor(t, resR7)
 		_, err := env.admin.Exec(ctx, "DELETE FROM app.office_staff")
 		check(t, err)
-		callsBeforeR7 := env.mailSrv.Calls()
-		env.runWorkerUntil(t, 2, `SELECT d.status='cancelled' AND d.cancel_reason='room_access_revoked' AND j.state='completed'
+		callsBeforeR7 := env.mailSrv.calls.Load()
+		env.runWorkerUntil(t, 2, `SELECT d.status='cancelled' AND d.last_error_code='room_access_revoked' AND j.state='completed'
 			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 			WHERE d.delivery_id=$1`, delR7)
-		if env.mailSrv.Calls() != callsBeforeR7 {
-			t.Fatalf("removed staff delivery made %d HTTP calls, want 0", env.mailSrv.Calls()-callsBeforeR7)
+		if env.mailSrv.calls.Load() != callsBeforeR7 {
+			t.Fatalf("removed staff delivery made %d HTTP calls, want 0", env.mailSrv.calls.Load()-callsBeforeR7)
 		}
-		if len(env.mailSrv.Accepted()) != 5 {
-			t.Fatalf("expected exactly 5 distinct emails accepted (R1, R4, R5, R8, R9), got %d", len(env.mailSrv.Accepted()))
+		if env.mailSrv.count() != 4 {
+			t.Fatalf("expected exactly 4 distinct emails accepted (R1, R4, R6, R5), got %d", env.mailSrv.count())
 		}
 	})
 }
@@ -648,9 +671,9 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 			t.Fatal("HTTP create + RPC replay did not produce exactly 2 reservations, 2 deliveries and 2 jobs")
 		}
 
-		env.runWorkerUntil(t, 0, `SELECT count(*)=2 FROM app.mail_deliveries WHERE status='accepted'`)
-		if len(env.mailSrv.Accepted()) != 2 {
-			t.Fatalf("expected 2 delivered confirmation emails across HTTP and RPC, got %d", len(env.mailSrv.Accepted()))
+		env.runWorkerUntil(t, 0, `SELECT count(*)=2 FROM app.mail_deliveries WHERE status='sent'`)
+		if env.mailSrv.count() != 2 {
+			t.Fatalf("expected 2 delivered confirmation emails across HTTP and RPC, got %d", env.mailSrv.count())
 		}
 	})
 }

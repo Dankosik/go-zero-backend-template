@@ -211,9 +211,10 @@ jobs:
         run: |-
           set -euo pipefail
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...
-          go build -o /dev/null ./examples/invitations/cmd/migrate
-          go build -o /dev/null ./dev/check_boundaries.go
+          go build -o /dev/null ./dev/checkboundaries
           go build -o /dev/null ./dev/checkconfigs
+          go build -o /dev/null ./dev/checknoskip
+          go build -o /dev/null ./dev/generate
       - name: Save static Go build cache
         if: steps.static-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -327,7 +328,7 @@ jobs:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: ${{ startsWith(matrix.shard, 'adoption-') && '--locked go just protoc buf github:nats-io/nats-server github:nats-io/natscli' || '--locked go just github:nats-io/nats-server github:nats-io/natscli' }}
+          install_args: ${{ startsWith(matrix.shard, 'adoption-') && '--locked go just buf github:nats-io/nats-server' || '--locked go just github:nats-io/nats-server' }}
       - name: Restore Go module cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

@@ -3,28 +3,26 @@ package jobs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
-	"log/slog"
-	"os"
-	"os/signal"
-	"syscall"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
+	local "example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
+	"example.com/backend/internal/platform/worker"
 )
 
+// Config is the default YAML configuration shape for a standalone River job worker.
 type Config struct {
 	Postgres  postgres.Config   `yaml:"Postgres"`
 	Telemetry *telemetry.Config `yaml:"Telemetry"`
 }
 
+// NoTelemetry disables optional telemetry selection on Command configurations without a Telemetry block.
 func NoTelemetry[C any](*C) *telemetry.Config { return nil }
 
+// Command configures a standalone River job worker CLI backed by configuration type C.
 type Command[C any] struct {
 	Owner      string
 	ConfigFile string
@@ -33,6 +31,7 @@ type Command[C any] struct {
 	Run        func(context.Context, *pgxpool.Pool, C) error
 }
 
+// Main runs a River job worker process using the standard Config shape.
 func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) error) {
 	var runCfg func(context.Context, *pgxpool.Pool, Config) error
 	if run != nil {
@@ -47,24 +46,12 @@ func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) err
 	}.Main()
 }
 
+// Main runs the configured job worker CLI until signaled or failed.
 func (c Command[C]) Main() {
-	slog.SetDefault(local.NewLogger(os.Stdout))
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	var args []string
-	if len(os.Args) > 1 {
-		args = os.Args[1:]
-	}
-	code := c.execute(ctx, args, os.Stderr)
-	stop()
-	if code != 0 {
-		os.Exit(code)
-	}
+	worker.Main(c.execute)
 }
 
 func (c Command[C]) execute(ctx context.Context, args []string, stderr io.Writer) int {
-	if stderr == nil {
-		stderr = os.Stderr
-	}
 	var err error
 	if c.Postgres == nil || c.Telemetry == nil || c.Run == nil {
 		err = ErrRegistry
@@ -73,18 +60,15 @@ func (c Command[C]) execute(ctx context.Context, args []string, stderr io.Writer
 	} else {
 		err = c.serve(ctx, file)
 	}
-	if err != nil {
-		reason := StartupReason(err)
-		if errors.Is(err, ErrConfig) || errors.Is(err, postgres.ErrConfig) || errors.Is(err, telemetry.ErrConfig) {
-			reason = ErrConfig.Error()
+	return worker.ReportFailure(stderr, c.Owner+" jobs", err, func(e error) string {
+		if errors.Is(e, ErrConfig) || errors.Is(e, worker.ErrConfig) {
+			return ErrConfig.Error()
 		}
-		_, _ = fmt.Fprintln(stderr, c.Owner, "jobs failed", reason)
-		return 1
-	}
-	return 0
+		return StartupReason(e)
+	})
 }
 
-func (c Command[C]) serve(ctx context.Context, file string) (err error) {
+func (c Command[C]) serve(ctx context.Context, file string) error {
 	if c.Postgres == nil || c.Telemetry == nil || c.Run == nil {
 		return ErrRegistry
 	}
@@ -98,40 +82,12 @@ func (c Command[C]) serve(ctx context.Context, file string) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var telCfg telemetry.Config
-	if sel := c.Telemetry(&cfg); sel != nil {
-		telCfg = *sel
-	}
-	rt, err := telemetry.Start(ctx, c.Owner+"-jobs", telCfg)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return err
-	}
-	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
-		if !errors.Is(err, ErrDrainTimeout) {
-			_ = rt.Shutdown(500 * time.Millisecond)
-		}
-	}()
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	pool, err := postgres.NewWorkerPool(startup, c.Owner, c.Postgres(&cfg))
-	cancel()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if !errors.Is(err, ErrDrainTimeout) {
-			closeCtx, done := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-			defer done()
-			_ = postgres.ClosePool(closeCtx, pool)
-		}
-	}()
-	stopPoolMetrics := postgres.ObservePool(pool, "worker")
-	defer func() {
-		if !errors.Is(err, ErrDrainTimeout) {
-			stopPoolMetrics()
-		}
-	}()
-	return c.Run(ctx, pool, cfg)
+	return worker.Run(ctx, worker.Options{
+		Owner:       c.Owner,
+		ServiceName: c.Owner + "-jobs",
+		Postgres:    c.Postgres(&cfg),
+		Telemetry:   c.Telemetry(&cfg),
+	}, func(runCtx context.Context, pool *pgxpool.Pool) error {
+		return c.Run(runCtx, pool, cfg)
+	})
 }

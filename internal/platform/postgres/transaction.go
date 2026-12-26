@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgerrcode"
@@ -37,17 +38,29 @@ type writeConn interface {
 	Release()
 }
 
+// Write executes save inside a READ COMMITTED transaction on conn, reserving
+// commitReserve from op's deadline for Commit. The local lock and statement
+// timeouts follow the borrowed connection. Connections without configured write
+// timeouts use platform defaults.
+//
+// Write takes unconditional ownership of conn and always releases it before returning.
+// When save returns shouldCommit == true and err == nil, Write commits the transaction.
+// When save returns shouldCommit == false and err == nil, as on an idempotent
+// replay, Write attempts a bounded rollback and returns value. Rollback errors
+// are reported separately through the observer.
 func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Duration,
 	obs Observer,
-	save func(context.Context, pgx.Tx) (T, bool, error),
+	save func(ctx context.Context, tx pgx.Tx) (value T, shouldCommit bool, err error),
 ) (result T, err error) {
 	if conn == nil {
 		return result, ErrTarget
 	}
-	return write(op, conn, commitReserve, obs, save)
+	wt, _ := conn.Conn().PgConn().CustomData()[writeTimeoutsKey].(writeTimeouts)
+	return write(op, conn, commitReserve, wt, obs, save)
 }
 
 func write[T any](op context.Context, conn writeConn, commitReserve time.Duration,
+	wt writeTimeouts,
 	obs Observer,
 	save func(context.Context, pgx.Tx) (T, bool, error),
 ) (result T, err error) {
@@ -84,15 +97,20 @@ func write[T any](op context.Context, conn writeConn, commitReserve time.Duratio
 		return result, err
 	}
 	phase, start = "write", time.Now()
-	if _, err = tx.Exec(work, "SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'"); err != nil {
+	if wt == (writeTimeouts{}) {
+		wt = writeTimeouts{lockMillis: defaultWriteLockTimeoutMs, statementMillis: defaultWriteStatementMs}
+	}
+	setLocal := fmt.Sprintf("SET LOCAL lock_timeout='%s'; SET LOCAL statement_timeout='%s'",
+		formatPGMillis(wt.lockMillis), formatPGMillis(wt.statementMillis))
+	if _, err = tx.Exec(work, setLocal); err != nil {
 		return result, err
 	}
-	value, changed, err := save(work, tx)
+	value, shouldCommit, err := save(work, tx)
 	if err != nil {
 		return result, err
 	}
 	_ = obs.report(work, phase, time.Since(start), nil)
-	if !changed {
+	if !shouldCommit {
 		return value, nil
 	}
 	phase, start = "before_commit", time.Now()
@@ -105,6 +123,21 @@ func write[T any](op context.Context, conn writeConn, commitReserve time.Duratio
 	}
 	committed = true
 	return value, nil
+}
+
+// Transact runs work in a transaction with the pool's default isolation level.
+// It returns work's error unchanged or classifies the commit result with Commit.
+// A bounded rollback releases an unfinished transaction even after cancellation.
+func Transact(ctx context.Context, pool *pgxpool.Pool, work func(pgx.Tx) error) error {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = Rollback(ctx, tx) }()
+	if err := work(tx); err != nil {
+		return err
+	}
+	return Commit(ctx, tx)
 }
 
 func Commit(ctx context.Context, tx pgx.Tx) error {

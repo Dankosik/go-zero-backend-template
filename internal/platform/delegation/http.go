@@ -15,18 +15,19 @@ import (
 	"example.com/backend/internal/platform/web"
 )
 
+// WriteExchangeProblem translates an Exchanger.Exchange error into an HTTP problem response.
 func WriteExchangeProblem(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
 		return
-	case errors.Is(err, identity.ErrMissingSubject):
+	case errors.Is(err, ErrMissingSubject):
 		web.Problem(w, http.StatusInternalServerError)
 	case errors.Is(err, identity.ErrExpired), errors.Is(err, identity.ErrInvalid):
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		web.Problem(w, http.StatusUnauthorized)
-	case errors.Is(err, identity.ErrScopeDenied), errors.Is(err, identity.ErrExchangeDenied):
+	case errors.Is(err, ErrScopeDenied), errors.Is(err, ErrExchangeDenied):
 		web.Problem(w, http.StatusForbidden)
-	case errors.Is(err, identity.ErrInvalidReply):
+	case errors.Is(err, ErrInvalidReply):
 		web.Problem(w, http.StatusBadGateway)
 	case errors.Is(err, context.DeadlineExceeded):
 		web.Problem(w, http.StatusGatewayTimeout)
@@ -35,6 +36,20 @@ func WriteExchangeProblem(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
+// RPCFailure carries the inputs needed to translate a downstream delegated gRPC error
+// into an HTTP problem response.
+//
+// Pass the Credentials and response Trailer metadata from the same RPC, using
+// grpc.Trailer(&trailer) to collect the metadata. For codes.Unauthenticated,
+// ExpiresAt at or before Now yields HTTP 401, and a later ExpiresAt yields
+// HTTP 503. The comparison uses no clock skew. Zero Creds yields HTTP 401
+// and a nil Now defaults to time.Now.
+//
+// For write RPCs the uncommitted trailer marker maps codes.Unavailable and
+// codes.ResourceExhausted to HTTP 503 and codes.DeadlineExceeded to HTTP 504.
+// With no marker, including a nil Trailer, these write failures yield
+// OutcomeUnknown. For read RPCs the marker maps codes.ResourceExhausted to
+// HTTP 503. Without it, that read failure yields HTTP 502.
 type RPCFailure struct {
 	Err     error
 	Creds   Credentials
@@ -43,10 +58,6 @@ type RPCFailure struct {
 }
 
 func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) {
-	now := f.Now
-	if now == nil {
-		now = time.Now
-	}
 	switch status.Code(f.Err) {
 	case codes.InvalidArgument:
 		web.Problem(w, http.StatusBadRequest)
@@ -55,12 +66,7 @@ func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) 
 	case codes.FailedPrecondition:
 		web.PayloadMismatch(w)
 	case codes.Unauthenticated:
-		if !f.Creds.Access.ExpiresAt.After(now()) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			web.Problem(w, http.StatusUnauthorized)
-			return
-		}
-		web.DependencyUnavailable(w)
+		writeUnauthenticated(w, f)
 	case codes.Unavailable, codes.ResourceExhausted:
 		if peer.Uncommitted(f.Trailer) {
 			web.DependencyUnavailable(w)
@@ -84,10 +90,6 @@ func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) 
 }
 
 func WriteRPCReadProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) {
-	now := f.Now
-	if now == nil {
-		now = time.Now
-	}
 	switch status.Code(f.Err) {
 	case codes.InvalidArgument:
 		web.Problem(w, http.StatusBadRequest)
@@ -96,12 +98,7 @@ func WriteRPCReadProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) {
 	case codes.NotFound:
 		web.Problem(w, http.StatusNotFound)
 	case codes.Unauthenticated:
-		if !f.Creds.Access.ExpiresAt.After(now()) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			web.Problem(w, http.StatusUnauthorized)
-			return
-		}
-		web.DependencyUnavailable(w)
+		writeUnauthenticated(w, f)
 	case codes.Unavailable:
 		web.DependencyUnavailable(w)
 	case codes.ResourceExhausted:
@@ -120,4 +117,17 @@ func WriteRPCReadProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) {
 	default:
 		web.Problem(w, http.StatusInternalServerError)
 	}
+}
+
+func writeUnauthenticated(w http.ResponseWriter, f RPCFailure) {
+	now := f.Now
+	if now == nil {
+		now = time.Now
+	}
+	if !f.Creds.Access.ExpiresAt.After(now()) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		web.Problem(w, http.StatusUnauthorized)
+		return
+	}
+	web.DependencyUnavailable(w)
 }

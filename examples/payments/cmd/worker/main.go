@@ -2,12 +2,9 @@ package main
 
 import (
 	"context"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	payenqueue "example.com/backend/examples/payments/enqueue"
-	"example.com/backend/examples/payments/httpprovider"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
@@ -15,41 +12,24 @@ import (
 )
 
 type Config struct {
-	Postgres                 postgres.Config     `yaml:"Postgres"`
-	Provider                 httpprovider.Config `yaml:"Provider"`
-	Telemetry                *telemetry.Config   `yaml:"Telemetry"`
-	DispatchSettleWaitMillis int64               `yaml:"DispatchSettleWaitMillis"`
-	MaxDispatchAttempts      int64               `yaml:"MaxDispatchAttempts"`
+	Postgres   postgres.Config   `yaml:"Postgres"`
+	MaxWorkers int               `yaml:"MaxWorkers"`
+	Telemetry  *telemetry.Config `yaml:"Telemetry"`
 }
 
 func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
-	settleWait, ok := payworker.ParseDispatchConfig(cfg.DispatchSettleWaitMillis, cfg.MaxDispatchAttempts)
-	if !ok {
-		return jobs.ErrConfig
-	}
-	client, err := httpprovider.New(cfg.Provider)
+	maxWorkers, err := payworker.ResolveMaxWorkers(cfg.MaxWorkers)
 	if err != nil {
 		return err
 	}
-	defer client.CloseIdleConnections()
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err = payworker.CheckAccess(startup, pool)
-	if err == nil {
-		err = payworker.CheckFactAccess(startup, pool)
-	}
-	cancel()
-	if err != nil {
+	if err := payworker.CheckStartupAccess(ctx, pool, payworker.CheckFactAccess); err != nil {
 		return err
 	}
-	r := jobs.NewRegistry()
-	r.SetStopBudget(payworker.DefaultSoftStop, payworker.DefaultDrain)
-	jobs.Register(r, payenqueue.Queue, cfg.Provider.WorkerLimit(), &payworker.Worker{
-		Pool:                pool,
-		Provider:            client,
-		OnSettledTx:         payworker.RecordFactTx,
-		CallTimeout:         client.Timeout(),
-		DispatchSettleWait:  settleWait,
-		MaxDispatchAttempts: cfg.MaxDispatchAttempts,
+	// Real products plug their payment SDK adapter implementing payworker.Gateway here.
+	r := payworker.NewRegistry(maxWorkers, &payworker.Worker{
+		Pool:        pool,
+		Gateway:     payworker.DemoGateway{},
+		OnSettledTx: payworker.RecordFactTx,
 	})
 	return jobs.Run(ctx, pool, r)
 }

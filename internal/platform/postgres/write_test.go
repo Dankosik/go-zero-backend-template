@@ -64,15 +64,11 @@ func discardWriteLogs(t testing.TB) {
 
 type stubTx struct {
 	pgx.Tx
-	exec     func(context.Context, string, ...any) (pgconn.CommandTag, error)
 	commit   func(context.Context) error
 	rollback func(context.Context) error
 }
 
-func (tx stubTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	if tx.exec != nil {
-		return tx.exec(ctx, sql, args...)
-	}
+func (stubTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
 	return pgconn.CommandTag{}, nil
 }
 
@@ -175,7 +171,7 @@ func TestWriteObserverPhasesAndErrorMapping(t *testing.T) {
 		}
 	}
 
-	if _, err := write(t.Context(), connWith(nil, pgconn.ErrConnClosed), 100*time.Millisecond, obs, func(context.Context, pgx.Tx) (int, bool, error) {
+	if _, err := write(t.Context(), connWith(nil, pgconn.ErrConnClosed), 100*time.Millisecond, writeTimeouts{}, obs, func(context.Context, pgx.Tx) (int, bool, error) {
 		t.Fatal("save called after BeginTx failure")
 		return 0, false, nil
 	}); !errors.Is(err, sentinel) {
@@ -184,7 +180,7 @@ func TestWriteObserverPhasesAndErrorMapping(t *testing.T) {
 
 	if _, err := write(t.Context(), connWith(stubTx{
 		rollback: func(context.Context) error { return context.DeadlineExceeded },
-	}, nil), 100*time.Millisecond, obs, func(context.Context, pgx.Tx) (int, bool, error) {
+	}, nil), 100*time.Millisecond, writeTimeouts{}, obs, func(context.Context, pgx.Tx) (int, bool, error) {
 		return 0, false, pgconn.ErrConnClosed
 	}); !errors.Is(err, sentinel) {
 		t.Fatalf("write failure err = %v, want mapped unavailable", err)
@@ -192,13 +188,13 @@ func TestWriteObserverPhasesAndErrorMapping(t *testing.T) {
 
 	if v, err := write(t.Context(), connWith(stubTx{
 		rollback: func(context.Context) error { return nil },
-	}, nil), 100*time.Millisecond, obs, func(context.Context, pgx.Tx) (int, bool, error) {
+	}, nil), 100*time.Millisecond, writeTimeouts{}, obs, func(context.Context, pgx.Tx) (int, bool, error) {
 		return 7, false, nil
 	}); err != nil || v != 7 {
 		t.Fatalf("unchanged write = (%d, %v), want (7, nil)", v, err)
 	}
 
-	if v, err := write(t.Context(), connWith(stubTx{}, nil), 100*time.Millisecond, obs, func(context.Context, pgx.Tx) (int, bool, error) {
+	if v, err := write(t.Context(), connWith(stubTx{}, nil), 100*time.Millisecond, writeTimeouts{}, obs, func(context.Context, pgx.Tx) (int, bool, error) {
 		return 9, true, nil
 	}); err != nil || v != 9 {
 		t.Fatalf("committed write = (%d, %v), want (9, nil)", v, err)
@@ -207,7 +203,7 @@ func TestWriteObserverPhasesAndErrorMapping(t *testing.T) {
 	if _, err := write(t.Context(), connWith(stubTx{
 		commit:   func(context.Context) error { return &pgconn.PgError{Code: "40001"} },
 		rollback: func(context.Context) error { return pgconn.ErrConnClosed },
-	}, nil), 100*time.Millisecond, obs, func(context.Context, pgx.Tx) (int, bool, error) {
+	}, nil), 100*time.Millisecond, writeTimeouts{}, obs, func(context.Context, pgx.Tx) (int, bool, error) {
 		return 1, true, nil
 	}); !errors.Is(err, commitMapped) {
 		t.Fatalf("mapped commit error = %v, want %v", err, commitMapped)
@@ -215,7 +211,7 @@ func TestWriteObserverPhasesAndErrorMapping(t *testing.T) {
 
 	if _, err := write(t.Context(), connWith(stubTx{
 		commit: func(context.Context) error { return io.ErrUnexpectedEOF },
-	}, nil), 100*time.Millisecond, defaultCommitObs, func(context.Context, pgx.Tx) (int, bool, error) {
+	}, nil), 100*time.Millisecond, writeTimeouts{}, defaultCommitObs, func(context.Context, pgx.Tx) (int, bool, error) {
 		return 1, true, nil
 	}); !errors.Is(err, ErrCommitUnknown) {
 		t.Fatalf("default unknown commit error = %v, want ErrCommitUnknown", err)
@@ -223,7 +219,7 @@ func TestWriteObserverPhasesAndErrorMapping(t *testing.T) {
 
 	if _, err := write(t.Context(), connWith(stubTx{
 		commit: func(context.Context) error { return &pgconn.PgError{Code: "40001"} },
-	}, nil), 100*time.Millisecond, defaultCommitObs, func(context.Context, pgx.Tx) (int, bool, error) {
+	}, nil), 100*time.Millisecond, writeTimeouts{}, defaultCommitObs, func(context.Context, pgx.Tx) (int, bool, error) {
 		return 1, true, nil
 	}); !errors.Is(err, ErrCommitAborted) {
 		t.Fatalf("default aborted commit error = %v, want ErrCommitAborted", err)
@@ -273,7 +269,7 @@ func TestWriteIsolatesPhaseLatencyFromRollbackAndRelease(t *testing.T) {
 				time.Sleep(30 * time.Millisecond)
 			},
 		}
-		_, err := write(t.Context(), conn, 100*time.Millisecond, obs, func(context.Context, pgx.Tx) (int, bool, error) {
+		_, err := write(t.Context(), conn, 100*time.Millisecond, writeTimeouts{}, obs, func(context.Context, pgx.Tx) (int, bool, error) {
 			time.Sleep(10 * time.Millisecond)
 			return 0, false, errors.New("write failed")
 		})
@@ -326,7 +322,7 @@ func TestWriteCommitPanicDoesNotEmitCommitOK(t *testing.T) {
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
-		_, _ = write(t.Context(), conn, 100*time.Millisecond, obs, func(context.Context, pgx.Tx) (int, bool, error) {
+		_, _ = write(t.Context(), conn, 100*time.Millisecond, writeTimeouts{}, obs, func(context.Context, pgx.Tx) (int, bool, error) {
 			return 1, true, nil
 		})
 	}()

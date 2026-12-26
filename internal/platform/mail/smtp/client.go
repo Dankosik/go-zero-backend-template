@@ -1,0 +1,235 @@
+// Package smtp sends rendered email over mandatory-TLS SMTP via go-mail.
+package smtp
+
+import (
+	"cmp"
+	"context"
+	"crypto/tls"
+	"errors"
+	"log/slog"
+	netmail "net/mail"
+	"strings"
+	"time"
+
+	gomail "github.com/wneessen/go-mail"
+
+	"example.com/backend/internal/platform/mail"
+	"example.com/backend/internal/platform/runtime/strict"
+	"example.com/backend/internal/platform/secretfile"
+	"example.com/backend/internal/platform/tlsroots"
+)
+
+const (
+	providerName        = "smtp"
+	defaultSTARTTLSPort = 587
+	defaultImplicitPort = 465
+)
+
+// ErrConfig reports invalid SMTP host, port, credentials, sender, timeout, or TLS configuration.
+var ErrConfig = errors.New("smtp_config")
+
+// Config configures the mandatory-TLS SMTP mail sender adapter.
+// ImplicitTLS selects TLS on connect with a default port of 465. Its zero value
+// requires STARTTLS and defaults to port 587. Port overrides only the port number.
+type Config struct {
+	Host                 string `json:"Host" yaml:"Host"`
+	Port                 int    `json:"Port" yaml:"Port"`
+	Username             string `json:"Username" yaml:"Username"`
+	PasswordFile         string `json:"PasswordFile" yaml:"PasswordFile"`
+	CAFile               string `json:"CAFile" yaml:"CAFile"`
+	From                 string `json:"From" yaml:"From"`
+	ReplyTo              string `json:"ReplyTo" yaml:"ReplyTo"`
+	ImplicitTLS          bool   `json:"ImplicitTLS" yaml:"ImplicitTLS"`
+	RequestTimeoutMillis int64  `json:"RequestTimeoutMillis" yaml:"RequestTimeoutMillis"`
+}
+
+// String redacts credentials and paths when formatted.
+func (Config) String() string { return "[redacted]" }
+
+// GoString redacts credentials and paths when formatted with %#v.
+func (Config) GoString() string { return "smtp.Config{[redacted]}" }
+
+// LogValue redacts credentials and paths in structured logs.
+func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+// Client sends MIME transactional emails over TLS 1.2+ SMTP without plaintext downgrade.
+type Client struct {
+	client  *gomail.Client
+	from    string
+	replyTo string
+	timeout time.Duration
+}
+
+// String redacts SMTP credentials when formatted.
+func (Client) String() string { return "[redacted]" }
+
+// GoString redacts SMTP credentials when formatted with %#v.
+func (Client) GoString() string { return "smtp.Client{[redacted]}" }
+
+// LogValue redacts SMTP credentials in structured logs.
+func (*Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+// New validates cfg and constructs a mandatory-TLS SMTP Sender client.
+func New(cfg Config) (*Client, error) {
+	if !validHost(cfg.Host) {
+		return nil, ErrConfig
+	}
+	defaultPort := defaultSTARTTLSPort
+	if cfg.ImplicitTLS {
+		defaultPort = defaultImplicitPort
+	}
+	port := cmp.Or(cfg.Port, defaultPort)
+	if port < 1 || port > 65535 {
+		return nil, ErrConfig
+	}
+	if (cfg.Username == "") != (cfg.PasswordFile == "") {
+		return nil, ErrConfig
+	}
+	if cfg.Username != "" && !strict.CleanText(cfg.Username) {
+		return nil, ErrConfig
+	}
+	if !validSender(cfg.From) || (cfg.ReplyTo != "" && !validSender(cfg.ReplyTo)) {
+		return nil, ErrConfig
+	}
+	timeout, ok := mail.ResolveSendTimeoutMillis(cfg.RequestTimeoutMillis)
+	if !ok {
+		return nil, ErrConfig
+	}
+	roots, err := tlsroots.Load(cmp.Or(cfg.CAFile, "system"))
+	if err != nil {
+		return nil, ErrConfig
+	}
+	opts := []gomail.Option{
+		gomail.WithPort(port),
+		gomail.WithTimeout(timeout),
+		gomail.WithTLSConfig(&tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: cfg.Host,
+			RootCAs:    roots,
+		}),
+	}
+	if cfg.ImplicitTLS {
+		opts = append(opts, gomail.WithSSL())
+	} else {
+		opts = append(opts, gomail.WithTLSPolicy(gomail.TLSMandatory))
+	}
+	if cfg.Username != "" {
+		pass, err := secretfile.Read(cfg.PasswordFile)
+		if err != nil || !strict.CleanText(pass) {
+			return nil, ErrConfig
+		}
+		opts = append(opts,
+			gomail.WithSMTPAuth(gomail.SMTPAuthAutoDiscover),
+			gomail.WithUsername(cfg.Username),
+			gomail.WithPassword(pass),
+		)
+	}
+	mc, err := gomail.NewClient(cfg.Host, opts...)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	return &Client{
+		client:  mc,
+		from:    cfg.From,
+		replyTo: cfg.ReplyTo,
+		timeout: timeout,
+	}, nil
+}
+
+// Timeout returns the configured per-send timeout.
+func (c *Client) Timeout() time.Duration {
+	if c == nil {
+		return 0
+	}
+	return c.timeout
+}
+
+// Send formats msg as a plain+HTML MIME email and transmits it over mandatory TLS.
+// The receipt contains the Message-ID generated from DeliveryID and the sender
+// domain. A retry can deliver a duplicate even when it reuses that ID.
+func (c *Client) Send(ctx context.Context, msg mail.Message) (mail.Receipt, error) {
+	if c == nil || c.client == nil {
+		return mail.Receipt{}, mail.ErrPermanent
+	}
+	m, msgID, err := c.buildMIME(msg)
+	if err != nil {
+		return mail.Receipt{}, mail.ErrPermanent
+	}
+	if err := c.client.DialAndSendWithContext(ctx, m); err != nil {
+		return mail.Receipt{}, classifyError(ctx, err)
+	}
+	return mail.Receipt{Provider: providerName, MessageID: msgID}, nil
+}
+
+func (c *Client) buildMIME(msg mail.Message) (*gomail.Msg, string, error) {
+	if !strict.CleanBounded(msg.DeliveryID, 256) || strings.ContainsAny(msg.DeliveryID, " <>@") ||
+		!strict.ValidBareEmail(msg.To) || !strict.CleanText(msg.Subject) || msg.Subject == "" {
+		return nil, "", mail.ErrPermanent
+	}
+	from, domain := parseSender(cmp.Or(msg.From, c.from))
+	if from == nil {
+		return nil, "", mail.ErrPermanent
+	}
+	var replyTo *netmail.Address
+	if raw := cmp.Or(msg.ReplyTo, c.replyTo); raw != "" {
+		replyTo, _ = parseSender(raw)
+		if replyTo == nil {
+			return nil, "", mail.ErrPermanent
+		}
+	}
+	m := gomail.NewMsg()
+	m.FromMailAddress(from)
+	if err := m.To(msg.To); err != nil {
+		return nil, "", err
+	}
+	if replyTo != nil {
+		m.ReplyToMailAddress(replyTo)
+	}
+	msgID := msg.DeliveryID + "@" + domain
+	m.Subject(msg.Subject)
+	m.SetDate()
+	m.SetMessageIDWithValue(msgID)
+	m.SetGenHeader("X-Entity-Ref-ID", msg.DeliveryID)
+	m.SetBodyString(gomail.TypeTextPlain, msg.Text)
+	if msg.HTML != "" {
+		m.AddAlternativeString(gomail.TypeTextHTML, msg.HTML)
+	}
+	return m, msgID, nil
+}
+
+func classifyError(ctx context.Context, err error) error {
+	if sendErr, ok := errors.AsType[*gomail.SendError](err); ok {
+		if !sendErr.IsTemp() && sendErr.ErrorCode() >= 500 && sendErr.ErrorCode() < 600 {
+			return mail.ErrPermanent
+		}
+		return mail.ErrRetryable
+	}
+	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	return mail.ErrRetryable
+}
+
+func validHost(host string) bool {
+	return host != "" && strict.CleanText(host) && !strings.ContainsAny(host, " /:\\") && !strings.HasPrefix(host, "unix")
+}
+
+func validSender(raw string) bool {
+	addr, _ := parseSender(raw)
+	return addr != nil
+}
+
+func parseSender(raw string) (*netmail.Address, string) {
+	if raw == "" || !strict.CleanText(raw) {
+		return nil, ""
+	}
+	addr, err := netmail.ParseAddress(raw)
+	if err != nil {
+		return nil, ""
+	}
+	_, domain, ok := strings.Cut(addr.Address, "@")
+	if !ok || domain == "" {
+		return nil, ""
+	}
+	return addr, domain
+}

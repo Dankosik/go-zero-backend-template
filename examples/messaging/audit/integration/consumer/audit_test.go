@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -88,6 +90,10 @@ func TestAuditInbox(t *testing.T) {
 	_, pool, admin := database(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	var logs bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 	winner := delivery(t, 1)
 	tx, err := pool.Begin(ctx)
 	check(t, err)
@@ -99,6 +105,7 @@ func TestAuditInbox(t *testing.T) {
 	check(t, consumer.Apply(ctx, tx, winner))
 	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox) AND NOT EXISTS(SELECT FROM app.audit_entry)`)
 	duplicate := winner
+	duplicate.Generation = "g2"
 	duplicate.Sequence = 2
 	duplicate.Message.Header = maps.Clone(winner.Message.Header)
 	duplicate.Message.Header["traceparent"] = []string{"00-fcc31d49bcc1eb725ad9875816378ef5-6d3dbac50ca480ed-01"}
@@ -111,6 +118,19 @@ func TestAuditInbox(t *testing.T) {
 	other := winner
 	other.LogicalConsumer = "second.order_drafted"
 	check(t, inbox.Process(ctx, pool, other, consumer.Apply))
+	var duplicates [][]string
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		fields := strings.Fields(line)
+		if slices.Contains(fields, "msg=inbox_duplicate") {
+			duplicates = append(duplicates, fields)
+		}
+	}
+	if len(duplicates) != 1 || !slices.Contains(duplicates[0], "level=INFO") ||
+		!slices.Contains(duplicates[0], "logical_consumer=audit.order_drafted") ||
+		!slices.Contains(duplicates[0], "stream=ORDERS") || !slices.Contains(duplicates[0], "sequence=2") ||
+		!slices.Contains(duplicates[0], "stream_generation=g2") {
+		t.Fatalf("expected one duplicate event at generation g2 sequence 2, got %q", duplicates)
+	}
 
 	id, payload, err := drafted.Decode(winner.Message)
 	check(t, err)
@@ -230,8 +250,12 @@ func TestHandlerCannotForgeQuarantine(t *testing.T) {
 
 	firstCtx, stopFirst := context.WithTimeout(ctx, 5*time.Second)
 	defer stopFirst()
+	var logs bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 	handled := false
-	err = runner.Run(firstCtx, sub, logical, "g1", func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
+	err = runner.Run(firstCtx, sub, logical, "g2", func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
 		handled = true
 		stopFirst()
 		return forged(work, tx, d)
@@ -239,6 +263,17 @@ func TestHandlerCannotForgeQuarantine(t *testing.T) {
 	check(t, err)
 	if !handled {
 		t.Fatal("subscriber returned without delivering message to forged handler")
+	}
+	var received []string
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		fields := strings.Fields(line)
+		if slices.Contains(fields, "msg=inbox_received") {
+			received = fields
+			break
+		}
+	}
+	if !slices.Contains(received, "stream_generation=g2") {
+		t.Fatalf("expected received event at generation g2, got %q", received)
 	}
 	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox_quarantine) AND NOT EXISTS(SELECT FROM app.audit_entry)`)
 	info, err := sub.Info(ctx)

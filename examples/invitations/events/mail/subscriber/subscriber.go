@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
 	"example.com/backend/examples/invitations/events/contract"
+	"example.com/backend/examples/invitations/jobs/intent"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jobs/enqueue"
@@ -21,11 +21,6 @@ const (
 	LogicalConsumer = "mail.invitation_created"
 	DefaultDurable  = "MAIL_INVITATION_CREATED"
 
-	SendWindow      = 24 * time.Hour
-	SourceKind      = "invitation"
-	TemplateName    = "invitation"
-	TemplateVersion = int64(1)
-
 	AccessSQL = "SELECT " + mailenqueue.AccessSQL +
 		" AND has_table_privilege('app.mail_deliveries', 'SELECT')"
 )
@@ -34,6 +29,22 @@ var (
 	ErrConfig = inbox.ErrConfig
 	ErrAccess = inbox.ErrAccess
 )
+
+type deliveryIdentity struct {
+	sourceKind      string
+	sourceID        string
+	templateName    string
+	templateVersion int64
+}
+
+func deliveryIdentityFromSpec(spec mailenqueue.Spec) deliveryIdentity {
+	return deliveryIdentity{
+		sourceKind:      spec.SourceKind,
+		sourceID:        spec.SourceID,
+		templateName:    spec.TemplateName,
+		templateVersion: spec.TemplateVersion,
+	}
+}
 
 func NewApply() (inbox.Apply, error) {
 	inserter, err := enqueue.NewInserter()
@@ -58,11 +69,9 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	spec := intent.DeliverySpec(inv.InvitationID, inv.OccurredAt)
 	var (
-		gotKind      string
-		gotSourceID  string
-		gotTemplate  string
-		gotVersion   int64
+		got          deliveryIdentity
 		jobAccounted bool
 	)
 	err = tx.QueryRow(ctx, `SELECT d.source_kind, d.source_id::text, d.template_name, d.template_version,
@@ -72,8 +81,8 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 				  AND j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
 			)
 		FROM app.mail_deliveries d
-		WHERE d.delivery_key = $1`, deliveryKey(inv.InvitationID), mailenqueue.Kind, mailenqueue.Queue).
-		Scan(&gotKind, &gotSourceID, &gotTemplate, &gotVersion, &jobAccounted)
+		WHERE d.delivery_key = $1`, spec.DeliveryKey, mailenqueue.Kind, mailenqueue.Queue).
+		Scan(&got.sourceKind, &got.sourceID, &got.templateName, &got.templateVersion, &jobAccounted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if found {
 			return false, inbox.ErrConflict
@@ -83,7 +92,7 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if gotKind != SourceKind || gotSourceID != inv.InvitationID || gotTemplate != TemplateName || gotVersion != TemplateVersion {
+	if got != deliveryIdentityFromSpec(spec) {
 		return false, inbox.ErrConflict
 	}
 	if !found {
@@ -98,43 +107,26 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 	return true, nil
 }
 
-func deliveryKey(invitationID string) string {
-	return "invitation:" + invitationID
-}
-
 func recordMail(ctx context.Context, tx pgx.Tx, inserter *river.Client[pgx.Tx], inv contract.InvitationCreated) error {
-	spec := mailenqueue.Spec{
-		DeliveryKey:     deliveryKey(inv.InvitationID),
-		SourceKind:      SourceKind,
-		SourceID:        inv.InvitationID,
-		TemplateName:    TemplateName,
-		TemplateVersion: TemplateVersion,
-		SendBy:          inv.OccurredAt.Add(SendWindow),
-	}
-	_, created, err := mailenqueue.RecordTx(ctx, tx, inserter, spec)
+	spec := intent.DeliverySpec(inv.InvitationID, inv.OccurredAt)
+	created, err := mailenqueue.RecordTx(ctx, tx, inserter, spec)
 	if err != nil {
 		return err
 	}
 	if created {
 		return nil
 	}
-	var (
-		gotKind     string
-		gotSourceID string
-		gotTemplate string
-		gotVersion  int64
-	)
+	var got deliveryIdentity
 	err = tx.QueryRow(ctx, `SELECT source_kind, source_id::text, template_name, template_version
 		FROM app.mail_deliveries WHERE delivery_key = $1`, spec.DeliveryKey).
-		Scan(&gotKind, &gotSourceID, &gotTemplate, &gotVersion)
+		Scan(&got.sourceKind, &got.sourceID, &got.templateName, &got.templateVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return inbox.ErrConflict
 	}
 	if err != nil {
 		return err
 	}
-	if gotKind != spec.SourceKind || gotSourceID != spec.SourceID ||
-		gotTemplate != spec.TemplateName || gotVersion != spec.TemplateVersion {
+	if got != deliveryIdentityFromSpec(spec) {
 		return inbox.ErrConflict
 	}
 	slog.InfoContext(ctx, "mail_delivery_duplicate")

@@ -2,139 +2,184 @@ package notes
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
-	"golang.org/x/time/rate"
-
-	"example.com/backend/internal/platform/redis/display"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
-	displayAge          = 2 * time.Second
-	clockError          = 25 * time.Millisecond
-	displayBytes        = 4096
-	getBudget           = 120 * time.Millisecond
-	sourceBudget        = 150 * time.Millisecond
-	updateBudget        = 30 * time.Millisecond
-	defaultDisplaySlots = 2
+	displayTTL    = 2 * time.Second
+	getTimeout    = 120 * time.Millisecond
+	sourceTimeout = 450 * time.Millisecond
+	writeTimeout  = 90 * time.Millisecond
 )
-
-type Preview struct {
-	notes Notes
-	cache *display.Cache[displayNote]
-}
 
 var ErrPermission = errors.New("display permission denied")
 
 type displayNote struct {
-	SpaceID    int64  `json:"space_id"`
-	ID         int64  `json:"id"`
-	Visibility string `json:"visibility"`
-	Locale     string `json:"locale"`
-	Title      string `json:"title"`
-	Revision   int64  `json:"revision"`
+	ID       int64  `json:"id"`
+	Title    string `json:"title"`
+	Revision int64  `json:"revision"`
+}
+
+type cacheDisposition uint8
+
+const (
+	cacheBypass cacheDisposition = iota
+	cacheRefill
+	cacheHit
+)
+
+type Preview struct {
+	spaceID  int64
+	cache    *redis.Client
+	draining func() bool
+	load     func(context.Context, int64) (Note, error)
+	group    singleflight.Group
+	inFlight sync.WaitGroup
 }
 
 func displayKey(space, id int64) string {
 	return fmt.Sprintf("local:notes:display:v2:%d:public:ru:%d", space, id)
 }
 
-func displaySlots(db *pgxpool.Pool) int {
-	if db == nil {
-		return defaultDisplaySlots
+// NewPreview builds a preview backed by notes and an optional cache. Stop
+// admission to Show, drain its callers, and call [Preview.Wait] before closing
+// the database or cache.
+func NewPreview(notes Notes, cache *redis.Client) *Preview {
+	return newPreview(notes, cache, nil)
+}
+
+func newPreview(notes Notes, cache *redis.Client, draining func() bool) *Preview {
+	return &Preview{spaceID: notes.SpaceID, load: notes.Get, cache: cache, draining: draining}
+}
+
+func (p *Preview) isDraining() bool {
+	return p.draining != nil && p.draining()
+}
+
+// Wait joins shared loads and their cache writes, including work that continues
+// after Show returns on cancellation. Call Wait after stopping admission to
+// Show and draining its callers.
+func (p *Preview) Wait() {
+	if p != nil {
+		p.inFlight.Wait()
 	}
-	return max(1, min(defaultDisplaySlots, int(db.Stat().MaxConns())/2))
-}
-
-func defaultDisplayPolicy(db *pgxpool.Pool, trustedClock bool) display.Policy {
-	return display.Policy{
-		Operation:    "notes display",
-		MaxAge:       displayAge,
-		ClockError:   clockError,
-		TrustedClock: trustedClock,
-		MaxBytes:     displayBytes,
-		GetBudget:    getBudget,
-		SourceBudget: sourceBudget,
-		UpdateBudget: updateBudget,
-		MaxInFlight:  displaySlots(db),
-		SourceRate:   rate.Limit(20),
-		SourceBurst:  2,
-	}
-}
-
-func NewPreview(notes Notes, cache *redis.Client, trustedClock bool) (*Preview, error) {
-	return newPreview(notes, cache, defaultDisplayPolicy(notes.DB, trustedClock))
-}
-
-func newPreviewWithDraining(notes Notes, cache *redis.Client, trustedClock bool, draining func() bool) (*Preview, error) {
-	policy := defaultDisplayPolicy(notes.DB, trustedClock)
-	policy.Draining = draining
-	return newPreview(notes, cache, policy)
-}
-
-func newPreview(notes Notes, cache *redis.Client, policy display.Policy) (*Preview, error) {
-	store, err := display.New(cache, policy, display.Codec[displayNote]{
-		Format: 1,
-		Validate: func(key string, v displayNote) bool {
-			return v.SpaceID > 0 && v.SpaceID == notes.SpaceID && v.ID > 0 && key == displayKey(v.SpaceID, v.ID) &&
-				v.Visibility == "public" && v.Locale == "ru" && v.Revision > 0 && validTitle(v.Title)
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &Preview{notes: notes, cache: store}, nil
-}
-
-func (p *Preview) Limit() time.Duration {
-	if p == nil {
-		return 0
-	}
-	return p.cache.Limit()
 }
 
 func (p *Preview) Show(ctx context.Context, id int64, allowed func() bool) (Note, error) {
 	if p == nil {
 		return Note{}, ErrUnavailable
 	}
-	authorize := func(context.Context) error {
-		if allowed == nil || !allowed() {
-			return ErrPermission
-		}
-		return nil
+	if allowed == nil || !allowed() {
+		return Note{}, ErrPermission
 	}
-	got, found, err := p.cache.Get(ctx, displayKey(p.notes.SpaceID, id), authorize, func(ctx context.Context) (displayNote, bool, error) {
-		note, err := p.notes.Get(ctx, id)
-		if errors.Is(err, ErrNotFound) {
-			return displayNote{}, false, nil
-		}
-		if err != nil {
-			return displayNote{}, false, err
-		}
-		return displayNote{
-			SpaceID: p.notes.SpaceID, ID: id, Visibility: "public", Locale: "ru",
-			Title: note.Title, Revision: note.Revision,
-		}, true, nil
-	})
-	if errors.Is(err, display.ErrUnavailable) {
-		return Note{}, ErrUnavailable
-	}
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return Note{}, err
 	}
-	if !found {
-		return Note{}, ErrNotFound
+	key := displayKey(p.spaceID, id)
+	note, disposition := p.getCached(ctx, key, id)
+	if disposition == cacheHit {
+		if !allowed() {
+			return Note{}, ErrPermission
+		}
+		return note, nil
 	}
-	return Note{Title: got.Title, Revision: got.Revision}, nil
+	if err := ctx.Err(); err != nil {
+		return Note{}, err
+	}
+	loaded, err := p.waitForSharedLoad(ctx, key, id, disposition)
+	if err := ctx.Err(); err != nil {
+		return Note{}, err
+	}
+	if !allowed() {
+		return Note{}, ErrPermission
+	}
+	return loaded, err
+}
+
+func (p *Preview) waitForSharedLoad(ctx context.Context, key string, id int64, disposition cacheDisposition) (Note, error) {
+	p.inFlight.Add(1)
+	ch := p.group.DoChan(key, func() (any, error) {
+		sharedCtx := context.WithoutCancel(ctx)
+		loadCtx, cancel := context.WithTimeout(sharedCtx, sourceTimeout)
+		defer cancel()
+		load := p.load
+		if load == nil {
+			// A zero Preview uses the immutable notes source.
+			load = (Notes{}).Get
+		}
+		loaded, err := load(loadCtx, id)
+		if err != nil {
+			return Note{}, err
+		}
+		if disposition == cacheRefill && !p.isDraining() {
+			p.setCached(sharedCtx, key, id, loaded)
+		}
+		return loaded, nil
+	})
+	select {
+	case <-ctx.Done():
+		// Keep the load tracked until it finishes, even after Show returns.
+		go func() {
+			<-ch
+			p.inFlight.Done()
+		}()
+		return Note{}, ctx.Err()
+	case res := <-ch:
+		p.inFlight.Done()
+		if res.Err != nil {
+			return Note{}, res.Err
+		}
+		loaded, ok := res.Val.(Note)
+		if !ok {
+			return Note{}, ErrUnavailable
+		}
+		return loaded, nil
+	}
+}
+
+func (p *Preview) getCached(ctx context.Context, key string, id int64) (Note, cacheDisposition) {
+	if p.cache == nil {
+		return Note{}, cacheBypass
+	}
+	getCtx, cancel := context.WithTimeout(ctx, getTimeout)
+	defer cancel()
+	raw, err := p.cache.Get(getCtx, key).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return Note{}, cacheRefill
+	}
+	if err != nil {
+		return Note{}, cacheBypass
+	}
+	var cached displayNote
+	if json.Unmarshal(raw, &cached, json.RejectUnknownMembers(true)) == nil &&
+		cached.ID == id && cached.Revision > 0 && validTitle(cached.Title) {
+		return Note{Title: cached.Title, Revision: cached.Revision}, cacheHit
+	}
+	return Note{}, cacheRefill
+}
+
+func (p *Preview) setCached(ctx context.Context, key string, id int64, note Note) {
+	raw, err := json.Marshal(displayNote{ID: id, Title: note.Title, Revision: note.Revision})
+	if err != nil {
+		return
+	}
+	setCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	_ = p.cache.Set(setCtx, key, raw, displayTTL).Err()
 }
 
 func (p *Preview) Invalidate(ctx context.Context, id int64, result EditResult) {
-	if p == nil || !result.Changed {
+	if p == nil || !result.Changed || p.cache == nil || p.isDraining() {
 		return
 	}
-	p.cache.Invalidate(ctx, displayKey(p.notes.SpaceID, id))
+	delCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	_ = p.cache.Del(delCtx, displayKey(p.spaceID, id)).Err()
 }

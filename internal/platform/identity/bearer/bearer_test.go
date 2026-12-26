@@ -19,10 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
-
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/runtime"
+	identity "example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/identity/bearer/bearertest"
+	local "example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/web"
 )
@@ -60,40 +59,30 @@ func captureLogs(t testing.TB) *syncLogBuffer {
 }
 
 type bearerIssuer struct {
-	*keySource
-	key signingKey
+	*bearertest.Issuer
 }
 
 func newBearerIssuer(t *testing.T) *bearerIssuer {
 	t.Helper()
-	issuer := &bearerIssuer{newKeySource(t), newSigningKey(t, "key")}
-	issuer.publish(issuer.key.public)
-	return issuer
+	return &bearerIssuer{Issuer: bearertest.NewIssuer(t)}
 }
 
 func (i *bearerIssuer) offline() {
-	i.handle(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+	i.SetCertsHandler(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
 }
 
-func (i *bearerIssuer) token(audience string) *jwt.Token {
-	now := i.clock.Load()
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
-		"iss": i.cfg.Issuer, "aud": audience, "client_id": "web", "azp": "web",
+func (i *bearerIssuer) claims(audience string) map[string]any {
+	now := i.Clock.Load()
+	return map[string]any{
+		"iss": i.URL, "aud": audience, "client_id": "web", "azp": "web",
 		"sub": "private-user", "sid": "private-session", "jti": "private-id", "scope": "read create",
 		"iat": now - 60, "exp": now + 3600,
-	})
-	token.Header[jwt.HeaderKeyID] = i.key.public.KID
-	token.Header[jwt.HeaderType] = "at+jwt"
-	return token
+	}
 }
 
-func (i *bearerIssuer) sign(t *testing.T, token *jwt.Token) string {
+func (i *bearerIssuer) signBearer(t *testing.T, claims map[string]any) string {
 	t.Helper()
-	raw, err := token.SignedString(i.key.private)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return "Bearer " + raw
+	return "Bearer " + i.Sign(t, claims)
 }
 
 type bearerAPI struct {
@@ -214,19 +203,10 @@ func (api *bearerAPI) post(t *testing.T, want int, auth ...string) {
 	api.request(t, want, "POST", "/items", bearerBody, http.Header{"Authorization": auth})
 }
 
-func mapClaims(t *testing.T, tok *jwt.Token) jwt.MapClaims {
-	t.Helper()
-	claims, ok := tok.Claims.(jwt.MapClaims)
-	if !ok {
-		t.Fatalf("unexpected token claims type %T", tok.Claims)
-	}
-	return claims
-}
-
 func TestBearerRejectsInvalidCredentialsBeforeOperation(t *testing.T) {
 	issuer := newBearerIssuer(t)
-	api := mountBearer(t, issuer.trust(t), "a")
-	valid := issuer.sign(t, issuer.token("a"))
+	api := mountBearer(t, issuer.Trust(t), "a")
+	valid := issuer.signBearer(t, issuer.claims("a"))
 	api.post(t, 200, valid)
 	api.post(t, 401)
 	api.post(t, 401, valid, valid)
@@ -244,14 +224,14 @@ func TestBearerRejectsInvalidCredentialsBeforeOperation(t *testing.T) {
 	api.request(t, 404, "GET", "/missing", "", http.Header{"Authorization": {valid}})
 	api.request(t, 405, "GET", "/items", "", http.Header{"Authorization": {valid}})
 	other := newBearerIssuer(t)
-	api.post(t, 401, other.sign(t, issuer.token("a")))
+	api.post(t, 401, other.signBearer(t, issuer.claims("a")))
 }
 
 func TestBearerRequiresConfiguration(t *testing.T) {
 	if _, ok := identity.Caller(t.Context()); ok {
 		t.Fatal("missing caller treated as authenticated")
 	}
-	trust := newKeySource(t).trust(t)
+	trust := bearertest.NewIssuer(t).Trust(t)
 	profile := identity.Profile{ClientID: "web", Audience: "a"}
 	for _, tc := range []struct {
 		trust   *identity.Trust
@@ -327,52 +307,51 @@ func (api *bearerAPI) checkKeepAlive503(t *testing.T, authorization string) {
 func TestBearerTrustFailuresAndRecovery(t *testing.T) {
 	issuer := newBearerIssuer(t)
 	issuer.offline()
-	api := mountBearer(t, issuer.trust(t), "a")
-	valid := issuer.sign(t, issuer.token("a"))
-	unknown := issuer.token("a")
-	unknown.Header["kid"] = "missing"
-	unrecognized := issuer.sign(t, unknown)
+	api := mountBearer(t, issuer.Trust(t), "a")
+	valid := issuer.signBearer(t, issuer.claims("a"))
+	unrecognized := "Bearer " + issuer.SignWithKID(t, "missing", issuer.claims("a"))
 	api.request(t, 200, "GET", "/livez", "", nil)
 	api.request(t, 503, "GET", "/readyz", "", nil)
 	api.post(t, 503, valid)
-	issuer.publish(issuer.key.public)
-	issuer.clock.Add(60)
+	issuer.PublishKeys(issuer.Key.Public)
+	issuer.Clock.Add(60)
 	api.request(t, 200, "GET", "/readyz", "", nil)
 	api.post(t, 200, valid)
 	api.post(t, 401, unrecognized)
 	api.withholdBody(t, 401, unrecognized)
-	limited := issuer.token("a")
-	mapClaims(t, limited)["scope"] = "read recreate"
-	api.withholdBody(t, 403, issuer.sign(t, limited))
-	delete(mapClaims(t, limited), "scope")
-	api.post(t, 403, issuer.sign(t, limited))
+	limited := issuer.claims("a")
+	limited["scope"] = "read recreate"
+	api.withholdBody(t, 403, issuer.signBearer(t, limited))
+	delete(limited, "scope")
+	api.post(t, 403, issuer.signBearer(t, limited))
 	issuer.offline()
-	issuer.clock.Add(60)
+	issuer.Clock.Add(60)
 	api.post(t, 200, valid)
 	api.post(t, 503, unrecognized)
-	issuer.clock.Add(60)
+	issuer.Clock.Add(60)
 	api.withholdBody(t, 503, valid)
 	api.checkKeepAlive503(t, valid)
 	api.request(t, 503, "GET", "/readyz", "", nil)
 	api.request(t, 200, "GET", "/livez", "", nil)
-	issuer.publish(issuer.key.public)
-	issuer.clock.Add(60)
+	issuer.PublishKeys(issuer.Key.Public)
+	issuer.Clock.Add(60)
 	api.post(t, 200, valid)
 	api.request(t, 200, "GET", "/readyz", "", nil)
 }
 
 func TestBearerReadinessDuringSlowRefresh(t *testing.T) {
 	issuer := newBearerIssuer(t)
-	issuer.cfg.Timeout = time.Second
-	issuer.cfg.MaxAge = time.Hour
-	trust := issuer.trust(t)
+	trust := issuer.Trust(t, func(c *identity.Config) {
+		c.Timeout = time.Second
+		c.MaxAge = time.Hour
+	})
 	api := mountBearer(t, trust, "a")
 	api.request(t, 200, "GET", "/readyz", "", nil)
 
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
-	issuer.handle(func(w http.ResponseWriter, r *http.Request) {
+	issuer.SetCertsHandler(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-release:
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -380,15 +359,15 @@ func TestBearerReadinessDuringSlowRefresh(t *testing.T) {
 			t.Error("JWKS refresh ended before the probe returned")
 		}
 	})
-	issuer.clock.Add(61)
+	issuer.Clock.Add(61)
 	api.request(t, 503, "GET", "/readyz", "", nil)
 	unblock()
 	if err := trust.Ready(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	api.request(t, 200, "GET", "/readyz", "", nil)
-	api.post(t, 200, issuer.sign(t, issuer.token("a")))
-	if got := issuer.requests.Load(); got != 2 {
+	api.post(t, 200, issuer.signBearer(t, issuer.claims("a")))
+	if got := issuer.JWKSRequests.Load(); got != 2 {
 		t.Fatalf("JWKS requests = %d, want warmup and one failed refresh", got)
 	}
 }
@@ -396,7 +375,7 @@ func TestBearerReadinessDuringSlowRefresh(t *testing.T) {
 func TestBearerTelemetry(t *testing.T) {
 	reader := oteltest.RecordMetrics(t)
 	issuer := newBearerIssuer(t)
-	trust := issuer.trust(t)
+	trust := issuer.Trust(t)
 	api := mountBearer(t, trust, "a")
 	recorder := oteltest.RecordSpans(t)
 	logs := captureLogs(t)
@@ -404,7 +383,7 @@ func TestBearerTelemetry(t *testing.T) {
 	slog.Info("trust_check",
 		slog.Any("trust", trust),
 		slog.Any("nil_trust", nilTrust),
-		slog.Any("source", identity.TrustSource{Issuer: issuer.cfg.Issuer, CAFile: "/private/ca.pem"}),
+		slog.Any("source", identity.TrustSource{Issuer: issuer.URL, CAFile: "/private/ca.pem"}),
 	)
 	if !strings.Contains(logs.String(), `"trust":"[redacted]"`) ||
 		!strings.Contains(logs.String(), `"nil_trust":"[redacted]"`) ||
@@ -412,10 +391,10 @@ func TestBearerTelemetry(t *testing.T) {
 		strings.Contains(logs.String(), "/private/ca.pem") {
 		t.Fatalf("unexpected Trust/TrustSource slog redaction: %s", logs.String())
 	}
-	valid := issuer.sign(t, issuer.token("a"))
-	expired, denied := issuer.token("a"), issuer.token("a")
-	mapClaims(t, expired)["exp"] = issuer.clock.Load() - 1
-	mapClaims(t, denied)["scope"] = "read"
+	valid := issuer.signBearer(t, issuer.claims("a"))
+	expired, denied := issuer.claims("a"), issuer.claims("a")
+	expired["exp"] = issuer.Clock.Load() - 31
+	denied["scope"] = "read"
 	for _, tc := range []struct {
 		outcome string
 		auth    []string
@@ -423,14 +402,14 @@ func TestBearerTelemetry(t *testing.T) {
 		{"missing", nil},
 		{"ambiguous", []string{valid, valid}},
 		{"invalid", []string{"Bearer private-token"}},
-		{"expired", []string{issuer.sign(t, expired)}},
-		{"insufficient_scope", []string{issuer.sign(t, denied)}},
+		{"expired", []string{issuer.signBearer(t, expired)}},
+		{"insufficient_scope", []string{issuer.signBearer(t, denied)}},
 		{"accepted", []string{valid}},
-		{"jwks_unavailable", []string{valid}},
+		{"source_unavailable", []string{valid}},
 	} {
-		if tc.outcome == "jwks_unavailable" {
+		if tc.outcome == "source_unavailable" {
 			issuer.offline()
-			issuer.clock.Add(120)
+			issuer.Clock.Add(120)
 		}
 		logs.Reset()
 		recorder.Reset()
@@ -480,8 +459,60 @@ func TestBearerTelemetry(t *testing.T) {
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	api.server.Config.Handler.ServeHTTP(w, r)
-	if w.Code != http.StatusInternalServerError || strings.Contains(logs.String(), `"outcome":"jwks_unavailable"`) {
+	if w.Code != http.StatusInternalServerError || strings.Contains(logs.String(), `"msg":"bearer authentication"`) {
 		t.Fatalf("canceled request produced status %d and logs %s", w.Code, logs.String())
+	}
+}
+
+func TestBearerDiscoveryUnavailableTelemetry(t *testing.T) {
+	const outcome = "source_unavailable"
+	const providerBody = "private-discovery-response"
+	reader := oteltest.RecordMetrics(t)
+	recorder := oteltest.RecordSpans(t)
+	logs := captureLogs(t)
+	issuer := newBearerIssuer(t)
+	var discoveryRequests atomic.Int32
+	issuer.SetDiscoveryHandler(func(w http.ResponseWriter, _ *http.Request) {
+		discoveryRequests.Add(1)
+		http.Error(w, providerBody, http.StatusServiceUnavailable)
+	})
+	api := mountBearer(t, issuer.Trust(t), "a")
+
+	raw := issuer.Sign(t, issuer.claims("a"))
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items?private-query", strings.NewReader(`{"name":"private-body"}`))
+	r.Header.Set("Authorization", "Bearer "+raw)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	api.server.Config.Handler.ServeHTTP(w, r)
+	checkBearerProblem(t, w.Result(), http.StatusServiceUnavailable, "dependency_unavailable")
+	if discoveryRequests.Load() != 1 || issuer.JWKSRequests.Load() != 0 || api.calls.Load() != 0 {
+		t.Fatalf("requests to discovery, JWKS and operation = %d, %d, %d, want 1, 0, 0", discoveryRequests.Load(), issuer.JWKSRequests.Load(), api.calls.Load())
+	}
+
+	gotLogs := logs.String()
+	if !strings.Contains(gotLogs, `"msg":"bearer authentication"`) || !strings.Contains(gotLogs, `"outcome":"`+outcome+`"`) {
+		t.Errorf("missing %s authentication log", outcome)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 1 || len(spans[0].Events()) != 1 {
+		t.Fatal("expected one span with one authentication event")
+	}
+	span := spans[0]
+	event := span.Events()[0]
+	if event.Name != "bearer authentication" || len(event.Attributes) != 1 ||
+		event.Attributes[0].Key != "outcome" || event.Attributes[0].Value.AsString() != outcome {
+		t.Errorf("expected span event with outcome %s", outcome)
+	}
+	points := oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "auth_source_errors_total")
+	if len(points) != 1 || points[0].Value != 1 {
+		t.Fatalf("expected one auth source error with reason %s", outcome)
+	}
+	if reason, ok := points[0].Attributes.Value("access.reason"); !ok || reason.AsString() != outcome {
+		t.Errorf("expected access.reason %s", outcome)
+	}
+	observed := fmt.Sprint(gotLogs, span.Name(), span.Attributes(), span.Events(), span.Status(), points, w.Header(), w.Body.String())
+	if strings.Contains(observed, "private-") || strings.Contains(observed, raw) || strings.Contains(observed, issuer.URL) {
+		t.Fatal("discovery outage exposed private data in response or telemetry")
 	}
 }
 

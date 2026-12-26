@@ -82,7 +82,6 @@ func (h *Handler) authorize(ctx context.Context, action svc.Action) (svc.Actor, 
 		CreateScope: d.Access.HasScope(string(svc.CreateInvitation)),
 		ReadScope:   d.Access.HasScope(string(svc.GetInvitation)),
 		Peer:        d.Peer,
-		Delegator:   d.Delegator,
 		PeerAction:  action,
 	}
 	actor, err := h.inv.AuthorizeCaller(ctx, d.Access, caller, action)

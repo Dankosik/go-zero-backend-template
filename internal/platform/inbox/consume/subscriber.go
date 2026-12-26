@@ -1,3 +1,5 @@
+// Package inbox implements transactional event consumption, deduplication,
+// durable quarantine, and atomic single-transaction redrive over PostgreSQL and NATS JetStream.
 package inbox
 
 import (
@@ -12,75 +14,83 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/jetstream"
 )
 
 const (
+	// HandlerBudget bounds total processing and acknowledgement time for one delivery.
 	HandlerBudget = 2 * time.Second
 	ackReserve    = 500 * time.Millisecond
 )
 
+var (
+	// ErrPull reports that JetStream could not start the pull iterator.
+	ErrPull = errors.New("inbox pull failed")
+	// ErrFetch reports that the iterator could not read the next delivery.
+	ErrFetch = errors.New("inbox fetch failed")
+	// ErrMetadataMismatch reports missing or inconsistent delivery metadata.
+	ErrMetadataMismatch = errors.New("inbox metadata mismatch")
+)
+
+// ValidSubscriptionName reports whether name is non-empty and free of surrounding whitespace.
 func ValidSubscriptionName(name string) bool {
 	return name != "" && strings.TrimSpace(name) == name
 }
 
+// Run consumes deliveries sequentially from consumer using native Consumer.Messages
+// until ctx is canceled or an unrecoverable subscription error occurs.
+// Cancellation stops new reads. Run waits for any delivery already being handled
+// to finish within [HandlerBudget], which includes time reserved for acknowledgement.
 func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, apply Apply) error {
-	if s == nil || s.pool == nil || consumer == nil || apply == nil ||
+	if s == nil || s.pool == nil {
+		return ErrConfig
+	}
+	info, maxDeliver := jetstream.CheckedPullInfo(consumer)
+	if info == nil || apply == nil ||
 		!ValidSubscriptionName(logicalConsumer) || !ValidSubscriptionName(generation) {
 		return ErrConfig
 	}
-	info := consumer.CachedInfo()
-	if info == nil || info.Config.MaxDeliver < 1 ||
-		info.Config.MaxRequestMaxBytes <= 0 || info.Config.MaxRequestExpires <= 0 {
-		return ErrConfig
+	if ctx.Err() != nil {
+		return nil
 	}
+	iter, err := consumer.Messages(
+		js.PullMaxMessagesWithBytesLimit(1, info.Config.MaxRequestMaxBytes),
+		js.PullExpiry(jetstream.PullExpiry),
+		// Let the iterator issue another pull after a missing heartbeat.
+		js.WithMessagesErrOnMissingHeartbeat(false),
+	)
+	if err != nil {
+		return ErrPull
+	}
+	defer iter.Stop()
+	stopOnCancel := context.AfterFunc(ctx, iter.Stop)
+	defer stopOnCancel()
+
 	for ctx.Err() == nil {
-		msg, err := pullOne(ctx, consumer, &info.Config)
-		if err == nil && msg == nil {
-			continue
-		}
-		var d Delivery
-		var delivered uint64
-		if err == nil {
-			md, mdErr := msg.Metadata()
-			if mdErr != nil || md.Stream != info.Stream || md.Consumer != info.Name || md.Sequence.Stream == 0 || md.NumDelivered == 0 {
-				return errors.New("inbox metadata mismatch")
-			}
-			d = Delivery{
-				LogicalConsumer: logicalConsumer, Stream: md.Stream, Generation: generation, Sequence: md.Sequence.Stream,
-				Message: event.Message{Subject: msg.Subject(), Header: msg.Headers(), Data: msg.Data()},
-				Final:   md.NumDelivered >= uint64(info.Config.MaxDeliver),
-			}
-			delivered = md.NumDelivered
-			err = ctx.Err()
-		}
+		msg, err := iter.Next(js.NextContext(ctx))
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil //nolint:nilerr // clean subscriber shutdown on parent context cancellation
+				return nil
 			}
-			return err
+			return ErrFetch
 		}
-		if err := s.consume(ctx, msg, d, &info.Config, delivered, apply); err != nil {
+		md, mdErr := msg.Metadata()
+		if mdErr != nil || md.Stream != info.Stream || md.Consumer != info.Name || md.Sequence.Stream == 0 || md.NumDelivered == 0 {
+			return ErrMetadataMismatch
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		d := Delivery{
+			LogicalConsumer: logicalConsumer, Stream: md.Stream, Generation: generation, Sequence: md.Sequence.Stream,
+			Message: event.Message{Subject: msg.Subject(), Header: msg.Headers(), Data: msg.Data()},
+			Final:   md.NumDelivered >= maxDeliver,
+		}
+		if err := s.consume(ctx, msg, d, &info.Config, md.NumDelivered, apply); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func pullOne(ctx context.Context, consumer js.Consumer, cfg *js.ConsumerConfig) (js.Msg, error) {
-	fetch, cancel := context.WithTimeout(ctx, min(time.Second, cfg.MaxRequestExpires))
-	defer cancel()
-	batch, err := consumer.Fetch(1, js.FetchMaxBytes(cfg.MaxRequestMaxBytes), js.FetchContext(fetch))
-	if err != nil {
-		return nil, errors.New("inbox pull failed")
-	}
-	msg := <-batch.Messages()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := batch.Error(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return nil, errors.New("inbox fetch failed")
-	}
-	return msg, nil
 }
 
 func retryDelay(cfg *js.ConsumerConfig, attempt uint64) time.Duration {
@@ -110,9 +120,10 @@ func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg
 			failure = errors.New("inbox delivery interrupted")
 		}
 	}()
-	slog.InfoContext(ctx, "inbox_received")
+	log := deliveryLogger(d).With(slog.Uint64("attempt", attempt))
+	log.InfoContext(ctx, "inbox_received")
 	if retry {
-		slog.InfoContext(ctx, "inbox_redelivery")
+		log.InfoContext(ctx, "inbox_redelivery")
 	}
 	work, stop := context.WithTimeout(ctx, HandlerBudget-ackReserve)
 	defer stop()
@@ -120,24 +131,25 @@ func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg
 	switch {
 	case err == nil:
 		if msg.DoubleAck(ctx) != nil {
-			slog.ErrorContext(ctx, "inbox_ack_uncertain")
+			log.ErrorContext(ctx, "inbox_ack_uncertain")
 			return nil
 		}
-		slog.InfoContext(ctx, "inbox_acknowledged")
+		log.InfoContext(ctx, "inbox_acknowledged")
 	case errors.Is(err, ErrUncertain):
-		slog.ErrorContext(ctx, "inbox_uncertain")
+		log.ErrorContext(ctx, "inbox_uncertain")
 	case errors.Is(err, ErrQuarantined):
 		if msg.Term() != nil {
-			slog.ErrorContext(ctx, "inbox_term_uncertain")
+			log.ErrorContext(ctx, "inbox_term_uncertain")
 			return nil
 		}
-		slog.InfoContext(ctx, "inbox_terminated")
+		log.InfoContext(ctx, "inbox_terminated")
 	default:
-		if msg.NakWithDelay(retryDelay(cfg, attempt)) != nil {
-			slog.ErrorContext(ctx, "inbox_retry_uncertain")
+		delay := retryDelay(cfg, attempt)
+		if msg.NakWithDelay(delay) != nil {
+			log.ErrorContext(ctx, "inbox_retry_uncertain", slog.Duration("retry_delay", delay))
 			return nil
 		}
-		slog.InfoContext(ctx, "inbox_retry")
+		log.InfoContext(ctx, "inbox_retry", slog.Duration("retry_delay", delay))
 	}
 	return nil
 }

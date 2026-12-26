@@ -1,10 +1,7 @@
 package main
 
-import (
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
-	"example.com/backend/internal/platform/postgres/migrate"
-)
+import "example.com/backend/examples/payments"
 
 func main() {
-	migrate.Options{Owner: "payments", Roles: []string{"app", "worker"}, River: jobsmigrate.River{}, Extension: "events"}.Main()
+	payments.MigrationOptions().Main()
 }

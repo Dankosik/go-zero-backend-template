@@ -107,32 +107,36 @@ func TestCreatedContract(t *testing.T) {
 		})
 	}
 
-	t.Run("decode_publication", func(t *testing.T) {
+	t.Run("bound_publication", func(t *testing.T) {
 		pub, err := outbox.New(contract.Stream, msg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		pubID, pubFact, err := contract.DecodePublication(pub)
-		if err != nil || pubID.ID != eventID || pubFact.InvitationID != invID || !pubFact.OccurredAt.Equal(at) {
-			t.Fatalf("DecodePublication valid = (%+v, %+v, %v)", pubID, pubFact, err)
+		bound, boundID, err := pub.BoundMessage(contract.Created)
+		if err != nil || boundID != id {
+			t.Fatalf("BoundMessage valid = (%+v, %v), want (%+v, nil)", boundID, err, id)
+		}
+		pubID, pubFact, err := contract.DecodeCreated(bound)
+		if err != nil || pubID != id || pubFact.InvitationID != invID || !pubFact.OccurredAt.Equal(at) {
+			t.Fatalf("DecodeCreated bound message = (%+v, %+v, %v)", pubID, pubFact, err)
 		}
 
 		badPub, err := outbox.New(contract.Stream, mustEncode(contract.Created, invID, 1, mismatchPayload))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := contract.DecodePublication(badPub); !errors.Is(err, event.ErrInvalid) {
-			t.Fatalf("DecodePublication mismatch = %v, want event.ErrInvalid", err)
+		bound, _, err = badPub.BoundMessage(contract.Created)
+		if err != nil {
+			t.Fatalf("BoundMessage with mismatched entity and payload = %v", err)
+		}
+		if _, _, err := contract.DecodeCreated(bound); !errors.Is(err, event.ErrInvalid) {
+			t.Fatalf("DecodeCreated with mismatched entity and payload = %v, want event.ErrInvalid", err)
 		}
 
 		tamperedPub := pub
 		tamperedPub.PayloadSHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
-		if _, _, err := contract.DecodePublication(tamperedPub); !errors.Is(err, event.ErrInvalid) || !errors.Is(err, outbox.ErrInvalid) {
-			t.Fatalf("DecodePublication tampered hash = %v, want event.ErrInvalid and outbox.ErrInvalid", err)
-		}
-
-		if _, _, err := contract.DecodePublication(nil); !errors.Is(err, event.ErrInvalid) {
-			t.Fatalf("DecodePublication nil = %v, want event.ErrInvalid", err)
+		if _, _, err := tamperedPub.BoundMessage(contract.Created); !errors.Is(err, outbox.ErrInvalid) {
+			t.Fatalf("BoundMessage tampered hash = %v, want outbox.ErrInvalid", err)
 		}
 	})
 }

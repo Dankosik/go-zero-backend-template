@@ -1,8 +1,8 @@
 package resendworker_test
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -20,25 +20,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/mail"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 )
 
-type stubTransport struct {
-	scope  string
-	window time.Duration
-}
+type stubSender struct{}
 
-func (s stubTransport) DedupeScope() string              { return s.scope }
-func (s stubTransport) IdempotencyWindow() time.Duration { return s.window }
-func (stubTransport) Prepare(mailworker.ProviderRequest) (mailworker.Outbound, error) {
-	return mailworker.Outbound{
-		RequestSHA256: sha256.Sum256([]byte("payload")),
-		Send: func(context.Context) (mailworker.SendResult, error) {
-			return mailworker.SendResult{}, nil
-		},
-	}, nil
+func (stubSender) Send(context.Context, mail.Message) (mail.Receipt, error) {
+	return mail.Receipt{Provider: "stub", MessageID: "msg-1"}, nil
 }
 
 func noopPrepareTx(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
@@ -71,7 +62,7 @@ func TestMain(m *testing.M) {
 
 func TestLocalRunValidationStartupAccessAndConfig(t *testing.T) {
 	pool := &pgxpool.Pool{}
-	tr := stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour}
+	sender := stubSender{}
 
 	t.Run("missing_callbacks_rejected_before_check_access", func(t *testing.T) {
 		checkCalls := 0
@@ -84,7 +75,7 @@ func TestLocalRunValidationStartupAccessAndConfig(t *testing.T) {
 			"missing_prepare_tx":   {CheckAccess: countingCheck},
 			"missing_check_access": {PrepareTx: noopPrepareTx},
 		} {
-			if err := local.Run(t.Context(), pool, tr, 1, time.Second); !errors.Is(err, jobs.ErrRegistry) {
+			if err := local.Run(t.Context(), pool, sender, 1, time.Second); !errors.Is(err, jobs.ErrRegistry) {
 				t.Fatalf("%s Run = %v, want jobs.ErrRegistry", name, err)
 			}
 			if err := local.RunWithConfig(t.Context(), pool, resendworker.Config{}); !errors.Is(err, jobs.ErrRegistry) {
@@ -108,24 +99,23 @@ func TestLocalRunValidationStartupAccessAndConfig(t *testing.T) {
 		for _, tc := range []struct {
 			name        string
 			pool        *pgxpool.Pool
-			transport   mailworker.Transport
+			sender      mailworker.Sender
 			maxWorkers  int
 			sendTimeout time.Duration
 		}{
-			{"nil_pool", nil, tr, 1, time.Second},
-			{"nil_transport", pool, nil, 1, time.Second},
-			{"negative_max_workers", pool, tr, -1, time.Second},
-			{"negative_send_timeout", pool, tr, 1, -time.Millisecond},
-			{"excessive_send_timeout", pool, tr, 1, 8 * time.Second},
-			{"positive_window_without_scope", pool, stubTransport{window: time.Hour}, 1, time.Second},
+			{"nil_pool", nil, sender, 1, time.Second},
+			{"nil_sender", pool, nil, 1, time.Second},
+			{"negative_max_workers", pool, sender, -1, time.Second},
+			{"negative_send_timeout", pool, sender, 1, -time.Millisecond},
+			{"excessive_send_timeout", pool, sender, 1, 8 * time.Second},
 		} {
-			if err := src.Run(t.Context(), tc.pool, tc.transport, tc.maxWorkers, tc.sendTimeout); !errors.Is(err, jobs.ErrRegistry) {
+			if err := src.Run(t.Context(), tc.pool, tc.sender, tc.maxWorkers, tc.sendTimeout); !errors.Is(err, jobs.ErrRegistry) {
 				t.Fatalf("%s Run = %v, want jobs.ErrRegistry", tc.name, err)
 			}
 		}
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := src.Run(canceled, pool, tr, 1, time.Second); !errors.Is(err, context.Canceled) {
+		if err := src.Run(canceled, pool, sender, 1, time.Second); !errors.Is(err, context.Canceled) {
 			t.Fatalf("pre-canceled Run = %v, want context.Canceled", err)
 		}
 		if checkCalls != 0 {
@@ -145,7 +135,7 @@ func TestLocalRunValidationStartupAccessAndConfig(t *testing.T) {
 			},
 			PrepareTx: noopPrepareTx,
 		}
-		if err := src.Run(t.Context(), pool, tr, 0, 2*time.Second); !errors.Is(err, jobs.ErrAccess) {
+		if err := src.Run(t.Context(), pool, sender, 0, 2*time.Second); !errors.Is(err, jobs.ErrAccess) {
 			t.Fatalf("source access failure = %v, want jobs.ErrAccess", err)
 		}
 		if !sawDeadline || remaining <= 0 || remaining > 5*time.Second {
@@ -160,14 +150,14 @@ func TestLocalRunValidationStartupAccessAndConfig(t *testing.T) {
 			},
 			PrepareTx: noopPrepareTx,
 		}
-		if err := cancelSrc.Run(parent, pool, tr, 1, time.Second); !errors.Is(err, context.Canceled) {
+		if err := cancelSrc.Run(parent, pool, sender, 1, time.Second); !errors.Is(err, context.Canceled) {
 			t.Fatalf("parent cancellation during source access = %v, want context.Canceled", err)
 		}
 	})
 
 	t.Run("run_with_config_validates_mail_before_check_access", func(t *testing.T) {
-		srv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		srv.StartTLS()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer srv.Close()
 		dir := t.TempDir()
 		caPath := filepath.Join(dir, "ca.crt")
 		keyPath := filepath.Join(dir, "api_key")
@@ -189,22 +179,21 @@ func TestLocalRunValidationStartupAccessAndConfig(t *testing.T) {
 		badCfg := resendworker.Config{
 			Mail: resend.Config{
 				BaseURL:    "http://127.0.0.1:8080",
-				AccountID:  "acct-1",
 				APIKeyFile: keyPath,
 				From:       "Team <no-reply@example.test>",
 			},
 		}
-		if err := src.RunWithConfig(t.Context(), pool, badCfg); !errors.Is(err, jobs.ErrConfig) || checkCalls != 0 {
-			t.Fatalf("invalid mail config = %v (checkCalls=%d), want jobs.ErrConfig and 0", err, checkCalls)
+		if err := src.RunWithConfig(t.Context(), pool, badCfg); !errors.Is(err, jobs.ErrConfig) || !errors.Is(err, resend.ErrConfig) || checkCalls != 0 {
+			t.Fatalf("invalid mail config = %v (checkCalls=%d), want both config errors and zero access checks", err, checkCalls)
 		}
 		validCfg := resendworker.Config{
 			Mail: resend.Config{
 				BaseURL:    srv.URL,
-				AccountID:  "acct-1",
 				APIKeyFile: keyPath,
 				CAFile:     caPath,
 				From:       "Team <no-reply@example.test>",
 			},
+			MaxWorkers: 2,
 		}
 		if err := src.RunWithConfig(t.Context(), pool, validCfg); !errors.Is(err, jobs.ErrAccess) || checkCalls != 1 {
 			t.Fatalf("valid mail config = %v (checkCalls=%d), want jobs.ErrAccess and 1", err, checkCalls)
@@ -223,8 +212,8 @@ func TestMainDefaultConfigFlagFAndMissingCallbacks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	srv.StartTLS()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
 
 	dir := t.TempDir()
 	caPath := filepath.Join(dir, "ca.crt")
@@ -251,16 +240,22 @@ func TestMainDefaultConfigFlagFAndMissingCallbacks(t *testing.T) {
   MaxConns: 1
 Mail:
   BaseURL: %s
-  AccountID: acct-1
   APIKeyFile: %s
   CAFile: %s
   From: Test <no-reply@example.test>
+MaxWorkers: 2
 `, passPath, caPath, srv.URL, keyPath, caPath)
 	if err := os.WriteFile(validYAML, []byte(validContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	badYAML := filepath.Join(dir, "bad.yaml")
 	if err := os.WriteFile(badYAML, []byte("Postgres:\n  Address: 127.0.0.1:5432\nUnknownField: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badMailYAML := filepath.Join(dir, "bad-mail.yaml")
+	const mailCanary = "SECRET_RESEND_INVALID_SENDER"
+	badMailContent := strings.Replace(validContent, "Test <no-reply@example.test>", mailCanary, 1)
+	if err := os.WriteFile(badMailYAML, []byte(badMailContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	badTelYAML := filepath.Join(dir, "bad-telemetry.yaml")
@@ -272,11 +267,12 @@ Mail:
 
 	baseEnv := cleanPGEnv(os.Environ())
 	cases := []struct {
-		name       string
-		mode       string
-		defaultCfg string
-		flagCfg    string
-		wantStderr string
+		name               string
+		mode               string
+		defaultCfg         string
+		flagCfg            string
+		wantStderr         string
+		wantMailDiagnostic int
 	}{
 		{
 			name:       "missing_callbacks_fails_before_loading_valid_config",
@@ -305,6 +301,14 @@ Mail:
 			wantStderr: "test jobs failed job_access_check_failed",
 		},
 		{
+			name:               "invalid_mail_keeps_stderr_and_logs_one_diagnostic",
+			mode:               "flag_f_config",
+			defaultCfg:         validYAML,
+			flagCfg:            badMailYAML,
+			wantStderr:         "test jobs failed worker_config_invalid",
+			wantMailDiagnostic: 1,
+		},
+		{
 			name:       "invalid_enabled_telemetry_fails_before_access_check",
 			mode:       "flag_f_config",
 			defaultCfg: validYAML,
@@ -320,12 +324,19 @@ Mail:
 				"RESENDWORKER_TEST_DEFAULT_CONFIG=" + tc.defaultCfg,
 				"RESENDWORKER_TEST_CONFIG=" + tc.flagCfg,
 			})
-			out, runErr := cmd.CombinedOutput()
-			if runErr == nil || !strings.Contains(string(out), tc.wantStderr) {
-				t.Fatalf("%s: got err=%v out=%q, want stderr containing %q", tc.name, runErr, out, tc.wantStderr)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			stdout, runErr := cmd.Output()
+			if exit, ok := errors.AsType[*exec.ExitError](runErr); !ok || exit.ExitCode() != 1 || stderr.String() != tc.wantStderr+"\n" {
+				t.Fatalf("got err=%v stderr=%q, want exit 1 and %q", runErr, stderr.String(), tc.wantStderr+"\n")
 			}
-			if strings.Contains(string(out), telSecretMarker) {
-				t.Fatalf("%s: output leaked telemetry endpoint secret: %q", tc.name, out)
+			if count := bytes.Count(stdout, []byte("mail sender configuration failed")); count != tc.wantMailDiagnostic {
+				t.Fatalf("got %d mail configuration diagnostics, want %d", count, tc.wantMailDiagnostic)
+			}
+			for _, canary := range []string{mailCanary, telSecretMarker, keyPath, caPath, passPath, "re_test_key", "secret-worker-pass"} {
+				if bytes.Contains(stdout, []byte(canary)) || strings.Contains(stderr.String(), canary) {
+					t.Fatal("worker output leaked a config value")
+				}
 			}
 		})
 	}

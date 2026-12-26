@@ -3,7 +3,6 @@
 package integration_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -19,9 +18,7 @@ import (
 	"time"
 	"uuid"
 
-	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/adoptiontest"
-	"example.com/backend/tests/fixtures/paymenttest"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -52,8 +49,6 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		"internal/platform/idempotency",
 		"internal/platform/jobs",
 		"internal/platform/postgres",
-		"internal/platform/providerhttp",
-		"internal/platform/recovery",
 		"internal/platform/regfile",
 		"internal/platform/runtime",
 		"internal/platform/secretfile",
@@ -61,6 +56,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		"internal/platform/telemetry",
 		"internal/platform/tlsroots",
 		"internal/platform/web",
+		"internal/platform/worker",
 	}
 	for _, rel := range platformDirs {
 		adoptiontest.CopyTreeSkip(t, filepath.Join(root, rel), filepath.Join(dir, rel), nil)
@@ -90,7 +86,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 	check(t, err)
 
 	runInDir(t, dir, "go", "mod", "tidy")
-	adoptiontest.Product(t, dir, "github.com/nats-io/", "golang.org/x/oauth2", "github.com/alicebob/miniredis/")
+	adoptiontest.Product(t, dir, "github.com/nats-io/", "golang.org/x/oauth2")
 	runInDir(t, dir, "go", "mod", "verify")
 
 	testResult := adoptiontest.RunGoTestResult(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./..."},
@@ -98,23 +94,19 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/idempotency", Test: "TestKey"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/jobs", Test: "TestServeRejectsInvalidConfigAndNilHooks"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/jobs/enqueue", Test: "TestTraceMetadataInjectsAndPreservesExistingFields"},
-		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/jobs/migrate", Test: "TestRiverPlan"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/jobs/migrate", Test: "TestRiverApplyRejectsInvalidInputsAndPreservesContext"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/postgres", Test: "TestCommitOutcome"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/postgres/migrate", Test: "TestMigrationRoles"},
-		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/providerhttp", Test: "TestParseHTTPSBaseURLAndNewClientValidation"},
-		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/recovery", Test: "TestLoadOneConfiguration"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/regfile", Test: "TestReadAcceptsRegularFilesAndSymlinks"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/runtime", Test: "TestServerConfig"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/runtime/correlation", Test: "TestParseTraceparentMatchesOTelExtractor"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/strictyaml", Test: "TestDecodeAcceptsStrictMappingAndRejectsInvalidInputs"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/telemetry", Test: "TestConfigValidation"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/worker", Test: "TestRunLifecycleAndDrainTimeoutLeakGuard"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/enqueue", Test: "TestSpecValidation"},
-		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/enqueue", Test: "TestReasonErrorsImplementJobReason"},
-		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/httpprovider", Test: "TestClientConfigAndDedupeScopeExcludesSecret"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/worker", Test: "TestReasonErrorsImplementJobReason"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/worker", Test: "TestWorkerValidation"},
-		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/recover", Test: "TestApprovalValidation"},
-		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/recover", Test: "TestLoadApprovalSecurityGuards"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/internal/app", Test: "TestMountedPaymentValidationGuards"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/internal/app", Test: "TestConfigRejectsTimeoutBelowWriteReserve"},
 	)
@@ -141,11 +133,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		exact     []string
 	}{
 		{"payments-api", "./services/payments/cmd/api", []string{
-			"example.com/acme-payments/internal/platform/providerhttp",
-			"example.com/acme-payments/services/payments/httpprovider",
 			"example.com/acme-payments/services/payments/worker",
-			"example.com/acme-payments/services/payments/recover",
-			"example.com/acme-payments/services/payments/provider",
 			"example.com/acme-payments/services/payments/events",
 		}, []string{
 			"example.com/acme-payments/internal/platform/jobs",
@@ -154,13 +142,8 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		{"payments-worker", "./services/payments/cmd/worker", []string{
 			"example.com/acme-payments/services/payments/events",
 		}, nil},
-		{"payment-recover", "./services/payments/cmd/payment-recover", []string{
-			"example.com/acme-payments/services/payments/events",
-		}, nil},
 		{"payments-migrate", "./services/payments/cmd/migrate", []string{
-			"example.com/acme-payments/internal/platform/providerhttp",
 			"example.com/acme-payments/internal/platform/web",
-			"example.com/acme-payments/services/payments/httpprovider",
 			"example.com/acme-payments/services/payments/events",
 		}, nil},
 	}
@@ -168,12 +151,12 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		outBin := filepath.Join(binDir, b.name)
 		runInDir(t, dir, "go", "build", "-mod=readonly", "-o", outBin, b.pkg)
 		modules := adoptiontest.Binary(t, outBin)
-		modules.Reject(t, "github.com/nats-io/", "github.com/alicebob/miniredis/")
+		modules.Reject(t, "github.com/nats-io/")
 		if modules.Has("github.com/pressly/goose/v3") != (b.name == "payments-migrate") {
 			t.Fatalf("unexpected Goose dependency in %s", b.name)
 		}
 		deps := adoptiontest.Paths(strings.Fields(runInDir(t, dir, "go", "list", "-mod=readonly", "-deps", b.pkg)))
-		deps.Reject(t, "example.com/backend", "example.com/backend/", "github.com/nats-io/", "github.com/alicebob/miniredis/")
+		deps.Reject(t, "example.com/backend", "example.com/backend/", "github.com/nats-io/")
 		if b.name != "payments-migrate" {
 			deps.Reject(t, "github.com/pressly/goose/v3", "github.com/pressly/goose/v3/")
 		}
@@ -192,19 +175,16 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 	migrateBin := filepath.Join(binDir, "payments-migrate")
 	apiBin := filepath.Join(binDir, "payments-api")
 	workerBin := filepath.Join(binDir, "payments-worker")
-	recoverBin := filepath.Join(binDir, "payment-recover")
 
 	var plan struct {
 		Roles []string `json:"roles"`
-		River *struct {
-			Line   string `json:"line"`
-			Target int    `json:"target"`
-		} `json:"river"`
+		River bool     `json:"river"`
+		Files []string `json:"files"`
 	}
 	planOut := strings.TrimSpace(runInDir(t, serviceDir, migrateBin, "--plan"))
 	if err := json.Unmarshal([]byte(planOut), &plan); err != nil ||
 		!slices.Equal(plan.Roles, []string{"app", "worker"}) ||
-		plan.River == nil || plan.River.Line != "main" || plan.River.Target < 1 {
+		!plan.River || len(plan.Files) != 1 {
 		t.Fatalf("unexpected standalone payments-migrate --plan output: %s (err=%v)", planOut, err)
 	}
 
@@ -215,7 +195,6 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 	}{
 		{"api_missing_flag", apiBin, "configuration_invalid"},
 		{"worker_missing_flag_at_changed_root", workerBin, "worker_config_invalid"},
-		{"recover_missing_flag", recoverBin, "payment_recovery_denied"},
 	} {
 		out, err := runCommandCleanPG(t, productDir, tc.binary)
 		if err == nil || !strings.Contains(out, tc.want) {
@@ -225,17 +204,14 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 
 	cluster := pgtest.StartFrom(t, productDir)
 	cluster.Prepare(t, "payments", "app,worker")
-	cluster.Prepare(t, "provider", "app")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 
 	payAdmin := connectAdmin(t, ctx, cluster.AdminDSN("payments"))
-	provAdmin := connectAdmin(t, ctx, cluster.AdminDSN("provider"))
-	check(t, paymenttest.Provision(ctx, provAdmin))
 
 	migCfg := cluster.Config("payments_migrator")
-	for _, want := range []string{"applied=5", "applied=0"} {
+	for _, want := range []string{"applied=1", "applied=0"} {
 		out, migErr := runCommandCleanPG(t, serviceDir, migrateBin,
 			"DATA_ADDRESS="+migCfg.Address,
 			"DATA_PASSWORD_FILE="+migCfg.PasswordFile,
@@ -245,17 +221,6 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 			t.Fatalf("adopted payments-migrate got %q (err=%v), want %q", strings.TrimSpace(out), migErr, want)
 		}
 	}
-
-	var hasOutbox bool
-	check(t, payAdmin.QueryRow(ctx, "SELECT to_regclass('app.outbox_publication') IS NOT NULL").Scan(&hasOutbox))
-	if hasOutbox {
-		t.Fatal("standalone payments migration unexpectedly created app.outbox_publication")
-	}
-
-	provPool, err := postgres.NewPool(ctx, "provider", cluster.Config("provider_app"))
-	check(t, err)
-	t.Cleanup(provPool.Close)
-	sim := paymenttest.Start(t, provPool)
 
 	tenantID := uuid.NewV7().String()
 	principalID := uuid.NewV7().String()
@@ -325,7 +290,6 @@ Postgres:
 	}
 
 	workerPG := cluster.Config("payments_worker")
-	simCfg := sim.Config()
 	workerCfgFile := filepath.Join(runtimeDir, "worker.yaml")
 	check(t, os.WriteFile(workerCfgFile, []byte(fmt.Sprintf(`Postgres:
   Address: %s
@@ -334,16 +298,8 @@ Postgres:
   PasswordFile: %s
   CAFile: %s
   MaxConns: 4
-Provider:
-  ProviderName: %s
-  BaseURL: %s
-  AccountID: %s
-  APIKeyFile: %s
-  CAFile: %s
-  RequestTimeoutMillis: 3000
-  MaxWorkers: 2
-`, workerPG.Address, workerPG.Database, workerPG.User, workerPG.PasswordFile, workerPG.CAFile,
-		simCfg.ProviderName, simCfg.BaseURL, simCfg.AccountID, simCfg.APIKeyFile, simCfg.CAFile)), 0o600))
+MaxWorkers: 2
+`, workerPG.Address, workerPG.Database, workerPG.User, workerPG.PasswordFile, workerPG.CAFile)), 0o600))
 
 	workerProc := probe.StartProcess(t, probe.ProcessConfig{
 		Dir:       productDir,
@@ -357,59 +313,15 @@ Provider:
 	})
 
 	awaitSQLOrDone(t, ctx, payAdmin, workerProc.Done(), workerProc.Wait, 20*time.Second, 50*time.Millisecond, `SELECT p.status = 'succeeded'
+		AND p.payment_token IS NULL
 		AND EXISTS (SELECT 1 FROM app.payment_facts f WHERE f.payment_id = p.payment_id AND f.outcome = 'succeeded')
 		FROM app.payments p WHERE p.payment_id = $1`, accepted.PaymentID)
 
 	if workerErr := workerProc.Stop(); workerErr != nil {
 		t.Fatalf("adopted payments-worker did not drain cleanly: %v\n%s", workerErr, workerProc.Output())
 	}
-
 	if apiErr := apiProc.Stop(); apiErr != nil {
 		t.Fatalf("adopted payments-api did not drain cleanly: %v\n%s", apiErr, apiProc.Output())
-	}
-
-	approvalFile := filepath.Join(runtimeDir, "approval.json")
-	approvalBytes, err := json.Marshal(map[string]any{
-		"decision_id": uuid.NewV7().String(),
-		"payment_id":  accepted.PaymentID,
-		"action":      "inspect",
-		"actor":       "op-adoption",
-		"reason":      "verify standalone payment-recover with explicit -f",
-	})
-	check(t, err)
-	check(t, os.WriteFile(approvalFile, approvalBytes, 0o600))
-
-	recoverCfgFile := filepath.Join(runtimeDir, "recover.yaml")
-	check(t, os.WriteFile(recoverCfgFile, []byte(fmt.Sprintf(`Postgres:
-  Address: %s
-  Database: %s
-  User: %s
-  PasswordFile: %s
-  CAFile: %s
-  MaxConns: 2
-Operator: op-adoption
-ApprovalFile: %s
-`, workerPG.Address, workerPG.Database, workerPG.User, workerPG.PasswordFile, workerPG.CAFile, approvalFile)), 0o600))
-
-	recoverCmd := exec.CommandContext(t.Context(), recoverBin, "-f", recoverCfgFile)
-	recoverCmd.Dir = productDir
-	recoverCmd.Env = cleanPGEnv(os.Environ())
-	var recoverStdout, recoverStderr bytes.Buffer
-	recoverCmd.Stdout = &recoverStdout
-	recoverCmd.Stderr = &recoverStderr
-	if err := recoverCmd.Run(); err != nil {
-		t.Fatalf("adopted payment-recover -f failed: %v\nstdout: %s\nstderr: %s", err, recoverStdout.String(), recoverStderr.String())
-	}
-	if strings.TrimSpace(recoverStderr.String()) != "" {
-		t.Fatalf("adopted payment-recover wrote unexpected stderr: %q", recoverStderr.String())
-	}
-	var report struct {
-		PaymentID string `json:"payment_id"`
-		Status    string `json:"status"`
-	}
-	check(t, json.Unmarshal(recoverStdout.Bytes(), &report))
-	if report.PaymentID != accepted.PaymentID || report.Status != "succeeded" {
-		t.Fatalf("unexpected payment-recover report: %+v", report)
 	}
 }
 

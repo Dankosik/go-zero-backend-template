@@ -15,12 +15,11 @@ tools:
     [[ "$(go env GOVERSION)" == "go$(awk '$1 == "go" {print $2}' go.mod)" ]] || { echo "Use Go from go.mod" >&2; exit 1; }
     GOBIN="{{ tools_bin }}" go -C dev/tools install -mod=readonly google.golang.org/protobuf/cmd/protoc-gen-go google.golang.org/grpc/cmd/protoc-gen-go-grpc github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen
 
-generate:
-    python3 -IB dev/generate.py generate
+generate *surface:
+    go run ./dev/generate generate {{ surface }}
 
 fmt:
     golangci-lint fmt ./... ./examples/notes/integration/testdata/notes ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe
-    ruff format dev tests
     taplo fmt
     git ls-files --cached --others --exclude-standard -z '*.sh' | xargs -0 shfmt -w -i 2 -ci --
 
@@ -37,8 +36,6 @@ lint-static: lint-docs
     zizmor --offline --persona=pedantic .github/workflows
     git ls-files --cached --others --exclude-standard -z '*.sh' | xargs -0 shellcheck --enable=check-extra-masked-returns,check-set-e-suppressed,deprecate-which,require-double-brackets --
     git ls-files --cached --others --exclude-standard -z '*.sh' | xargs -0 shfmt -d -i 2 -ci --
-    ruff check dev tests
-    ruff format --check dev tests
     taplo check
     taplo fmt --check
     hadolint --failure-threshold style --disable-ignore-pragma build/Dockerfile
@@ -61,32 +58,43 @@ lint-go:
 lint: lint-static lint-go
 
 boundaries:
-    go run ./dev/check_boundaries.go
+    go run ./dev/checkboundaries
 
 check-migrations:
-    python3 -IB dev/check_migrations.py
+    #!/usr/bin/env bash
+    set -euo pipefail
+    in_tx=()
+    no_tx=()
+    while IFS= read -r f; do
+        if rg -q -- '-- \+goose NO TRANSACTION' "$f"; then
+            no_tx+=("$f")
+        else
+            in_tx+=("$f")
+        fi
+    done < <(rg --files -g '*.sql' examples tests/fixtures internal/platform | rg '(^internal/platform/|/migrations/|/0[0-9]{4}_)' | sort)
+    if (( ${#in_tx[@]} > 0 )); then squawk check --include=require-table-schema "${in_tx[@]}"; fi
+    if (( ${#no_tx[@]} > 0 )); then squawk check --include=require-table-schema --no-assume-in-transaction "${no_tx[@]}"; fi
 
 check-gen: boundaries check-migrations
-    python3 -IB dev/generate.py check
-    python3 -IB -m unittest discover -s tests/compatibility
+    go run ./dev/generate check
 
 build-linux:
     GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...
 
 test:
-    GOFLAGS=-race python3 -IB dev/check_no_skip.py -- go test -race -count=1 ./...
+    GOFLAGS=-race go run ./dev/checknoskip -- go test -race -count=1 ./...
 
 test-integration:
     go mod tidy -diff
-    python3 -IB dev/check_no_skip.py -- go test -race -count=1 -p=2 -parallel=1 -tags=integration -timeout=20m ./...
+    go run ./dev/checknoskip -- go test -race -count=1 -p=2 -parallel=1 -tags=integration -timeout=20m ./...
 
 test-integration-shard shard:
     go mod download
     go mod tidy -diff
-    python3 -IB dev/check_no_skip.py --shard "$1" -- go test -race -count=1 -p=2 -tags=integration -timeout=15m
+    go run ./dev/checknoskip --shard "$1" -- go test -race -count=1 -p=2 -tags=integration -timeout=15m
 
 test-keycloak:
-    python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=keycloak -timeout=5m ./tests/authentication/keycloak
+    go run ./dev/checknoskip -- go test -race -count=1 -tags=keycloak -timeout=5m ./tests/authentication/keycloak
 
 audit:
     go tool -modfile=dev/tools/go.mod govulncheck -tags=integration,keycloak ./...

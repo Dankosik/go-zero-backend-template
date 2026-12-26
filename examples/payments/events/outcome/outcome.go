@@ -10,7 +10,6 @@ import (
 
 	"example.com/backend/examples/payments/events/contract"
 	v1 "example.com/backend/examples/payments/events/gen/events/payments/v1"
-	"example.com/backend/examples/payments/provider"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/jobs/enqueue"
@@ -18,16 +17,9 @@ import (
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
-const AccessSQL = "SELECT " + enqueue.InsertAccess + `
-	AND has_column_privilege('app.outbox_publication', 'job_id', 'INSERT')
-	AND has_column_privilege('app.outbox_publication', 'event_id', 'INSERT')
-	AND has_column_privilege('app.outbox_publication', 'binding', 'INSERT')`
+const AccessSQL = "SELECT " + enqueue.InsertAccess
 
 var ErrInvalid = errors.New("payment_outcome_invalid")
-
-func Routes() outbox.Routes {
-	return outbox.Routes{contract.Outcome: contract.Stream}
-}
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := payworker.CheckFactAccess(ctx, pool); err != nil {
@@ -48,29 +40,28 @@ func Encode(o payworker.Outcome) (event.Message, error) {
 	}
 	var status v1.PaymentOutcomeStatus
 	switch o.Status {
-	case provider.StatusSucceeded:
-		if !validProviderEvidence(o.EvidenceSource) || !provider.ValidNameForOutcome(o.ProviderName) ||
-			!strict.CleanBounded(o.ProviderChargeID, provider.MaxProviderChargeIDBytes) || o.DeclineCode != "" {
+	case payworker.StatusSucceeded:
+		if o.DeclineCode != "" {
 			return event.Message{}, ErrInvalid
 		}
 		status = v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_SUCCEEDED
-	case provider.StatusDeclined:
-		if !strict.CleanBounded(o.DeclineCode, provider.MaxDeclineCodeBytes) {
-			return event.Message{}, ErrInvalid
-		}
-		switch {
-		case validProviderEvidence(o.EvidenceSource):
-			if !provider.ValidNameForOutcome(o.ProviderName) || !strict.CleanBounded(o.ProviderChargeID, provider.MaxProviderChargeIDBytes) {
-				return event.Message{}, ErrInvalid
-			}
-		case o.EvidenceSource == payworker.EvidencePreSendRejected || o.EvidenceSource == payworker.EvidenceOperatorAsserted:
-			if o.ProviderName != "" || o.ProviderChargeID != "" {
-				return event.Message{}, ErrInvalid
-			}
-		default:
+	case payworker.StatusDeclined:
+		if !strict.CleanBounded(o.DeclineCode, payworker.MaxDeclineCodeBytes) {
 			return event.Message{}, ErrInvalid
 		}
 		status = v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_DECLINED
+	default:
+		return event.Message{}, ErrInvalid
+	}
+	switch o.EvidenceSource {
+	case payworker.EvidenceProviderDirect, payworker.EvidenceProviderInquiry, payworker.EvidenceOperatorVerified:
+		if !payworker.ValidProviderProof(o.ProviderName, o.ProviderChargeID) {
+			return event.Message{}, ErrInvalid
+		}
+	case payworker.EvidencePreSendRejected, payworker.EvidenceOperatorAsserted:
+		if o.Status != payworker.StatusDeclined || o.ProviderName != "" || o.ProviderChargeID != "" {
+			return event.Message{}, ErrInvalid
+		}
 	default:
 		return event.Message{}, ErrInvalid
 	}
@@ -100,7 +91,6 @@ func NewOnSettledTx() (payworker.OnSettledTx, error) {
 	if err != nil {
 		return nil, err
 	}
-	routes := Routes()
 	return func(ctx context.Context, tx pgx.Tx, o payworker.Outcome) error {
 		msg, err := Encode(o)
 		if err != nil {
@@ -109,13 +99,7 @@ func NewOnSettledTx() (payworker.OnSettledTx, error) {
 		if err := payworker.RecordFactTx(ctx, tx, o); err != nil {
 			return err
 		}
-		_, err = routes.Record(ctx, tx, inserter, msg)
+		_, err = outbox.Record(ctx, tx, inserter, contract.Stream, msg)
 		return err
 	}, nil
-}
-
-func validProviderEvidence(s string) bool {
-	return s == payworker.EvidenceProviderDirect ||
-		s == payworker.EvidenceProviderInquiry ||
-		s == payworker.EvidenceOperatorVerified
 }

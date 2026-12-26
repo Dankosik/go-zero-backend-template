@@ -336,6 +336,24 @@ func TestConsumerDrift(t *testing.T) {
 	if _, err := admin.JS.CreateConsumer(ctx, stream, cfg); err != nil {
 		t.Fatal(err)
 	}
+	customCfg := cfg
+	customCfg.MaxAckPending = 8
+	customCfg.MaxRequestMaxBytes = 256 << 10
+	if _, err := admin.JS.UpdateConsumer(ctx, stream, customCfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sub.Bind(ctx, spec); !errors.Is(err, jetstream.ErrConsumer) {
+		t.Fatalf("default spec accepted custom consumer limits: %v", err)
+	}
+	customSpec := spec
+	customSpec.MaxAckPending = 8
+	customSpec.MaxRequestBytes = 256 << 10
+	if _, err := sub.Bind(ctx, customSpec); err != nil {
+		t.Fatalf("custom spec rejected matching consumer limits: %v", err)
+	}
+	if _, err := admin.JS.UpdateConsumer(ctx, stream, cfg); err != nil {
+		t.Fatal(err)
+	}
 	consumer, err = sub.Bind(ctx, spec)
 	if err != nil {
 		t.Fatal(err)
@@ -497,6 +515,32 @@ func TestDrain(t *testing.T) {
 	}
 	if !pub.Conn.IsClosed() {
 		t.Fatal("Drain returned before close after permission violation")
+	}
+	if err := pub.Drain(ctx); !errors.Is(err, jetstream.ErrDrain) {
+		t.Fatalf("Drain on already-closed connection = %v, want ErrDrain", err)
+	}
+}
+
+func TestOpenReconnectOutlivesStartupDeadline(t *testing.T) {
+	s := broker.Start(t)
+	startup, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	c, err := jetstream.Open(startup, s.Config(broker.Publisher))
+	cancel()
+	if err != nil {
+		t.Fatalf("initial Open failed: %v", err)
+	}
+	defer c.Conn.Close()
+	if c.Conn.Opts.MaxReconnect != -1 || c.Conn.Opts.ReconnectBufSize != -1 || !c.Conn.Opts.SkipHostLookup || c.Conn.NumSubscriptions() != 0 {
+		t.Fatalf("unexpected client options: maxReconnect=%d bufSize=%d skipHostLookup=%v subs=%d",
+			c.Conn.Opts.MaxReconnect, c.Conn.Opts.ReconnectBufSize, c.Conn.Opts.SkipHostLookup, c.Conn.NumSubscriptions())
+	}
+	changes := c.Conn.StatusChanged(nats.RECONNECTING, nats.CONNECTED)
+	defer c.Conn.RemoveStatusListener(changes)
+	s.Restart(t)
+	waitStatus(t, changes, nats.RECONNECTING)
+	waitStatus(t, changes, nats.CONNECTED)
+	if err := c.Conn.FlushTimeout(time.Second); err != nil {
+		t.Fatalf("post-reconnect Flush failed: %v", err)
 	}
 }
 

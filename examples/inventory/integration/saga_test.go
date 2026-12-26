@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -25,29 +26,104 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
 
+	"example.com/backend/examples/inventory"
+	inventoryevents "example.com/backend/examples/inventory/events"
 	"example.com/backend/examples/inventory/events/subscriber"
 	"example.com/backend/examples/inventory/internal/stock"
+	"example.com/backend/examples/payments"
 	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/examples/payments/events/jobregistry"
 	"example.com/backend/examples/payments/events/outcome"
-	"example.com/backend/examples/payments/httpprovider"
-	"example.com/backend/examples/payments/provider"
-	payrecover "example.com/backend/examples/payments/recover"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
-	"example.com/backend/internal/platform/inbox/reconcile"
-	"example.com/backend/internal/platform/inbox/redrive"
 	"example.com/backend/internal/platform/inbox/runner"
 	"example.com/backend/internal/platform/jetstream"
+	"example.com/backend/internal/platform/jobs"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
-	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/broker"
-	"example.com/backend/tests/fixtures/paymenttest"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
 )
+
+type sagaChargeAction struct {
+	dropAfterCommit bool
+	committed       chan struct{}
+	declineCode     string
+	providerName    string
+}
+
+type sagaGateway struct {
+	mu       sync.Mutex
+	actions  map[string]sagaChargeAction
+	settled  map[string]payworker.ChargeResult
+	charges  map[string]int
+	statuses map[string]int
+}
+
+func newSagaGateway() *sagaGateway {
+	return &sagaGateway{
+		actions:  make(map[string]sagaChargeAction),
+		settled:  make(map[string]payworker.ChargeResult),
+		charges:  make(map[string]int),
+		statuses: make(map[string]int),
+	}
+}
+
+func (g *sagaGateway) queue(paymentID string, act sagaChargeAction) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.actions[paymentID] = act
+}
+
+func (g *sagaGateway) counts(paymentID string) (charges, statuses int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.charges[paymentID], g.statuses[paymentID]
+}
+
+func (g *sagaGateway) Charge(_ context.Context, req payworker.ChargeRequest) (payworker.ChargeResult, error) {
+	g.mu.Lock()
+	g.charges[req.PaymentID]++
+	act := g.actions[req.PaymentID]
+	prov := act.providerName
+	if prov == "" {
+		prov = "stubpay"
+	}
+	res := payworker.ChargeResult{
+		Status:           payworker.StatusSucceeded,
+		ProviderName:     prov,
+		ProviderChargeID: "chg_" + req.PaymentID[:8],
+	}
+	if act.declineCode != "" {
+		res.Status = payworker.StatusDeclined
+		res.DeclineCode = act.declineCode
+	}
+	g.settled[req.PaymentID] = res
+	committed := act.committed
+	drop := act.dropAfterCommit
+	g.mu.Unlock()
+
+	if committed != nil {
+		close(committed)
+	}
+	if drop {
+		return payworker.ChargeResult{}, errors.New("connection reset after provider commit")
+	}
+	return res, nil
+}
+
+func (g *sagaGateway) Status(_ context.Context, key string) (payworker.ChargeResult, bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.statuses[key]++
+	if res, ok := g.settled[key]; ok {
+		return res, true, nil
+	}
+	return payworker.ChargeResult{}, false, nil
+}
 
 func startSagaProc(t *testing.T, bin string, args ...string) *probe.Process {
 	t.Helper()
@@ -63,7 +139,7 @@ func stopSagaProc(t *testing.T, p *probe.Process) {
 
 type sagaEnv struct {
 	cluster *pgtest.Cluster
-	sim     *paymenttest.Server
+	gw      *sagaGateway
 	brk     *broker.Server
 
 	invAdmin *pgx.Conn
@@ -78,13 +154,10 @@ type sagaEnv struct {
 
 	invStore    stock.Store
 	payInserter *river.Client[pgx.Tx]
+	onSettled   payworker.OnSettledTx
 
-	payWorkerBin    string
-	payRelayBin     string
-	payRecoverBin   string
-	invSubBin       string
-	invRedriveBin   string
-	invReconcileBin string
+	payRelayBin string
+	invSubBin   string
 
 	tenant        uuid.UUID
 	buyer         stock.Actor
@@ -99,20 +172,19 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "inventory", "app,worker")
 	cluster.Prepare(t, "payments", "app,worker")
-	cluster.Prepare(t, "provider", "app")
 
 	if _, err := migrate.Run(ctx, migrate.Options{
-		Owner: "inventory", Roles: []string{"app", "worker"},
-		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../events",
+		Owner:  "inventory",
+		Roles:  []string{"app", "worker"},
+		Base:   inventory.Migrations(),
+		Extra:  []migrate.Input{{FS: inventoryevents.MigrationsFS, VerifySQL: inventoryevents.VerifySQL}},
 		Config: cluster.Config("inventory_migrator"),
 	}); err != nil {
 		t.Fatalf("migrate inventory events: %v", err)
 	}
-	if _, err := migrate.Run(ctx, migrate.Options{
-		Owner: "payments", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
-		Dir: "../../payments/migrations", VerifyFile: "../../payments/verify.sql", Extension: "../../payments/events",
-		Config: cluster.Config("payments_migrator"),
-	}); err != nil {
+	migrationOpts := payments.MigrationOptions()
+	migrationOpts.Config = cluster.Config("payments_migrator")
+	if _, err := migrate.Run(ctx, migrationOpts); err != nil {
 		t.Fatalf("migrate payments events: %v", err)
 	}
 
@@ -134,18 +206,6 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 		defer stop()
 		_ = payAdmin.Close(cleanCtx)
 	})
-	provAdmin, err := pgx.Connect(ctx, cluster.AdminDSN("provider"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		cleanCtx, stop := cleanupContext(t)
-		defer stop()
-		_ = provAdmin.Close(cleanCtx)
-	})
-	if err := paymenttest.Provision(ctx, provAdmin); err != nil {
-		t.Fatal(err)
-	}
 
 	crossPayToInv := cluster.Config("payments_worker")
 	crossPayToInv.Database = "inventory"
@@ -180,11 +240,6 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(payWorkerPool.Close)
-	provPool, err := postgres.NewPool(ctx, "provider", cluster.Config("provider_app"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(provPool.Close)
 
 	invStore := stock.Store{DB: invAppPool, Authorize: allowAuthorizer}
 	if err := invStore.CheckStartup(ctx); err != nil {
@@ -214,16 +269,17 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 	if _, err := invAppPool.Exec(ctx, "SELECT 1 FROM app.inbox LIMIT 0"); err == nil {
 		t.Fatal("inventory_app unexpectedly read app.inbox")
 	}
-	if _, err := payAppPool.Exec(ctx, "SELECT 1 FROM app.outbox_publication LIMIT 0"); err == nil {
-		t.Fatal("payments_app unexpectedly read app.outbox_publication")
-	}
 
 	payInserter, err := jobenqueue.NewInserter()
 	if err != nil {
 		t.Fatal(err)
 	}
+	onSettled, err := outcome.NewOnSettledTx()
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	sim := paymenttest.Start(t, provPool)
+	gw := newSagaGateway()
 	brk := broker.StartPayments(t)
 
 	binDir := t.TempDir()
@@ -231,12 +287,8 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 		out string
 		pkg string
 	}{
-		{filepath.Join(binDir, "payments-worker"), "../../payments/events/cmd/worker"},
 		{filepath.Join(binDir, "payments-relay"), "../../payments/events/cmd/relay"},
-		{filepath.Join(binDir, "payment-recover"), "../../payments/events/cmd/payment-recover"},
 		{filepath.Join(binDir, "inventory-subscriber"), "../events/cmd/subscriber"},
-		{filepath.Join(binDir, "inventory-inbox-redrive"), "../events/cmd/inbox-redrive"},
-		{filepath.Join(binDir, "inventory-inbox-reconcile"), "../events/cmd/inbox-reconcile"},
 	}
 	for _, b := range bins {
 		cmd := exec.CommandContext(ctx, "go", "build", "-o", b.out, b.pkg)
@@ -250,29 +302,51 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 	tenant := uuid.NewV7()
 
 	return &sagaEnv{
-		cluster:         cluster,
-		sim:             sim,
-		brk:             brk,
-		invAdmin:        invAdmin,
-		payAdmin:        payAdmin,
-		payRO:           payRO,
-		invRO:           invRO,
-		invAppPool:      invAppPool,
-		invWorkerPool:   invWorkerPool,
-		payAppPool:      payAppPool,
-		payWorkerPool:   payWorkerPool,
-		invStore:        invStore,
-		payInserter:     payInserter,
-		payWorkerBin:    bins[0].out,
-		payRelayBin:     bins[1].out,
-		payRecoverBin:   bins[2].out,
-		invSubBin:       bins[3].out,
-		invRedriveBin:   bins[4].out,
-		invReconcileBin: bins[5].out,
-		tenant:          tenant,
-		buyer:           stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()},
-		sagaPrincipal:   subscriber.ServicePrincipal(subscriber.LogicalConsumer),
+		cluster:       cluster,
+		gw:            gw,
+		brk:           brk,
+		invAdmin:      invAdmin,
+		payAdmin:      payAdmin,
+		payRO:         payRO,
+		invRO:         invRO,
+		invAppPool:    invAppPool,
+		invWorkerPool: invWorkerPool,
+		payAppPool:    payAppPool,
+		payWorkerPool: payWorkerPool,
+		invStore:      invStore,
+		payInserter:   payInserter,
+		onSettled:     onSettled,
+		payRelayBin:   bins[0].out,
+		invSubBin:     bins[1].out,
+		tenant:        tenant,
+		buyer:         stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()},
+		sagaPrincipal: subscriber.ServicePrincipal(subscriber.LogicalConsumer),
 	}
+}
+
+func (e *sagaEnv) startPaymentsWorker(t *testing.T, parent context.Context) func() {
+	t.Helper()
+	runCtx, cancel := context.WithCancel(parent)
+	done := make(chan error, 1)
+	go func() {
+		r := jobregistry.PaymentWorker(2, &payworker.Worker{
+			Pool:        e.payWorkerPool,
+			Gateway:     e.gw,
+			OnSettledTx: e.onSettled,
+		})
+		done <- jobs.Run(runCtx, e.payWorkerPool, r)
+	}()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("in-process payments worker error: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
 }
 
 func (e *sagaEnv) startPaymentTx(ctx context.Context, spec payenqueue.Spec) (string, error) {
@@ -304,15 +378,6 @@ func writeJSONConfig(t *testing.T, name string, v any) string {
 	return path
 }
 
-func (e *sagaEnv) paymentsWorkerConfig(t *testing.T, provCfg httpprovider.Config) string {
-	t.Helper()
-	return writeJSONConfig(t, "payments-worker.yaml", map[string]any{
-		"Postgres":                 e.cluster.Config("payments_worker"),
-		"Provider":                 provCfg,
-		"DispatchSettleWaitMillis": 10,
-	})
-}
-
 func (e *sagaEnv) paymentsRelayConfig(t *testing.T) string {
 	t.Helper()
 	return writeJSONConfig(t, "payments-relay.yaml", map[string]any{
@@ -330,40 +395,6 @@ func (e *sagaEnv) inventorySubscriberConfig(t *testing.T) string {
 		"Durable":         subscriber.DefaultDurable,
 		"Generation":      "g1",
 	})
-}
-
-func (e *sagaEnv) reconcileConfig(t *testing.T, consumer, generation string) string {
-	t.Helper()
-	return writeJSONConfig(t, "reconcile.json", map[string]any{
-		"Postgres":        e.cluster.Config("inventory_worker"),
-		"JetStream":       e.brk.Config(broker.Recovery),
-		"LogicalConsumer": consumer,
-		"Durable":         subscriber.DefaultDurable,
-		"Generation":      generation,
-	})
-}
-
-func (e *sagaEnv) runPaymentRecover(t *testing.T, ctx context.Context, approval payrecover.Approval) payrecover.Report {
-	t.Helper()
-	appPath := writeJSONConfig(t, "approval.json", approval)
-	cfgPath := writeJSONConfig(t, "recover.json", map[string]any{
-		"Postgres":                 e.cluster.Config("payments_worker"),
-		"Operator":                 approval.Actor,
-		"ApprovalFile":             appPath,
-		"Provider":                 e.sim.Config(),
-		"OperatorProvider":         e.sim.OperatorConfig(),
-		"DispatchSettleWaitMillis": 10,
-	})
-	cmd := exec.CommandContext(ctx, e.payRecoverBin, "-f", cfgPath)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("payment-recover (%s) failed: %v\n%s", approval.Action, err, out)
-	}
-	var rep payrecover.Report
-	if err := json.Unmarshal(out, &rep); err != nil {
-		t.Fatalf("parse payment-recover report: %v\n%s", err, out)
-	}
-	return rep
 }
 
 func (e *sagaEnv) seedStock(t *testing.T, ctx context.Context, tenant uuid.UUID, sku string, qty int64) {
@@ -506,26 +537,14 @@ func (e *sagaEnv) assertPaymentRows(t *testing.T, ctx context.Context, paymentID
 	if err := e.payAdmin.QueryRow(ctx, `SELECT
 		(SELECT status FROM app.payments WHERE payment_id = $1),
 		(SELECT count(*) FROM app.payment_facts WHERE payment_id = $1),
-		(SELECT count(*) FROM app.outbox_publication op
-		 JOIN app.payments p ON p.outcome_event_id = op.event_id
-		 WHERE p.payment_id = $1)`, paymentID).Scan(&gotStatus, &facts, &outboxCnt); err != nil {
+		(SELECT count(*) FROM app.river_job j
+		 JOIN app.payments p ON p.outcome_event_id::text = j.args->>'event_id'
+		 WHERE j.queue = 'publish' AND j.kind = 'publish_event_v1' AND p.payment_id = $1)`, paymentID).Scan(&gotStatus, &facts, &outboxCnt); err != nil {
 		t.Fatal(err)
 	}
 	if gotStatus != wantStatus || facts != wantFacts || outboxCnt != wantOutbox {
 		t.Fatalf("payment %s state=%s (want %s), facts=%d (want %d), outbox=%d (want %d)",
 			paymentID, gotStatus, wantStatus, facts, wantFacts, outboxCnt, wantOutbox)
-	}
-}
-
-func (e *sagaEnv) assertSimulatorExact(t *testing.T, ctx context.Context, resID uuid.UUID, wantCommands, wantInquiries, wantDebits int) {
-	t.Helper()
-	commands, inquiries, debits, err := e.sim.CountsForReservation(ctx, resID.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if commands != wantCommands || inquiries != wantInquiries || debits != wantDebits {
-		t.Fatalf("simulator for %s: commands=%d (want %d), inquiries=%d (want %d), debits=%d (want %d)",
-			resID, commands, wantCommands, inquiries, wantInquiries, debits, wantDebits)
 	}
 }
 
@@ -586,7 +605,7 @@ func (e *sagaEnv) publishMissedRelease(t *testing.T, ctx context.Context, sku st
 	eventID := uuid.NewV7()
 	msg, err := outcome.Encode(payworker.Outcome{
 		EventID: eventID.String(), TenantID: e.tenant.String(), PaymentID: p1,
-		ReservationID: r1.ID.String(), OrderID: r1.OrderID.String(), Status: provider.StatusDeclined,
+		ReservationID: r1.ID.String(), OrderID: r1.OrderID.String(), Status: payworker.StatusDeclined,
 		DeclineCode: "expired_before_dispatch", EvidenceSource: payworker.EvidencePreSendRejected,
 		DecidedAt: time.Now().UTC(),
 	})
@@ -605,56 +624,6 @@ func (e *sagaEnv) publishMissedRelease(t *testing.T, ctx context.Context, sku st
 		t.Fatal(err)
 	}
 	return r1, p1, eventID, ack.Sequence
-}
-
-func (e *sagaEnv) captureMissedRelease(t *testing.T, ctx context.Context, cfg, consumer, generation string, eventID uuid.UUID, sequence uint64, flags ...string) string {
-	t.Helper()
-	args := append([]string{"-f", cfg, "-window", "0s"}, flags...)
-	recOut, err := exec.CommandContext(ctx, e.invReconcileBin, args...).CombinedOutput()
-	if err != nil {
-		t.Fatalf("inventory-inbox-reconcile failed: %v\n%s", err, recOut)
-	}
-	var recRep reconcile.Report
-	if err := json.Unmarshal(recOut, &recRep); err != nil {
-		t.Fatalf("parse reconcile report: %v\n%s", err, recOut)
-	}
-	if recRep.Captured != 1 || recRep.OpenRanges != 0 || recRep.Generation != generation {
-		t.Fatalf("expected reconcile to capture exactly 1 missed release seq=%d with 0 open ranges, report=%+v", sequence, recRep)
-	}
-	var caseID string
-	if err := e.invAdmin.QueryRow(ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
-		WHERE event_id = $1 AND failure_code = 'missing' AND logical_consumer = $2
-		AND stream_generation = $3 AND stream_sequence = $4`, eventID, consumer, generation, sequence).Scan(&caseID); err != nil {
-		t.Fatalf("missing quarantined case for %s: %v", eventID, err)
-	}
-	return caseID
-}
-
-func (e *sagaEnv) runRedrive(t *testing.T, ctx context.Context, consumer, caseID string) ([]byte, error) {
-	t.Helper()
-	redriveCfgPath := writeJSONConfig(t, "redrive.json", map[string]any{
-		"Postgres": e.cluster.Config("inventory_worker"),
-		"Approval": redrive.Approval{
-			ID: uuid.NewV7().String(), Actor: "ops-inv", Consumer: consumer,
-			CaseID: caseID, Action: redrive.ActionRedrive, Reason: "redrive captured missed release", Budget: 1,
-		},
-	})
-	return exec.CommandContext(ctx, e.invRedriveBin, "-f", redriveCfgPath).CombinedOutput()
-}
-
-func (e *sagaEnv) redriveRelease(t *testing.T, ctx context.Context, consumer, caseID string) {
-	t.Helper()
-	redriveOut, err := e.runRedrive(t, ctx, consumer, caseID)
-	if err != nil {
-		t.Fatalf("inventory-inbox-redrive failed: %v\n%s", err, redriveOut)
-	}
-	var redriveRep redrive.Report
-	if err := json.Unmarshal(redriveOut, &redriveRep); err != nil {
-		t.Fatalf("parse redrive report: %v\n%s", err, redriveOut)
-	}
-	if redriveRep.State != redrive.StateResolvedRedriven || redriveRep.Starts != 1 || redriveRep.CaseID != caseID {
-		t.Fatalf("unexpected redrive report: %+v", redriveRep)
-	}
 }
 
 type deliveryBetweenReads struct {
@@ -676,12 +645,9 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 	t.Run("reservation_request_identity_and_diagnostic_readers_are_least_privilege", e.testLeastPrivilegeDiagnosticReaders)
 	t.Run("success_with_lost_charge_reply", e.testSuccessWithLostChargeReply)
 	t.Run("stop_after_release_commit_before_ack", e.testStopAfterReleaseCommitBeforeAck)
-	t.Run("uncertainty_outlives_pay_by_and_operator_continues", e.testUncertaintyOutlivesPayBy)
 	t.Run("stale_r1_outcome_after_r2_takes_unit", e.testStaleR1OutcomeAfterR2TakesUnit)
 	t.Run("delivery_commits_during_match", e.testDeliveryCommitsDuringMatch)
-	t.Run("inbox_rejects_padded_registration", e.testInboxRejectsPaddedRegistration)
-	t.Run("inbox_reconcile_and_redrive_complete_missed_release", e.testInboxReconcileAndRedriveMissedRelease)
-	t.Run("inbox_reconcile_and_redrive_historical_consumer", e.testInboxReconcileAndRedriveHistoricalConsumer)
+	t.Run("inbox_quarantine_redrive_completes_missed_release", e.testInboxQuarantineRedriveMissedRelease)
 	e.testSubscriberStartupConnectionCleanup(t)
 }
 
@@ -709,7 +675,6 @@ func (e *sagaEnv) testLeastPrivilegeDiagnosticReaders(t *testing.T) {
 		"SELECT payment_token FROM app.payments",
 		"SELECT args FROM app.river_job",
 		"SELECT errors FROM app.river_job",
-		"SELECT reason FROM app.payment_recovery",
 		"UPDATE app.payments SET status = 'declined'",
 	)
 	assertDenied(e.invRO,
@@ -737,45 +702,27 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 
 	const token = "tok_synth_secret_s1"
 	p1 := uuid.NewV7().String()
+	provName := strings.Repeat("x", 64)
 	committed := make(chan struct{})
-	e.sim.QueueCharge(p1, paymenttest.ChargeAction{DropAfterCommit: true, Committed: committed})
+	e.gw.queue(p1, sagaChargeAction{dropAfterCommit: true, committed: committed, providerName: provName})
 	e.startPayment(t, ctx, e.buyer, r1, p1, 2500, token, time.Now().UTC().Add(5*time.Minute))
 
-	providerCfg := e.sim.Config()
-	providerCfg.ProviderName = strings.Repeat("x", 65)
-	startup, stop := context.WithTimeout(ctx, 5*time.Second)
-	out, err := exec.CommandContext(startup, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, providerCfg)).CombinedOutput()
-	stop()
-	e.assertSimulatorExact(t, ctx, r1.ID, 0, 0, 0)
-	e.assertPaymentRows(t, ctx, p1, "pending", 0, 0)
-	if err == nil || !strings.Contains(string(out), jobenqueue.ErrConfig.Error()) {
-		t.Fatalf("65-byte provider name startup got err=%v out=%q", err, out)
-	}
-
-	providerCfg.ProviderName = strings.Repeat("x", 64)
-	workerCfg := e.paymentsWorkerConfig(t, providerCfg)
 	beforeDelivered := e.consumerDelivered(t, ctx)
-	w1 := startSagaProc(t, e.payWorkerBin, "-f", workerCfg)
+	stopW1 := e.startPaymentsWorker(t, ctx)
 	select {
 	case <-committed:
 	case <-time.After(10 * time.Second):
-		t.Fatal("simulator charge did not commit")
+		t.Fatal("gateway charge did not commit")
 	}
-	e.waitCond(t, e.payAdmin, "SELECT status = 'uncertain' FROM app.payments WHERE payment_id = $1", p1)
-	stopSagaProc(t, w1)
+	e.waitCond(t, e.payAdmin, `SELECT p.status = 'uncertain' AND j.attempt = 1 AND j.state IN ('retryable', 'available')
+		FROM app.payments p JOIN app.river_job j ON j.queue = 'payments' AND j.args->>'payment_id' = p.payment_id::text
+		WHERE p.payment_id = $1`, p1)
+	stopW1()
 
-	var (
-		jobState   string
-		jobAttempt int
-	)
-	if err := e.payAdmin.QueryRow(ctx, `SELECT state::text, attempt FROM app.river_job
-		WHERE queue = 'payments' AND args->>'payment_id' = $1`, p1).Scan(&jobState, &jobAttempt); err != nil {
-		t.Fatal(err)
+	charges, statuses := e.gw.counts(p1)
+	if charges != 1 || statuses != 0 {
+		t.Fatalf("after lost reply: charges=%d statuses=%d, want 1/0", charges, statuses)
 	}
-	if jobAttempt != 1 || (jobState != "retryable" && jobState != "available") {
-		t.Fatalf("expected attempt 1 scheduled for automatic retry, got state=%q attempt=%d", jobState, jobAttempt)
-	}
-	e.assertSimulatorExact(t, ctx, r1.ID, 1, 0, 1)
 	e.assertPaymentRows(t, ctx, p1, "uncertain", 0, 0)
 	e.assertNoDecision(t, ctx, e.tenant, r1.ID)
 	e.assertStock(t, ctx, e.tenant, sku, 1, 0)
@@ -786,19 +733,26 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 		FROM diagnostics.payments_saga p WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3`,
 		e.tenant, r1.ID, orderID, p1, token)
 
-	w2 := startSagaProc(t, e.payWorkerBin, "-f", workerCfg)
+	if _, err := e.payAdmin.Exec(ctx, `UPDATE app.river_job SET state = 'available', scheduled_at = now()
+		WHERE queue = 'payments' AND args->>'payment_id' = $1`, p1); err != nil {
+		t.Fatal(err)
+	}
+	stopW2 := e.startPaymentsWorker(t, ctx)
 	relay := startSagaProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
 	sub := startSagaProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 
 	e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", e.tenant, r1.ID)
 	e.waitCond(t, e.payRO, "SELECT outbox_job_state = 'completed' FROM diagnostics.payments_saga WHERE payment_id = $1", p1)
 	e.waitConsumerIdle(t, ctx, beforeDelivered+1)
-	stopSagaProc(t, w2)
+	stopW2()
 	stopSagaProc(t, relay)
 	stopSagaProc(t, sub)
 
 	eventID := e.paymentOutcomeEventID(t, ctx, p1)
-	e.assertSimulatorExact(t, ctx, r1.ID, 1, 1, 1)
+	charges, statuses = e.gw.counts(p1)
+	if charges != 1 || statuses != 1 {
+		t.Fatalf("after inquiry settlement: charges=%d statuses=%d, want 1/1 (inquiry-before-retry)", charges, statuses)
+	}
 	e.assertPaymentRows(t, ctx, p1, "succeeded", 1, 1)
 	e.assertDecision(t, ctx, e.tenant, r1.ID, stock.OutcomeConfirmed, stock.ReasonPaymentSettled, eventID, "payment:"+p1+":"+eventID.String())
 	e.assertStock(t, ctx, e.tenant, sku, 1, 0)
@@ -818,11 +772,12 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 		WHERE r.tenant_id = $1 AND r.reservation_id = $2 AND r.order_id = $3`,
 		e.tenant, r1.ID, orderID, eventID, seq)
 
-	if _, err := e.payAdmin.Exec(ctx, `DELETE FROM app.river_job WHERE state = 'completed' AND id = (
-		SELECT job_id FROM app.outbox_publication WHERE event_id = $1)`, eventID); err != nil {
+	if _, err := e.payAdmin.Exec(ctx, `DELETE FROM app.river_job
+		WHERE state = 'completed' AND queue = 'publish' AND kind = 'publish_event_v1'
+		AND args->>'event_id' = $1`, eventID.String()); err != nil {
 		t.Fatal(err)
 	}
-	assertSignal(t, e.payRO, `SELECT fact_outcome = 'succeeded' AND outbox_job_id IS NOT NULL
+	assertSignal(t, e.payRO, `SELECT fact_outcome = 'succeeded' AND outbox_job_id IS NULL
 		AND outbox_job_state IS NULL AND outbox_stream IS NULL AND outbox_sequence IS NULL
 		FROM diagnostics.payments_saga WHERE fact_event_id = $1`, eventID)
 
@@ -842,7 +797,7 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 		p1, token).Scan(&tokenCleared, &factOutcome, &factEvidence, &factProvider, &jobContainsTok); err != nil {
 		t.Fatal(err)
 	}
-	if factProvider != providerCfg.ProviderName || !tokenCleared || factOutcome != "succeeded" || factEvidence != payworker.EvidenceProviderInquiry || jobContainsTok {
+	if factProvider != provName || !tokenCleared || factOutcome != "succeeded" || factEvidence != payworker.EvidenceProviderInquiry || jobContainsTok {
 		t.Fatalf("unexpected payment artifact state: provider=%q tokenCleared=%v fact=(%s,%s) jobLeak=%v",
 			factProvider, tokenCleared, factOutcome, factEvidence, jobContainsTok)
 	}
@@ -878,17 +833,17 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 	for i, out := range []payworker.Outcome{
 		{
 			TenantID: e.tenant.String(), PaymentID: p1, ReservationID: r1.ID.String(), OrderID: orderID.String(),
-			Status: provider.StatusDeclined, ProviderName: "simpay", ProviderChargeID: "chg_late_decline_confirmed",
+			Status: payworker.StatusDeclined, ProviderName: "stubpay", ProviderChargeID: "chg_late_decline_confirmed",
 			DeclineCode: "reversed", EvidenceSource: payworker.EvidenceProviderInquiry, DecidedAt: time.Now().UTC(),
 		},
 		{
 			TenantID: e.tenant.String(), PaymentID: p1, ReservationID: r1.ID.String(), OrderID: uuid.NewV7().String(),
-			Status: provider.StatusSucceeded, ProviderName: "simpay", ProviderChargeID: "chg_wrong_order",
+			Status: payworker.StatusSucceeded, ProviderName: "stubpay", ProviderChargeID: "chg_wrong_order",
 			EvidenceSource: payworker.EvidenceProviderInquiry, DecidedAt: time.Now().UTC(),
 		},
 		{
 			TenantID: e.tenant.String(), PaymentID: p1, ReservationID: uuid.NewV7().String(), OrderID: orderID.String(),
-			Status: provider.StatusDeclined, ProviderName: "simpay", ProviderChargeID: "chg_unknown_res",
+			Status: payworker.StatusDeclined, ProviderName: "stubpay", ProviderChargeID: "chg_unknown_res",
 			DeclineCode: "card_declined", EvidenceSource: payworker.EvidenceProviderInquiry, DecidedAt: time.Now().UTC(),
 		},
 	} {
@@ -925,17 +880,17 @@ func (e *sagaEnv) testStopAfterReleaseCommitBeforeAck(t *testing.T) {
 	r1 := e.reserveSKU(t, ctx, e.buyer, sku)
 	orderID := r1.OrderID
 	p1 := uuid.NewV7().String()
-	e.sim.QueueCharge(p1, paymenttest.ChargeAction{DeclineCode: "card_declined"})
+	e.gw.queue(p1, sagaChargeAction{declineCode: "card_declined"})
 	e.startPayment(t, ctx, e.buyer, r1, p1, 1800, "tok_synth_ok", time.Now().UTC().Add(5*time.Minute))
 
-	w := startSagaProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
+	stopW := e.startPaymentsWorker(t, ctx)
 	relay := startSagaProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
 	e.waitCond(t, e.payAdmin, `SELECT EXISTS (
 		SELECT FROM app.river_job j
 		JOIN app.payments p ON p.outcome_event_id::text = j.args->>'event_id'
 		WHERE p.payment_id = $1 AND j.queue = 'publish' AND j.state = 'completed'
 	)`, p1)
-	stopSagaProc(t, w)
+	stopW()
 	stopSagaProc(t, relay)
 
 	eventID := e.paymentOutcomeEventID(t, ctx, p1)
@@ -1029,153 +984,20 @@ func (e *sagaEnv) testStopAfterReleaseCommitBeforeAck(t *testing.T) {
 	e.assertStock(t, ctx, e.tenant, sku, 1, 1)
 }
 
-func (e *sagaEnv) testUncertaintyOutlivesPayBy(t *testing.T) {
-	ctx := t.Context()
-	sku := "SAGA-UNCERTAIN-DEADLINE-1"
-	r1 := e.reserveSKU(t, ctx, e.buyer, sku)
-	orderID := r1.OrderID
-	p1 := uuid.NewV7().String()
-	e.sim.QueueCharge(p1, paymenttest.ChargeAction{DropAfterCommit: true})
-	e.sim.QueueInquiry(p1, paymenttest.InquiryAction{Status: 503, ErrorCode: "gateway_down"})
-	e.startPayment(t, ctx, e.buyer, r1, p1, 4200, "tok_synth_ok", time.Now().UTC().Add(5*time.Minute))
-	if _, err := e.payAdmin.Exec(ctx, "UPDATE app.river_job SET max_attempts = 2 WHERE queue = 'payments' AND args->>'payment_id' = $1", p1); err != nil {
-		t.Fatal(err)
-	}
-
-	w1 := startSagaProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
-	e.waitCond(t, e.payAdmin, "SELECT status = 'uncertain' FROM app.payments WHERE payment_id = $1", p1)
-	stopSagaProc(t, w1)
-	e.assertSimulatorExact(t, ctx, r1.ID, 1, 0, 1)
-
-	if _, err := e.payAdmin.Exec(ctx, "UPDATE app.payments SET pay_by = now() - interval '1 second' WHERE payment_id = $1", p1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.payAdmin.Exec(ctx, "UPDATE app.river_job SET state = 'available', scheduled_at = now() WHERE queue = 'payments' AND args->>'payment_id' = $1", p1); err != nil {
-		t.Fatal(err)
-	}
-
-	w2 := startSagaProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
-	relayOpen := startSagaProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
-	subOpen := startSagaProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
-	e.waitCond(t, e.payAdmin, `SELECT EXISTS (
-		SELECT FROM app.payments p
-		JOIN app.river_job j ON j.queue = 'payments' AND j.args->>'payment_id' = p.payment_id::text
-		WHERE p.payment_id = $1 AND p.status = 'needs_reconciliation' AND j.state = 'cancelled' AND j.attempt = 2
-	)`, p1)
-	stopSagaProc(t, w2)
-	stopSagaProc(t, relayOpen)
-	stopSagaProc(t, subOpen)
-
-	e.assertSimulatorExact(t, ctx, r1.ID, 1, 1, 1)
-	e.assertPaymentRows(t, ctx, p1, "needs_reconciliation", 0, 0)
-	e.assertNoDecision(t, ctx, e.tenant, r1.ID)
-	e.assertStock(t, ctx, e.tenant, sku, 1, 0)
-
-	inspected := e.runPaymentRecover(t, ctx, payrecover.Approval{
-		ID: uuid.NewV7().String(), PaymentID: p1, Action: payrecover.ActionInspect,
-		Actor: "ops-saga", Reason: "inspect overdue uncertain payment",
-	})
-	if inspected.Status != "needs_reconciliation" || !inspected.HadUncertain || inspected.WithinPayWindow ||
-		inspected.ReservationID != r1.ID.String() || inspected.OrderID != orderID.String() || inspected.LastErrorCode == "" {
-		t.Fatalf("unexpected inspect report: %+v", inspected)
-	}
-	assertSignal(t, e.payRO, `SELECT payment_id = $4 AND status = $5 AND dispatch_count = $6 AND inquiry_count = $7
-		AND uncertain_since IS NOT DISTINCT FROM $8 AND payment_job_state = $9
-		FROM diagnostics.payments_saga WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3`,
-		e.tenant, r1.ID, orderID, p1, inspected.Status, inspected.DispatchCount, inspected.InquiryCount, inspected.UncertainSince, inspected.JobState)
-
-	charges, err := e.sim.ChargesForReference(ctx, p1)
-	if err != nil || len(charges) != 1 || charges[0].Status != "succeeded" {
-		t.Fatalf("unexpected simulator charges: %+v err=%v", charges, err)
-	}
-	confirmed := e.runPaymentRecover(t, ctx, payrecover.Approval{
-		ID: uuid.NewV7().String(), PaymentID: p1, Action: payrecover.ActionConfirmSucceeded,
-		Actor: "ops-saga", Reason: "provider verified settled charge", EvidenceRef: "inc-saga-01",
-		ExpectedStatus: inspected.Status, ExpectedDispatchCount: inspected.DispatchCount, ExpectedInquiryCount: inspected.InquiryCount,
-		ExpectedJobState: inspected.JobState, ExpectedJobAttempt: inspected.JobAttempt,
-		ProviderName: "simpay", ProviderChargeID: charges[0].ID, RequireProviderCheck: true,
-	})
-	if confirmed.Status != "succeeded" || confirmed.OutcomeEventID == "" {
-		t.Fatalf("unexpected confirm_succeeded report: %+v", confirmed)
-	}
-	assertSignal(t, e.payRO, `SELECT p.fact_outcome = 'succeeded' AND p.fact_event_id = $4 AND p.outcome_event_id = $4
-		AND p.outbox_job_state = 'available' AND p.outbox_sequence IS NULL AND b.job_state = 'available'
-		FROM diagnostics.payments_saga p JOIN diagnostics.outbox_payments b
-		  ON b.event_id = p.fact_event_id AND b.job_id = p.outbox_job_id
-		WHERE p.tenant_id = $1 AND p.reservation_id = $2 AND p.order_id = $3`,
-		e.tenant, r1.ID, orderID, confirmed.OutcomeEventID)
-
-	beforeConfirmedDelivered := e.consumerDelivered(t, ctx)
-	relay := startSagaProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
-	sub := startSagaProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
-	e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", e.tenant, r1.ID)
-	e.waitConsumerIdle(t, ctx, beforeConfirmedDelivered+1)
-	stopSagaProc(t, relay)
-	stopSagaProc(t, sub)
-
-	eventID := uuid.MustParse(confirmed.OutcomeEventID)
-	e.assertSimulatorExact(t, ctx, r1.ID, 1, 2, 1)
-	e.assertPaymentRows(t, ctx, p1, "succeeded", 1, 1)
-	e.assertInboxRow(t, ctx, eventID, r1.ID)
-	e.assertDecision(t, ctx, e.tenant, r1.ID, stock.OutcomeConfirmed, stock.ReasonPaymentSettled, eventID, "payment:"+p1+":"+eventID.String())
-	e.assertStock(t, ctx, e.tenant, sku, 1, 0)
-
-	skuDecline := "SAGA-UNCERTAIN-OP-DECLINE-1"
-	rDec := e.reserveSKU(t, ctx, e.buyer, skuDecline)
-	pDec := uuid.NewV7().String()
-	e.sim.QueueCharge(pDec, paymenttest.ChargeAction{DeclineCode: "fraud_suspected", DropAfterCommit: true})
-	e.startPayment(t, ctx, e.buyer, rDec, pDec, 3100, "tok_synth_ok", time.Now().UTC().Add(5*time.Minute))
-	noLookupCfg := e.sim.Config()
-	noLookupCfg.DisableLookupByRef = true
-	wDec := startSagaProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, noLookupCfg))
-	e.waitCond(t, e.payAdmin, "SELECT status = 'needs_reconciliation' FROM app.payments WHERE payment_id = $1", pDec)
-	stopSagaProc(t, wDec)
-	e.assertNoDecision(t, ctx, e.tenant, rDec.ID)
-	e.assertStock(t, ctx, e.tenant, skuDecline, 1, 0)
-
-	decInspected := e.runPaymentRecover(t, ctx, payrecover.Approval{
-		ID: uuid.NewV7().String(), PaymentID: pDec, Action: payrecover.ActionInspect,
-		Actor: "ops-saga", Reason: "inspect declined uncertain payment",
-	})
-	decCharges, err := e.sim.ChargesForReference(ctx, pDec)
-	if err != nil || len(decCharges) != 1 || decCharges[0].Status != "declined" {
-		t.Fatalf("unexpected declined simulator charges: %+v err=%v", decCharges, err)
-	}
-	decRep := e.runPaymentRecover(t, ctx, payrecover.Approval{
-		ID: uuid.NewV7().String(), PaymentID: pDec, Action: payrecover.ActionConfirmDeclined,
-		Actor: "ops-saga", Reason: "provider verified terminal decline", EvidenceRef: "inc-saga-02",
-		ExpectedStatus: decInspected.Status, ExpectedDispatchCount: decInspected.DispatchCount, ExpectedInquiryCount: decInspected.InquiryCount,
-		ExpectedJobState: decInspected.JobState, ExpectedJobAttempt: decInspected.JobAttempt,
-		ProviderName: "simpay", ProviderChargeID: decCharges[0].ID, DeclineCode: "fraud_suspected", RequireProviderCheck: true,
-	})
-	beforeDeclinedDelivered := e.consumerDelivered(t, ctx)
-	relay2 := startSagaProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
-	sub2 := startSagaProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
-	e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", e.tenant, rDec.ID)
-	e.waitConsumerIdle(t, ctx, beforeDeclinedDelivered+1)
-	stopSagaProc(t, relay2)
-	stopSagaProc(t, sub2)
-
-	decEventID := uuid.MustParse(decRep.OutcomeEventID)
-	e.assertInboxRow(t, ctx, decEventID, rDec.ID)
-	e.assertDecision(t, ctx, e.tenant, rDec.ID, stock.OutcomeReleased, stock.ReasonPaymentDeclined, decEventID, "payment:"+pDec+":"+decEventID.String())
-	e.assertStock(t, ctx, e.tenant, skuDecline, 1, 1)
-}
-
 func (e *sagaEnv) testStaleR1OutcomeAfterR2TakesUnit(t *testing.T) {
 	ctx := t.Context()
 	sku := "SAGA-R1-R2-1"
 	r1 := e.reserveSKU(t, ctx, e.buyer, sku)
 	orderID := r1.OrderID
 	p1 := uuid.NewV7().String()
-	e.sim.QueueCharge(p1, paymenttest.ChargeAction{DeclineCode: "insufficient_funds"})
+	e.gw.queue(p1, sagaChargeAction{declineCode: "insufficient_funds"})
 	e.startPayment(t, ctx, e.buyer, r1, p1, 1900, "tok_synth_ok", time.Now().UTC().Add(5*time.Minute))
 
-	w := startSagaProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
+	stopW := e.startPaymentsWorker(t, ctx)
 	relay := startSagaProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
 	sub := startSagaProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 	e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", e.tenant, r1.ID)
-	stopSagaProc(t, w)
+	stopW()
 	stopSagaProc(t, relay)
 
 	eventID1 := e.paymentOutcomeEventID(t, ctx, p1)
@@ -1253,14 +1075,14 @@ func (e *sagaEnv) testStaleR1OutcomeAfterR2TakesUnit(t *testing.T) {
 	for _, out := range []payworker.Outcome{
 		{
 			EventID: staleDeclineID.String(), TenantID: e.tenant.String(), PaymentID: p1,
-			ReservationID: r1.ID.String(), OrderID: orderID.String(), Status: provider.StatusDeclined,
-			ProviderName: "simpay", ProviderChargeID: "chg_stale_r1", DeclineCode: "insufficient_funds",
+			ReservationID: r1.ID.String(), OrderID: orderID.String(), Status: payworker.StatusDeclined,
+			ProviderName: "stubpay", ProviderChargeID: "chg_stale_r1", DeclineCode: "insufficient_funds",
 			EvidenceSource: payworker.EvidenceProviderInquiry, DecidedAt: time.Now().UTC(),
 		},
 		{
 			EventID: contradictoryID.String(), TenantID: e.tenant.String(), PaymentID: p1,
-			ReservationID: r1.ID.String(), OrderID: orderID.String(), Status: provider.StatusSucceeded,
-			ProviderName: "simpay", ProviderChargeID: "chg_contradict_r1",
+			ReservationID: r1.ID.String(), OrderID: orderID.String(), Status: payworker.StatusSucceeded,
+			ProviderName: "stubpay", ProviderChargeID: "chg_contradict_r1",
 			EvidenceSource: payworker.EvidenceProviderInquiry, DecidedAt: time.Now().UTC(),
 		},
 	} {
@@ -1288,19 +1110,18 @@ func (e *sagaEnv) testStaleR1OutcomeAfterR2TakesUnit(t *testing.T) {
 	}
 	e.assertStock(t, ctx, e.tenant, sku, 1, 0)
 
-	var conflictCaseID string
-	if err := e.invAdmin.QueryRow(ctx, "SELECT quarantine_id::text FROM app.inbox_quarantine WHERE event_id = $1", contradictoryID).Scan(&conflictCaseID); err != nil {
+	var conflictCaseID uuid.UUID
+	if err := e.invAdmin.QueryRow(ctx, "SELECT quarantine_id FROM app.inbox_quarantine WHERE event_id = $1", contradictoryID).Scan(&conflictCaseID); err != nil {
 		t.Fatal(err)
 	}
 	match, err := subscriber.NewMatch(e.sagaPrincipal)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := redrive.Run(ctx, e.invWorkerPool, redrive.Approval{
-		ID: uuid.NewV7().String(), Actor: "ops-inv", Consumer: subscriber.LogicalConsumer,
-		CaseID: conflictCaseID, Action: redrive.ActionRedrive, Reason: "test conflict refusal", Budget: 1,
-	}, redrive.Handler{Apply: apply, Match: match}); !errors.Is(err, redrive.ErrDenied) {
-		t.Fatalf("redrive of conflict quarantine returned %v, want ErrDenied", err)
+	if err := inbox.Transact(ctx, e.invWorkerPool, func(tx pgx.Tx) error {
+		return inbox.RedriveTx(ctx, tx, conflictCaseID, apply)
+	}); !errors.Is(err, inbox.ErrConflict) {
+		t.Fatalf("RedriveTx of conflict quarantine returned %v, want inbox.ErrConflict", err)
 	}
 
 	for i, tc := range []struct {
@@ -1309,13 +1130,13 @@ func (e *sagaEnv) testStaleR1OutcomeAfterR2TakesUnit(t *testing.T) {
 	}{
 		{"closed_r1", payworker.Outcome{
 			TenantID: e.tenant.String(), PaymentID: p1, ReservationID: r1.ID.String(), OrderID: orderID.String(),
-			Status: provider.StatusSucceeded, ProviderName: "simpay", ProviderChargeID: "chg_missing_closed_r1",
+			Status: payworker.StatusSucceeded, ProviderName: "stubpay", ProviderChargeID: "chg_missing_closed_r1",
 			EvidenceSource: payworker.EvidenceProviderInquiry, DecidedAt: time.Now().UTC(),
 		}},
 		{"wrong_order_r2", payworker.Outcome{
 			TenantID: e.tenant.String(), PaymentID: uuid.NewV7().String(), ReservationID: r2.ID.String(),
-			OrderID: uuid.NewV7().String(), Status: provider.StatusDeclined,
-			ProviderName: "simpay", ProviderChargeID: "chg_missing_wrong_order", DeclineCode: "card_declined",
+			OrderID: uuid.NewV7().String(), Status: payworker.StatusDeclined,
+			ProviderName: "stubpay", ProviderChargeID: "chg_missing_wrong_order", DeclineCode: "card_declined",
 			EvidenceSource: payworker.EvidenceProviderInquiry, DecidedAt: time.Now().UTC(),
 		}},
 	} {
@@ -1333,22 +1154,26 @@ func (e *sagaEnv) testStaleR1OutcomeAfterR2TakesUnit(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		var caseID string
-		if err := e.invAdmin.QueryRow(ctx, "SELECT quarantine_id::text FROM app.inbox_quarantine WHERE event_id = $1", evID).Scan(&caseID); err != nil {
+		var caseID uuid.UUID
+		if err := e.invAdmin.QueryRow(ctx, "SELECT quarantine_id FROM app.inbox_quarantine WHERE event_id = $1", evID).Scan(&caseID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := redrive.Run(ctx, e.invWorkerPool, redrive.Approval{
-			ID: uuid.NewV7().String(), Actor: "ops-inv", Consumer: subscriber.LogicalConsumer,
-			CaseID: caseID, Action: redrive.ActionRedrive, Reason: "test match refuses " + tc.name, Budget: 1,
-		}, redrive.Handler{Apply: apply, Match: match}); !errors.Is(err, redrive.ErrDenied) {
-			t.Fatalf("redrive of missing case %s returned %v, want ErrDenied", tc.name, err)
+		if err := inbox.Transact(ctx, e.invWorkerPool, func(tx pgx.Tx) error {
+			return inbox.RedriveTx(ctx, tx, caseID, func(workCtx context.Context, workTx pgx.Tx, del inbox.Delivery) error {
+				if _, matchErr := match(workCtx, workTx, del); matchErr != nil {
+					return matchErr
+				}
+				return apply(workCtx, workTx, del)
+			})
+		}); !errors.Is(err, inbox.ErrConflict) {
+			t.Fatalf("RedriveTx of conflicting missing case %s returned %v, want inbox.ErrConflict", tc.name, err)
 		}
-		var startedCount int
-		if err := e.invAdmin.QueryRow(ctx, "SELECT count(*) FROM app.inbox_recovery WHERE quarantine_id = $1 AND action = 'redrive' AND result <> 'refused'", caseID).Scan(&startedCount); err != nil {
+		var state string
+		if err := e.invAdmin.QueryRow(ctx, "SELECT resolution_state FROM app.inbox_quarantine WHERE quarantine_id = $1", caseID).Scan(&state); err != nil {
 			t.Fatal(err)
 		}
-		if startedCount != 0 {
-			t.Fatalf("match-refused redrive %s consumed budget: started=%d", tc.name, startedCount)
+		if state != "investigating" {
+			t.Fatalf("conflicting redrive %s changed resolution_state to %q, want investigating", tc.name, state)
 		}
 	}
 	e.assertNoDecision(t, ctx, e.tenant, r2.ID)
@@ -1374,17 +1199,20 @@ func (e *sagaEnv) testStaleR1OutcomeAfterR2TakesUnit(t *testing.T) {
 	p2 := uuid.NewV7().String()
 	e.startPayment(t, ctx, e.buyer, r2, p2, 1900, "tok_synth_ok", time.Now().UTC().Add(5*time.Minute))
 	beforeR2Delivered := e.consumerDelivered(t, ctx)
-	w2 := startSagaProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
+	stopW2 := e.startPaymentsWorker(t, ctx)
 	relay2 := startSagaProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
 	sub2 := startSagaProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 	e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", e.tenant, r2.ID)
 	e.waitConsumerIdle(t, ctx, beforeR2Delivered+1)
-	stopSagaProc(t, w2)
+	stopW2()
 	stopSagaProc(t, relay2)
 	stopSagaProc(t, sub2)
 
 	eventID2 := e.paymentOutcomeEventID(t, ctx, p2)
-	e.assertSimulatorExact(t, ctx, r2.ID, 1, 0, 1)
+	charges2, statuses2 := e.gw.counts(p2)
+	if charges2 != 1 || statuses2 != 0 {
+		t.Fatalf("R2 payment: charges=%d statuses=%d, want 1/0", charges2, statuses2)
+	}
 	e.assertDecision(t, ctx, e.tenant, r2.ID, stock.OutcomeConfirmed, stock.ReasonPaymentSettled, eventID2, "payment:"+p2+":"+eventID2.String())
 	e.assertDecision(t, ctx, e.tenant, r1.ID, stock.OutcomeReleased, stock.ReasonPaymentDeclined, eventID1, "payment:"+p1+":"+eventID1.String())
 	e.assertStock(t, ctx, e.tenant, sku, 1, 0)
@@ -1415,7 +1243,7 @@ func (e *sagaEnv) testDeliveryCommitsDuringMatch(t *testing.T) {
 			paymentID := uuid.NewV7().String()
 			msg, err := outcome.Encode(payworker.Outcome{
 				EventID: eventID.String(), TenantID: e.tenant.String(), PaymentID: paymentID,
-				ReservationID: r.ID.String(), OrderID: r.OrderID.String(), Status: provider.StatusDeclined,
+				ReservationID: r.ID.String(), OrderID: r.OrderID.String(), Status: payworker.StatusDeclined,
 				DeclineCode: "expired_before_dispatch", EvidenceSource: payworker.EvidencePreSendRejected,
 				DecidedAt: time.Now().UTC(),
 			})
@@ -1448,44 +1276,67 @@ func (e *sagaEnv) testDeliveryCommitsDuringMatch(t *testing.T) {
 	}
 }
 
-func (e *sagaEnv) testInboxRejectsPaddedRegistration(t *testing.T) {
-	ctx := t.Context()
-	for _, cfg := range []string{
-		e.reconcileConfig(t, subscriber.LogicalConsumer+" ", "g-invalid"),
-		e.reconcileConfig(t, subscriber.LogicalConsumer, "g-invalid "),
-	} {
-		out, err := exec.CommandContext(ctx, e.invReconcileBin, "-f", cfg, "-init", "-start", "1", "-window", "0s").CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "verify subscription") {
-			t.Errorf("registration got err=%v out=%q", err, out)
-		}
-	}
-	var count int
-	if err := e.invAdmin.QueryRow(ctx, "SELECT count(*) FROM app.inbox_subscription WHERE stream_generation IN ('g-invalid','g-invalid ')").Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Fatalf("invalid registrations wrote %d subscriptions", count)
-	}
-}
-
-func (e *sagaEnv) testInboxReconcileAndRedriveMissedRelease(t *testing.T) {
+func (e *sagaEnv) testInboxQuarantineRedriveMissedRelease(t *testing.T) {
 	ctx := t.Context()
 	const sku = "SAGA-REDRIVE-1"
 	r1, p1, eventID, seq := e.publishMissedRelease(t, ctx, sku)
-	recCfgPath := e.reconcileConfig(t, subscriber.LogicalConsumer, "g1")
-	caseID := e.captureMissedRelease(t, ctx, recCfgPath, subscriber.LogicalConsumer, "g1", eventID, seq, "-init", "-start", "1")
+
+	recClient, err := jetstream.Open(ctx, e.brk.Config(broker.Recovery))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recClient.Conn.Close()
+	stream, err := recClient.JS.Stream(ctx, subscriber.Stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := stream.GetMsg(ctx, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.Transact(ctx, e.invWorkerPool, func(tx pgx.Tx) error {
+		return inbox.CaptureTx(ctx, tx, inbox.Delivery{
+			LogicalConsumer: subscriber.LogicalConsumer,
+			Stream:          subscriber.Stream,
+			Generation:      "g1",
+			Sequence:        seq,
+			Message:         event.Message{Subject: raw.Subject, Header: raw.Header, Data: raw.Data},
+		}, inbox.Missing)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var caseID uuid.UUID
+	if err := e.invAdmin.QueryRow(ctx, `SELECT quarantine_id FROM app.inbox_quarantine
+		WHERE event_id = $1 AND failure_code = 'missing' AND logical_consumer = $2
+		AND stream_generation = 'g1' AND stream_sequence = $3`,
+		eventID, subscriber.LogicalConsumer, seq).Scan(&caseID); err != nil {
+		t.Fatal(err)
+	}
+
 	e.assertNoDecision(t, ctx, e.tenant, r1.ID)
 	e.assertStock(t, ctx, e.tenant, sku, 1, 0)
-	assertSignal(t, e.invRO, `SELECT q.quarantine_id::text = $4 AND q.failure_code = 'missing' AND q.resolution_state = $5
-		AND NOT (to_jsonb(q) ?| ARRAY['original_headers', 'original_payload', 'actor', 'reason'])
-		AND s.through_sequence >= q.stream_sequence AND s.pending_count = 0
+	assertSignal(t, e.invRO, `SELECT q.quarantine_id = $4 AND q.failure_code = 'missing' AND q.resolution_state = 'investigating'
+		AND NOT (to_jsonb(q) ?| ARRAY['original_headers', 'original_payload'])
 		FROM diagnostics.inbox_quarantine q
-		JOIN diagnostics.inbox_subscription s USING (logical_consumer, stream_generation, stream)
 		WHERE q.logical_consumer = $1 AND q.stream = 'PAYMENTS' AND q.stream_generation = 'g1'
 		  AND q.event_id = $2 AND q.stream_sequence = $3`,
-		subscriber.LogicalConsumer, eventID, seq, caseID, string(redrive.StateInvestigating))
+		subscriber.LogicalConsumer, eventID, seq, caseID)
 
-	e.redriveRelease(t, ctx, subscriber.LogicalConsumer, caseID)
+	apply, err := subscriber.NewConsumerApply(subscriber.LogicalConsumer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.Transact(ctx, e.invWorkerPool, func(tx pgx.Tx) error {
+		return inbox.RedriveTx(ctx, tx, caseID, apply)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.Transact(ctx, e.invWorkerPool, func(tx pgx.Tx) error {
+		return inbox.RedriveTx(ctx, tx, caseID, apply)
+	}); !errors.Is(err, inbox.ErrQuarantineClosed) {
+		t.Fatalf("second RedriveTx returned %v, want ErrQuarantineClosed", err)
+	}
+
 	e.assertInboxRow(t, ctx, eventID, r1.ID)
 	e.assertDecision(t, ctx, e.tenant, r1.ID, stock.OutcomeReleased, stock.ReasonCancelledBeforePayment, eventID, "payment:"+p1+":"+eventID.String())
 	e.assertStock(t, ctx, e.tenant, sku, 1, 1)
@@ -1496,74 +1347,13 @@ func (e *sagaEnv) testInboxReconcileAndRedriveMissedRelease(t *testing.T) {
 		  ON i.event_id = r.decision_event_id AND i.logical_consumer = 'inventory.payment_outcome'
 		WHERE r.tenant_id = $1 AND r.reservation_id = $2 AND r.order_id = $3`,
 		e.tenant, r1.ID, r1.OrderID, eventID, seq)
-	assertSignal(t, e.invRO, `SELECT NOT EXISTS (SELECT FROM diagnostics.inbox_quarantine WHERE logical_consumer = $1 AND event_id = $2)
-		AND NOT EXISTS (SELECT FROM diagnostics.inbox_reconcile_gaps WHERE logical_consumer = $1 AND stream_generation = 'g1')`,
+	assertSignal(t, e.invRO, `SELECT NOT EXISTS (SELECT FROM diagnostics.inbox_quarantine WHERE logical_consumer = $1 AND event_id = $2)`,
 		subscriber.LogicalConsumer, eventID)
-
-	recAgainOut, err := exec.CommandContext(ctx, e.invReconcileBin, "-f", recCfgPath, "-window", "0s").CombinedOutput()
-	if err != nil {
-		t.Fatalf("second inventory-inbox-reconcile failed: %v\n%s", err, recAgainOut)
-	}
-	var recAgainRep reconcile.Report
-	if err := json.Unmarshal(recAgainOut, &recAgainRep); err != nil {
-		t.Fatalf("parse second reconcile report: %v\n%s", err, recAgainOut)
-	}
-	if recAgainRep.Captured != 0 || recAgainRep.OpenRanges != 0 {
-		t.Fatalf("expected second reconcile to be clean, report=%+v", recAgainRep)
-	}
 
 	beforeRedriveDelivered := e.consumerDelivered(t, ctx)
 	sub := startSagaProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 	e.waitConsumerIdle(t, ctx, beforeRedriveDelivered+1)
 	stopSagaProc(t, sub)
-	e.assertStock(t, ctx, e.tenant, sku, 1, 1)
-}
-
-func (e *sagaEnv) testInboxReconcileAndRedriveHistoricalConsumer(t *testing.T) {
-	ctx := t.Context()
-	const (
-		consumer   = "inventory.payment_outcome "
-		generation = "g-old "
-		sku        = "SAGA-REDRIVE-HISTORICAL"
-	)
-	r, _, eventID, seq := e.publishMissedRelease(t, ctx, sku)
-	client, err := jetstream.Open(ctx, e.brk.Config(broker.Recovery))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Conn.Close()
-	stream, err := client.JS.Stream(ctx, subscriber.Stream)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.invAdmin.Exec(ctx, `INSERT INTO app.inbox_subscription
-		(logical_consumer,stream_generation,stream,source_created_ns,durable,subject_filter,start_sequence)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)`, consumer, generation, subscriber.Stream, stream.CachedInfo().Created.UnixNano(),
-		subscriber.DefaultDurable, subscriber.PaymentOutcome.Subject, seq); err != nil {
-		t.Fatal(err)
-	}
-	cfg := e.reconcileConfig(t, consumer, generation)
-	caseID := e.captureMissedRelease(t, ctx, cfg, consumer, generation, eventID, seq)
-	if out, err := e.runRedrive(t, ctx, subscriber.LogicalConsumer, caseID); err == nil || strings.TrimSpace(string(out)) != redrive.ErrDenied.Error() {
-		t.Fatalf("redrive with trimmed consumer got err=%v out=%q", err, out)
-	}
-	e.assertNoDecision(t, ctx, e.tenant, r.ID)
-	e.assertStock(t, ctx, e.tenant, sku, 1, 0)
-
-	e.redriveRelease(t, ctx, consumer, caseID)
-	e.assertStock(t, ctx, e.tenant, sku, 1, 1)
-	if out, err := e.runRedrive(t, ctx, consumer, caseID); err == nil || strings.TrimSpace(string(out)) != redrive.ErrDenied.Error() {
-		t.Fatalf("second redrive got err=%v out=%q", err, out)
-	}
-	var applied bool
-	if err := e.invAdmin.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(
-		i.logical_consumer = $1 AND i.stream_generation = $2 AND i.stream_sequence = $3
-		AND d.outcome = 'released' AND d.principal_id = '119091d4-52e3-8059-ad14-1681a15634e4')
-		FROM app.inbox i JOIN app.stock_reservation_decision d ON d.request_key = i.event_id
-		WHERE i.event_id = $4 AND d.tenant_id = $5 AND d.reservation_id = $6`,
-		consumer, generation, seq, eventID, e.tenant, r.ID).Scan(&applied); err != nil || !applied {
-		t.Fatalf("historical consumer receipt and release mismatch: applied=%v err=%v", applied, err)
-	}
 	e.assertStock(t, ctx, e.tenant, sku, 1, 1)
 }
 

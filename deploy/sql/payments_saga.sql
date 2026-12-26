@@ -4,9 +4,7 @@
 --   payments(tenant_id, reservation_id, order_id, payment_id, status, created_at,
 --     dispatch_count, inquiry_count, uncertain_since, pay_by, river_job_id, outcome_event_id)
 --   payment_facts(tenant_id, reservation_id, order_id, payment_id, event_id, outcome, evidence_source)
---   outbox_publication(job_id, event_id)
---   river_job(id, kind, queue, state, attempt, max_attempts, metadata)
--- Use payment-recover inspect for unbound jobs, had_uncertain and recovery eligibility.
+--   river_job(id, kind, queue, state, attempt, max_attempts, args, metadata)
 CREATE OR REPLACE VIEW diagnostics.payments_saga WITH (security_barrier = true) AS
 SELECT
     p.tenant_id,
@@ -28,7 +26,7 @@ SELECT
     f.event_id AS fact_event_id,
     f.outcome AS fact_outcome,
     f.evidence_source AS fact_evidence_source,
-    o.job_id AS outbox_job_id,
+    oj.id AS outbox_job_id,
     oj.state::text AS outbox_job_state,
     CASE WHEN oj.metadata -> 'publication' ->> 'stream' = 'PAYMENTS' THEN 'PAYMENTS' END AS outbox_stream,
     CASE
@@ -41,6 +39,6 @@ LEFT JOIN app.river_job AS pj
 LEFT JOIN app.payment_facts AS f
     ON f.payment_id = p.payment_id AND f.tenant_id = p.tenant_id
     AND f.reservation_id = p.reservation_id AND f.order_id = p.order_id
-LEFT JOIN app.outbox_publication AS o ON o.event_id = p.outcome_event_id
 LEFT JOIN app.river_job AS oj
-    ON oj.id = o.job_id AND oj.kind = 'publish_event_v1' AND oj.queue = 'publish';
+    ON oj.kind = 'publish_event_v1' AND oj.queue = 'publish'
+    AND oj.args ->> 'event_id' = p.outcome_event_id::text;

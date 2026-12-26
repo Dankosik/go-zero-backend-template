@@ -68,23 +68,24 @@ func TestAcquireSkipsPoolWithoutBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if conn, err := postgres.Acquire(ctx, nil, time.Second); conn != nil || !errors.Is(err, postgres.ErrTarget) {
+	if conn, err := (postgres.Observer{}).Acquire(ctx, time.Second, 0); conn != nil || !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("nil pool got connection=%t, err=%v", conn != nil, err)
 	}
+	obs := postgres.Observer{Pool: db}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if conn, err := postgres.Acquire(canceled, db, time.Second); conn != nil || !errors.Is(err, context.Canceled) {
+	if conn, err := obs.Acquire(canceled, time.Second, 0); conn != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled caller got connection=%t, err=%v", conn != nil, err)
 	}
 	expired, stopExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
 	defer stopExpired()
-	if conn, err := postgres.Acquire(expired, db, time.Second); conn != nil || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, postgres.ErrAcquireTimeout) {
+	if conn, err := obs.Acquire(expired, time.Second, 0); conn != nil || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, postgres.ErrAcquireTimeout) {
 		t.Fatalf("expired parent got connection=%t, err=%v", conn != nil, err)
 	}
-	if conn, err := postgres.Acquire(ctx, db, 0); conn != nil || !errors.Is(err, postgres.ErrAcquireTimeout) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+	if conn, err := obs.Acquire(ctx, 0, 0); conn != nil || !errors.Is(err, postgres.ErrAcquireTimeout) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 		t.Fatalf("expired wait got connection=%t, err=%v, parent=%v", conn != nil, err, ctx.Err())
 	}
-	if conn, err := postgres.Acquire(ctx, db, -time.Millisecond); conn != nil || !errors.Is(err, postgres.ErrAcquireTimeout) || errors.Is(err, context.DeadlineExceeded) {
+	if conn, err := obs.Acquire(ctx, -time.Millisecond, 0); conn != nil || !errors.Is(err, postgres.ErrAcquireTimeout) || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("negative wait got connection=%t, err=%v", conn != nil, err)
 	}
 	if stats := db.Stat(); stats.CanceledAcquireCount() != 0 || stats.TotalConns() != 0 {
@@ -98,7 +99,7 @@ func TestAcquireSkipsPoolWithoutBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer targetPool.Close()
-	if conn, err := postgres.Acquire(ctx, targetPool, time.Second); conn != nil || !errors.Is(err, postgres.ErrTarget) {
+	if conn, err := (postgres.Observer{Pool: targetPool}).Acquire(ctx, time.Second, 0); conn != nil || !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("target failure acquire got connection=%t, err=%v", conn != nil, err)
 	} else if kind, cause := postgres.Classify(ctx, err); kind != postgres.Unavailable || cause != "target" {
 		t.Fatalf("target failure acquire classified as (%v, %q), want (Unavailable, target)", kind, cause)
@@ -123,12 +124,12 @@ func TestAcquireSkipsPoolWithoutBudget(t *testing.T) {
 	}
 	defer racePool.Close()
 	defer close(unblockConnect)
-	if conn, err := postgres.Acquire(raceParent, racePool, 5*time.Millisecond); conn != nil || !errors.Is(err, context.Canceled) || errors.Is(err, postgres.ErrAcquireTimeout) {
+	if conn, err := (postgres.Observer{Pool: racePool}).Acquire(raceParent, 50*time.Millisecond, 0); conn != nil || !errors.Is(err, context.Canceled) || errors.Is(err, postgres.ErrAcquireTimeout) {
 		t.Fatalf("parent cancel racing wait expiry got connection=%t, err=%v, want context.Canceled", conn != nil, err)
 	}
 
 	db.Close()
-	if conn, err := postgres.Acquire(ctx, db, time.Second); conn != nil || err == nil {
+	if conn, err := obs.Acquire(ctx, time.Second, 0); conn != nil || err == nil {
 		t.Fatalf("closed pool acquire got connection=%t, err=%v", conn != nil, err)
 	} else if kind, cause := postgres.Classify(ctx, err); kind != postgres.Unavailable || cause != "failed" {
 		t.Fatalf("closed pool acquire classified as (%v, %q), want (Unavailable, failed)", kind, cause)
@@ -258,6 +259,9 @@ func TestConstructorsRequireLiveBoundedContext(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	requireRefusal(t, canceled, cfg.Database, cfg, context.Canceled)
+	badConnectTimeout := cfg
+	badConnectTimeout.ConnectTimeoutMillis = -1
+	requireRefusal(t, canceled, cfg.Database, badConnectTimeout, context.Canceled)
 	expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
 	defer cancel()
 	requireRefusal(t, expired, cfg.Database, cfg, context.DeadlineExceeded)
@@ -419,5 +423,93 @@ func TestClosePool(t *testing.T) {
 	}
 	if !postgrestest.IsClosedPool(ctx, pool) {
 		t.Fatal("ClosePool returned nil without closing pool")
+	}
+}
+
+func TestConfigCustomAndInvalidTimeouts(t *testing.T) {
+	ctx, base, _ := testConfig(t)
+
+	custom := base
+	custom.ConnectTimeoutMillis = 1200
+	custom.LockTimeoutMillis = 150
+	custom.StatementTimeoutMillis = 1500
+	custom.IdleInTxTimeoutMillis = 5000
+	custom.WriteLockTimeoutMillis = 900
+	custom.WriteStatementTimeoutMillis = 2000
+	pool, err := postgres.NewPool(ctx, "ledger2", custom)
+	if err != nil {
+		t.Fatalf("NewPool with custom timeouts: %v", err)
+	}
+	defer pool.Close()
+	connCfg := pool.Config().ConnConfig
+	wantParams := map[string]string{
+		"lock_timeout":                        "150ms",
+		"statement_timeout":                   "1500ms",
+		"idle_in_transaction_session_timeout": "5s",
+	}
+	if connCfg.ConnectTimeout != 1200*time.Millisecond || !maps.Equal(connCfg.RuntimeParams, wantParams) {
+		t.Fatalf("connect=%v params=%v, want 1.2s and %v", connCfg.ConnectTimeout, connCfg.RuntimeParams, wantParams)
+	}
+
+	migCfg := custom
+	migCfg.User = "ledger2_migrator"
+	migPool, err := postgres.NewMigrationPool(ctx, "ledger2", migCfg)
+	if err != nil {
+		t.Fatalf("NewMigrationPool with custom timeouts: %v", err)
+	}
+	defer migPool.Close()
+	migParams := migPool.Config().ConnConfig.RuntimeParams
+	wantMigParams := map[string]string{
+		"lock_timeout":      "150ms",
+		"statement_timeout": "1500ms",
+	}
+	if !maps.Equal(migParams, wantMigParams) {
+		t.Fatalf("migration params=%v, want %v", migParams, wantMigParams)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		field string
+		apply func(*postgres.Config)
+	}{
+		{"negative_connect", "ConnectTimeoutMillis", func(c *postgres.Config) { c.ConnectTimeoutMillis = -1 }},
+		{"excessive_connect", "ConnectTimeoutMillis", func(c *postgres.Config) { c.ConnectTimeoutMillis = 60001 }},
+		{"negative_lock", "LockTimeoutMillis", func(c *postgres.Config) { c.LockTimeoutMillis = -1 }},
+		{"excessive_lock", "LockTimeoutMillis", func(c *postgres.Config) { c.LockTimeoutMillis = 60001 }},
+		{"negative_statement", "StatementTimeoutMillis", func(c *postgres.Config) { c.StatementTimeoutMillis = -1 }},
+		{"excessive_statement", "StatementTimeoutMillis", func(c *postgres.Config) { c.StatementTimeoutMillis = 300001 }},
+		{"negative_idle", "IdleInTxTimeoutMillis", func(c *postgres.Config) { c.IdleInTxTimeoutMillis = -1 }},
+		{"excessive_idle", "IdleInTxTimeoutMillis", func(c *postgres.Config) { c.IdleInTxTimeoutMillis = 300001 }},
+		{"negative_write_lock", "WriteLockTimeoutMillis", func(c *postgres.Config) { c.WriteLockTimeoutMillis = -1 }},
+		{"excessive_write_lock", "WriteLockTimeoutMillis", func(c *postgres.Config) { c.WriteLockTimeoutMillis = 60001 }},
+		{"negative_write_statement", "WriteStatementTimeoutMillis", func(c *postgres.Config) { c.WriteStatementTimeoutMillis = -1 }},
+		{"excessive_write_statement", "WriteStatementTimeoutMillis", func(c *postgres.Config) { c.WriteStatementTimeoutMillis = 300001 }},
+		{"multiple_invalid", "LockTimeoutMillis", func(c *postgres.Config) {
+			c.LockTimeoutMillis = -1
+			c.StatementTimeoutMillis = -1
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			tc.apply(&cfg)
+			for _, ctor := range []struct {
+				role string
+				open func(context.Context, string, postgres.Config) (*pgxpool.Pool, error)
+			}{
+				{"ledger2_app", postgres.NewPool},
+				{"ledger2_worker", postgres.NewWorkerPool},
+				{"ledger2_migrator", postgres.NewMigrationPool},
+			} {
+				cfg.User = ctor.role
+				pool, err := ctor.open(ctx, cfg.Database, cfg)
+				if pool != nil {
+					pool.Close()
+				}
+				want := tc.field + " (milliseconds): postgres_config"
+				if pool != nil || !errors.Is(err, postgres.ErrConfig) || err.Error() != want {
+					t.Errorf("%s returned handle=%t, err=%v, want nil and %q wrapping ErrConfig", ctor.role, pool != nil, err, want)
+				}
+			}
+		})
 	}
 }

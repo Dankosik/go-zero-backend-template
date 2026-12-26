@@ -3,10 +3,14 @@
 package adoption_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/pgtest"
@@ -29,7 +33,9 @@ func TestInventoryAdoption(t *testing.T) {
 	}
 	dst := filepath.Join(dir, inventoryProductApp)
 	src := filepath.Join(root, "examples", "inventory")
-	write(t, filepath.Join(dst, "verify.sql"), read(t, filepath.Join(src, "verify.sql")))
+	for _, file := range []string{"migrations.go", "verify.sql"} {
+		write(t, filepath.Join(dst, file), read(t, filepath.Join(src, file)))
+	}
 	for _, sub := range []string{"cmd", "internal", "migrations"} {
 		check(t, os.CopyFS(filepath.Join(dst, sub), os.DirFS(filepath.Join(src, sub))))
 	}
@@ -79,10 +85,17 @@ func TestInventoryAdoption(t *testing.T) {
 	runAdoptedMigrate(t, migrateBin, serviceDir, migCfg, "applied=1")
 	runAdoptedMigrate(t, migrateBin, serviceDir, migCfg, "applied=0")
 
-	verifyPath := filepath.Join(serviceDir, "verify.sql")
-	origVerify := read(t, verifyPath)
-	write(t, verifyPath, []byte("SELECT false;"))
+	admin, err := pgx.Connect(t.Context(), cluster.AdminDSN("inventory"))
+	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_ = admin.Close(cleanCtx)
+	})
+	_, err = admin.Exec(t.Context(), "REVOKE SELECT (sku) ON app.stock_item FROM inventory_app")
+	check(t, err)
 	runAdoptedMigrate(t, migrateBin, serviceDir, migCfg, "migration_postconditions")
-	write(t, verifyPath, origVerify)
+	_, err = admin.Exec(t.Context(), "GRANT SELECT (sku) ON app.stock_item TO inventory_app")
+	check(t, err)
 	runAdoptedMigrate(t, migrateBin, serviceDir, migCfg, "applied=0")
 }

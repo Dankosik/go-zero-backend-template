@@ -1,6 +1,7 @@
 package adoptiontest_test
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -270,5 +271,42 @@ func TestVerifyGoTestStreamFailures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEventVerifierStreamsAndDrains(t *testing.T) {
+	stream := `{"Action":"start","Package":"example.org/check/empty"}
+{"Action":"output","Package":"example.org/check/empty","Output":"?   \texample.org/check/empty\t[no test files]\n"}
+{"Action":"skip","Package":"example.org/check/empty"}
+{"Action":"start","Package":"example.org/check/target"}
+{"Action":"run","Package":"example.org/check/target","Test":"TestOne"}
+{"Action":"output","Package":"example.org/check/target","Test":"TestOne","Output":"=== RUN   TestOne\n","OutputType":"frame"}
+{"Action":"output","Package":"example.org/check/target","Test":"TestOne","Output":"hello log\n"}
+{"Action":"pass","Package":"example.org/check/target","Test":"TestOne"}
+{"Action":"output","Package":"example.org/check/target","Output":"ok  \texample.org/check/target\t0.01s\n"}
+{"Action":"pass","Package":"example.org/check/target"}
+`
+	var live bytes.Buffer
+	v := adoptiontest.NewEventVerifier(&live)
+	v.Read(strings.NewReader(stream))
+	res, err := v.Verify(nil, nil)
+	if err != nil {
+		t.Fatalf("Verify() error = %v", err)
+	}
+	if !slices.Equal(res.EmptyPackages, []string{"example.org/check/empty"}) {
+		t.Fatalf("EmptyPackages = %v, want [example.org/check/empty]", res.EmptyPackages)
+	}
+	if got := live.String(); got != "hello log\nok  \texample.org/check/target\t0.01s\n" {
+		t.Fatalf("live output = %q", got)
+	}
+
+	r := strings.NewReader("bad-json\n{\"Action\":\"start\",\"Package\":\"p\"}\n")
+	bad := adoptiontest.NewEventVerifier(nil)
+	bad.Read(r)
+	if r.Len() != 0 {
+		t.Fatalf("Read did not drain remaining %d bytes after parse error", r.Len())
+	}
+	if _, err := bad.Verify(nil, nil); err == nil || !strings.Contains(err.Error(), "malformed go test JSON") {
+		t.Fatalf("Verify() error = %v, want malformed JSON error", err)
 	}
 }

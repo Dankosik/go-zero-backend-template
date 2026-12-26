@@ -48,7 +48,6 @@ func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
 	if err != nil {
 		return EditResult{}, err
 	}
-	defer conn.Release()
 	return postgres.Write(op, conn, renameCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (EditResult, bool, error) {
 		result, err := save(ctx, tx, n.SpaceID, edit)
 		return result, result.Changed, err

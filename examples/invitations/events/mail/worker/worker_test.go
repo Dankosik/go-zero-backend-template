@@ -35,8 +35,6 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 	const invID = "019ff8c0-7248-795e-8260-53bec31e66a1"
 	delivery := mailworker.Delivery{
 		ID:              "019ff8c0-7248-795e-8260-53bec31e66aa",
-		DeliveryKey:     "invitation:" + invID,
-		SourceKind:      "invitation",
 		SourceID:        invID,
 		TemplateName:    "invitation",
 		TemplateVersion: 1,
@@ -52,8 +50,9 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 			RecipientEmail: new("colleague@example.test"),
 		}, nil
 	}), delivery)
-	if err != nil || !got.Eligible || got.To != "colleague@example.test" ||
-		!strings.Contains(got.Text, invID) || !strings.Contains(got.HTML, "<code>"+invID+"</code>") {
+	to, rendered, ok := got.IsReady()
+	if err != nil || !ok || to != "colleague@example.test" ||
+		!strings.Contains(rendered.Text, invID) || !strings.Contains(rendered.HTML, "<code>"+invID+"</code>") {
 		t.Fatalf("active prepare = (%+v, %v)", got, err)
 	}
 
@@ -89,7 +88,8 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 			p, err := mailsource.Prepare(t.Context(), stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
 				return tc.reply, tc.rpcErr
 			}), delivery)
-			if err != nil || p.Eligible || p.RetryErr != nil || p.CancelReason != tc.reason {
+			reason, canceled := p.CancelReason()
+			if err != nil || !canceled || reason != tc.reason {
 				t.Fatalf("%s: got (%+v, %v), want Cancel(%q)", tc.name, p, err, tc.reason)
 			}
 		})
@@ -143,7 +143,7 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 			p, err := mailsource.Prepare(t.Context(), stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
 				return tc.reply, tc.rpcErr
 			}), delivery)
-			if err != nil || !errors.Is(p.RetryErr, mailworker.ErrSourceUnavailable) {
+			if err != nil || !errors.Is(p.RetryErr(), mailworker.ErrSourceUnavailable) {
 				t.Fatalf("%s: got (%+v, %v), want Retry(ErrSourceUnavailable)", tc.name, p, err)
 			}
 		})
@@ -188,7 +188,6 @@ func TestRunWithConfigRejectsInvalidTimeoutBudgetAsErrConfig(t *testing.T) {
 	}
 	baseMail := resend.Config{
 		BaseURL:              "https://api.resend.com",
-		AccountID:            "acct-1",
 		APIKeyFile:           keyFile,
 		From:                 "Invitations <no-reply@example.test>",
 		RequestTimeoutMillis: 5000,
@@ -225,9 +224,8 @@ func TestRunValidatesBeforeDBAndPropagatesStartupCancel(t *testing.T) {
 	if err := os.WriteFile(keyFile, []byte("re_test_key"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	transport, err := resend.New(resend.Config{
+	sender, err := resend.New(resend.Config{
 		BaseURL:              "https://api.resend.com",
-		AccountID:            "acct-1",
 		APIKeyFile:           keyFile,
 		From:                 "Invitations <no-reply@example.test>",
 		RequestTimeoutMillis: 2000,
@@ -235,7 +233,7 @@ func TestRunValidatesBeforeDBAndPropagatesStartupCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer transport.CloseIdleConnections()
+	defer sender.CloseIdleConnections()
 
 	src := stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
 		return nil, errors.New("unexpected source call")
@@ -258,22 +256,22 @@ func TestRunValidatesBeforeDBAndPropagatesStartupCancel(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		pool           *pgxpool.Pool
-		transport      mailworker.Transport
+		sender         mailworker.Sender
 		source         invmailv1.InvitationsMailServiceClient
 		maxWorkers     int
 		prepareTimeout time.Duration
 		sendTimeout    time.Duration
 	}{
-		{"nil_pool", nil, transport, src, 1, time.Second, 2 * time.Second},
-		{"nil_source", noTouchPool, transport, nil, 1, time.Second, 2 * time.Second},
-		{"negative_workers", noTouchPool, transport, src, -1, time.Second, 2 * time.Second},
-		{"nil_transport", noTouchPool, nil, src, 1, time.Second, 2 * time.Second},
-		{"negative_prepare_timeout", noTouchPool, transport, src, 1, -time.Second, 2 * time.Second},
-		{"over_budget_timeouts", noTouchPool, transport, src, 1, 3 * time.Second, 6 * time.Second},
+		{"nil_pool", nil, sender, src, 1, time.Second, 2 * time.Second},
+		{"nil_source", noTouchPool, sender, nil, 1, time.Second, 2 * time.Second},
+		{"negative_workers", noTouchPool, sender, src, -1, time.Second, 2 * time.Second},
+		{"nil_sender", noTouchPool, nil, src, 1, time.Second, 2 * time.Second},
+		{"negative_prepare_timeout", noTouchPool, sender, src, 1, -time.Second, 2 * time.Second},
+		{"over_budget_timeouts", noTouchPool, sender, src, 1, 3 * time.Second, 6 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := connects.Load()
-			if err := Run(t.Context(), tc.pool, tc.transport, tc.source, tc.maxWorkers, tc.prepareTimeout, tc.sendTimeout); !errors.Is(err, jobs.ErrRegistry) {
+			if err := Run(t.Context(), tc.pool, tc.sender, tc.source, tc.maxWorkers, tc.prepareTimeout, tc.sendTimeout); !errors.Is(err, jobs.ErrRegistry) {
 				t.Fatalf("%s: got %v, want jobs.ErrRegistry", tc.name, err)
 			}
 			if connects.Load() != before {
@@ -286,7 +284,7 @@ func TestRunValidatesBeforeDBAndPropagatesStartupCancel(t *testing.T) {
 		before := connects.Load()
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := Run(ctx, noTouchPool, transport, src, 1, time.Second, 2*time.Second); !errors.Is(err, context.Canceled) {
+		if err := Run(ctx, noTouchPool, sender, src, 1, time.Second, 2*time.Second); !errors.Is(err, context.Canceled) {
 			t.Fatalf("precanceled Run = %v, want context.Canceled", err)
 		}
 		if connects.Load() != before {
@@ -310,7 +308,7 @@ func TestRunValidatesBeforeDBAndPropagatesStartupCancel(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer cancelPool.Close()
-		if err := Run(ctx, cancelPool, transport, src, 1, time.Second, 2*time.Second); !errors.Is(err, context.Canceled) {
+		if err := Run(ctx, cancelPool, sender, src, 1, time.Second, 2*time.Second); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled startup access Run = %v, want context.Canceled", err)
 		}
 	})

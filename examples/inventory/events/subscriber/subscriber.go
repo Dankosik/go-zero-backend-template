@@ -271,7 +271,7 @@ func NewConsumerApply(logicalConsumer string) (inbox.Apply, error) {
 }
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if _, err := inbox.NewSubscriber(ctx, pool); err != nil {
+	if err := inbox.CheckInboxAccess(ctx, pool); err != nil {
 		return err
 	}
 	return CheckStockAccess(ctx, pool)

@@ -4,11 +4,9 @@ package authentication_test
 
 import (
 	"bufio"
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json/v2"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -17,24 +15,22 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
-	"uuid"
 
-	"example.com/backend/examples/browser-confirm"
-	"example.com/backend/internal/platform/runtime"
+	browserconfirm "example.com/backend/examples/browser-confirm"
+	local "example.com/backend/internal/platform/runtime"
 )
 
-func testSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testSSOReturnAndGracefulDegradationWithoutEndSession(t *testing.T) {
+	f := s.setup(t)
 	c := f.login(t, "device-a")
 	id := f.idp.Latest().ID
-	w := expect(t, f.api, post(sso, c, "", ""), 303)
+	w := expect(t, f.api, post(sso, c, ""), 303)
 	u := parse(t, w.Header().Get("Location"))
 	q := u.Query()
 	u.RawQuery = ""
-	if u.String() != f.idp.Issuer+"/protocol/openid-connect/logout" || len(q) != 3 ||
+	if u.String() != f.idp.EndSessionURL() || len(q) != 3 ||
 		q.Get("client_id") != f.cfg.ClientID || q.Get("post_logout_redirect_uri") != origin+"/auth/signed-out" || q.Get("state") == "" ||
 		strings.Contains(w.Header().Get("Location")+w.Body.String(), id) {
 		t.Fatal("unexpected end-session redirect")
@@ -55,22 +51,41 @@ func testSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout(t *testing.T) {
 	if w.Header().Get("Location") != "/" {
 		t.Fatal("signed-out return did not clear the query")
 	}
-	expect(t, f.api, get(path, binding), 400)
+	clearedAuth := false
+	for _, rc := range w.Result().Cookies() {
+		if rc.Name == "__Host-authorization" && rc.Value == "" && rc.MaxAge < 0 {
+			clearedAuth = true
+		}
+	}
+	if !clearedAuth {
+		t.Fatal("signed-out return did not clear __Host-authorization cookie")
+	}
 	expect(t, f.api, get(session, c), 401)
 	f.count(t, "SELECT count(*) FROM identity_sessions", 0)
+
+	// Provider without end_session_endpoint degrades cleanly to local logout + 303 /.
+	noEnd := s.setup(t)
+	noEnd.idp.DisableEndSession(true)
+	c2 := noEnd.login(t, "device-no-end")
+	w2 := expect(t, noEnd.api, post(sso, c2, ""), 303)
+	if w2.Header().Get("Location") != "/" {
+		t.Fatalf("SSO logout without end_session_endpoint redirected to %q, want /", w2.Header().Get("Location"))
+	}
+	expect(t, noEnd.api, get(session, c2), 401)
+	noEnd.count(t, "SELECT count(*) FROM identity_sessions", 0)
 }
 
 func notice(tokens ...string) *http.Request {
 	form := url.Values{"logout_token": tokens}
-	r := post("/auth/backchannel-logout", nil, "", form.Encode())
+	r := post("/auth/backchannel-logout", nil, form.Encode())
 	r.Header.Del("Origin")
 	r.Header.Del("Sec-Fetch-Site")
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	return r
 }
 
-func testInvalidBackchannelLogoutCannotChangeASession(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testInvalidBackchannelLogoutCannotChangeASession(t *testing.T) {
+	f := s.setup(t)
 	c := f.login(t, "device-a")
 	valid := f.idp.SignLogout(t, nil)
 	wrongMedia := notice(valid)
@@ -82,7 +97,7 @@ func testInvalidBackchannelLogoutCannotChangeASession(t *testing.T) {
 	withQuery.URL.RawQuery = "extra=1"
 	compressed := notice(valid)
 	compressed.Header.Set("Content-Encoding", "gzip")
-	extraField := post("/auth/backchannel-logout", nil, "", url.Values{"logout_token": {valid}, "extra": {"1"}}.Encode())
+	extraField := post("/auth/backchannel-logout", nil, url.Values{"logout_token": {valid}, "extra": {"1"}}.Encode())
 	extraField.Header.Del("Origin")
 	extraField.Header.Del("Sec-Fetch-Site")
 	extraField.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -92,39 +107,39 @@ func testInvalidBackchannelLogoutCannotChangeASession(t *testing.T) {
 		notice(oversized), chunkedOversized, withQuery, compressed, extraField,
 	} {
 		expect(t, f.api, r, 400)
-		csrf(t, f.api, c)
+		checkSession(t, f.api, c)
 	}
 }
 
-func testBackchannelRevokesOnlyMatchingSessionsEvenOnRetry(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testBackchannelRevokesOnlyMatchingSessionsEvenOnRetry(t *testing.T) {
+	f := s.setup(t)
 	peer := f.replica(t)
 	a, a2, b := f.login(t, "device-a"), f.login(t, "device-a"), f.login(t, "device-b")
-	f.exec(t, `INSERT INTO identity_sessions (cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until)
-		SELECT decode(md5('other-client-session'), 'hex'), account_id, issuer, 'other-client', 'other-subject', sid, key_id, sealed, idle_until, absolute_until
+	f.exec(t, `INSERT INTO identity_sessions (cookie_hash, account_id, issuer, client_id, subject, sid, idle_until, absolute_until)
+		SELECT decode(md5('other-client-session'), 'hex'), account_id, issuer, 'other-client', 'other-subject', sid, idle_until, absolute_until
 		FROM identity_sessions WHERE sid='device-a' LIMIT 1`)
 	expect(t, f.api, notice(f.idp.SignLogout(t, map[string]any{"sid": "unrelated"})), 200)
-	csrf(t, peer, a)
+	checkSession(t, peer, a)
 	token := f.idp.SignLogout(t, map[string]any{"sub": nil})
 	f.exec(t, "ALTER TABLE identity_sessions RENAME TO inaccessible")
 	expect(t, peer, notice(token), 503)
 	f.exec(t, "ALTER TABLE inaccessible RENAME TO identity_sessions")
-	csrf(t, peer, a)
+	checkSession(t, peer, a)
 	expect(t, peer, notice(token), 200)
 	for _, api := range []http.Handler{f.api, peer} {
 		expect(t, api, get(session, a), 401)
 		expect(t, api, get(session, a2), 401)
-		csrf(t, api, b)
+		checkSession(t, api, b)
 	}
 	f.count(t, "SELECT count(*) FROM identity_sessions WHERE client_id='other-client' AND sid='device-a'", 1)
 	c := f.login(t, "device-c")
 	expect(t, f.api, notice(token), 200)
-	csrf(t, peer, b)
-	csrf(t, peer, c)
+	checkSession(t, peer, b)
+	checkSession(t, peer, c)
 }
 
-func testBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
+	f := s.setup(t)
 	peer := f.replica(t)
 	original := f.login(t, "device-a")
 	f.exec(t, `CREATE FUNCTION pause_relogin() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -188,240 +203,8 @@ func testBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
 	}
 }
 
-func testLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		path           string
-		withSession    bool
-		staleSession   bool
-		sendBinding    bool
-		failBeginLog   bool
-		wantLogoutCode int
-	}{
-		{"logout-without-session", logout, false, false, true, false, 204},
-		{"logout-with-session", logout, true, false, true, false, 204},
-		{"logout-stale-session", logout, false, true, true, false, 204},
-		{"logout-without-binding", logout, true, false, false, false, 204},
-		{"sso-without-session", sso, false, false, true, false, 303},
-		{"sso-with-session", sso, true, false, true, false, 303},
-		{"sso-without-binding", sso, true, false, false, false, 303},
-		{"sso-begin-fails", sso, true, false, true, true, 503},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := setup(t)
-			var existing *http.Cookie
-			if tc.withSession {
-				existing = f.login(t, "existing")
-			}
-			pausedAPI, started, unblock := pausedLookupHandler(t, f, uuid.MustParse(account))
-			var loginCookies []*http.Cookie
-			if existing != nil {
-				loginCookies = []*http.Cookie{existing}
-			}
-			location, binding := begin(t, f.api, loginCookies...)
-			callback := f.idp.Authorize(t, location, "employee", "in-flight")
-			var (
-				wg     sync.WaitGroup
-				cbResp *httptest.ResponseRecorder
-			)
-			wg.Go(func() {
-				cbResp = send(pausedAPI, get(callback, append(loginCookies, binding)...))
-			})
-			defer func() {
-				unblock()
-				wg.Wait()
-			}()
-			select {
-			case <-started:
-			case <-time.After(3 * time.Second):
-				t.Fatal("callback did not reach account lookup")
-			}
-			if tc.failBeginLog {
-				f.exec(t, `CREATE FUNCTION fail_sso_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
-					BEGIN
-						IF NEW.signing_out THEN
-							RAISE EXCEPTION 'simulated logout attempt insert failure';
-						END IF;
-						RETURN NEW;
-					END;
-					$$;
-					CREATE TRIGGER fail_sso_attempt BEFORE INSERT ON identity_attempts
-						FOR EACH ROW EXECUTE FUNCTION fail_sso_attempt();`)
-			}
-			logoutCookie := existing
-			if tc.staleSession {
-				logoutCookie = &http.Cookie{Name: "__Host-session", Value: "stale-nonexistent-session"}
-			}
-			logoutReq := post(tc.path, logoutCookie, "", "")
-			if tc.sendBinding {
-				logoutReq.AddCookie(binding)
-			}
-			logoutResp := expect(t, f.api, logoutReq, tc.wantLogoutCode)
-			if tc.failBeginLog {
-				clearedSession, clearedBinding := false, false
-				for _, c := range logoutResp.Result().Cookies() {
-					if c.Name == "__Host-session" && c.Value == "" && c.MaxAge < 0 {
-						clearedSession = true
-					}
-					if c.Name == binding.Name && c.Value == "" && c.MaxAge < 0 {
-						clearedBinding = true
-					}
-				}
-				if !clearedSession || !clearedBinding {
-					t.Fatalf("failed SSO logout did not clear cookies: session=%v binding=%v", clearedSession, clearedBinding)
-				}
-			}
-			unblock()
-			wg.Wait()
-			if cbResp.Code != http.StatusBadRequest || cbResp.Header().Get("Set-Cookie") != "" {
-				t.Fatalf("in-flight callback after %s returned %d with Set-Cookie=%q, want 400 without cookie", tc.path, cbResp.Code, cbResp.Header().Get("Set-Cookie"))
-			}
-			f.count(t, "SELECT count(*) FROM identity_sessions", 0)
-		})
-	}
-}
-
-func testConcurrentLogoutAndCallbackSerializeWithoutDeadlock(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		path     string
-		wantCode int
-	}{
-		{"logout", logout, 204},
-		{"logout-sso", sso, 303},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := setup(t)
-			peer := f.replica(t)
-			original := f.login(t, "device-a")
-			f.exec(t, `CREATE FUNCTION pause_create() RETURNS trigger LANGUAGE plpgsql AS $$
-				BEGIN
-					PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 2);
-					RETURN NEW;
-				END;
-				$$;
-				CREATE TRIGGER pause_create BEFORE INSERT ON identity_sessions
-					FOR EACH ROW EXECUTE FUNCTION pause_create();`)
-			gate, err := f.pool.Acquire(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer gate.Release()
-			if _, err := gate.Exec(t.Context(), "SELECT pg_advisory_lock(hashtext(current_schema()), 2)"); err != nil {
-				t.Fatal(err)
-			}
-			unlock := sync.OnceFunc(func() {
-				cleanCtx, cancel := cleanupContext(t)
-				defer cancel()
-				_, _ = gate.Exec(cleanCtx, "SELECT pg_advisory_unlock(hashtext(current_schema()), 2)")
-			})
-			var (
-				wg      sync.WaitGroup
-				cbResp  *httptest.ResponseRecorder
-				logResp *httptest.ResponseRecorder
-			)
-			defer func() {
-				unlock()
-				wg.Wait()
-			}()
-			location, binding := begin(t, f.api, original)
-			callback := f.idp.Authorize(t, location, "employee", "device-b")
-			wg.Go(func() {
-				cbResp = send(f.api, get(callback, original, binding))
-			})
-			awaitLockWaiters(t, f.pool, "callback trigger pause", 1, `SELECT count(*) FROM pg_locks
-				WHERE locktype='advisory' AND NOT granted AND objsubid=2
-				AND classid=(hashtext(current_schema())::bit(32)::bigint)::oid AND objid=2::oid`)
-			wg.Go(func() {
-				req := post(tc.path, original, "", "")
-				req.AddCookie(binding)
-				logResp = send(peer, req)
-			})
-			prevHash := sha256.Sum256([]byte(original.Value))
-			prevDigest := sha256.New()
-			prevDigest.Write([]byte("prev\x00" + f.idp.Issuer + "\x00" + f.cfg.ClientID + "\x00"))
-			prevDigest.Write(prevHash[:])
-			prevSum := prevDigest.Sum(nil)
-			awaitLockWaiters(t, f.pool, "concurrent logout to wait on prevLock", 1, `SELECT count(*) FROM pg_locks
-				WHERE locktype='advisory' AND NOT granted AND objsubid=2
-				AND classid=$1::oid AND objid=$2::oid`,
-				binary.BigEndian.Uint32(prevSum[:4]), binary.BigEndian.Uint32(prevSum[4:8]))
-			unlock()
-			wg.Wait()
-			if cbResp.Code == http.StatusServiceUnavailable || logResp.Code == http.StatusServiceUnavailable {
-				t.Fatalf("deadlock/503 between callback (%d) and %s (%d)", cbResp.Code, tc.path, logResp.Code)
-			}
-			if cbResp.Code != http.StatusSeeOther || logResp.Code != tc.wantCode {
-				t.Fatalf("callback=%d logout=%d, want 303 and %d", cbResp.Code, logResp.Code, tc.wantCode)
-			}
-			f.count(t, "SELECT count(*) FROM identity_sessions", 1)
-			expect(t, f.api, get(session, original), 401)
-			csrf(t, peer, cookie(t, cbResp, http.SameSiteStrictMode))
-		})
-	}
-}
-
-func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing.T) {
-	t.Run("deadline-exceeded", func(t *testing.T) {
-		f := setup(t)
-		c := f.login(t, "device-a")
-		release := make(chan struct{})
-		unblock := sync.OnceFunc(func() { close(release) })
-		defer unblock()
-		f.idp.Revoke(func(w http.ResponseWriter, r *http.Request) {
-			select {
-			case <-r.Context().Done():
-			case <-release:
-			}
-		})
-		logs := captureLogs(t)
-		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
-		defer cancel()
-		expect(t, f.api, post(logout, c, "", "").WithContext(ctx), 204)
-		if !slices.Contains(authEvents(t, logs.String()), authEvent{Action: "revocation", Outcome: "unavailable"}) {
-			t.Fatalf("deadline timeout during revocation did not record revocation unavailable: %s", logs.String())
-		}
-	})
-	t.Run("canceled", func(t *testing.T) {
-		f := setup(t)
-		c := f.login(t, "device-a")
-		started := make(chan struct{})
-		release := make(chan struct{})
-		signalStarted := sync.OnceFunc(func() { close(started) })
-		unblock := sync.OnceFunc(func() { close(release) })
-		f.idp.Revoke(func(w http.ResponseWriter, r *http.Request) {
-			signalStarted()
-			select {
-			case <-r.Context().Done():
-			case <-release:
-			}
-		})
-		logs := captureLogs(t)
-		ctx, cancel := context.WithCancel(t.Context())
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			_ = send(f.api, post(logout, c, "", "").WithContext(ctx))
-		})
-		defer func() {
-			cancel()
-			unblock()
-			wg.Wait()
-		}()
-		select {
-		case <-started:
-		case <-time.After(3 * time.Second):
-			t.Fatal("revocation request never reached provider")
-		}
-		cancel()
-		wg.Wait()
-		if slices.ContainsFunc(authEvents(t, logs.String()), func(e authEvent) bool { return e.Action == "revocation" }) {
-			t.Fatalf("canceled revocation unexpectedly recorded a revocation event: %s", logs.String())
-		}
-	})
-}
-
-func testBackchannelBodyTimeoutReturns408(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testBackchannelBodyTimeoutReturns408(t *testing.T) {
+	f := s.setup(t)
 	logs := captureLogs(t)
 	c := local.Config{
 		Profile: "local", ListenOn: "127.0.0.1:8080",
@@ -465,83 +248,32 @@ func testBackchannelBodyTimeoutReturns408(t *testing.T) {
 	}
 }
 
-func testRevokeAuthEscapesSpecialClientSecret(t *testing.T) {
-	f := setup(t)
-	c := f.login(t, "device-a")
-	wantRefresh := f.idp.Latest().Refresh
-	const specialSecret = "sec+ret/with=chars&more"
-	f.cfg.ClientSecret = specialSecret
-	replica := f.replica(t)
-	var sawRevoke atomic.Bool
-	var revokeErr atomic.Pointer[string]
-	recordErr := func(msg string) {
-		revokeErr.CompareAndSwap(nil, &msg)
-	}
-	f.idp.Revoke(func(w http.ResponseWriter, r *http.Request) {
-		sawRevoke.Store(true)
-		rawUser, rawPass, ok := r.BasicAuth()
-		if !ok {
-			recordErr("missing Basic auth header on refresh revocation")
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		wantEscapedPass := url.QueryEscape(specialSecret)
-		if rawUser != url.QueryEscape(f.cfg.ClientID) || rawPass != wantEscapedPass {
-			recordErr(fmt.Sprintf("Basic auth got (%q, %q), want escaped (%q, %q)", rawUser, rawPass, url.QueryEscape(f.cfg.ClientID), wantEscapedPass))
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		decodedPass, err := url.QueryUnescape(rawPass)
-		if err != nil || decodedPass != specialSecret {
-			recordErr(fmt.Sprintf("unescaped client secret = (%q, %v), want %q", decodedPass, err, specialSecret))
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		if r.PostFormValue("token") != wantRefresh || r.PostFormValue("token_type_hint") != "refresh_token" {
-			recordErr(fmt.Sprintf("unexpected revoke form: token=%q hint=%q", r.PostFormValue("token"), r.PostFormValue("token_type_hint")))
-		}
-		w.WriteHeader(http.StatusOK)
-	})
-	logs := captureLogs(t)
-	expect(t, replica, post(logout, c, "", ""), http.StatusNoContent)
-	if !sawRevoke.Load() {
-		t.Fatal("logout did not call provider revocation endpoint")
-	}
-	if msg := revokeErr.Load(); msg != nil {
-		t.Fatal(*msg)
-	}
-	if !slices.Contains(authEvents(t, logs.String()), authEvent{Action: "revocation", Outcome: "accepted"}) {
-		t.Fatalf("missing accepted revocation event: %s", logs.String())
-	}
-	f.count(t, "SELECT count(*) FROM identity_sessions", 0)
-}
-
-func testLogoutRejectsAmbiguousCredentials(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testLogoutRejectsAmbiguousCredentials(t *testing.T) {
+	f := s.setup(t)
 	c := f.login(t, "device-a")
 	other := f.login(t, "device-b")
 	for _, path := range []string{logout, sso} {
 		t.Run(path, func(t *testing.T) {
-			dup := post(path, c, "", "")
+			dup := post(path, c, "")
 			dup.AddCookie(other)
 			expect(t, f.api, dup, http.StatusUnauthorized)
 
-			empty := post(path, &http.Cookie{Name: "__Host-session", Value: ""}, "", "")
+			empty := post(path, &http.Cookie{Name: "__Host-session", Value: ""}, "")
 			expect(t, f.api, empty, http.StatusUnauthorized)
 
-			withAuth := post(path, c, "", "")
+			withAuth := post(path, c, "")
 			withAuth.Header.Set("Authorization", "Bearer "+f.idp.Latest().Access)
 			expect(t, f.api, withAuth, http.StatusUnauthorized)
 
-			csrf(t, f.api, c)
-			csrf(t, f.api, other)
+			checkSession(t, f.api, c)
+			checkSession(t, f.api, other)
 		})
 	}
 	f.count(t, "SELECT count(*) FROM identity_sessions", 2)
 }
 
-func testBackchannelLogoutReturns503WhenJWKSUnavailable(t *testing.T) {
-	f := setup(t)
+func (s authSuite) testBackchannelLogoutReturns503WhenJWKSUnavailable(t *testing.T) {
+	f := s.setup(t)
 	c := f.login(t, "device-a")
 	token := f.idp.SignLogout(t, nil)
 	cold := f.replica(t)

@@ -73,8 +73,8 @@ groups:
           summary: "River job exhausted attempts in {{ $labels.job }} ({{ $labels.job_queue }}/{{ $labels.job_kind }})"
           description: >-
             One or more River jobs in queue {{ $labels.job_queue }} ({{ $labels.job_kind }})
-            exhausted max_attempts. Check sanitized River attempt logs and the owner's backlog view.
-            Use the owner's recovery command in inspect mode where available.
+            exhausted max_attempts. Check sanitized River attempt logs, the owner's backlog view,
+            and broker stream history before authorizing retries or transactional redrive.
             This alert never authorizes retrying a side effect or releasing stock.
           runbook_section: "docs/operations/README.md#jobs-and-delivery-recovery"
 

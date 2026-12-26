@@ -11,21 +11,18 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync"
 	"testing"
 	"time"
-	"uuid"
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/backend/examples/browser-confirm"
-	"example.com/backend/internal/platform/identity/bearer"
+	browserconfirm "example.com/backend/examples/browser-confirm"
+	identity "example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
-	"example.com/backend/tests/fixtures/oidc"
+	local "example.com/backend/internal/platform/runtime"
+	identitytest "example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -38,6 +35,10 @@ const (
 	sso     = "/auth/logout/sso"
 )
 
+type authSuite struct {
+	dsn string
+}
+
 type fixture struct {
 	pool *pgxpool.Pool
 	idp  *identitytest.Provider
@@ -46,66 +47,55 @@ type fixture struct {
 }
 
 func TestAuthentication(t *testing.T) {
-	t.Setenv("P15_DATABASE_URL", pgtest.Start(t).AdminDSN("postgres"))
-	t.Run("BrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation", testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation)
-	t.Run("SessionProtectionReplacementAndRevocation", testSessionProtectionReplacementAndRevocation)
-	t.Run("SessionTableRejectsUnrelatedRole", testSessionTableRejectsUnrelatedRole)
-	t.Run("PruneSkipsLockedRowsAndDeletesInBatches", testPruneSkipsLockedRowsAndDeletesInBatches)
-	t.Run("ReadyRequiresEveryBrowserPrivilege", testReadyRequiresEveryBrowserPrivilege)
-	t.Run("RefreshSingleSenderAndLogout", testRefreshSingleSenderAndLogout)
-	t.Run("RefreshConcurrentClaimRace", testRefreshConcurrentClaimRace)
-	t.Run("RefreshBeforeSend", testRefreshBeforeSend)
-	t.Run("RefreshSurvivesCallerCancellationAfterClaim", testRefreshSurvivesCallerCancellationAfterClaim)
-	t.Run("RefreshFallbackRechecksTrust", testRefreshFallbackRechecksTrust)
-	t.Run("RefreshAfterSigningKeyRetirement", testRefreshAfterSigningKeyRetirement)
-	t.Run("RefreshProviderFailures", testRefreshProviderFailures)
-	t.Run("RefreshRejectsChangedGrants", testRefreshRejectsChangedGrants)
-	t.Run("RefreshBeforeSendReturnsInvalidWhenSessionRevoked", testRefreshBeforeSendReturnsInvalidWhenSessionRevoked)
-	t.Run("RefreshLeaseCoversInBudgetExchangeAndFinish", testRefreshLeaseCoversInBudgetExchangeAndFinish)
-	t.Run("RefreshRecoversDroppedCommitResponse", testRefreshRecoversDroppedCommitResponse)
-	t.Run("RefreshPreSendFallbackWhileAccessTokenValid", testRefreshPreSendFallbackWhileAccessTokenValid)
-	t.Run("CallbackBindsOneAttemptToOneBrowser", testCallbackBindsOneAttemptToOneBrowser)
-	t.Run("CallbackRejectsNonBearerTokenType", testCallbackRejectsNonBearerTokenType)
-	t.Run("NewLoginSupersedesOutstandingBrowserAttempt", testNewLoginSupersedesOutstandingBrowserAttempt)
-	t.Run("NewLoginSupersedesCallbackDuringAccountLookup", testNewLoginSupersedesCallbackDuringAccountLookup)
-	t.Run("ConcurrentCallbacksConsumeCodeOnceAcrossReplicas", testConcurrentCallbacksConsumeCodeOnceAcrossReplicas)
-	t.Run("StaleTabCannotReplaceNewSession", testStaleTabCannotReplaceNewSession)
-	t.Run("SessionRechecksEmployeeMapping", testSessionRechecksEmployeeMapping)
-	t.Run("BrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF", testBrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF)
-	t.Run("CallbackReturns503OnProviderOrAccountLookupOutage", testCallbackReturns503OnProviderOrAccountLookupOutage)
-	t.Run("Browser503ClosesUnreadRequestBodyOverTCP", testBrowser503ClosesUnreadRequestBodyOverTCP)
-	t.Run("BrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext", testBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext)
-	t.Run("StoredSessionsProtectCredentialsAcrossKeyRotation", testStoredSessionsProtectCredentialsAcrossKeyRotation)
-	t.Run("IdleAndAbsoluteExpiryAndSelectiveCleanup", testIdleAndAbsoluteExpiryAndSelectiveCleanup)
-	t.Run("LocalLogoutSurvivesUnavailableProviderAndStoreRecovery", testLocalLogoutSurvivesUnavailableProviderAndStoreRecovery)
-	t.Run("LoginSucceedsAfterPriorSessionPrunedOrRevoked", testLoginSucceedsAfterPriorSessionPrunedOrRevoked)
-	t.Run("SSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout", testSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout)
-	t.Run("InvalidBackchannelLogoutCannotChangeASession", testInvalidBackchannelLogoutCannotChangeASession)
-	t.Run("BackchannelRevokesOnlyMatchingSessionsEvenOnRetry", testBackchannelRevokesOnlyMatchingSessionsEvenOnRetry)
-	t.Run("BackchannelRevokesConcurrentSameSIDRelogin", testBackchannelRevokesConcurrentSameSIDRelogin)
-	t.Run("LocalLogoutInvalidatesInFlightBrowserCallback", testLocalLogoutInvalidatesInFlightBrowserCallback)
-	t.Run("ConcurrentLogoutAndCallbackSerializeWithoutDeadlock", testConcurrentLogoutAndCallbackSerializeWithoutDeadlock)
-	t.Run("LocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel", testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel)
-	t.Run("RevokeAuthEscapesSpecialClientSecret", testRevokeAuthEscapesSpecialClientSecret)
-	t.Run("LogoutRejectsAmbiguousCredentials", testLogoutRejectsAmbiguousCredentials)
-	t.Run("BackchannelLogoutReturns503WhenJWKSUnavailable", testBackchannelLogoutReturns503WhenJWKSUnavailable)
-	t.Run("BackchannelBodyTimeoutReturns408", testBackchannelBodyTimeoutReturns408)
+	s := authSuite{dsn: pgtest.Start(t).AdminDSN("postgres")}
+	t.Run("BrowserTelemetryDistinguishesDenialOutageAndRecovery", s.testBrowserTelemetryDistinguishesDenialOutageAndRecovery)
+	t.Run("SessionProtectionAndCheckConstraints", s.testSessionProtectionAndCheckConstraints)
+	t.Run("SessionTableRejectsUnrelatedRole", s.testSessionTableRejectsUnrelatedRole)
+	t.Run("PruneSkipsLockedRowsAndDeletesInBatches", s.testPruneSkipsLockedRowsAndDeletesInBatches)
+	t.Run("ReadyRequiresEveryBrowserPrivilege", s.testReadyRequiresEveryBrowserPrivilege)
+	t.Run("CallbackBindsOneAttemptToOneBrowser", s.testCallbackBindsOneAttemptToOneBrowser)
+	t.Run("CallbackRejectsNonBearerTokenType", s.testCallbackRejectsNonBearerTokenType)
+	t.Run("NewLoginSupersedesOutstandingBrowserAttempt", s.testNewLoginSupersedesOutstandingBrowserAttempt)
+	t.Run("ConcurrentCallbacksConsumeCodeOnceAcrossReplicas", s.testConcurrentCallbacksConsumeCodeOnceAcrossReplicas)
+	t.Run("StaleTabCannotReplaceNewSession", s.testStaleTabCannotReplaceNewSession)
+	t.Run("SessionRechecksEmployeeMapping", s.testSessionRechecksEmployeeMapping)
+	t.Run("CrossOriginProtectionAndUnambiguousCredentials", s.testCrossOriginProtectionAndUnambiguousCredentials)
+	t.Run("CallbackReturns503OnProviderOrAccountLookupOutage", s.testCallbackReturns503OnProviderOrAccountLookupOutage)
+	t.Run("Browser503ClosesUnreadRequestBodyOverTCP", s.testBrowser503ClosesUnreadRequestBodyOverTCP)
+	t.Run("BrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext", s.testBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext)
+	t.Run("NonKeycloakOIDCDiscoveryMultiAlgAndClockSkew", s.testNonKeycloakOIDCDiscoveryMultiAlgAndClockSkew)
+	t.Run("CookieKeyRotationAcrossReplicas", s.testCookieKeyRotationAcrossReplicas)
+	t.Run("StoredSessionsContainNoOAuthTokens", s.testStoredSessionsContainNoOAuthTokens)
+	t.Run("SessionSurvivesIDPOutageAndRevokesOnBackchannelLogout", s.testSessionSurvivesIDPOutageAndRevokesOnBackchannelLogout)
+	t.Run("IdleAndAbsoluteExpiryAndSelectiveCleanup", s.testIdleAndAbsoluteExpiryAndSelectiveCleanup)
+	t.Run("LocalLogoutSurvivesUnavailableProviderAndStoreRecovery", s.testLocalLogoutSurvivesUnavailableProviderAndStoreRecovery)
+	t.Run("LoginSucceedsAfterPriorSessionPrunedOrRevoked", s.testLoginSucceedsAfterPriorSessionPrunedOrRevoked)
+	t.Run("SSOReturnAndGracefulDegradationWithoutEndSession", s.testSSOReturnAndGracefulDegradationWithoutEndSession)
+	t.Run("InvalidBackchannelLogoutCannotChangeASession", s.testInvalidBackchannelLogoutCannotChangeASession)
+	t.Run("BackchannelRevokesOnlyMatchingSessionsEvenOnRetry", s.testBackchannelRevokesOnlyMatchingSessionsEvenOnRetry)
+	t.Run("BackchannelRevokesConcurrentSameSIDRelogin", s.testBackchannelRevokesConcurrentSameSIDRelogin)
+	t.Run("LogoutRejectsAmbiguousCredentials", s.testLogoutRejectsAmbiguousCredentials)
+	t.Run("BackchannelLogoutReturns503WhenJWKSUnavailable", s.testBackchannelLogoutReturns503WhenJWKSUnavailable)
+	t.Run("BackchannelBodyTimeoutReturns408", s.testBackchannelBodyTimeoutReturns408)
 }
 
-func setup(t *testing.T) *fixture {
+func (s authSuite) setup(t *testing.T) *fixture {
 	t.Helper()
-	pool := identitytest.Pool(t)
+	return s.setupProvider(t, identitytest.New(t, "invitations-web", "invitations-api", "invitations.write"))
+}
+
+func (s authSuite) setupProvider(t *testing.T, idp *identitytest.Provider) *fixture {
+	t.Helper()
+	pool := identitytest.Pool(t, s.dsn)
 	identitytest.Apply(t, pool,
 		"internal/platform/identity/browser/schema.sql",
-		"internal/platform/identity/browser/attempts.sql",
 		"examples/browser-confirm/migrations/00001_browser_confirm.sql")
-	idp := identitytest.New(t, "invitations-web", "invitations-api", "invitations.write")
 	f := &fixture{pool: pool, idp: idp, cfg: browser.Config{
 		Origin: origin, ClientID: "invitations-web", Audience: "invitations-api",
 		Scope: "invitations.write", ClientSecret: identitytest.Secret, Now: idp.Now,
-		Keys: map[string][]byte{"v1": bytes.Repeat([]byte{1}, 32)}, ActiveKey: "v1",
+		CookieKey:  bytes.Repeat([]byte{1}, 32),
 		AttemptTTL: time.Minute, IdleTTL: 15 * time.Minute, AbsoluteTTL: time.Hour,
-		RefreshTimeout: time.Second, RefreshBefore: 10 * time.Second,
+		TokenTimeout: time.Second,
 	}}
 	f.exec(t, "INSERT INTO employees(account_id,issuer,subject) VALUES ($1,$2,'employee')", account, idp.Issuer)
 	f.api = f.replica(t)
@@ -127,12 +117,16 @@ func (f *fixture) count(t *testing.T, sql string, want int) {
 	}
 }
 
-func (f *fixture) trust(t *testing.T) *identity.Trust {
+func (f *fixture) trust(t *testing.T, overrides ...func(*identity.Config)) *identity.Trust {
 	t.Helper()
-	trust, err := identity.NewTrust(identity.Config{
+	cfg := identity.Config{
 		Issuer: f.idp.Issuer, Roots: f.idp.Roots, MaxAge: time.Minute,
 		RefreshInterval: time.Second, Timeout: time.Second, MaxBytes: 65536, Now: f.idp.Now,
-	})
+	}
+	for _, fn := range overrides {
+		fn(&cfg)
+	}
+	trust, err := identity.NewTrust(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +159,7 @@ func get(path string, cookies ...*http.Cookie) *http.Request {
 	return r
 }
 
-func post(path string, cookie *http.Cookie, csrf, body string) *http.Request {
+func post(path string, cookie *http.Cookie, body string) *http.Request {
 	r := httptest.NewRequest(http.MethodPost, origin+path, strings.NewReader(body))
 	r.RequestURI = r.URL.RequestURI()
 	r.Header.Set("Origin", origin)
@@ -175,9 +169,6 @@ func post(path string, cookie *http.Cookie, csrf, body string) *http.Request {
 	}
 	if body != "" {
 		r.Header.Set("Content-Type", "application/json")
-	}
-	if csrf != "" {
-		r.Header.Set("X-Csrf-Token", csrf)
 	}
 	return r
 }
@@ -192,7 +183,7 @@ func expect(t *testing.T, api http.Handler, r *http.Request, status int) *httpte
 	t.Helper()
 	w := send(api, r)
 	if w.Code != status {
-		t.Fatalf("%s %s returned %d, want %d", r.Method, r.URL.Path, w.Code, status)
+		t.Fatalf("%s %s returned %d, want %d (body=%s)", r.Method, r.URL.Path, w.Code, status, w.Body.String())
 	}
 	if strings.HasPrefix(r.URL.Path, "/auth/") && w.Header().Get("Cache-Control") != "no-store" {
 		t.Errorf("cacheable authentication response for %s", r.URL.Path)
@@ -254,8 +245,8 @@ func cookie(t *testing.T, w *httptest.ResponseRecorder, mode http.SameSite) *htt
 		}
 		if !c.HttpOnly || !c.Secure || c.Path != "/" || c.Domain != "" ||
 			mode == http.SameSiteStrictMode && c.Name != "__Host-session" ||
-			mode == http.SameSiteLaxMode && (c.MaxAge <= 0 || c.MaxAge > 60) {
-			t.Fatal("incorrect cookie attributes")
+			mode == http.SameSiteLaxMode && (c.Name != "__Host-authorization" || c.MaxAge <= 0 || c.MaxAge > 60) {
+			t.Fatalf("incorrect cookie attributes: %+v", c)
 		}
 		return c
 	}
@@ -285,17 +276,15 @@ func (f *fixture) login(t *testing.T, sid string, cookies ...*http.Cookie) *http
 	return cookie(t, w, http.SameSiteStrictMode)
 }
 
-func csrf(t *testing.T, api http.Handler, c *http.Cookie) string {
+func checkSession(t *testing.T, api http.Handler, c *http.Cookie) {
 	t.Helper()
 	w := expect(t, api, get(session, c), 200)
 	var view struct {
 		Account string `json:"accountId"`
-		CSRF    string `json:"csrfToken"`
 	}
-	if json.Unmarshal(w.Body.Bytes(), &view, json.RejectUnknownMembers(true)) != nil || view.Account != account || view.CSRF == "" {
-		t.Fatal("expected the linked account and its CSRF token")
+	if json.Unmarshal(w.Body.Bytes(), &view, json.RejectUnknownMembers(true)) != nil || view.Account != account {
+		t.Fatalf("expected only linked accountId, got %q", w.Body.String())
 	}
-	return view.CSRF
 }
 
 func cleanupContext(t testing.TB) (context.Context, context.CancelFunc) {
@@ -353,29 +342,4 @@ func awaitLockWaiters(t *testing.T, q rowQuerier, label string, want int, query 
 	if err != nil {
 		t.Fatalf("timed out waiting for %s (saw %d, want >= %d): %v", label, observed, want, err)
 	}
-}
-
-func pausedLookupHandler(t *testing.T, f *fixture, accountID uuid.UUID) (http.Handler, <-chan struct{}, func()) {
-	t.Helper()
-	started := make(chan struct{})
-	resume := make(chan struct{})
-	signalStarted := sync.OnceFunc(func() { close(started) })
-	unblock := sync.OnceFunc(func() { close(resume) })
-	paused, err := browser.New(f.cfg, f.trust(t), f.pool, func(ctx context.Context, _ browser.AccountQuery) (uuid.UUID, error) {
-		signalStarted()
-		select {
-		case <-ctx.Done():
-			return uuid.Nil(), ctx.Err()
-		case <-resume:
-			return accountID, nil
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := web.New(local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}.Server(), paused.Handler(http.NotFoundHandler()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s, started, unblock
 }

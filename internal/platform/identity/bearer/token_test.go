@@ -1,23 +1,33 @@
 package identity_test
 
 import (
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"testing"
+	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	jose "github.com/go-jose/go-jose/v4"
 
-	"example.com/backend/internal/platform/identity/bearer"
+	identity "example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/identity/bearer/bearertest"
 )
 
 func TestAccessRejectsAmbiguousSignedFields(t *testing.T) {
 	t.Parallel()
-	s := newKeySource(t)
-	key := newSigningKey(t, "key")
-	s.publish(key.public)
-	trust := s.trust(t)
-	c, err := json.Marshal(s.claims("at+jwt"))
+	iss := bearertest.NewIssuer(t)
+	key := bearertest.NewRSAKey(t, "key")
+	iss.PublishKeys(key.Public)
+	trust := iss.Trust(t)
+	rsaPriv, ok := key.Private.(*rsa.PrivateKey)
+	if !ok {
+		t.Fatal("expected RSA key")
+	}
+	c, err := json.Marshal(iss.Claims("at+jwt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,11 +38,14 @@ func TestAccessRejectsAmbiguousSignedFields(t *testing.T) {
 		{`{"typ":"JWT",` + header[1:], string(c)},
 		{header, `{"sub":"other",` + string(c[1:])},
 		{`{"jwk":{},` + header[1:], string(c)},
+		{`{"jku":"https://attacker.example/jwks",` + header[1:], string(c)},
+		{`{"x5u":"https://attacker.example/cert.pem",` + header[1:], string(c)},
 		{`{"crit":["b64"],` + header[1:], string(c)},
 	} {
 		encode := base64.RawURLEncoding.EncodeToString
 		message := encode([]byte(tt.header)) + "." + encode([]byte(tt.claims))
-		sig, err := jwt.SigningMethodRS256.Sign(message, key.private)
+		sum := sha256.Sum256([]byte(message))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, rsaPriv, crypto.SHA256, sum[:])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -40,82 +53,185 @@ func TestAccessRejectsAmbiguousSignedFields(t *testing.T) {
 			t.Errorf("ambiguous token accepted, error %v", err)
 		}
 	}
-	if s.requests.Load() != 0 {
+	if iss.JWKSRequests.Load() != 0 {
 		t.Error("ambiguous fields triggered key resolution")
 	}
 }
 
-func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
+func TestAccessSupportsMultiAlgorithmAndThumbprintHeaders(t *testing.T) {
 	t.Parallel()
-	s := newKeySource(t)
-	key := newSigningKey(t, "key")
-	s.publish(key.public)
-	trust := s.trust(t)
+	iss := bearertest.NewIssuer(t)
+	rsaKey := bearertest.NewRSAKey(t, "rsa-1")
+	ecKey := bearertest.NewECDSAKey(t, "ec-1")
+	edKey := bearertest.NewEdDSAKey(t, "ed-1")
+	iss.PublishKeys(rsaKey.Public, ecKey.Public, edKey.Public)
+	trust := iss.Trust(t)
 	p := identity.Profile{ClientID: "web", Audience: "api"}
 
-	minimal := s.claims("at+jwt")
+	for _, tc := range []struct {
+		name    string
+		key     bearertest.Key
+		headers map[jose.HeaderKey]any
+	}{
+		{
+			name: "rs256_with_x5t",
+			key:  rsaKey,
+			headers: map[jose.HeaderKey]any{
+				jose.HeaderType: "at+jwt",
+				"x5t":           "abc123thumbprint",
+				"x5t#S256":      "sha256thumbprint",
+			},
+		},
+		{
+			name: "es256",
+			key:  ecKey,
+			headers: map[jose.HeaderKey]any{
+				jose.HeaderType: "at+jwt",
+				"x5t#S256":      "ec-thumbprint",
+			},
+		},
+		{
+			name: "eddsa",
+			key:  edKey,
+			headers: map[jose.HeaderKey]any{
+				jose.HeaderType: "at+jwt",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tok := tc.key.SignWithHeaders(t, tc.headers, iss.Claims("at+jwt"))
+			got, err := trust.Access(t.Context(), tok, p)
+			if err != nil || got.Subject != "user" || !got.HasScope("create") {
+				t.Fatalf("%s Access = (%+v, %v)", tc.name, got, err)
+			}
+		})
+	}
+}
+
+func TestAccessClockSkewLeeway(t *testing.T) {
+	t.Parallel()
+	iss := bearertest.NewIssuer(t)
+	key := bearertest.NewRSAKey(t, "key")
+	iss.PublishKeys(key.Public)
+	p := identity.Profile{ClientID: "web", Audience: "api"}
+
+	t.Run("default_30s", func(t *testing.T) {
+		t.Parallel()
+		trust := iss.Trust(t)
+		if trust.ClockSkew() != 30*time.Second {
+			t.Fatalf("default ClockSkew = %v, want 30s", trust.ClockSkew())
+		}
+		now := iss.Clock.Load()
+		withinExp := iss.Claims("at+jwt")
+		withinExp["exp"] = now - 29
+		if _, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", withinExp), p); err != nil {
+			t.Fatalf("exp within 30s skew rejected: %v", err)
+		}
+		pastExp := iss.Claims("at+jwt")
+		pastExp["exp"] = now - 30
+		if _, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", pastExp), p); !errors.Is(err, identity.ErrExpired) {
+			t.Fatalf("exp at 30s boundary = %v, want ErrExpired", err)
+		}
+		withinIAT := iss.Claims("at+jwt")
+		withinIAT["iat"] = now + 30
+		withinIAT["nbf"] = now + 30
+		if _, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", withinIAT), p); err != nil {
+			t.Fatalf("iat/nbf within 30s skew rejected: %v", err)
+		}
+		pastIAT := iss.Claims("at+jwt")
+		pastIAT["iat"] = now + 31
+		if _, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", pastIAT), p); !errors.Is(err, identity.ErrInvalid) {
+			t.Fatalf("iat beyond 30s skew = %v, want ErrInvalid", err)
+		}
+	})
+
+	t.Run("custom_5s", func(t *testing.T) {
+		t.Parallel()
+		trust := iss.Trust(t, func(c *identity.Config) { c.ClockSkew = 5 * time.Second })
+		now := iss.Clock.Load()
+		within := iss.Claims("at+jwt")
+		within["exp"] = now - 4
+		if _, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", within), p); err != nil {
+			t.Fatalf("exp within 5s skew rejected: %v", err)
+		}
+		past := iss.Claims("at+jwt")
+		past["exp"] = now - 5
+		if _, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", past), p); !errors.Is(err, identity.ErrExpired) {
+			t.Fatalf("exp at 5s boundary = %v, want ErrExpired", err)
+		}
+	})
+}
+
+func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
+	t.Parallel()
+	iss := bearertest.NewIssuer(t)
+	key := bearertest.NewRSAKey(t, "key")
+	iss.PublishKeys(key.Public)
+	trust := iss.Trust(t, func(c *identity.Config) {
+		c.ClockSkew = 5 * time.Second
+		c.AllowedAlgs = []string{"RS256"}
+	})
+	p := identity.Profile{ClientID: "web", Audience: "api"}
+
+	minimal := iss.Claims("at+jwt")
 	delete(minimal, "scope")
 	delete(minimal, "sid")
-	got, err := trust.Access(t.Context(), key.sign(t, "at+jwt", minimal), p)
-	if err != nil || got.HasScope("") || got.HasScope("create") || got.Subject != "user" || got.ExpiresAt.Unix() != s.clock.Load()+600 {
+	got, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", minimal), p)
+	if err != nil || got.HasScope("") || got.HasScope("create") || got.Subject != "user" || got.ExpiresAt.Unix() != iss.Clock.Load()+600 {
 		t.Fatalf("minimal access = (%+v, %v)", got, err)
 	}
-	minimal["exp"] = s.clock.Load()
-	if a, err := trust.Access(t.Context(), key.sign(t, "at+jwt", minimal), p); !errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
+	minimal["exp"] = iss.Clock.Load() - 5
+	if a, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", minimal), p); !errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
 		t.Fatalf("expired access = (%+v, %v), want ErrExpired", a, err)
 	}
 
-	for name, mutate := range map[string]func(jwt.MapClaims){
-		"wrong_iss":     func(c jwt.MapClaims) { c["iss"] = s.cfg.Issuer + "/other" },
-		"wrong_aud":     func(c jwt.MapClaims) { c["aud"] = "other" },
-		"multi_aud":     func(c jwt.MapClaims) { c["aud"] = []string{"api", "other"} },
-		"missing_exp":   func(c jwt.MapClaims) { delete(c, "exp") },
-		"missing_iat":   func(c jwt.MapClaims) { delete(c, "iat") },
-		"zero_iat":      func(c jwt.MapClaims) { c["iat"] = 0 },
-		"future_iat":    func(c jwt.MapClaims) { c["iat"] = s.clock.Load() + 10 },
-		"future_nbf":    func(c jwt.MapClaims) { c["nbf"] = s.clock.Load() + 10 },
-		"null_nbf":      func(c jwt.MapClaims) { c["nbf"] = nil },
-		"wrong_client":  func(c jwt.MapClaims) { c["client_id"] = "other" },
-		"wrong_azp":     func(c jwt.MapClaims) { c["azp"] = "other" },
-		"invalid_sub":   func(c jwt.MapClaims) { c["sub"] = " " },
-		"blank_jti":     func(c jwt.MapClaims) { c["jti"] = " " },
-		"empty_sid":     func(c jwt.MapClaims) { c["sid"] = "" },
-		"blank_sid":     func(c jwt.MapClaims) { c["sid"] = " " },
-		"invalid_scope": func(c jwt.MapClaims) { c["scope"] = "read\twrite" },
+	for name, mutate := range map[string]func(map[string]any){
+		"wrong_iss":     func(c map[string]any) { c["iss"] = iss.URL + "/other" },
+		"wrong_aud":     func(c map[string]any) { c["aud"] = "other" },
+		"multi_aud":     func(c map[string]any) { c["aud"] = []string{"api", "other"} },
+		"missing_exp":   func(c map[string]any) { delete(c, "exp") },
+		"missing_iat":   func(c map[string]any) { delete(c, "iat") },
+		"zero_iat":      func(c map[string]any) { c["iat"] = 0 },
+		"future_iat":    func(c map[string]any) { c["iat"] = iss.Clock.Load() + 10 },
+		"future_nbf":    func(c map[string]any) { c["nbf"] = iss.Clock.Load() + 10 },
+		"null_nbf":      func(c map[string]any) { c["nbf"] = nil },
+		"wrong_client":  func(c map[string]any) { c["client_id"] = "other" },
+		"wrong_azp":     func(c map[string]any) { c["azp"] = "other" },
+		"invalid_sub":   func(c map[string]any) { c["sub"] = " " },
+		"blank_jti":     func(c map[string]any) { c["jti"] = " " },
+		"empty_sid":     func(c map[string]any) { c["sid"] = "" },
+		"blank_sid":     func(c map[string]any) { c["sid"] = " " },
+		"invalid_scope": func(c map[string]any) { c["scope"] = "read\twrite" },
 	} {
 		t.Run("access_"+name, func(t *testing.T) {
 			t.Parallel()
-			c := s.claims("at+jwt")
+			c := iss.Claims("at+jwt")
 			mutate(c)
-			if a, err := trust.Access(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
+			if a, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
 				t.Fatalf("%s Access = (%+v, %v), want plain ErrInvalid", name, a, err)
 			}
 			if name == "missing_exp" {
 				return
 			}
-			c["exp"] = s.clock.Load()
-			if a, err := trust.Access(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
+			c["exp"] = iss.Clock.Load() - 10
+			if a, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
 				t.Fatalf("expired+%s Access = (%+v, %v), want plain ErrInvalid", name, a, err)
 			}
 		})
 	}
 
-	if _, err := trust.Access(t.Context(), key.sign(t, "JWT", s.claims("at+jwt")), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) {
+	if _, err := trust.Access(t.Context(), key.Sign(t, "JWT", iss.Claims("at+jwt")), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) {
 		t.Fatalf("JWT typ Access = %v, want plain ErrInvalid", err)
 	}
-	noKID := jwt.NewWithClaims(jwt.SigningMethodRS256, s.claims("at+jwt"))
-	noKID.Header["typ"] = "at+jwt"
-	rawNoKID, err := noKID.SignedString(key.private)
+	rawNoKID, err := key.SignRaw(jose.RS256, "", map[jose.HeaderKey]any{jose.HeaderType: "at+jwt"}, iss.Claims("at+jwt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := trust.Access(t.Context(), rawNoKID, p); !errors.Is(err, identity.ErrInvalid) {
 		t.Fatalf("missing kid Access = %v, want ErrInvalid", err)
 	}
-	rs512 := jwt.NewWithClaims(jwt.SigningMethodRS512, s.claims("at+jwt"))
-	rs512.Header["typ"] = "at+jwt"
-	rs512.Header["kid"] = key.public.KID
-	rawRS512, err := rs512.SignedString(key.private)
+	rawRS512, err := key.SignRaw(jose.RS512, key.Public.KeyID, map[jose.HeaderKey]any{jose.HeaderType: "at+jwt"}, iss.Claims("at+jwt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,14 +242,14 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 
 func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 	t.Parallel()
-	s := newKeySource(t)
-	key := newSigningKey(t, "key")
-	s.publish(key.public)
-	trust := s.trust(t)
+	iss := bearertest.NewIssuer(t)
+	key := bearertest.NewRSAKey(t, "key")
+	iss.PublishKeys(key.Public)
+	trust := iss.Trust(t, func(c *identity.Config) { c.ClockSkew = 5 * time.Second })
 	p := identity.DelegatedProfile{DelegatorClientID: "portal-api", Audience: "invitations-rpc"}
 
-	validClaims := func() jwt.MapClaims {
-		c := s.claims("at+jwt")
+	validClaims := func() map[string]any {
+		c := iss.Claims("at+jwt")
 		c["aud"] = "invitations-rpc"
 		c["client_id"] = "portal-api"
 		c["azp"] = "portal-api"
@@ -141,52 +257,81 @@ func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 		return c
 	}
 
-	got, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", validClaims()), p)
+	got, err := trust.DelegatedAccess(t.Context(), key.Sign(t, "at+jwt", validClaims()), p)
 	if err != nil || got.Subject != "user" || got.ClientID != "portal-api" || got.SID != "user-session" || !got.HasScope("create") {
 		t.Fatalf("valid delegated access = %+v, %v", got, err)
 	}
 
 	for _, badProfile := range []identity.DelegatedProfile{{}, {Audience: "invitations-rpc"}, {DelegatorClientID: "portal-api"}, {DelegatorClientID: " ", Audience: "invitations-rpc"}} {
-		if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", validClaims()), badProfile); !errors.Is(err, identity.ErrInvalid) {
+		if _, err := trust.DelegatedAccess(t.Context(), key.Sign(t, "at+jwt", validClaims()), badProfile); !errors.Is(err, identity.ErrInvalid) {
 			t.Fatalf("accepted invalid profile %+v: %v", badProfile, err)
 		}
 	}
 
-	for name, mutate := range map[string]func(jwt.MapClaims){
-		"missing_azp":     func(c jwt.MapClaims) { delete(c, "azp") },
-		"wrong_azp":       func(c jwt.MapClaims) { c["azp"] = "other-api" },
-		"wrong_client_id": func(c jwt.MapClaims) { c["client_id"] = "other-api" },
-		"missing_sid":     func(c jwt.MapClaims) { delete(c, "sid") },
-		"empty_sid":       func(c jwt.MapClaims) { c["sid"] = "" },
-		"blank_sid":       func(c jwt.MapClaims) { c["sid"] = " " },
-		"wrong_aud":       func(c jwt.MapClaims) { c["aud"] = "portal-api" },
-		"multi_aud":       func(c jwt.MapClaims) { c["aud"] = []string{"invitations-rpc", "booking-rpc"} },
-		"wrong_iss":       func(c jwt.MapClaims) { c["iss"] = s.cfg.Issuer + "/other" },
-		"invalid_scope":   func(c jwt.MapClaims) { c["scope"] = "read\tcreate" },
-		"missing_jti":     func(c jwt.MapClaims) { delete(c, "jti") },
-		"missing_sub":     func(c jwt.MapClaims) { delete(c, "sub") },
-		"blank_sub":       func(c jwt.MapClaims) { c["sub"] = " " },
+	for name, mutate := range map[string]func(map[string]any){
+		"missing_azp":     func(c map[string]any) { delete(c, "azp") },
+		"wrong_azp":       func(c map[string]any) { c["azp"] = "other-api" },
+		"wrong_client_id": func(c map[string]any) { c["client_id"] = "other-api" },
+		"missing_sid":     func(c map[string]any) { delete(c, "sid") },
+		"empty_sid":       func(c map[string]any) { c["sid"] = "" },
+		"blank_sid":       func(c map[string]any) { c["sid"] = " " },
+		"wrong_aud":       func(c map[string]any) { c["aud"] = "portal-api" },
+		"multi_aud":       func(c map[string]any) { c["aud"] = []string{"invitations-rpc", "booking-rpc"} },
+		"wrong_iss":       func(c map[string]any) { c["iss"] = iss.URL + "/other" },
+		"invalid_scope":   func(c map[string]any) { c["scope"] = "read\tcreate" },
+		"missing_jti":     func(c map[string]any) { delete(c, "jti") },
+		"missing_sub":     func(c map[string]any) { delete(c, "sub") },
+		"blank_sub":       func(c map[string]any) { c["sub"] = " " },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c := validClaims()
 			mutate(c)
-			if a, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || a != (identity.Access{}) {
+			if a, err := trust.DelegatedAccess(t.Context(), key.Sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || a != (identity.Access{}) {
 				t.Fatalf("%s = %+v, %v, want ErrInvalid", name, a, err)
 			}
-			c["exp"] = s.clock.Load()
-			if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) {
+			c["exp"] = iss.Clock.Load() - 10
+			if _, err := trust.DelegatedAccess(t.Context(), key.Sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || errors.Is(err, identity.ErrExpired) {
 				t.Fatalf("expired+%s = %v, want plain ErrInvalid", name, err)
 			}
 		})
 	}
 
 	expired := validClaims()
-	expired["exp"] = s.clock.Load()
-	if a, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", expired), p); !errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
+	expired["exp"] = iss.Clock.Load() - 5
+	if a, err := trust.DelegatedAccess(t.Context(), key.Sign(t, "at+jwt", expired), p); !errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
 		t.Fatalf("expired delegated access = %+v, %v, want ErrExpired", a, err)
 	}
-	if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "JWT", validClaims()), p); !errors.Is(err, identity.ErrInvalid) {
+	if _, err := trust.DelegatedAccess(t.Context(), key.Sign(t, "JWT", validClaims()), p); !errors.Is(err, identity.ErrInvalid) {
 		t.Fatalf("accepted JWT typ as delegated access: %v", err)
+	}
+}
+
+func TestDelegatedAccessRejectsWhitespaceInMatchingClientID(t *testing.T) {
+	iss := bearertest.NewIssuer(t)
+	trust := iss.Trust(t)
+	const audience = "invitations rpc"
+	const subject = "user one"
+	for _, tc := range []struct {
+		name     string
+		clientID string
+	}{
+		{name: "ascii_space", clientID: "portal api"},
+		{name: "unicode_space", clientID: "portal\u00a0api"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := iss.Claims("at+jwt")
+			claims["aud"], claims["sub"] = audience, subject
+			claims["client_id"], claims["azp"] = tc.clientID, tc.clientID
+			raw := iss.Sign(t, claims)
+			delegated := identity.DelegatedProfile{DelegatorClientID: tc.clientID, Audience: audience}
+			if got, err := trust.DelegatedAccess(t.Context(), raw, delegated); !errors.Is(err, identity.ErrInvalid) || got != (identity.Access{}) {
+				t.Errorf("DelegatedAccess = (%+v, %v), want zero access and ErrInvalid", got, err)
+			}
+			direct := identity.Profile{ClientID: tc.clientID, Audience: audience}
+			if got, err := trust.Access(t.Context(), raw, direct); err != nil || got.ClientID != tc.clientID || got.Subject != subject {
+				t.Errorf("Access = (%+v, %v), want preserved client ID and subject", got, err)
+			}
+		})
 	}
 }

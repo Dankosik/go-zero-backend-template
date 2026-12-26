@@ -109,7 +109,7 @@ jobs:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: --locked go just protoc buf actionlint shellcheck shfmt zizmor gitleaks lychee ruff hadolint rumdl typos taplo editorconfig-checker promtool github:quarylabs/sqruff github:sbdchd/squawk
+          install_args: --locked go just buf actionlint shellcheck shfmt zizmor gitleaks lychee hadolint rumdl typos taplo editorconfig-checker promtool github:quarylabs/sqruff github:sbdchd/squawk
       - name: Restore Go module cache
         if: steps.scope.outputs.docs_only != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -415,7 +415,7 @@ jobs:
                   front+=("$pkg")
                 fi
               done
-              python3 -IB dev/check_no_skip.py -- go test -race -count=1 "${front[@]}" ./internal/...
+              go run ./dev/checknoskip -- go test -race -count=1 "${front[@]}" ./internal/...
               ;;
             examples)
               [[ "$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}ok{{end}}' ./examples/invitations/internal/svc)" == "ok" ]]
@@ -423,7 +423,7 @@ jobs:
               if [[ -d ./examples/rpc/calculations/cmd/calculations ]]; then
                 front+=(./examples/rpc/calculations/cmd/calculations)
               fi
-              python3 -IB dev/check_no_skip.py -- go test -race -count=1 "${front[@]}" ./examples/...
+              go run ./dev/checknoskip -- go test -race -count=1 "${front[@]}" ./examples/...
               ;;
             tests-and-dev)
               missing=$(comm -23 <(go list ./... | sort) <(go list ./internal/... ./examples/... ./tests/... ./dev/... | sort))
@@ -432,7 +432,7 @@ jobs:
                 exit 1
               fi
               [[ "$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}ok{{end}}' ./tests/contract)" == "ok" ]]
-              python3 -IB dev/check_no_skip.py -- go test -race -count=1 ./tests/... ./dev/...
+              go run ./dev/checknoskip -- go test -race -count=1 ./tests/... ./dev/...
               ;;
             *)
               echo "Unknown unit shard: $SHARD" >&2

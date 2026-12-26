@@ -6,11 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"example.com/backend/examples/messaging/orders/internal/pressure"
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/rpc/gen/catalogv1"
 	"example.com/backend/internal/platform/idempotency"
@@ -25,13 +23,12 @@ var (
 
 type Drafts struct {
 	Store   repository.Store
-	Gate    *pressure.Gate
 	Catalog catalogv1.CatalogServiceClient
 	active  sync.Map
 }
 
 func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository.Response, error) {
-	if saved, err := d.Store.Lookup(ctx, req); !errors.Is(err, pgx.ErrNoRows) {
+	if saved, found, err := d.Store.Lookup(ctx, req); err != nil || found {
 		return saved, err
 	}
 	if _, present := d.active.LoadOrStore(req, struct{}{}); present {
@@ -39,20 +36,18 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 		return repository.Response{}, ErrInProgress
 	}
 	defer d.active.Delete(req)
-	if !d.Gate.Allow() {
-		return repository.Response{}, repository.ErrUnavailable
-	}
-	defer d.Gate.Release()
 	if err := d.offer(ctx, req.Intent); err != nil {
 		if ctx.Err() != nil {
 			return repository.Response{}, ctx.Err()
 		}
-		if saved, lookupErr := d.Store.Lookup(ctx, req); !errors.Is(lookupErr, pgx.ErrNoRows) {
+		// active is process-local. Another process may have saved the response
+		// during the catalog call, so prefer a saved result or a lookup error.
+		if saved, found, lookupErr := d.Store.Lookup(ctx, req); lookupErr != nil || found {
 			return saved, lookupErr
 		}
 		return repository.Response{}, err
 	}
-	return d.Store.Save(ctx, req, d.Gate.PermitCommit)
+	return d.Store.Save(ctx, req)
 }
 
 func (d *Drafts) offer(ctx context.Context, intent repository.Intent) error {

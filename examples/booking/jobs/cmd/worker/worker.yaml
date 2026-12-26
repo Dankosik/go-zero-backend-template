@@ -10,15 +10,13 @@ Postgres:
   MaxConns: 8
 # Outbound Resend provider configuration.
 # For live Resend set BaseURL to https://api.resend.com, omit CAFile to use OS system roots,
-# and set From to a verified sender domain. Keep AccountID stable per environment so dedupe_scope
-# (resend|<normalized_base_url>|<account_id>) survives API key rotation.
+# and set From to a verified sender domain.
 # APIKeyFile holds a sending_access key only; never mount an operator read/full-access key here.
 # Optional ReplyTo and top-level Telemetry blocks may be added when needed.
 Mail:
   BaseURL: https://127.0.0.1:9444
-  AccountID: booking-local
   APIKeyFile: /config/mail_api_key
   CAFile: /config/mail.crt
   From: Booking <no-reply@example.test>
   RequestTimeoutMillis: 5000
-  MaxWorkers: 2
+MaxWorkers: 2

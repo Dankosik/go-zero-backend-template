@@ -1,8 +1,8 @@
 package worker
 
 import (
-	"cmp"
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -10,7 +10,6 @@ import (
 	mailsource "example.com/backend/examples/invitations/events/mail/source"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	"example.com/backend/internal/platform/jobs"
-	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"example.com/backend/internal/platform/mail/resend"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/peer/rpctls"
@@ -25,6 +24,7 @@ type Config struct {
 	Source      SourceConfig      `yaml:"Source"`
 	WorkloadTLS rpctls.TLS        `yaml:"WorkloadTLS"`
 	Mail        resend.Config     `yaml:"Mail"`
+	MaxWorkers  int               `yaml:"MaxWorkers"`
 	Telemetry   *telemetry.Config `yaml:"Telemetry"`
 }
 
@@ -32,13 +32,17 @@ func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	if pool == nil {
 		return jobs.ErrConfig
 	}
-	transport, err := resend.New(cfg.Mail)
+	maxWorkers, err := mailworker.ResolveWorkerCount(cfg.MaxWorkers)
 	if err != nil {
 		return err
 	}
-	defer transport.CloseIdleConnections()
+	sender, err := resend.New(cfg.Mail)
+	if err != nil {
+		return fmt.Errorf("%w: %w", jobs.ErrConfig, err)
+	}
+	defer sender.CloseIdleConnections()
 	prepareTimeout := cfg.Source.Timeout()
-	if mailworker.ValidateTimeouts(prepareTimeout, transport.Timeout()) != nil {
+	if mailworker.ValidateTimeouts(prepareTimeout, sender.Timeout()) != nil {
 		return jobs.ErrConfig
 	}
 	conn, err := mailsource.Connect(cfg.Source, cfg.WorkloadTLS)
@@ -47,42 +51,23 @@ func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	}
 	defer func() { _ = conn.Close() }()
 	source := invmailv1.NewInvitationsMailServiceClient(conn)
-	return Run(ctx, pool, transport, source, cfg.Mail.WorkerLimit(), prepareTimeout, transport.Timeout())
+	return Run(ctx, pool, sender, source, maxWorkers, prepareTimeout, sender.Timeout())
 }
 
-func Run(ctx context.Context, pool *pgxpool.Pool, transport mailworker.Transport,
+func Run(ctx context.Context, pool *pgxpool.Pool, sender mailworker.Sender,
 	source invmailv1.InvitationsMailServiceClient, maxWorkers int, prepareTimeout, sendTimeout time.Duration,
 ) error {
-	if pool == nil || source == nil || maxWorkers < 0 {
+	if source == nil {
 		return jobs.ErrRegistry
 	}
-	maxWorkers = cmp.Or(maxWorkers, 1)
 	w := &mailworker.Worker{
-		Pool:      pool,
-		Transport: transport,
+		Pool:   pool,
+		Sender: sender,
 		Prepare: func(ctx context.Context, d mailworker.Delivery) (mailworker.Prepared, error) {
 			return mailsource.Prepare(ctx, source, d)
 		},
 		PrepareTimeout: prepareTimeout,
 		SendTimeout:    sendTimeout,
 	}
-	if err := w.ValidateWorker(); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err := mailworker.CheckAccess(startup, pool)
-	cancel()
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
-	}
-	r := jobs.NewRegistry()
-	r.SetStopBudget(mailworker.DefaultSoftStop, mailworker.DefaultDrain)
-	jobs.Register(r, mailenqueue.Queue, maxWorkers, w)
-	return jobs.Run(ctx, pool, r)
+	return mailworker.Run(ctx, w, maxWorkers, nil)
 }

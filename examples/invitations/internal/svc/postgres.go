@@ -127,8 +127,9 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 	}
 	defer conn.Release()
 
-	if saved, found, err := inv.lookup(work, db, conn, actor, scope, email); err != nil || found {
-		if err != nil {
+	start := time.Now()
+	if saved, found, err := inv.lookup(work, conn, actor, scope, email); err != nil || found {
+		if err := db.ReleaseAndObserveReplay(work, conn, start, err); err != nil {
 			recordInvitationOutcome(parent, err)
 			return api.Created{}, "", err
 		}

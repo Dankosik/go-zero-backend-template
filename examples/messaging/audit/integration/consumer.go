@@ -14,7 +14,3 @@ import (
 func Apply(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
 	return consumer.Apply(ctx, tx, d)
 }
-
-func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
-	return consumer.Match(ctx, tx, d)
-}

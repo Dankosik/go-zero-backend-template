@@ -30,7 +30,7 @@ func TestDelegationAdoption(t *testing.T) {
 		"examples/invitations/rpc",
 		"examples/booking/internal/api",
 		"examples/booking/internal/svc",
-		"examples/booking/migrations",
+		"examples/booking/schema/migrations",
 		"examples/booking/rpc",
 	} {
 		check(t, os.CopyFS(dir+"/"+tree, os.DirFS(root+"/"+tree)))
@@ -65,7 +65,7 @@ func TestDelegationAdoption(t *testing.T) {
 		}
 	}
 	bearerDeps := run(t, dir, "go", "list", "-deps", "./internal/platform/identity/bearer")
-	for _, forbidden := range []string{"identity/browser", "golang.org/x/oauth2", "internal/platform/delegation", "internal/platform/peer"} {
+	for _, forbidden := range []string{"identity/browser", "internal/platform/delegation", "internal/platform/peer"} {
 		if strings.Contains(bearerDeps, forbidden) {
 			t.Fatalf("identity/bearer pulled forbidden dependency %q", forbidden)
 		}

@@ -70,12 +70,14 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		revoke bool
+		cancel bool
 		ack    *jetstream.PubAck
 		err    error
 		want   error
 		reason string
 	}{
 		{name: "revoked", revoke: true, want: relay.ErrNotAuthorized, reason: "publication_not_authorized"},
+		{name: "revoked during cancellation", revoke: true, cancel: true, want: relay.ErrNotAuthorized, reason: "publication_not_authorized"},
 		{name: "missing", want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
 		{name: "wrong stream", ack: &jetstream.PubAck{Stream: "NEXT", Sequence: 1}, want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
 		{name: "zero sequence", ack: &jetstream.PubAck{Stream: "METERS", Duplicate: true}, want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
@@ -88,10 +90,15 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 		{name: "multiple errors", err: errors.Join(broker.ErrRejected, errors.New("private marker")), want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			job := &river.Job[outbox.PublishEventV1]{JobRow: &rivertype.JobRow{ID: 2, Queue: outbox.Queue}, Args: pub}
 			var sends int
 			w := relay.Worker{
 				Authorize: func(_ context.Context, id int64, stored outbox.PublishEventV1) error {
+					if tc.cancel {
+						cancel()
+					}
 					if tc.revoke || id != 2 || stored.Binding() != pub.Binding() {
 						return errors.New("private marker")
 					}
@@ -110,7 +117,7 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 			if tc.revoke {
 				count = 0
 			}
-			if err := w.Work(t.Context(), job); !errors.Is(err, tc.want) || err.Error() != tc.reason || sends != count {
+			if err := w.Work(ctx, job); !errors.Is(err, tc.want) || err.Error() != tc.reason || sends != count {
 				t.Fatalf("got %v after %d sends, want %v (%q) after %d", err, sends, tc.want, tc.reason, count)
 			}
 		})
@@ -126,14 +133,44 @@ var (
 
 func TestIncompleteRelayRefusedBeforeStartup(t *testing.T) {
 	pool := postgrestest.ClosedPool(t)
-	for _, worker := range []*relay.Worker{
-		{Authorize: func(context.Context, int64, outbox.PublishEventV1) error { return nil }},
-		{Publish: func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error) { return nil, nil }},
-	} {
-		registry := jobs.NewRegistry()
-		jobs.Register(registry, outbox.Queue, 1, worker)
-		if err := jobs.Run(t.Context(), pool, registry); !errors.Is(err, jobs.ErrRegistry) || jobs.StartupReason(err) != "job_registry_invalid" {
-			t.Errorf("incomplete relay accepted at startup: %v", err)
-		}
+	registry := jobs.NewRegistry()
+	jobs.Register(registry, outbox.Queue, 1, &relay.Worker{
+		Authorize: func(context.Context, int64, outbox.PublishEventV1) error { return nil },
+	})
+	if err := jobs.Run(t.Context(), pool, registry); !errors.Is(err, jobs.ErrRegistry) || jobs.StartupReason(err) != "job_registry_invalid" {
+		t.Errorf("incomplete relay accepted at startup: %v", err)
+	}
+}
+
+func TestRelayWorksWithoutOptionalAuthorize(t *testing.T) {
+	binding := event.Binding{Subject: "meters.reading.v1", Source: "urn:meters", Type: "reading.v1", Schema: "urn:reading:v1"}
+	m, err := binding.Encode("019b9523-d718-7871-9e50-8abedb47bcb7", "meter", 1, time.Now(), []byte{8, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := outbox.New("METERS", m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &river.Job[outbox.PublishEventV1]{JobRow: &rivertype.JobRow{ID: 3, Queue: outbox.Queue}, Args: pub}
+	called := 0
+	w := relay.Worker{
+		Publish: func(_ context.Context, dst string, _ *nats.Msg) (*jetstream.PubAck, error) {
+			called++
+			return &jetstream.PubAck{Stream: dst, Sequence: 1}, nil
+		},
+	}
+	if err := w.ValidateWorker(); err != nil {
+		t.Fatalf("ValidateWorker without Authorize = %v, want nil", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := w.Work(ctx, job); !errors.Is(err, context.Canceled) || called != 0 {
+		t.Fatalf("Work with cancellation and no Authorize returned %v after %d publishes", err, called)
+	}
+	// river.MetadataSet requires River's execution context; verify Publish ran before MetadataSet.
+	_ = w.Work(t.Context(), job)
+	if called != 1 {
+		t.Fatalf("Publish called %d times without Authorize, want 1", called)
 	}
 }

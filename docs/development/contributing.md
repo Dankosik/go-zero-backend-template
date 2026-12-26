@@ -30,12 +30,12 @@
   * **Layer 2 (thin assembly chassis):** Repeatable multi-brick wiring (process lifecycles, receipt-based idempotency orchestration, outbox/inbox runners, fail-closed route guards) that removes boilerplate across services while keeping business-facing boundaries on standard Go types, introducing no custom engines, and preserving a direct escape hatch to Layer 1.
   * **Product services:** Domain rules, authorization policies, schemas, and divergent business failure semantics stay local to callers.
 * **Revisit constraints before writing workarounds:** Follow the selection order (Go stdlib → mature library / official SDK → thin glue). When enforcing a local rule requires heavy adapters, reflection, or banning stdlib, challenge the rule before adding custom glue.
-* **Weigh total cost and delete obsolete paths:** Respect process seams (keep one-shot recovery and migration commands isolated from long-running server lifecycles). The template has no backward-compatibility obligation ([ADR 003](../decisions/003-distribution.md)); remove superseded code, config, tests, CI rules, and docs completely.
+* **Weigh total cost and delete obsolete paths:** Respect process seams (keep one-shot migration commands isolated from long-running server lifecycles). The template has no backward-compatibility obligation ([ADR 003](../decisions/003-distribution.md)); remove superseded code, config, tests, CI rules, and docs completely.
 
 ### Code, contracts, and documentation rules
 
 * Build directly on Go stdlib, mature libraries, and official SDKs; document concrete missing guarantees before adding thin platform glue.
-* Express invariants through clear names, types, and falsifiable tests, and architectural rationale in `docs/`; keep handwritten Go source and tests free of comments except required tool directives.
+* Express invariants through clear names, types, and falsifiable tests, and architectural rationale in `docs/`; document exported platform API contracts with concise `go doc` comments while avoiding noisy inline comments inside function bodies (except required tool directives or non-obvious invariants).
 * Never hand-edit generated OpenAPI or Protobuf bindings; edit the contract source, regenerate cleanly, and verify a clean second pass. Preserve applied migration history in adopting products.
 * Keep documentation strictly high-level and durable: update ADRs or architectural docs when high-level contracts, boundaries, or recovery models change, without adding links to source files, Go symbols, versions, or test inventories.
 
