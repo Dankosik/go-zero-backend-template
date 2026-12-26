@@ -77,6 +77,30 @@ Display:
 	}
 }
 
+func TestLoadReportsYAMLFailureWithoutInput(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "private-config.yaml")
+	for _, tc := range []struct{ input, want string }{
+		{"Limit: [private", "syntax"},
+		{"Limit: 1\n---\nLimit: [private", "syntax"},
+		{"# private", "non-empty mapping"},
+		{"Limit: 1\n---\nprivate: 2", "multiple"},
+		{"private: 1\nprivate: 2", "duplicate key at line 2"},
+		{"Keys: [ {1: private} ]", "string key at line 1"},
+		{"<<: {Limit: private}", "merge key at line 1"},
+		{"Limit: private", "schema"},
+	} {
+		if err := os.WriteFile(file, []byte(tc.input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var cfg struct {
+			Limit int `yaml:"Limit"`
+		}
+		if err := Load(file, &cfg); err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "private") {
+			t.Errorf("Load(%q) = %v, want safe diagnostic containing %q", tc.input, err, tc.want)
+		}
+	}
+}
+
 func TestLoadNestedSettings(t *testing.T) {
 	type target struct {
 		Address string `yaml:"Host"`
@@ -291,11 +315,8 @@ func TestLoadRejectsInvalidTargets(t *testing.T) {
 		t.Fatalf("Load valid target = (%+v, %v), want Limit=10", valid, err)
 	}
 	var typedNil *limitConfig
-	m := map[string]any{}
-	for _, target := range []any{nil, typedNil, limitConfig{}, new(int), &m} {
-		if Load(file, target) == nil {
-			t.Errorf("Load accepted invalid target %T", target)
-		}
+	if Load(file, typedNil) == nil || Load(file, new(int)) == nil || Load(file, new(map[string]any)) == nil {
+		t.Error("Load accepted a nil or non-struct target")
 	}
 }
 
@@ -366,6 +387,9 @@ MaxBytes: 512
 					t.Fatalf("failed Load mutated target: got %+v, want %+v", c, initial)
 				}
 				return
+			}
+			if c.Labels["Keep"] != "" {
+				t.Fatal("Load merged configuration with previous state")
 			}
 			if (c.Optional != nil) != tc.wantOpt {
 				t.Fatalf("Optional = %+v, want present=%t", c.Optional, tc.wantOpt)

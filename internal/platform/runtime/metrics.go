@@ -18,11 +18,15 @@ func ProcessorLimit(v metrics.Value) int64 {
 	return int64(min(v.Uint64(), math.MaxInt64))
 }
 
-func GOGCPercent(v uint64) int64 {
-	if v > math.MaxInt64 {
-		return -1
+func GOGCPercent(v metrics.Value) (int64, bool) {
+	if v.Kind() != metrics.KindUint64 {
+		return 0, false
 	}
-	return int64(v)
+	percent := v.Uint64()
+	if percent > math.MaxInt64 {
+		return -1, true
+	}
+	return int64(percent), true
 }
 
 func ConfiguredMemoryLimit(v metrics.Value) (int64, bool) {

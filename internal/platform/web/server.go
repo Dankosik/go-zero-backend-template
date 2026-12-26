@@ -23,6 +23,7 @@ import (
 	"example.com/backend/internal/platform/regfile"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/otelconfig"
 )
 
 type Server struct {
@@ -206,7 +207,7 @@ func finishServer(
 		}))
 	}
 
-	local.ConfigureTrace()
+	otelconfig.ConfigureTrace()
 	s := &Server{
 		config:   cfg,
 		identity: identity,

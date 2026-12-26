@@ -30,20 +30,20 @@ type handlerOp struct {
 }
 
 type contextHandler struct {
-	base slog.Handler
-	fast slog.Handler
-	ops  []handlerOp
+	beforeGroup slog.Handler
+	grouped     slog.Handler
+	groupOps    []handlerOp
 }
 
 func NewHandler(w io.Writer) slog.Handler {
 	if w == nil {
 		w = io.Discard
 	}
-	base := slog.NewJSONHandler(w, &slog.HandlerOptions{
+	beforeGroup := slog.NewJSONHandler(w, &slog.HandlerOptions{
 		Level:       slog.LevelInfo,
 		ReplaceAttr: redactAttr,
 	})
-	return &contextHandler{base: base, fast: base}
+	return &contextHandler{beforeGroup: beforeGroup, grouped: beforeGroup}
 }
 
 func NewLogger(w io.Writer) *slog.Logger {
@@ -51,21 +51,21 @@ func NewLogger(w io.Writer) *slog.Logger {
 }
 
 func (h *contextHandler) Enabled(ctx context.Context, level slog.Level) bool {
-	return h.fast.Enabled(ctx, level)
+	return h.grouped.Enabled(ctx, level)
 }
 
 func (h *contextHandler) Handle(ctx context.Context, r slog.Record) error {
 	extra := appendContextAttrs(ctx, make([]slog.Attr, 0, 3))
 	if len(extra) == 0 {
-		return h.fast.Handle(ctx, r)
+		return h.grouped.Handle(ctx, r)
 	}
-	if len(h.ops) == 0 {
+	if len(h.groupOps) == 0 {
 		cloned := r.Clone()
 		cloned.AddAttrs(extra...)
-		return h.base.Handle(ctx, cloned)
+		return h.beforeGroup.Handle(ctx, cloned)
 	}
-	target := h.base.WithAttrs(slices.Clone(extra))
-	for _, op := range h.ops {
+	target := h.beforeGroup.WithAttrs(extra)
+	for _, op := range h.groupOps {
 		if op.group != "" {
 			target = target.WithGroup(op.group)
 		} else {
@@ -79,15 +79,15 @@ func (h *contextHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	if len(attrs) == 0 {
 		return h
 	}
-	if len(h.ops) == 0 {
-		next := h.base.WithAttrs(attrs)
-		return &contextHandler{base: next, fast: next}
+	if len(h.groupOps) == 0 {
+		next := h.beforeGroup.WithAttrs(attrs)
+		return &contextHandler{beforeGroup: next, grouped: next}
 	}
-	ops := append(slices.Clip(h.ops), handlerOp{attrs: slices.Clone(attrs)})
+	groupOps := append(slices.Clip(h.groupOps), handlerOp{attrs: slices.Clone(attrs)})
 	return &contextHandler{
-		base: h.base,
-		fast: h.fast.WithAttrs(attrs),
-		ops:  ops,
+		beforeGroup: h.beforeGroup,
+		grouped:     h.grouped.WithAttrs(attrs),
+		groupOps:    groupOps,
 	}
 }
 
@@ -95,11 +95,11 @@ func (h *contextHandler) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
 	}
-	ops := append(slices.Clip(h.ops), handlerOp{group: name})
+	groupOps := append(slices.Clip(h.groupOps), handlerOp{group: name})
 	return &contextHandler{
-		base: h.base,
-		fast: h.fast.WithGroup(name),
-		ops:  ops,
+		beforeGroup: h.beforeGroup,
+		grouped:     h.grouped.WithGroup(name),
+		groupOps:    groupOps,
 	}
 }
 

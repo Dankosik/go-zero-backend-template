@@ -10,10 +10,6 @@ import (
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
-func NewHandler(w io.Writer) slog.Handler {
-	return correlation.NewHandler(w)
-}
-
 func NewLogger(w io.Writer) *slog.Logger {
 	return correlation.NewLogger(w)
 }
@@ -32,10 +28,7 @@ func LogRuntime(ctx context.Context, role string) {
 	metrics.Read(samples[:])
 
 	gomaxprocs := ProcessorLimit(samples[procs].Value)
-	var gogc int64
-	if v := samples[gc].Value; v.Kind() == metrics.KindUint64 {
-		gogc = GOGCPercent(v.Uint64())
-	}
+	gogc, _ := GOGCPercent(samples[gc].Value)
 	memLimit, configured := ConfiguredMemoryLimit(samples[memory].Value)
 
 	attrs := make([]slog.Attr, 0, 6)

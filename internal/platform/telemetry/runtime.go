@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"runtime/metrics"
 	"sync"
@@ -20,97 +21,110 @@ import (
 
 const runtimeScopeName = "example.com/backend/internal/platform/telemetry/runtime"
 
-type runtimeSampleIndex int
-
-const (
-	idxMemTotal runtimeSampleIndex = iota
-	idxMemHeapReleased
-	idxMemHeapStacks
-	idxMemLimit
-	idxMemGCGoal
-	idxMemAllocated
-	idxMemHeapLive
-	idxGCCycles
-	idxGCLimiterCycle
-	idxConfigGOGC
-	idxCPUUser
-	idxCPUGCTotal
-	idxCPUScavengeTotal
-	idxCPUIdle
-	idxGoroutines
-	idxGoroutinesRunnable
-	idxProcessorLimit
-	idxThreadsTotal
-	runtimeSampleCount
-)
-
-func ObserveRuntime(provider metric.MeterProvider) (func(), error) {
+func ObserveRuntime(provider metric.MeterProvider) (unregister func(), err error) {
 	if provider == nil {
-		return nil, ErrConfig
+		return nil, fmt.Errorf("%w: missing meter provider", ErrConfig)
 	}
 	meter := provider.Meter(runtimeScopeName, metric.WithSchemaURL(semconv.SchemaURL))
+
+	samples := make([]metrics.Sample, 0, 18)
+	addSample := func(name string) int {
+		samples = append(samples, metrics.Sample{Name: name})
+		return len(samples) - 1
+	}
+	instruments := make([]metric.Observable, 0, 13)
 
 	memoryUsed, err := goconv.NewMemoryUsed(meter)
 	if err != nil {
 		return nil, err
 	}
+	instruments = append(instruments, memoryUsed.Inst())
+	idxMemTotal := addSample("/memory/classes/total:bytes")
+	idxMemHeapReleased := addSample("/memory/classes/heap/released:bytes")
+	idxMemHeapStacks := addSample("/memory/classes/heap/stacks:bytes")
+
 	memoryLimit, err := goconv.NewMemoryLimit(meter)
 	if err != nil {
 		return nil, err
 	}
+	instruments = append(instruments, memoryLimit.Inst())
+	idxMemLimit := addSample(local.MetricGOMEMLIMIT)
+
 	memoryGCGoal, err := goconv.NewMemoryGCGoal(meter)
 	if err != nil {
 		return nil, err
 	}
+	instruments = append(instruments, memoryGCGoal.Inst())
+	idxMemGCGoal := addSample("/gc/heap/goal:bytes")
+
 	memoryAllocated, err := goconv.NewMemoryAllocated(meter)
 	if err != nil {
 		return nil, err
 	}
+	instruments = append(instruments, memoryAllocated.Inst())
+	idxMemAllocated := addSample("/gc/heap/allocs:bytes")
+
 	gcCycles, err := goconv.NewMemoryGCCyclesObservable(meter)
 	if err != nil {
 		return nil, err
 	}
+	instruments = append(instruments, gcCycles.Inst())
+	idxGCCycles := addSample("/gc/cycles/total:gc-cycles")
+
 	cpuTime, err := goconv.NewCPUTimeObservable(meter)
 	if err != nil {
 		return nil, err
 	}
+	instruments = append(instruments, cpuTime.Inst())
+	idxCPUUser := addSample("/cpu/classes/user:cpu-seconds")
+	idxCPUGCTotal := addSample("/cpu/classes/gc/total:cpu-seconds")
+	idxCPUScavengeTotal := addSample("/cpu/classes/scavenge/total:cpu-seconds")
+	idxCPUIdle := addSample("/cpu/classes/idle:cpu-seconds")
+
 	goroutineCount, err := goconv.NewGoroutineCount(meter)
 	if err != nil {
 		return nil, err
 	}
+	instruments = append(instruments, goroutineCount.Inst())
+	idxGoroutines := addSample("/sched/goroutines:goroutines")
+
 	processorLimit, err := goconv.NewProcessorLimit(meter)
 	if err != nil {
 		return nil, err
 	}
+	instruments = append(instruments, processorLimit.Inst())
+	idxProcessorLimit := addSample(local.MetricGOMAXPROCS)
+
 	configGOGC, err := goconv.NewConfigGogc(meter)
 	if err != nil {
 		return nil, err
 	}
+	instruments = append(instruments, configGOGC.Inst())
+	idxConfigGOGC := addSample(local.MetricGOGC)
 
-	instruments := []metric.Observable{
-		memoryUsed.Inst(), memoryLimit.Inst(), memoryGCGoal.Inst(),
-		memoryAllocated.Inst(), gcCycles.Inst(), cpuTime.Inst(),
-		goroutineCount.Inst(), processorLimit.Inst(), configGOGC.Inst(),
-	}
 	gauges := [...]struct {
-		sample            runtimeSampleIndex
+		sample            int
 		name, description string
 		gauge             metric.Int64ObservableGauge
 	}{
 		{
-			sample: idxMemHeapLive, name: "go_memory_heap_live_bytes",
+			sample:      addSample("/gc/heap/live:bytes"),
+			name:        "go_memory_heap_live_bytes",
 			description: "Heap memory occupied by live objects marked by the previous GC cycle.",
 		},
 		{
-			sample: idxGCLimiterCycle, name: "go_gc_limiter_last_enabled_cycle",
+			sample:      addSample("/gc/limiter/last-enabled:gc-cycle"),
+			name:        "go_gc_limiter_last_enabled_cycle",
 			description: "GC cycle when the Go GC CPU limiter was last enabled (0 if never enabled).",
 		},
 		{
-			sample: idxThreadsTotal, name: "go_threads",
+			sample:      addSample("/sched/threads/total:threads"),
+			name:        "go_threads",
 			description: "Current count of live OS threads owned by the Go runtime.",
 		},
 		{
-			sample: idxGoroutinesRunnable, name: "go_goroutines_runnable",
+			sample:      addSample("/sched/goroutines/runnable:goroutines"),
+			name:        "go_goroutines_runnable",
 			description: "Count of runnable goroutines waiting for CPU execution.",
 		},
 	}
@@ -130,32 +144,11 @@ func ObserveRuntime(provider metric.MeterProvider) (func(), error) {
 	cpuScavengeOpt := metric.WithAttributes(cpuTime.AttrCPUState(goconv.CPUStateScavenge))
 	cpuIdleOpt := metric.WithAttributes(cpuTime.AttrCPUState(goconv.CPUStateIdle))
 
-	samples := [runtimeSampleCount]metrics.Sample{
-		idxMemTotal:           {Name: "/memory/classes/total:bytes"},
-		idxMemHeapReleased:    {Name: "/memory/classes/heap/released:bytes"},
-		idxMemHeapStacks:      {Name: "/memory/classes/heap/stacks:bytes"},
-		idxMemLimit:           {Name: local.MetricGOMEMLIMIT},
-		idxMemGCGoal:          {Name: "/gc/heap/goal:bytes"},
-		idxMemAllocated:       {Name: "/gc/heap/allocs:bytes"},
-		idxMemHeapLive:        {Name: "/gc/heap/live:bytes"},
-		idxGCCycles:           {Name: "/gc/cycles/total:gc-cycles"},
-		idxGCLimiterCycle:     {Name: "/gc/limiter/last-enabled:gc-cycle"},
-		idxConfigGOGC:         {Name: local.MetricGOGC},
-		idxCPUUser:            {Name: "/cpu/classes/user:cpu-seconds"},
-		idxCPUGCTotal:         {Name: "/cpu/classes/gc/total:cpu-seconds"},
-		idxCPUScavengeTotal:   {Name: "/cpu/classes/scavenge/total:cpu-seconds"},
-		idxCPUIdle:            {Name: "/cpu/classes/idle:cpu-seconds"},
-		idxGoroutines:         {Name: "/sched/goroutines:goroutines"},
-		idxGoroutinesRunnable: {Name: "/sched/goroutines/runnable:goroutines"},
-		idxProcessorLimit:     {Name: local.MetricGOMAXPROCS},
-		idxThreadsTotal:       {Name: "/sched/threads/total:threads"},
-	}
-
 	var mu sync.Mutex
 	reg, err := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
 		mu.Lock()
 		defer mu.Unlock()
-		metrics.Read(samples[:])
+		metrics.Read(samples)
 
 		total := readUint64(samples[idxMemTotal])
 		released := readUint64(samples[idxMemHeapReleased])
@@ -184,8 +177,8 @@ func ObserveRuntime(provider metric.MeterProvider) (func(), error) {
 
 		o.ObserveInt64(goroutineCount.Inst(), clampInt64(readUint64(samples[idxGoroutines])))
 		o.ObserveInt64(processorLimit.Inst(), local.ProcessorLimit(samples[idxProcessorLimit].Value))
-		if v := samples[idxConfigGOGC].Value; v.Kind() == metrics.KindUint64 {
-			o.ObserveInt64(configGOGC.Inst(), local.GOGCPercent(v.Uint64()))
+		if percent, ok := local.GOGCPercent(samples[idxConfigGOGC].Value); ok {
+			o.ObserveInt64(configGOGC.Inst(), percent)
 		}
 
 		for _, g := range gauges {
@@ -272,7 +265,7 @@ func rebinRuntimeHistogram(h *metrics.Float64Histogram, targets []float64, start
 	}
 	counts := make([]uint64, len(bounds)+1)
 	var total uint64
-	var estimatedSum float64
+	var lowerBoundSum float64
 	dst := 0
 	for i, c := range h.Counts {
 		upper := h.Buckets[i+1]
@@ -281,16 +274,16 @@ func rebinRuntimeHistogram(h *metrics.Float64Histogram, targets []float64, start
 		}
 		counts[dst] += c
 		total += c
-		lo := h.Buckets[i]
-		if c > 0 && lo > 0 && !math.IsInf(lo, 0) {
-			estimatedSum += lo * float64(c)
+		bucketLower := h.Buckets[i]
+		if c > 0 && bucketLower > 0 && !math.IsInf(bucketLower, 0) {
+			lowerBoundSum += bucketLower * float64(c)
 		}
 	}
 	return metricdata.HistogramDataPoint[float64]{
 		StartTime:    start,
 		Time:         ts,
 		Count:        total,
-		Sum:          estimatedSum,
+		Sum:          lowerBoundSum,
 		Bounds:       bounds,
 		BucketCounts: counts,
 		Attributes:   attribute.NewSet(),

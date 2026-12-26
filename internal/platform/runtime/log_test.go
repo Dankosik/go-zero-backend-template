@@ -8,6 +8,7 @@ import (
 	"math"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"strings"
 	"sync"
 	"testing"
@@ -71,7 +72,7 @@ func parseJSONLines(t *testing.T, raw []byte) []map[string]any {
 
 func TestHandlerPassesSlogtest(t *testing.T) {
 	var buf bytes.Buffer
-	err := slogtest.TestHandler(local.NewHandler(&buf), func() []map[string]any {
+	err := slogtest.TestHandler(correlation.NewHandler(&buf), func() []map[string]any {
 		return parseJSONLines(t, buf.Bytes())
 	})
 	if err != nil {
@@ -319,14 +320,15 @@ func TestLoggerRedactsSecretsAndCorrelatesContext(t *testing.T) {
 }
 
 func TestGOGCPercentDecoding(t *testing.T) {
-	if got := local.GOGCPercent(100); got != 100 {
-		t.Fatalf("GOGCPercent(100) = %d, want 100", got)
+	if got, ok := local.GOGCPercent(metrics.Value{}); ok || got != 0 {
+		t.Fatalf("unavailable GOGC = (%d, %t), want (0, false)", got, ok)
 	}
-	if got := local.GOGCPercent(0); got != 0 {
-		t.Fatalf("GOGCPercent(0) = %d, want 0", got)
-	}
-	if got := local.GOGCPercent(math.MaxUint64); got != -1 {
-		t.Fatalf("GOGCPercent(MaxUint64 / GOGC=off) = %d, want -1", got)
+	prev := debug.SetGCPercent(0)
+	t.Cleanup(func() { debug.SetGCPercent(prev) })
+	samples := []metrics.Sample{{Name: local.MetricGOGC}}
+	metrics.Read(samples)
+	if got, ok := local.GOGCPercent(samples[0].Value); !ok || got != 0 {
+		t.Fatalf("zero GOGC = (%d, %t), want (0, true)", got, ok)
 	}
 }
 
