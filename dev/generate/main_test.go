@@ -385,6 +385,35 @@ func TestRejectsInvalidProtoOutputsAndConfigs(t *testing.T) {
 	})
 }
 
+func TestRejectsInvalidOpenAPISpec(t *testing.T) {
+	const specRel = "examples/svc/api/openapi.yaml"
+	installFakeTools(t, "")
+
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"missing", "missing OpenAPI spec " + specRel},
+		{"directory", "OpenAPI spec must be a regular file: " + specRel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, _ := stageHTTPWorkspace(t)
+			specPath := filepath.Join(root, filepath.FromSlash(specRel))
+			if err := os.Remove(specPath); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "directory" {
+				if err := os.Mkdir(specPath, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := run(t.Context(), root, []string{"check", "http"}); err == nil || err.Error() != tc.want {
+				t.Fatalf("check http error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestRejectsInvalidOpenAPIConfig(t *testing.T) {
 	const configPath = "examples/svc/api/oapi-codegen.yaml"
 	const valid = "package: api\noutput: ../internal/api/api.gen.go\n"
