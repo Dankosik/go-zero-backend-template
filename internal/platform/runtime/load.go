@@ -29,18 +29,8 @@ func Load(file string, config any) error {
 	if err != nil {
 		return err
 	}
-	docDec := yaml.NewDecoder(bytes.NewReader(data))
-	var doc yaml.Node
-	if err := docDec.Decode(&doc); err != nil ||
-		doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 ||
-		doc.Content[0].Kind != yaml.MappingNode || len(doc.Content[0].Content) == 0 ||
-		!errors.Is(docDec.Decode(new(yaml.Node)), io.EOF) || !uniqueKeys(doc.Content[0]) {
-		return errors.New("expected one non-empty YAML mapping with unique string keys")
-	}
 	fresh := reflect.New(rv.Elem().Type())
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	if err := dec.Decode(fresh.Interface()); err != nil {
+	if err := decodeStrictMapping(data, fresh.Interface()); err != nil {
 		return err
 	}
 	if v, ok := reflect.TypeAssert[interface{ Validate() error }](fresh); ok {
@@ -50,6 +40,21 @@ func Load(file string, config any) error {
 	}
 	rv.Elem().Set(fresh.Elem())
 	return nil
+}
+
+func decodeStrictMapping(data []byte, target any) error {
+	docDec := yaml.NewDecoder(bytes.NewReader(data))
+	var doc yaml.Node
+	if err := docDec.Decode(&doc); err != nil ||
+		doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 ||
+		doc.Content[0].Kind != yaml.MappingNode || len(doc.Content[0].Content) == 0 ||
+		!errors.Is(docDec.Decode(new(yaml.Node)), io.EOF) || !uniqueKeys(doc.Content[0]) {
+		return errors.New("expected one non-empty YAML mapping with unique string keys")
+	}
+	// Decode the bytes again to enforce KnownFields, which yaml.Node.Decode does not use.
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	return dec.Decode(target)
 }
 
 func uniqueKeys(n *yaml.Node) bool {
