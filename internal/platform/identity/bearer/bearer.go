@@ -86,7 +86,7 @@ func Bearer(trust *Trust, profile Profile, scope string) (func(http.Handler) htt
 				return
 			}
 			ctx := r.Context()
-			slog.InfoContext(ctx, "bearer authentication", slog.String("outcome", auth.outcome))
+			slog.LogAttrs(ctx, slog.LevelInfo, "bearer authentication", slog.String("outcome", auth.outcome))
 			trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", auth.outcome)))
 			w.Header().Set("Cache-Control", "no-store")
 			switch auth.status {
