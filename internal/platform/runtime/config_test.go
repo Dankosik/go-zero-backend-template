@@ -323,6 +323,7 @@ MaxBytes: 512
 		{"unicode long-s mismatch", strings.Replace(valid, "MaxBytes", "MaxByte\u017f", 1), false, false, 0},
 		{"unicode kelvin mismatch", strings.Replace(valid, "TimeoutMillis", "TimeoutMilli\u212a", 1), false, false, 0},
 		{"duplicate field", valid + "MaxBytes: 256\n", false, false, 0},
+		{"second document", valid + "---\nProfile: local\n", false, false, 0},
 		{"nested struct duplicate", valid + "Optional:\n  Enabled: true\n  Limit: 1\n  Limit: 2\n", false, false, 0},
 		{"map duplicate", valid + "Labels:\n  Env: prod\n  Env: dev\n", false, false, 0},
 		{"map alias duplicate", valid + "Labels:\n  &k Env: prod\n  *k: dev\n", false, false, 0},
