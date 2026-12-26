@@ -11,15 +11,14 @@ import (
 	"example.com/backend/internal/platform/web"
 )
 
-func TestPolicy(t *testing.T) {
+func TestRunJSON(t *testing.T) {
 	const key = "30000000-0000-4000-8000-0000000000ab"
 	type body struct {
 		Name string `json:"name"`
 	}
 	var approvals, calls, successes int
-	write := httpcommand.Policy[string]{
-		Scopes:   []string{"write"},
-		MaxBytes: 64,
+	write := web.ActorPolicy[string]{
+		Scopes: []string{"write"},
 		Authorize: func(context.Context) (string, error) {
 			approvals++
 			return "sam", nil
@@ -47,9 +46,9 @@ func TestPolicy(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}
 	next := func(w http.ResponseWriter, r *http.Request) {
-		write.JSON(w, r, `"`+strings.ToUpper(key)+`"`, op, success)
+		httpcommand.RunJSON(&write, w, r, `"`+strings.ToUpper(key)+`"`, 64, op, success)
 	}
-	for name, incomplete := range map[string]httpcommand.Policy[string]{
+	for name, incomplete := range map[string]web.ActorPolicy[string]{
 		"missing_authorize": {Scopes: write.Scopes, Problem: write.Problem},
 		"missing_problem":   {Scopes: write.Scopes, Authorize: write.Authorize},
 	} {

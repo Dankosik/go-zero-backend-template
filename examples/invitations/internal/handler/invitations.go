@@ -18,14 +18,16 @@ const maxInvitationBytes = 4096
 
 type server struct {
 	svc           *svc.ServiceContext
-	writes, reads *httpcommand.Policy[svc.Actor]
+	writes, reads *web.ActorPolicy[svc.Actor]
+	maxBytes      int64
 }
 
 func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
 	srv := &server{
-		svc:    s,
-		writes: policy(s, svc.CreateInvitation),
-		reads:  policy(s, svc.GetInvitation),
+		svc:      s,
+		writes:   policy(s, svc.CreateInvitation),
+		reads:    policy(s, svc.GetInvitation),
+		maxBytes: min(s.MaxBytes, maxInvitationBytes),
 	}
 	routes := api.ServerInterfaceWrapper{
 		Handler:          srv,
@@ -37,20 +39,19 @@ func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
 	}))
 }
 
-func policy(s *svc.ServiceContext, action svc.Action) *httpcommand.Policy[svc.Actor] {
-	return &httpcommand.Policy[svc.Actor]{
+func policy(s *svc.ServiceContext, action svc.Action) *web.ActorPolicy[svc.Actor] {
+	return &web.ActorPolicy[svc.Actor]{
 		Scopes:       action.RequiredScopes(),
 		Authenticate: s.Auth,
 		Authorize: func(ctx context.Context) (svc.Actor, error) {
 			return s.Authorize(ctx, action)
 		},
-		Problem:  problem,
-		MaxBytes: min(s.MaxBytes, maxInvitationBytes),
+		Problem: problem,
 	}
 }
 
 func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, p api.CreateInvitationParams) {
-	s.writes.JSON(w, r, p.IdempotencyKey, s.createInvitation, writeCreated)
+	httpcommand.RunJSON(s.writes, w, r, p.IdempotencyKey, s.maxBytes, s.createInvitation, writeCreated)
 }
 
 func (s *server) createInvitation(ctx context.Context, actor svc.Actor, key string, req api.CreateInvitationJSONRequestBody) (api.Created, error) {
@@ -66,7 +67,7 @@ func writeCreated(w http.ResponseWriter, created api.Created) {
 }
 
 func (s *server) GetInvitation(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
-	actor, ok := s.reads.Actor(w, r)
+	actor, ok := s.reads.RequireActor(w, r)
 	if !ok {
 		return
 	}

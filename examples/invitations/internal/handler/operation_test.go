@@ -396,6 +396,35 @@ func TestInvitationBodyLimit(t *testing.T) {
 	}
 }
 
+func TestInvitationBodyLimitCapturedOnMount(t *testing.T) {
+	service := &svc.ServiceContext{
+		MaxBytes:  int64(len(payload)),
+		Auth:      authenticate,
+		Authorize: authorize,
+		Create: func(context.Context, svc.Actor, string, string) (api.Created, idempotency.Outcome, error) {
+			return api.Created{ID: missingID}, idempotency.OutcomeCreated, nil
+		},
+	}
+	mux := http.NewServeMux()
+	handler.Mount(mux, service)
+	service.MaxBytes++
+
+	for _, tc := range []struct {
+		body string
+		want int
+	}{{payload, http.StatusCreated}, {payload + " ", http.StatusRequestEntityTooLarge}} {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, collection, strings.NewReader(tc.body))
+		r.Header.Set("Authorization", "Bearer admin")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", key)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("body size %d: got %d %s, want %d", len(tc.body), w.Code, w.Body, tc.want)
+		}
+	}
+}
+
 func TestReadInputAndRouting(t *testing.T) {
 	s, st := startServer(t)
 	path := collection + "/" + missingID
