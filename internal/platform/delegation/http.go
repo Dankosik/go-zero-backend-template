@@ -47,7 +47,8 @@ func WriteExchangeProblem(w http.ResponseWriter, r *http.Request, err error) {
 //
 // For write RPCs the uncommitted trailer marker maps codes.Unavailable and
 // codes.ResourceExhausted to HTTP 503 and codes.DeadlineExceeded to HTTP 504.
-// With no marker, including a nil Trailer, these write failures yield
+// It maps codes.Internal and codes.Canceled with a live caller to HTTP 500
+// internal. With no marker, including a nil Trailer, these write failures yield
 // OutcomeUnknown. For read RPCs the marker maps codes.ResourceExhausted to
 // HTTP 503. Without it, that read failure yields HTTP 502.
 type RPCFailure struct {
@@ -79,8 +80,12 @@ func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) 
 			return
 		}
 		web.OutcomeUnknown(w)
-	case codes.Canceled:
-		if r.Context().Err() != nil {
+	case codes.Canceled, codes.Internal:
+		if status.Code(f.Err) == codes.Canceled && r.Context().Err() != nil {
+			return
+		}
+		if peer.Uncommitted(f.Trailer) {
+			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
 		web.OutcomeUnknown(w)

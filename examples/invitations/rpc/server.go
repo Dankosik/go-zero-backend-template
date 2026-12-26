@@ -150,16 +150,20 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, svc.ErrNotFound):
 		return status.Error(codes.NotFound, "not_found")
 	case errors.Is(err, context.Canceled) && (ctx.Err() != nil || !aborted):
+		if ctx.Err() == nil {
+			peer.MarkUncommitted(ctx)
+		}
 		return status.Error(codes.Canceled, "canceled")
-	case errors.Is(err, svc.ErrDependencyTimeout), aborted && errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, svc.ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
 		svc.RecordSourceError(ctx, err)
 		peer.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
-	case errors.Is(err, svc.ErrDependencyUnavailable), aborted:
+	case errors.Is(err, svc.ErrDependencyUnavailable), errors.Is(err, postgres.ErrTarget), aborted:
 		svc.RecordSourceError(ctx, err)
 		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	default:
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Internal, "internal")
 	}
 }

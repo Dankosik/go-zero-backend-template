@@ -323,8 +323,10 @@ func mapCancelError(ctx context.Context, err error) postgres.Result {
 		return postgres.Result{Outcome: outcome, Cause: cause, Err: context.Canceled}
 	case postgres.Timeout:
 		return postgres.Result{Outcome: outcome, Cause: cause, Err: context.DeadlineExceeded}
-	default:
+	case postgres.Unavailable, postgres.Target:
 		return postgres.Result{Outcome: "unavailable", Cause: cause, Err: errors.Join(ErrUnavailable, err)}
+	default:
+		return postgres.Result{Outcome: "failed", Cause: cause, Err: err}
 	}
 }
 

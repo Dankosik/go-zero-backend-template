@@ -49,7 +49,8 @@ func TestCommitFailureTrailer(t *testing.T) {
 		{"deadline_before_commit", errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), codes.DeadlineExceeded, true},
 		{"deadline_after_dispatch", errors.Join(postgres.ErrCommitUnknown, context.DeadlineExceeded), codes.Internal, false},
 		{"unresolved", idempotency.ErrUnresolved, codes.Internal, false},
-		{"deadline_alone", context.DeadlineExceeded, codes.Internal, false},
+		{"deadline_alone", context.DeadlineExceeded, codes.DeadlineExceeded, true},
+		{"canceled_live", context.Canceled, codes.Canceled, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := new(commitStream)

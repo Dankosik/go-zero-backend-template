@@ -134,6 +134,18 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		"currency":       "USD",
 		"payment_token":  "tok_lost_reply_succeeded",
 	}
+	_, err = admin.Exec(ctx, "ALTER TABLE app.payments ADD CONSTRAINT private_failure CHECK (false) NOT VALID")
+	check(t, err)
+	failed, problemBody, location := postPayment(t, baseURL, idemKey, payload)
+	var problem struct {
+		Code string `json:"code"`
+	}
+	check(t, json.Unmarshal(problemBody, &problem))
+	if failed != http.StatusInternalServerError || problem.Code != "internal" || location != "" || bytes.Contains(problemBody, []byte("private_failure")) {
+		t.Fatalf("unexpected payment failure HTTP %d %s location %q", failed, problemBody, location)
+	}
+	_, err = admin.Exec(ctx, "ALTER TABLE app.payments DROP CONSTRAINT private_failure")
+	check(t, err)
 	st, body, _ := postPayment(t, baseURL, idemKey, payload)
 	if st != http.StatusAccepted {
 		t.Fatalf("POST /v1/payments = %d %s, want 202", st, body)

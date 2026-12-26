@@ -436,19 +436,20 @@ func TestOperationErrors(t *testing.T) {
 		{svc.ErrDependencyUnavailable, http.StatusServiceUnavailable, "dependency_unavailable"},
 		{svc.ErrInvalidReply, http.StatusBadGateway, "invalid_reply"},
 		{errors.Join(svc.ErrDependencyTimeout, context.DeadlineExceeded), http.StatusGatewayTimeout, "timeout"},
-		{context.DeadlineExceeded, http.StatusInternalServerError, "internal"},
+		{context.DeadlineExceeded, http.StatusGatewayTimeout, "timeout"},
 		{context.Canceled, http.StatusInternalServerError, "internal"},
-		{postgres.ErrCommitAborted, http.StatusInternalServerError, "internal"},
-		{errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), http.StatusInternalServerError, "internal"},
+		{errors.New("app.invitations scan failed"), http.StatusInternalServerError, "internal"},
+		{postgres.ErrCommitAborted, http.StatusServiceUnavailable, "dependency_unavailable"},
+		{errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), http.StatusGatewayTimeout, "timeout"},
 		{errors.Join(postgres.ErrCommitUnknown, context.DeadlineExceeded, svc.ErrDependencyTimeout), http.StatusInternalServerError, "outcome_unknown"},
 		{idempotency.ErrUnresolved, http.StatusInternalServerError, "outcome_unknown"},
-		{svc.ErrInProgress, http.StatusConflict, "idempotency_in_progress"},
+		{idempotency.ErrInProgress, http.StatusConflict, "idempotency_in_progress"},
 		{idempotency.ErrMismatch, http.StatusUnprocessableEntity, "idempotency_payload_mismatch"},
 		{svc.ErrReplayDenied, http.StatusForbidden, "forbidden"},
 		{svc.ErrMissingCaller, http.StatusInternalServerError, "internal"},
 	} {
 		st.createFn = func(_ context.Context, _ svc.Actor, _, _ string) (api.Created, idempotency.Outcome, error) {
-			return api.Created{}, "", tc.err
+			return api.Created{}, "", fmt.Errorf("app.invitations: %w", tc.err)
 		}
 		send(t, s, post(t, s, payload), tc.status, tc.code)
 		st.expect(t, int32(i+1), 0)

@@ -10,7 +10,7 @@ import (
 	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/idempotency/pgproblem"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
@@ -123,15 +123,11 @@ func (s *server) GetInvitation(w http.ResponseWriter, r *http.Request, id uuid.U
 }
 
 func problem(ctx context.Context, w http.ResponseWriter, err error) {
+	svc.RecordSourceError(ctx, err)
+	if pgproblem.Handle(ctx, w, err) {
+		return
+	}
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		web.OutcomeUnknown(w)
-	case errors.Is(err, idempotency.ErrMismatch):
-		web.PayloadMismatch(w)
-	case errors.Is(err, svc.ErrInProgress):
-		web.InProgress(w)
-	case errors.Is(err, svc.ErrMissingCaller):
-		web.Problem(w, http.StatusInternalServerError)
 	case errors.Is(err, svc.ErrForbidden):
 		web.Problem(w, http.StatusForbidden)
 	case errors.Is(err, svc.ErrNotFound):
@@ -139,10 +135,8 @@ func problem(ctx context.Context, w http.ResponseWriter, err error) {
 	case errors.Is(err, svc.ErrInvalidReply):
 		web.Problem(w, http.StatusBadGateway)
 	case errors.Is(err, svc.ErrDependencyUnavailable):
-		svc.RecordSourceError(ctx, err)
 		web.DependencyUnavailable(w)
 	case errors.Is(err, svc.ErrDependencyTimeout):
-		svc.RecordSourceError(ctx, err)
 		web.Problem(w, http.StatusGatewayTimeout)
 	default:
 		web.Problem(w, http.StatusInternalServerError)

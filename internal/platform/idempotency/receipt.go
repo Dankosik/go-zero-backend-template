@@ -83,6 +83,7 @@ func validOperation(op string) bool {
 }
 
 var (
+	ErrInProgress = errors.New("matching operation in progress")
 	ErrMismatch   = errors.New("operation key reused for different intent")
 	ErrUnresolved = errors.New("winning receipt unavailable")
 )

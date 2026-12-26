@@ -161,7 +161,7 @@ func rpcError(ctx context.Context, err error) error {
 	aborted := errors.Is(err, postgres.ErrCommitAborted)
 	kind, _ := postgres.Classify(ctx, err)
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown):
+	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
 		return status.Error(codes.Internal, "outcome_unknown")
 	case errors.Is(err, svc.ErrRoomDenied):
 		return status.Error(codes.PermissionDenied, "forbidden")
@@ -170,6 +170,9 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, idempotency.ErrMismatch):
 		return status.Error(codes.FailedPrecondition, "idempotency_payload_mismatch")
 	case (errors.Is(err, context.Canceled) || kind == postgres.Canceled) && (ctx.Err() != nil || !aborted):
+		if ctx.Err() == nil {
+			peer.MarkUncommitted(ctx)
+		}
 		return status.Error(codes.Canceled, "canceled")
 	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
 		peer.MarkUncommitted(ctx)
@@ -178,6 +181,7 @@ func rpcError(ctx context.Context, err error) error {
 		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	default:
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Internal, "internal")
 	}
 }
