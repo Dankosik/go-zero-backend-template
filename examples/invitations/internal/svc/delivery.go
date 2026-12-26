@@ -11,8 +11,10 @@ import (
 	"example.com/backend/internal/platform/proc"
 )
 
-type EnqueueTx = func(context.Context, pgx.Tx, string) error
-type EnqueueMailTx = func(context.Context, pgx.Tx, notice.Mail) error
+type (
+	EnqueueTx     = func(context.Context, pgx.Tx, string) error
+	EnqueueMailTx = func(context.Context, pgx.Tx, notice.Mail) error
+)
 
 type Profile func(*proc.Scope, *pgxpool.Pool) (Invitations, error)
 
@@ -35,7 +37,10 @@ func WithMail(attach func(*proc.Scope, *pgxpool.Pool) (EnqueueMailTx, error)) Pr
 	})
 }
 
-func withProducer[T any](attach func(*proc.Scope, *pgxpool.Pool) (func(context.Context, pgx.Tx, T) error, error), bind func(*Invitations, func(context.Context, pgx.Tx, T) error)) Profile {
+func withProducer[T any](
+	attach func(*proc.Scope, *pgxpool.Pool) (func(context.Context, pgx.Tx, T) error, error),
+	bind func(*Invitations, func(context.Context, pgx.Tx, T) error),
+) Profile {
 	return func(extra *proc.Scope, pool *pgxpool.Pool) (Invitations, error) {
 		if attach == nil {
 			return Invitations{}, proc.ErrRegistration

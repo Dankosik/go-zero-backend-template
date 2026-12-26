@@ -52,9 +52,9 @@ func TestSourceFailurePreservesSQLSTATEAndRedacts(t *testing.T) {
 	)
 	actor := Actor{TenantID: teamID, PrincipalID: actorID}
 	runAuthorize := func(ctx context.Context, scanErr error) error {
-		return AuthorizeReplay(ctx, &stubQuerier{row: stubRow{scanFn: func(...any) error {
+		return authorizeReplay(ctx, &stubQuerier{row: stubRow{scanFn: func(...any) error {
 			return scanErr
-		}}}, actor, invID)
+		}}}, actor, CreateInvitation, invID)
 	}
 
 	t.Run("query_canceled_57014", func(t *testing.T) {

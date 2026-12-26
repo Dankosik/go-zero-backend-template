@@ -39,15 +39,8 @@ func (inv Invitations) resend(parent context.Context, actor Actor, key, invitati
 		},
 		PrepareCandidateTx: func(context.Context, pgx.Tx) (ResendAccepted, idempotency.Receipt, error) {
 			accepted := ResendAccepted{InvitationID: invitationID, RequestID: uuid.New().String()}
-			intent, err := json.Marshal(invitationID)
-			if err != nil {
-				return ResendAccepted{}, idempotency.Receipt{}, err
-			}
-			response, err := json.Marshal(accepted)
-			return accepted, idempotency.Receipt{
-				ComparisonVersion: comparisonV1, Intent: intent,
-				ResponseVersion: responseV1, HTTPStatus: http.StatusAccepted, Response: response,
-			}, err
+			candidate, err := receipt(http.StatusAccepted, invitationID, accepted)
+			return accepted, candidate, err
 		},
 		ApplyWinnerTx: func(ctx context.Context, tx pgx.Tx, accepted ResendAccepted) error {
 			if err := reserveResend(ctx, tx, actor, invitationID); err != nil {
@@ -62,7 +55,7 @@ func (inv Invitations) resend(parent context.Context, actor Actor, key, invitati
 				!strict.ValidUUID(accepted.InvitationID) || !strict.ValidUUID(accepted.RequestID) {
 				return ResendAccepted{}, idempotency.ErrUnresolved
 			}
-			if err := AuthorizeReplay(ctx, db, actor, accepted.InvitationID); err != nil {
+			if err := authorizeReplay(ctx, db, actor, ResendInvitation, accepted.InvitationID); err != nil {
 				return ResendAccepted{}, err
 			}
 			_, err := saved.Match(func(version int, intent jsontext.Value) (bool, error) {

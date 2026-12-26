@@ -91,7 +91,7 @@ func seedSite(t *testing.T, db *testDB) *invitationSite {
 
 func openInvitations(t *testing.T, pool *pgxpool.Pool, mail bool, hook svc.EnqueueTx) *svc.OpenedInvitations {
 	t.Helper()
-	profile := svc.WithDelivery(func(extra *proc.Scope, pool *pgxpool.Pool) (svc.EnqueueTx, error) {
+	profile := svc.WithDelivery(func(*proc.Scope, *pgxpool.Pool) (svc.EnqueueTx, error) {
 		return hook, nil
 	})
 	if mail {

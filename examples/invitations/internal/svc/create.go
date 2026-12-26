@@ -2,6 +2,7 @@ package svc
 
 import (
 	"context"
+	"net/http"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
@@ -40,7 +41,7 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 				return api.Created{}, idempotency.Receipt{}, err
 			}
 			created := api.Created{ID: uuid.New().String()}
-			candidateReceipt, err := receipt(created, email)
+			candidateReceipt, err := receipt(http.StatusCreated, email, created)
 			return created, candidateReceipt, err
 		},
 		ApplyWinnerTx: func(ctx context.Context, tx pgx.Tx, created api.Created) error {

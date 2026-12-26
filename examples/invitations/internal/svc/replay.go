@@ -17,18 +17,18 @@ const (
 	responseV1   = 1
 )
 
-func receipt(created api.Created, email string) (idempotency.Receipt, error) {
-	intent, err := json.Marshal(email)
+func receipt(status int, input string, result any) (idempotency.Receipt, error) {
+	intent, err := json.Marshal(input)
 	if err != nil {
 		return idempotency.Receipt{}, err
 	}
-	response, err := json.Marshal(created)
+	response, err := json.Marshal(result)
 	if err != nil {
 		return idempotency.Receipt{}, err
 	}
 	return idempotency.Receipt{
 		ComparisonVersion: comparisonV1, Intent: intent,
-		ResponseVersion: responseV1, HTTPStatus: http.StatusCreated, Response: response,
+		ResponseVersion: responseV1, HTTPStatus: status, Response: response,
 	}, nil
 }
 
@@ -38,7 +38,7 @@ func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved i
 		json.Unmarshal(saved.Response, &created, json.RejectUnknownMembers(true)) != nil || !strict.ValidUUID(created.ID) {
 		return api.Created{}, idempotency.ErrUnresolved
 	}
-	if err := AuthorizeReplay(ctx, db, actor, created.ID); err != nil {
+	if err := authorizeReplay(ctx, db, actor, CreateInvitation, created.ID); err != nil {
 		return api.Created{}, err
 	}
 	_, err := saved.Match(func(version int, intent jsontext.Value) (bool, error) {
@@ -54,7 +54,7 @@ func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved i
 	return created, nil
 }
 
-func AuthorizeReplay(ctx context.Context, db idempotency.RowQuerier, actor Actor, savedID string) error {
+func authorizeReplay(ctx context.Context, db idempotency.RowQuerier, actor Actor, action Action, savedID string) error {
 	rec, err := invitation(ctx, db, actor, savedID)
 	if errors.Is(err, ErrNotFound) {
 		return ErrReplayDenied
@@ -62,7 +62,7 @@ func AuthorizeReplay(ctx context.Context, db idempotency.RowQuerier, actor Actor
 	if err != nil {
 		return sourceError(ctx, err)
 	}
-	if !rec.member.Allows(CreateInvitation) || !rec.member.CanReadInvitation(actor, rec.target) {
+	if !rec.member.Allows(action) || !rec.member.CanReadInvitation(actor, rec.target) {
 		return ErrReplayDenied
 	}
 	return nil
