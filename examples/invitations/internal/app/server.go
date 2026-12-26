@@ -65,6 +65,9 @@ func mount(profile svc.Profile, registerResend func(*http.ServeMux, *svc.Service
 		}
 		handler.Mount(mux, service)
 		if registerResend != nil {
+			if err := extra.Require(inv.CheckResendAccess); err != nil {
+				return bearerapi.Checks{}, err
+			}
 			registerResend(mux, service)
 		}
 		return bearerapi.Checks{Schema: inv.CheckSchema, Access: inv.CheckStoreAccess}, nil

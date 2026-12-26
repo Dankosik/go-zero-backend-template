@@ -427,10 +427,13 @@ func (s *delegationSuite) testDeliveryReadiness(t *testing.T) {
 	for _, permission := range []string{"INSERT (email) ON app.invitations", "INSERT ON app.request_receipt", "INSERT (send_by) ON app.mail_deliveries", "INSERT (args) ON app.river_job"} {
 		s.site.exec(t, "REVOKE "+permission+" FROM invitations_app")
 		ready := rpcclient.Ready(t.Context(), conn)
+		opened := openInvitations(t, s.site.App, true, nil)
+		startup := opened.CheckStartup(t.Context())
 		s.site.exec(t, "GRANT "+permission+" TO invitations_app")
-		if ready || !rpcclient.Ready(t.Context(), conn) {
-			t.Fatalf("RPC did not follow revocation and restoration of %s", permission)
+		if ready || !errors.Is(startup, postgres.ErrTarget) || !rpcclient.Ready(t.Context(), conn) {
+			t.Fatalf("RPC did not follow revocation and restoration of %s: ready=%t, startup=%v", permission, ready, startup)
 		}
+		check(t, opened.CheckStartup(t.Context()))
 	}
 }
 
@@ -530,12 +533,20 @@ func (s *delegationSuite) testS03bWrongAudiencePeerMismatchAndForgedClaims(t *te
 }
 
 func (s *delegationSuite) testS03aAllowedDelegatedCreateAndReadLocation(t *testing.T) {
+	s.site.exec(t, "REVOKE UPDATE (requested_at) ON app.invitation_resends FROM invitations_app")
+	defer s.execRestore(t, "GRANT UPDATE (requested_at) ON app.invitation_resends TO invitations_app")
+	if !rpcclient.Ready(t.Context(), s.dialRPC(t, s.rpc1Addr, "probe.test")) {
+		t.Fatal("Create/Get RPC requires HTTP resend privileges")
+	}
+	_, portalAddr, replica, portal := s.startPair(t, s.dbPlainPath, "", 0)
+	defer s.stopChild(t, replica)
+	defer s.stopChild(t, portal)
 	before := s.site.countNow(t)
 	k1 := `"` + uuid.New().String() + `"`
 	readOnlyToken := s.site.issuer.SignAccess(t, map[string]any{
 		"sub": "admin", "sid": "sess-ro", "aud": "portal-api", "scope": "invitations.get",
 	})
-	st, h, body := s.portalPost(t, s.portal1Addr, s.userToken, k1, payload)
+	st, h, body := s.portalPost(t, portalAddr, s.userToken, k1, payload)
 	if st != http.StatusCreated || h.Get("Cache-Control") != "no-store" {
 		t.Fatalf("S03a HTTP %d: %s", st, string(body))
 	}
