@@ -20,16 +20,6 @@ import (
 	"example.com/backend/internal/platform/tlsroots"
 )
 
-// Config configures a fail-closed PostgreSQL connection pool.
-//
-// Pool constructors require ctx to carry a deadline, reject ambient PG* environment
-// variables, and require CAFile to be an explicit PEM regular file path (never "system").
-// Zero timeout fields select platform defaults. Application and worker pools
-// default to 75 ms for LockTimeoutMillis and 250 ms for StatementTimeoutMillis.
-// Migration pools default to 1000 ms and 5000 ms, respectively. Out-of-range
-// timeouts wrap ErrConfig and identify the invalid field.
-// The write timeouts apply to Write on connections borrowed from runtime pools.
-// Transact uses the pool's session timeouts.
 type Config struct {
 	Address                     string `json:"Address" yaml:"Address"`
 	Database                    string `json:"Database" yaml:"Database"`
@@ -127,18 +117,10 @@ func formatPGMillis(ms int) string {
 	return strconv.Itoa(ms) + "ms"
 }
 
-// NewPool creates a lazy application pool. It can return before the database
-// target is checked. Use Ping or Acquire to trigger the initial check.
-// New connections may skip the check after its first success in the pool.
-// Concurrent initial connections may each check the target.
 func NewPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	return runtimePool(ctx, owner, owner+"_app", cfg)
 }
 
-// NewWorkerPool creates a lazy worker pool. It can return before the database
-// target is checked. Use Ping or Acquire to trigger the initial check.
-// New connections may skip the check after its first success in the pool.
-// Concurrent initial connections may each check the target.
 func NewWorkerPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	return runtimePool(ctx, owner, owner+"_worker", cfg)
 }
@@ -236,8 +218,6 @@ func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool
 	return pgxpool.NewWithConfig(ctx, poolCfg)
 }
 
-// NewMigrationPool requires MaxConns to be 1 and validates the shared pool
-// configuration. It applies the connect, lock, and statement timeouts.
 func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	if cfg.MaxConns != 1 {
 		return nil, ErrConfig

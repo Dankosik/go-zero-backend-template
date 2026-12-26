@@ -35,7 +35,6 @@ func TestPaymentReceipt(t *testing.T) {
 		AmountMinor: 1250, Currency: "USD", PaymentToken: "tok_private_canary",
 	}
 
-	// Let both lookups miss, then release the two blocked inserts together.
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	lock, err := admin.Begin(ctx)

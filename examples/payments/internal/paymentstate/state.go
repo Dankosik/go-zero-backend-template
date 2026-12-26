@@ -1,7 +1,5 @@
-// Package paymentstate defines stored state shared by the Payments API and worker.
 package paymentstate
 
-// Status is the payment phase stored in app.payments.
 type Status string
 
 const (
@@ -12,5 +10,4 @@ const (
 	StatusDeclined   Status = "declined"
 )
 
-// ReviewCode marks a payment handed off for review.
 const ReviewCode = "payment_review"

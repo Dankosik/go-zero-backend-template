@@ -12,17 +12,12 @@ import (
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
-// ReconcileArgs requests a status inquiry for an uncertain or processing payment.
-// The zero value scans for one overdue payment without a review marker or a live
-// settlement job. An explicit PaymentID bypasses these scan filters so an operator
-// can repeat the inquiry after provider recovery.
 type ReconcileArgs struct {
 	PaymentID string `json:"payment_id,omitempty"`
 }
 
 func (ReconcileArgs) Kind() string { return "payment_reconcile_v1" }
 
-// InsertOpts routes operator inquiries to the same worker as the scan.
 func (ReconcileArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: payenqueue.Queue}
 }
@@ -32,8 +27,6 @@ func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) e
 	if id != "" && !strict.ValidUUID(id) {
 		return river.JobCancel(ErrRejected)
 	}
-	// Hand off to Payments review before I/O. Even a crash leaves a visible
-	// obligation, without automatically polling the same payment forever.
 	payment, err := w.beginReviewInquiry(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil

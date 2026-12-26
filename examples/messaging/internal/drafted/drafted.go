@@ -66,7 +66,6 @@ func decodePayload(id event.Identity, data []byte) (*v1.OrderDrafted, error) {
 	return payload, nil
 }
 
-// ValidateSnapshot validates the draft snapshot and its event entity.
 func ValidateSnapshot(entity string, p *v1.OrderDrafted) error {
 	if entity != p.GetDraftId() {
 		return event.ErrInvalid

@@ -46,12 +46,8 @@ type attemptResult struct {
 	err     error
 }
 
-// ReasonError provides a low-cardinality token safe for River errors, logs, and telemetry.
 type ReasonError interface {
 	error
-	// JobReason returns a token of 1 to 64 ASCII characters. The first must be
-	// a lowercase letter or digit. Later characters may also be underscores or
-	// hyphens. Invalid tokens fall back to the attempt classifier's normal rules.
 	JobReason() string
 }
 

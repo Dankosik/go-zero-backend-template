@@ -125,7 +125,6 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		}
 	})
 
-	// 1. API idempotency replay, payload mismatch, and duplicate reservation conflict.
 	resID := uuid.NewV7().String()
 	orderID := uuid.NewV7().String()
 	idemKey := uuid.NewV7().String()
@@ -148,7 +147,6 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	}
 	_, err = admin.Exec(ctx, "ALTER TABLE app.payments DROP CONSTRAINT private_failure")
 	check(t, err)
-	// Deliver the first request, then drop the connection before sending any bytes.
 	lost := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		srv.ServeHTTP(httptest.NewRecorder(), r)
 		panic(http.ErrAbortHandler)
@@ -219,7 +217,6 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		t.Fatalf("duplicate reservation status = %d, want 409", stDup)
 	}
 
-	// 2. Inquiry-before-retry: Charge succeeds at provider but drops reply; retry calls Status BEFORE Charge.
 	gw := newStubGateway()
 	settledAtGW := map[string]payworker.ChargeResult{}
 	var gwMu sync.Mutex
@@ -298,7 +295,6 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		t.Fatalf("lost-reply payment called Charge=%d Status=%d, want 1/1 (no double charge)", charges, statuses)
 	}
 
-	// 3. Lost before reaching provider: Status returns pending -> safely retries Charge once.
 	st2, body2, _ := postPayment(t, baseURL, uuid.NewV7().String(), map[string]any{
 		"reservation_id": uuid.NewV7().String(),
 		"order_id":       uuid.NewV7().String(),

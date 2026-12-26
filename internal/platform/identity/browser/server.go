@@ -1,5 +1,3 @@
-// Package browser provides a lean in-process OIDC BFF for browser sessions backed by
-// PostgreSQL, AEAD-sealed PKCE cookies, and Fetch Metadata/Origin cross-origin protection.
 package browser
 
 import (
@@ -26,29 +24,16 @@ import (
 
 const defaultTokenTimeout = 5 * time.Second
 
-// ErrForbidden reports that the account callback or required product scope denied access.
 var ErrForbidden = errors.New("account or scope denied")
 
-// AccountQuery identifies an OIDC subject during login provisioning or active session checks.
 type AccountQuery struct {
 	Issuer    string
 	Subject   string
 	Provision bool
 }
 
-// Accounts maps an OIDC subject to a product account UUID.
-// Returning ErrForbidden or uuid.Nil() denies the request with HTTP 403;
-// any other non-nil error fails closed with HTTP 503 (or respects context cancellation).
 type Accounts func(ctx context.Context, q AccountQuery) (uuid.UUID, error)
 
-// Config configures the browser BFF Server.
-//
-// Audience and Scope are coupled: leave both empty for OIDC-only login, or set both
-// to require and verify a product-scoped access token during login callback.
-// At least one 32-byte encryption key is required.
-// CookieKey seals new cookies when set. Otherwise the first CookieKeys entry seals
-// new cookies. All configured keys can open existing cookies.
-// Zero TokenTimeout defaults to 5s. Nil Now defaults to time.Now.
 type Config struct {
 	Origin       string
 	ClientID     string
@@ -64,11 +49,8 @@ type Config struct {
 	TokenTimeout time.Duration
 }
 
-// LogValue redacts Config to protect client secrets and cookie encryption keys in logs.
 func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// Server handles OIDC browser login, sessions, CSRF protection, and logout routes.
-// Its zero value fails closed with HTTP 503.
 type Server struct {
 	cfg          Config
 	trust        *identity.Trust
@@ -84,12 +66,6 @@ func (Server) String() string        { return "[redacted]" }
 func (Server) GoString() string      { return "browser.Server{[redacted]}" }
 func (*Server) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// New validates cfg and constructs a browser BFF Server bound to trust and pool.
-//
-// Handlers check the provider's endpoints at request time. Login requires a discovered
-// authorization URL and the callback requires a discovered token URL. An explicit JWKS
-// URL supplies verification keys only. Local logout is independent of discovery. SSO
-// logout redirects to / when endpoint lookup succeeds without an end-session URL.
 func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Accounts) (*Server, error) {
 	switch {
 	case trust == nil || trust.Issuer() == "":

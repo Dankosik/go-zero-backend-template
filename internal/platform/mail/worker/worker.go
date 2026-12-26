@@ -1,4 +1,3 @@
-// Package mailworker executes transactional mail delivery jobs via a narrow Sender adapter.
 package mailworker
 
 import (
@@ -22,33 +21,18 @@ import (
 
 const (
 	defaultPrepareTimeout = 1500 * time.Millisecond
-	// MaxPrepareTimeout bounds source-data lookup before outbound delivery.
-	MaxPrepareTimeout = 3 * time.Second
-	maxWorkTimeout    = 8500 * time.Millisecond
-	persistTimeout    = 1500 * time.Millisecond
-	expiredReason     = "expired"
-	// DefaultSoftStop is the recommended River soft-stop budget for mail workers.
-	DefaultSoftStop = 6 * time.Second
-	// DefaultDrain is the recommended River drain budget for mail workers.
-	DefaultDrain = 8 * time.Second
+	MaxPrepareTimeout     = 3 * time.Second
+	maxWorkTimeout        = 8500 * time.Millisecond
+	persistTimeout        = 1500 * time.Millisecond
+	expiredReason         = "expired"
+	DefaultSoftStop       = 6 * time.Second
+	DefaultDrain          = 8 * time.Second
 )
 
-// Sender transmits one rendered Message through a mail provider or SMTP server.
-// A send may be accepted before the worker can save its receipt. A retry uses
-// the same DeliveryID, which adapters should use when the provider supports
-// idempotency. SMTP can deliver duplicates on retry.
-//
-// A successful receipt must pass [mail.Receipt.Valid]. Return [mail.ErrPermanent]
-// for a permanent refusal and a *mail.RateLimitError for throttling, with a
-// positive RetryAfter to delay the next attempt within the job's retry budget.
-// Other failures use the normal River retry schedule. If the parent context
-// and the send both report cancellation, the worker returns context.Canceled
-// without recording an attempt.
 type Sender interface {
 	Send(ctx context.Context, msg mail.Message) (mail.Receipt, error)
 }
 
-// CheckAccess verifies that pool holds the worker's required privileges on app.mail_deliveries.
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return jobs.ErrAccess
@@ -64,9 +48,6 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// ValidateTimeouts checks that prepare and send budgets fit within a single River attempt.
-// Zero values are replaced with defaultPrepareTimeout (1.5s) and mail.DefaultSendTimeout (5s)
-// before checking prepare <= MaxPrepareTimeout, send <= mail.MaxSendTimeout, and sum <= 8.5s.
 func ValidateTimeouts(prepare, send time.Duration) error {
 	if prepare < 0 || prepare > MaxPrepareTimeout || send < 0 || send > mail.MaxSendTimeout ||
 		cmp.Or(prepare, defaultPrepareTimeout)+cmp.Or(send, mail.DefaultSendTimeout) > maxWorkTimeout {
@@ -75,15 +56,6 @@ func ValidateTimeouts(prepare, send time.Duration) error {
 	return nil
 }
 
-// Worker processes mail_send_v1 jobs using exactly one preparation mode:
-//   - PrepareTx runs inside the initial PostgreSQL transaction with FOR UPDATE row locking
-//     (local-DB mode); non-template errors roll back and return directly to River.
-//   - Prepare runs outside PostgreSQL transactions (remote RPC mode); non-template errors
-//     record a retry with a recognized reason, falling back to ErrSourceUnavailable.
-//     Matching parent cancellation returns immediately.
-//
-// Return Ready, Cancel, or Retry with a nil callback error. An explicit Retry
-// records an attempt in either mode. A callback error takes precedence over its decision.
 type Worker struct {
 	river.WorkerDefaults[mailenqueue.Args]
 	Pool           *pgxpool.Pool
@@ -94,7 +66,6 @@ type Worker struct {
 	SendTimeout    time.Duration
 }
 
-// ValidateWorker checks worker wiring before registration with River.
 func (w *Worker) ValidateWorker() error {
 	if w == nil || w.Pool == nil || w.Sender == nil || (w.Prepare == nil) == (w.PrepareTx == nil) {
 		return jobs.ErrRegistry
@@ -102,8 +73,6 @@ func (w *Worker) ValidateWorker() error {
 	return ValidateTimeouts(w.PrepareTimeout, w.SendTimeout)
 }
 
-// Work executes one mail_send_v1 job attempt. The send deadline gates dispatch.
-// Expiry cannot recall a message already submitted to a transport.
 func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) error {
 	if w.ValidateWorker() != nil {
 		return jobs.ErrRegistry
@@ -135,8 +104,6 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	return w.handleSendError(ctx, job, sendErr)
 }
 
-// NextRetry honors Retry-After without refunding the attempt as JobSnooze would.
-// Zero delegates to River's retry policy.
 func (*Worker) NextRetry(job *river.Job[mailenqueue.Args]) time.Time {
 	return job.Args.RetryAt
 }
@@ -240,7 +207,6 @@ func (w *Worker) finishPreparation(ctx context.Context, job *river.Job[mailenque
 	return jobErr
 }
 
-// finishPreparationTx reports the job outcome separately from a persistence error.
 func finishPreparationTx(
 	ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args],
 	deliveryID string, decision prepDecision,
@@ -311,7 +277,6 @@ func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliver
 	}
 	delivery := Delivery{ID: id}
 	var status string
-	// Decode send_by as time.Time so PostgreSQL infinity is rejected.
 	var sendBy, dbStatementStart time.Time
 	queryStart := time.Now()
 	err := tx.QueryRow(ctx, query, id).Scan(
@@ -321,8 +286,6 @@ func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliver
 	if err != nil {
 		return deliveryRow{}, err
 	}
-	// Use the database's remaining window on the worker's monotonic clock.
-	// Counting from query start includes time spent waiting for the row lock.
 	return deliveryRow{
 		attempt: deliveryAttempt{delivery: delivery, sendDeadline: queryStart.Add(sendBy.Sub(dbStatementStart))},
 		status:  status,

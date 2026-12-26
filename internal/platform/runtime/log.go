@@ -18,8 +18,6 @@ func NewLogger(w io.Writer) *slog.Logger {
 	return correlation.NewLogger(w)
 }
 
-// LogRuntime records the active Go settings without changing them.
-// A gogc of -1 means GOGC=off. gomemlimit_configured indicates a finite soft limit.
 func LogRuntime(ctx context.Context, role string) {
 	const (
 		procs = iota

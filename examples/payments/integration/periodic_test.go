@@ -50,7 +50,6 @@ func TestPeriodicMaintenanceAcrossPaymentLeaders(t *testing.T) {
 		return stop
 	}
 
-	// With the consumer offline the relay can enqueue a scan but cannot execute it.
 	relay := jobregistry.Relay(river.WorkFunc(func(context.Context, *river.Job[outbox.PublishEventV1]) error {
 		return nil
 	}))
@@ -75,7 +74,6 @@ func TestPeriodicMaintenanceAcrossPaymentLeaders(t *testing.T) {
 		Pool: pool, Gateway: payworker.DemoGateway{}, OnSettledTx: payworker.RecordFactTx,
 	})
 	jobs.Register(worker, payenqueue.Queue, 1, river.WorkFunc(func(ctx context.Context, job *river.Job[closePeriods]) error {
-		// Three periods fell due during downtime. The obligation survives missed ticks.
 		_, err := pool.Exec(ctx, `INSERT INTO app.period_close
 			SELECT date '2025-01-04' - n, $1 FROM generate_series(1, 3) n ON CONFLICT DO NOTHING`, job.ID)
 		return err

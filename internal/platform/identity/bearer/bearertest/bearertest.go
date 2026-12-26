@@ -22,7 +22,6 @@ import (
 	identity "example.com/backend/internal/platform/identity/bearer"
 )
 
-// Key holds a test signing key pair and its public JWK representation.
 type Key struct {
 	Private any
 	Public  jose.JSONWebKey
@@ -133,7 +132,6 @@ func (k Key) SignWithHeaders(t testing.TB, headers map[jose.HeaderKey]any, claim
 	return raw
 }
 
-// Issuer serves a local TLS OIDC discovery, JWKS, and token endpoint for tests.
 type Issuer struct {
 	URL           string
 	JWKSURL       string

@@ -1,5 +1,3 @@
-// Package redis builds fail-closed Valkey/Redis clients with verified TLS,
-// explicit ACL credentials, bounded connection pools, and per-operation timeouts.
 package redis
 
 import (
@@ -27,14 +25,6 @@ const (
 	maxTimeoutMillis    = math.MaxInt64 / int64(time.Millisecond)
 )
 
-// Config defines connection, ACL credential, TLS trust, pool, and timeout
-// settings for a Valkey/Redis client.
-//
-// CAFile accepts either "system" for host root certificates or a regular PEM
-// file path. User must be a valid ACL role name (^[a-z][a-z0-9_-]{0,62}$) and
-// MaxConns must be between 1 and math.MaxInt32. Zero timeout fields use safe
-// defaults (15ms pool, 100ms dial, 120ms read, 90ms write); negative or
-// overflowing values wrap ErrConfig and identify the invalid field.
 type Config struct {
 	Address            string `yaml:"Address"`
 	User               string `yaml:"User"`
@@ -48,7 +38,6 @@ type Config struct {
 }
 
 var (
-	// ErrConfig reports invalid client settings, trust roots, or secret files.
 	ErrConfig = errors.New("redis_config")
 	roleName  = regexp.MustCompile("^[a-z][a-z0-9_-]{0,62}$")
 )
@@ -63,11 +52,6 @@ func timeoutOrDefault(ms int64, fallback time.Duration) (time.Duration, bool) {
 	return time.Duration(ms) * time.Millisecond, true
 }
 
-// NewClient validates cfg and returns a lazy RESP3 go-redis client configured
-// with verified TLS 1.2+, explicit ACL credentials, single-attempt execution,
-// bounded pools, and context-aware deadlines. Callers must Close the returned
-// client when finished. Successful construction disables go-redis logging for
-// the entire process, replacing any previously configured go-redis logger.
 func NewClient(cfg Config) (*goredis.Client, error) {
 	if !roleName.MatchString(cfg.User) || cfg.MaxConns < 1 || cfg.MaxConns > math.MaxInt32 {
 		return nil, ErrConfig

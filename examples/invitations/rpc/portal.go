@@ -61,7 +61,6 @@ func MountPortal(ctx context.Context, cfg PortalConfig, trust *identity.Trust, e
 
 func createPortalHandler(limit int64, target string, now func() time.Time, exchanger *delegation.Exchanger, client invitationsv1.InvitationsServiceClient) http.HandlerFunc {
 	scopes := svc.CreateInvitation.RequiredScopes()
-	// Preserve create before get in the exchange request.
 	slices.Sort(scopes)
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())

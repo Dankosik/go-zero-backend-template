@@ -16,8 +16,6 @@ import (
 
 const pollDelaySeconds = "1"
 
-// The local demo shares one configured actor across requests. A product must
-// authenticate each caller and authorize the order before accepting payment.
 type demoServer struct {
 	service *svc.Service
 	actor   svc.Actor

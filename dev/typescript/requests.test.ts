@@ -1,7 +1,6 @@
 import createClient from "openapi-fetch";
 import type { paths } from "./invitations.js";
 
-// Compile only. Weakening either requirement makes an unused directive fail tsc.
 const client = createClient<paths>();
 const body = { email: "alex@example.test" };
 const params = { header: { "Idempotency-Key": JSON.stringify(crypto.randomUUID()) } };

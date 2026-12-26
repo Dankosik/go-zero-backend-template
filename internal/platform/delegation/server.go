@@ -35,8 +35,6 @@ type ServerConfig struct {
 	Peers    map[string]PeerPolicy
 }
 
-// VerifiedCaller carries the authenticated mTLS peer DNS name and verified delegated access token
-// attached by Server.UnaryServerInterceptor for RequiresUser methods.
 type VerifiedCaller struct {
 	Peer   string
 	Access identity.Access
@@ -44,8 +42,6 @@ type VerifiedCaller struct {
 
 type callerKey struct{}
 
-// Caller returns the verified delegating peer and user access token from ctx.
-// It is populated only for gRPC methods configured with RequiresUser.
 func Caller(ctx context.Context) (VerifiedCaller, bool) {
 	c, ok := ctx.Value(callerKey{}).(VerifiedCaller)
 	return c, ok && c.Peer != "" && c.Access.ClientID != "" && c.Access.Subject != ""
@@ -56,14 +52,12 @@ type frozenPeer struct {
 	methods map[string]Grant
 }
 
-// Server enforces per-peer mTLS authorization and delegated user token binding on gRPC methods.
 type Server struct {
 	trust        *identity.Trust
 	allowedPeers []string
 	peers        map[string]frozenPeer
 }
 
-// NewServer validates cfg and constructs a gRPC delegation Server.
 func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 	if len(cfg.Peers) == 0 {
 		return nil, fmt.Errorf("delegation server requires at least one peer policy: %w", identity.ErrConfig)

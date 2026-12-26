@@ -24,8 +24,6 @@ type settlementWrite struct {
 func (w *Worker) settleTx(ctx context.Context, payment paymentIdentity, res ChargeResult, evidence string, write settlementWrite) error {
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
 	defer cancel()
-	// Reconciliation preserves the original settlement job reference.
-	// River completes the reconciliation job separately.
 	var settlementJobID *int64
 	if write.jobToComplete != nil {
 		settlementJobID = &write.jobToComplete.ID
@@ -63,7 +61,6 @@ func (w *Worker) settleTx(ctx context.Context, payment paymentIdentity, res Char
 }
 
 func updateSettledPayment(ctx context.Context, tx pgx.Tx, o Outcome, settlementJobID *int64, snapshot *dispatchSnapshot) (bool, error) {
-	// NULL snapshot values cannot authorize a pre-send rejection.
 	var priorStatus *string
 	var dispatchCount *int64
 	if snapshot != nil {

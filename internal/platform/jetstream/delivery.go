@@ -10,24 +10,17 @@ import (
 )
 
 const (
-	// DefaultMaxRequestBytes is the default upper bound on MaxRequestMaxBytes validated by Bind.
 	DefaultMaxRequestBytes = 128 << 10
-	// DefaultMaxAckPending is the default upper bound on MaxAckPending validated by Bind.
-	DefaultMaxAckPending = 2
-	// PullExpiry is the inbox pull request lifetime and minimum consumer limit.
-	PullExpiry = time.Second
+	DefaultMaxAckPending   = 2
+	PullExpiry             = time.Second
 )
 
 var (
-	// ErrUnconfirmed reports a publish whose broker acknowledgement was not verified.
 	ErrUnconfirmed = errors.New("jetstream_unconfirmed")
-	// ErrRejected reports a 4xx JetStream API rejection for a publish attempt.
-	ErrRejected = errors.New("jetstream_rejected")
-	// ErrConsumer reports a durable consumer whose broker settings violate ConsumerSpec.
-	ErrConsumer = errors.New("jetstream_consumer")
+	ErrRejected    = errors.New("jetstream_rejected")
+	ErrConsumer    = errors.New("jetstream_consumer")
 )
 
-// Publish sends msg to stream with expected-stream verification and matching ce-id/Nats-Msg-Id headers.
 func (c *Client) Publish(ctx context.Context, stream string, msg *nats.Msg) (*js.PubAck, error) {
 	if stream == "" || msg == nil {
 		return nil, ErrConfig
@@ -60,9 +53,6 @@ func (c *Client) Publish(ctx context.Context, stream string, msg *nats.Msg) (*js
 	return ack, nil
 }
 
-// ConsumerSpec describes the durable pull consumer invariants checked by Client.Bind.
-// Zero MaxAckPending defaults to DefaultMaxAckPending; zero MaxRequestBytes defaults
-// to DefaultMaxRequestBytes.
 type ConsumerSpec struct {
 	Stream          string
 	Durable         string
@@ -72,7 +62,6 @@ type ConsumerSpec struct {
 	MaxRequestBytes int
 }
 
-// Bind resolves a pre-provisioned durable pull consumer and verifies its delivery limits.
 func (c *Client) Bind(ctx context.Context, spec ConsumerSpec) (js.Consumer, error) {
 	if c == nil || c.JS == nil {
 		return nil, ErrUnavailable
@@ -94,8 +83,6 @@ func (c *Client) Bind(ctx context.Context, spec ConsumerSpec) (js.Consumer, erro
 	return consumer, nil
 }
 
-// CheckPullLimits returns the delivery limit for comparison with message metadata.
-// It rejects unbounded delivery, missing byte limits, and pull requests that expire too soon.
 func CheckPullLimits(cfg js.ConsumerConfig) (maxDeliver uint64, ok bool) {
 	limit := cfg.MaxDeliver
 	if limit < 1 || cfg.MaxRequestMaxBytes < 1 || cfg.MaxRequestExpires < PullExpiry {
@@ -104,9 +91,6 @@ func CheckPullLimits(cfg js.ConsumerConfig) (maxDeliver uint64, ok bool) {
 	return uint64(limit), true
 }
 
-// CheckedPullInfo reads the consumer's cached info once and returns that snapshot
-// with its delivery limit if it meets [CheckPullLimits]. It returns nil and zero
-// if the consumer or its cached info is missing or the limits are invalid.
 func CheckedPullInfo(consumer js.Consumer) (*js.ConsumerInfo, uint64) {
 	if consumer == nil {
 		return nil, 0

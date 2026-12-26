@@ -257,7 +257,6 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			listenOn := freeAddress(t)
 			liveCfg := c
 			liveCfg.ListenOn = listenOn
-			// The interval exceeds the process lifetime, so only shutdown exports metrics.
 			var finalPoolSnapshot atomic.Bool
 			collector := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/v1/metrics" {

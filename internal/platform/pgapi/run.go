@@ -1,5 +1,3 @@
-// Package pgapi runs an HTTP API that owns a PostgreSQL application pool.
-// Stateless servers can use web.Server.Serve directly.
 package pgapi
 
 import (
@@ -16,8 +14,6 @@ import (
 	"example.com/backend/internal/platform/web"
 )
 
-// Options identifies the database owner and telemetry service. StartupTimeout
-// bounds pool setup and mounting. A nil Telemetry disables export.
 type Options struct {
 	Owner          string
 	ServiceName    string
@@ -26,13 +22,6 @@ type Options struct {
 	Telemetry      *telemetry.Config
 }
 
-// Run opens the lazy pool and starts process telemetry before calling mount.
-// Check application access during mount. Its context is for startup only and
-// is canceled before serving. When err is nil, mount must return an initialized
-// server ready for Serve. The optional closeTrust transfers trust cleanup to Run
-// even when mounting fails.
-// Handlers must join their work before returning. On web.ErrDrainTimeout
-// dependencies stay live for unfinished handlers and the process must exit.
 func Run(ctx context.Context, opts Options, mount func(context.Context, *pgxpool.Pool) (server *web.Server, closeTrust func(), err error)) (err error) {
 	startup, cancel := context.WithTimeout(ctx, opts.StartupTimeout)
 	defer cancel()

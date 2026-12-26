@@ -135,8 +135,6 @@ func planRun(ctx context.Context, shard string, args []string, module string) (s
 	return plan, nil
 }
 
-// With --shard adoption-0/5 -- go test -tags=integration, planRun adds the
-// adoption package and the flags that select the shard's tests.
 func parseCLI(argv []string) (shard string, testArgs []string, err error) {
 	if len(argv) >= 2 && argv[0] == "--shard" {
 		shard = argv[1]

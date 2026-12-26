@@ -30,14 +30,12 @@ func (s authSuite) testSessionSurvivesIDPOutageAndRevokesOnBackchannelLogout(t *
 	c := f.login(t, "device-a")
 	checkSession(t, f.api, c)
 
-	// Stop the IdP completely and advance past the original OAuth token TTL.
 	f.idp.Down(true)
 	f.idp.Advance(10 * time.Minute)
 	checkSession(t, f.api, c)
 	expect(t, f.api, post(confirm, c, `{"value":42}`), http.StatusOK)
 	expect(t, f.api, get("/readyz"), http.StatusOK)
 
-	// Bring IdP back and deliver a Back-Channel Logout token to revoke immediately.
 	f.idp.Down(false)
 	f.idp.Advance(time.Second)
 	expect(t, f.api, notice(f.idp.SignLogout(t, map[string]any{"sid": "device-a"})), http.StatusOK)

@@ -9,23 +9,17 @@ import (
 	"github.com/riverqueue/river/rivertype"
 )
 
-// Registry collects River workers, queues, and maintenance-only job kinds before Run.
 type Registry struct {
 	add         []func(*river.Workers) error
 	periodic    []*river.PeriodicJob
 	queues      map[string]river.QueueConfig
-	queueByKind map[string]string // kind or alias to queue, empty for maintenance only
+	queueByKind map[string]string
 	checks      []func() error
 	invalid     bool
 	softStop    time.Duration
 	drain       time.Duration
 }
 
-// RegisterPeriodic schedules a zero-value T on leader acquisition and every
-// interval thereafter (minimum one second). Use one schedule per kind on every eligible leader.
-// Consumers must register the same kind on the same queue. Other roles must use
-// RegisterMaintenance for that kind and leave the scheduled queue unpolled.
-// Scans coalesce while outstanding and must tolerate missed or repeated runs.
 func RegisterPeriodic[T river.JobArgs](r *Registry, queue string, every time.Duration) {
 	if r == nil {
 		return
@@ -54,12 +48,10 @@ func RegisterPeriodic[T river.JobArgs](r *Registry, queue string, every time.Dur
 	r.periodic = append(r.periodic, job)
 }
 
-// NewRegistry returns an empty job Registry.
 func NewRegistry() *Registry {
 	return &Registry{queues: make(map[string]river.QueueConfig)}
 }
 
-// SetStopBudget overrides the default soft-stop and drain timeouts for Run.
 func (r *Registry) SetStopBudget(softStop, drain time.Duration) {
 	if r == nil {
 		return
@@ -68,8 +60,6 @@ func (r *Registry) SetStopBudget(softStop, drain time.Duration) {
 	r.drain = drain
 }
 
-// Register adds w for job kind T to the shared worker set and configures
-// polling of queue with a concurrency limit of maxWorkers for that queue.
 func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, w river.Worker[T]) {
 	if r == nil {
 		return
@@ -90,9 +80,6 @@ func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, w rive
 	r.queues[queue] = river.QueueConfig{MaxWorkers: maxWorkers}
 }
 
-// RegisterMaintenance adds a stub for job kind T to the shared worker set for
-// startup recognition and leader maintenance. The stub returns ErrRegistry if
-// invoked, and this registration adds no queue to poll.
 func RegisterMaintenance[T river.JobArgs](r *Registry) {
 	if r == nil {
 		return

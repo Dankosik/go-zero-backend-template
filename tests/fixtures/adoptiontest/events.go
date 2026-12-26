@@ -37,8 +37,6 @@ type testEvent struct {
 	FailedBuild string `json:"FailedBuild"`
 }
 
-// EventVerifier consumes a go test -json event stream and enforces that every
-// executed test and package finishes cleanly with zero skips or leaks.
 type EventVerifier struct {
 	liveOut       io.Writer
 	activePkgs    map[string]int
@@ -58,8 +56,6 @@ type EventVerifier struct {
 	parseErr      error
 }
 
-// NewEventVerifier returns a verifier for a go test -json stream. When liveOut
-// is non-nil, non-frame test and build output lines are forwarded as they arrive.
 func NewEventVerifier(liveOut io.Writer) *EventVerifier {
 	return &EventVerifier{
 		liveOut:     liveOut,
@@ -107,8 +103,6 @@ func VerifyGoTestResult(stdout, stderr []byte, runErr error, required ...Require
 	return v.Verify(stderr, runErr, required...)
 }
 
-// Read consumes newline-delimited JSON events from r until EOF. After a parse
-// error, remaining bytes are drained so subprocess pipes never block.
 func (v *EventVerifier) Read(r io.Reader) {
 	br := bufio.NewReader(r)
 	for {
@@ -246,8 +240,6 @@ func (v *EventVerifier) writeLive(output, outputType string) {
 	}
 }
 
-// Verify evaluates the consumed stream against process exit status, stderr, and
-// required tests, returning sorted passing results or an aggregated error.
 func (v *EventVerifier) Verify(stderr []byte, runErr error, required ...RequiredTest) (GoTestResult, error) {
 	var problems []string
 	if runErr != nil {

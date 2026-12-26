@@ -1,4 +1,3 @@
-// Package payworker settles payment jobs using inquiry-before-retry behind a narrow Gateway.
 package payworker
 
 import (
@@ -44,7 +43,6 @@ const (
 	ErrProcessing   reasonError = "payment_processing"
 )
 
-// Outcome is passed to OnSettledTx inside the atomic settlement transaction.
 type Outcome struct {
 	EventID          string
 	TenantID         string
@@ -59,13 +57,8 @@ type Outcome struct {
 	DecidedAt        time.Time
 }
 
-// OnSettledTx persists facts and optional outbox events in the supplied transaction.
-// Worker calls it only after updating a payment row. The same transaction
-// completes a settlement job when present. River completes reconciliation jobs
-// separately. Returning an error rolls back settlement, and the hook may run again on retry.
 type OnSettledTx func(ctx context.Context, tx pgx.Tx, o Outcome) error
 
-// CheckAccess verifies pool holds worker privileges on app.payments.
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return jobs.ErrAccess
@@ -82,7 +75,6 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// CheckFactAccess verifies pool holds worker privileges on app.payment_facts.
 func CheckFactAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return jobs.ErrAccess
@@ -96,7 +88,6 @@ func CheckFactAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// RecordFactTx writes the immutable settlement fact row in the settlement transaction.
 func RecordFactTx(ctx context.Context, tx pgx.Tx, o Outcome) error {
 	_, err := tx.Exec(ctx, `INSERT INTO app.payment_facts
 		(event_id, payment_id, tenant_id, reservation_id, order_id, outcome,
@@ -125,18 +116,14 @@ func nullableText(s string) *string {
 	return new(s)
 }
 
-// Worker processes payment_settle_v1 jobs with inquiry-before-retry and atomic OnSettledTx.
 type Worker struct {
 	river.WorkerDefaults[payenqueue.Args]
 	Pool        *pgxpool.Pool
 	Gateway     Gateway
 	OnSettledTx OnSettledTx
-	// CallTimeout bounds each gateway call separately within its parent context.
-	// Zero uses the default timeout.
 	CallTimeout time.Duration
 }
 
-// ValidateWorker verifies Worker wiring before River registration.
 func (w *Worker) ValidateWorker() error {
 	if w == nil || w.Pool == nil || w.Gateway == nil || w.OnSettledTx == nil ||
 		w.CallTimeout < 0 || w.CallTimeout > maxCallTimeout {
@@ -162,7 +149,6 @@ type paymentRow struct {
 	markedForReview bool
 }
 
-// Work executes one settlement attempt using inquiry-before-retry on uncertain/processing rows.
 func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) error {
 	if w.ValidateWorker() != nil {
 		return jobs.ErrRegistry
@@ -181,7 +167,6 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 		return nil
 	}
 
-	// Inquiry-before-retry: once a charge may have reached the gateway, inquire before retrying Charge.
 	if row.status == paymentstate.StatusUncertain || row.status == paymentstate.StatusProcessing {
 		res, exists, inqErr := w.inquire(ctx, row.id)
 		if inqErr != nil || (!exists && row.status == paymentstate.StatusProcessing) {
@@ -190,13 +175,11 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 		if exists {
 			return w.applyResult(ctx, job, row.paymentIdentity, res, inquiryAttempt)
 		}
-		// Confirmed absent at gateway: record inquiry and fall through to pre-send / Charge.
 		if err := w.recordAttempt(ctx, row.id, job.ID, inquiryAttempt, ""); err != nil {
 			return err
 		}
 	}
 
-	// Durability barrier: mark uncertain BEFORE Charge so crashes or lost replies trigger Status inquiry on retry.
 	decision, err := w.claimDispatch(ctx, row, job.ID)
 	if err != nil {
 		return err
@@ -207,7 +190,6 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 	case dispatchMissingToken:
 		return w.settlePreSendDecline(ctx, job, row, "payment_token_missing")
 	case dispatchClaimed:
-		// Only the winning claim permits Charge.
 	default:
 		return nil
 	}
@@ -297,8 +279,6 @@ func (w *Worker) claimDispatch(ctx context.Context, row paymentRow, jobID int64)
 }
 
 func claimDispatchTx(ctx context.Context, tx pgx.Tx, row paymentRow, jobID int64) (dispatchDecision, error) {
-	// Acquire the row before consulting the wall clock. Both provider inquiry
-	// and lock waits can cross pay_by. A stale claim cannot decline or charge.
 	tag, err := tx.Exec(ctx, `SELECT FROM app.payments
 			WHERE payment_id = $1 AND status = $2 AND dispatch_count = $3 AND `+automaticPaymentSQL+`
 			FOR UPDATE`, row.id, string(row.status), row.dispatchCount)
@@ -362,7 +342,6 @@ func (w *Worker) recordUnconfirmed(ctx context.Context, id string, jobID int64, 
 	return ErrUnconfirmed
 }
 
-// recordAttempt preserves the previous error code when reason is empty.
 func (w *Worker) recordAttempt(ctx context.Context, id string, jobID int64, kind attemptKind, reason reasonError) error {
 	return postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE app.payments

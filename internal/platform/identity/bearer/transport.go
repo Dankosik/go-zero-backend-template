@@ -87,10 +87,6 @@ func (t *Trust) boundedClient() *http.Client {
 	return &client
 }
 
-// Client returns a caller-owned HTTP client with redirects disabled and a wrapper
-// around Trust's private transport. The wrapper uses frozen TLS roots and cancels
-// requests when Trust closes. Pass timeout <= 0 to use per-request deadlines.
-// MaxBytes applies to discovery and JWKS only. Callers set their own response limits.
 func (t *Trust) Client(timeout time.Duration) *http.Client {
 	if t == nil || t.ctx == nil || t.ctx.Err() != nil {
 		return &http.Client{

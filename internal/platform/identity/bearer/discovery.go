@@ -6,9 +6,6 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 )
 
-// Endpoints holds the HTTPS OIDC/OAuth2 endpoints. A successful Trust.Endpoints
-// call always provides JWKSURL. The other URLs depend on discovery mode and
-// issuer metadata. Callers must check that the URLs they need are present.
 type Endpoints struct {
 	AuthURL         string
 	TokenURL        string
@@ -17,10 +14,6 @@ type Endpoints struct {
 	AuthResponseISS bool
 }
 
-// Endpoints returns configured or discovered OIDC/OAuth2 endpoints. When
-// discovery is enabled, callers share the in-flight lookup. Canceling a caller's
-// wait leaves the lookup running. A success is cached and a later call can
-// retry a failure.
 func (t *Trust) Endpoints(ctx context.Context) (Endpoints, error) {
 	if t == nil || t.ctx == nil {
 		return Endpoints{}, ErrUnavailable

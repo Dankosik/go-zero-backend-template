@@ -1,4 +1,3 @@
-// Package jobsmigrate applies and validates River's PostgreSQL schema migrations.
 package jobsmigrate
 
 import (
@@ -22,8 +21,6 @@ func migrator(pool *pgxpool.Pool) (*rivermigrate.Migrator[pgx.Tx], error) {
 	})
 }
 
-// Apply runs River's schema migrations up and validates the resulting schema in app.
-// Pass Apply directly to migrate.Options.River.
 func Apply(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := ctx.Err(); err != nil {
 		return err

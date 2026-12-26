@@ -116,7 +116,6 @@ func (s *ServiceContext) serveRename(
 	result, err := apply(r.Context(), Edit{
 		Actor: s.Actor, ID: req.ID, Expected: req.Expected, Op: op, Title: req.Title,
 	})
-	// A replay can wait for the original transaction while access changes.
 	replay := err == nil && !result.Changed
 	mismatch := errors.Is(err, ErrPayloadMismatch)
 	switch {

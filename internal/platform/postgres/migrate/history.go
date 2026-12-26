@@ -59,8 +59,6 @@ func reconcileChecksums(ctx context.Context, db *sql.DB, sources []source, hasRi
 	if err != nil {
 		return failure(ctx, err)
 	}
-	// Backfill uses the current package's SQL bytes. Resume interrupted runs
-	// with the same package so the checksum describes the SQL that actually ran.
 	for _, src := range toInsert {
 		if err := recordChecksum(ctx, tx, src); err != nil {
 			return err
@@ -72,8 +70,6 @@ func reconcileChecksums(ctx context.Context, db *sql.DB, sources []source, hasRi
 	return nil
 }
 
-// planChecksumBackfill expects sources sorted by unique version and applied
-// to contain only applied Goose versions. Those versions must form a prefix.
 func planChecksumBackfill(sources []source, recorded map[int64]checksumRow, applied map[int64]bool) ([]source, error) {
 	if len(applied) > len(sources) {
 		return nil, ErrHistory

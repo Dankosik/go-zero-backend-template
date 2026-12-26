@@ -1,4 +1,3 @@
-// Package smtp sends rendered email over mandatory-TLS SMTP via go-mail.
 package smtp
 
 import (
@@ -25,12 +24,8 @@ const (
 	defaultImplicitPort = 465
 )
 
-// ErrConfig reports invalid SMTP host, port, credentials, sender, timeout, or TLS configuration.
 var ErrConfig = errors.New("smtp_config")
 
-// Config configures the mandatory-TLS SMTP mail sender adapter.
-// ImplicitTLS selects TLS on connect with a default port of 465. Its zero value
-// requires STARTTLS and defaults to port 587. Port overrides only the port number.
 type Config struct {
 	Host                 string `json:"Host" yaml:"Host"`
 	Port                 int    `json:"Port" yaml:"Port"`
@@ -43,16 +38,12 @@ type Config struct {
 	RequestTimeoutMillis int64  `json:"RequestTimeoutMillis" yaml:"RequestTimeoutMillis"`
 }
 
-// String redacts credentials and paths when formatted.
 func (Config) String() string { return "[redacted]" }
 
-// GoString redacts credentials and paths when formatted with %#v.
 func (Config) GoString() string { return "smtp.Config{[redacted]}" }
 
-// LogValue redacts credentials and paths in structured logs.
 func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// Client sends MIME transactional emails over TLS 1.2+ SMTP without plaintext downgrade.
 type Client struct {
 	client  *gomail.Client
 	from    string
@@ -60,16 +51,12 @@ type Client struct {
 	timeout time.Duration
 }
 
-// String redacts SMTP credentials when formatted.
 func (Client) String() string { return "[redacted]" }
 
-// GoString redacts SMTP credentials when formatted with %#v.
 func (Client) GoString() string { return "smtp.Client{[redacted]}" }
 
-// LogValue redacts SMTP credentials in structured logs.
 func (*Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// New validates cfg and constructs a mandatory-TLS SMTP Sender client.
 func New(cfg Config) (*Client, error) {
 	if !validHost(cfg.Host) {
 		return nil, ErrConfig
@@ -136,7 +123,6 @@ func New(cfg Config) (*Client, error) {
 	}, nil
 }
 
-// Timeout returns the configured per-send timeout.
 func (c *Client) Timeout() time.Duration {
 	if c == nil {
 		return 0
@@ -144,9 +130,6 @@ func (c *Client) Timeout() time.Duration {
 	return c.timeout
 }
 
-// Send formats msg as a plain+HTML MIME email and transmits it over mandatory TLS.
-// The receipt contains the Message-ID generated from DeliveryID and the sender
-// domain. A retry can deliver a duplicate even when it reuses that ID.
 func (c *Client) Send(ctx context.Context, msg mail.Message) (mail.Receipt, error) {
 	if c == nil || c.client == nil {
 		return mail.Receipt{}, mail.ErrPermanent

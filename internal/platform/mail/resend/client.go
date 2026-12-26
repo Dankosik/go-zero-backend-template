@@ -1,4 +1,3 @@
-// Package resend sends rendered email over the official Resend Go SDK.
 package resend
 
 import (
@@ -31,10 +30,8 @@ const (
 	maxRetryAfter    = time.Hour
 )
 
-// ErrConfig reports invalid Resend endpoint, sender, timeout, credential, or TLS configuration.
 var ErrConfig = errors.New("resend_config")
 
-// Config configures the Resend mail sender adapter.
 type Config struct {
 	BaseURL              string `json:"BaseURL" yaml:"BaseURL"`
 	APIKeyFile           string `json:"APIKeyFile" yaml:"APIKeyFile"`
@@ -44,16 +41,12 @@ type Config struct {
 	RequestTimeoutMillis int64  `json:"RequestTimeoutMillis" yaml:"RequestTimeoutMillis"`
 }
 
-// String redacts secret paths when formatted.
 func (Config) String() string { return "[redacted]" }
 
-// GoString redacts secret paths when formatted with %#v.
 func (Config) GoString() string { return "resend.Config{[redacted]}" }
 
-// LogValue redacts secret paths in structured logs.
 func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// Client sends transactional emails through Resend using Idempotency-Key deduplication.
 type Client struct {
 	sdk       *resendapi.Client
 	transport *http.Transport
@@ -62,17 +55,12 @@ type Client struct {
 	timeout   time.Duration
 }
 
-// String redacts credentials when formatted.
 func (Client) String() string { return "[redacted]" }
 
-// GoString redacts credentials when formatted with %#v.
 func (Client) GoString() string { return "resend.Client{[redacted]}" }
 
-// LogValue redacts credentials in structured logs.
 func (*Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// New validates cfg and constructs a hardened Resend Sender client.
-// On failure it logs a redacted diagnostic and returns ErrConfig.
 func New(cfg Config) (*Client, error) {
 	client, err := newClient(cfg)
 	if err != nil {
@@ -128,7 +116,6 @@ func newClient(cfg Config) (*Client, error) {
 	}, nil
 }
 
-// Timeout returns the configured per-request timeout.
 func (c *Client) Timeout() time.Duration {
 	if c == nil {
 		return 0
@@ -136,15 +123,12 @@ func (c *Client) Timeout() time.Duration {
 	return c.timeout
 }
 
-// CloseIdleConnections releases idle HTTP connections held by the underlying transport.
 func (c *Client) CloseIdleConnections() {
 	if c != nil && c.transport != nil {
 		c.transport.CloseIdleConnections()
 	}
 }
 
-// Send submits msg to Resend with DeliveryID as the Idempotency-Key.
-// The receipt contains the message ID returned by Resend.
 func (c *Client) Send(ctx context.Context, msg mail.Message) (mail.Receipt, error) {
 	if c == nil || c.sdk == nil || !strict.CleanBounded(msg.DeliveryID, 256) || !strict.ValidBareEmail(msg.To) {
 		return mail.Receipt{}, mail.ErrPermanent
@@ -190,7 +174,6 @@ type hardenedTransport struct {
 
 func (t *hardenedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	// Clearing GetBody prevents the transport from recreating the POST body on retry.
 	clone.GetBody = nil
 	resp, err := t.base.RoundTrip(clone)
 	if err != nil {

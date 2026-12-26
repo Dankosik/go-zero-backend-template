@@ -74,9 +74,6 @@ func (s Spec) Validate() error {
 	return nil
 }
 
-// StartTx inserts a payment and its settlement job in tx. It generates an ID
-// when spec.PaymentID is empty and returns the payment ID on success.
-// Propagate any error to the transaction owner for rollback.
 func StartTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec Spec) (string, error) {
 	if tx == nil || client == nil {
 		return "", ErrInvalid

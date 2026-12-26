@@ -134,7 +134,6 @@ func TestInput(t *testing.T) {
 }
 
 func TestDenied(t *testing.T) {
-	// Revoke access after both callers enter SQL to recover a lost response.
 	observer := session(t, "postgres")
 	blocker := session(t, "postgres")
 	execSQL(t, blocker, "BEGIN; LOCK TABLE app.edit IN SHARE MODE")

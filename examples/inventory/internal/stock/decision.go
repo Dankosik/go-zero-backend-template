@@ -188,9 +188,6 @@ func readDecision(ctx context.Context, db idempotency.RowQuerier, actor Actor, o
 	if err != nil {
 		return Decision{}, false, err
 	}
-	// Under READ COMMITTED, a concurrent request with the same idempotency key may
-	// have committed the decision between the initial key lookup and this reservation
-	// query. Re-check by key before reporting an already-closed reservation conflict.
 	if target.State != StateReserved {
 		if err := authorize(ctx, db, actor, action, Reservation{}); err != nil {
 			return Decision{}, false, err

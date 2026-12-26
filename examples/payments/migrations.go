@@ -13,8 +13,6 @@ var migrationFiles embed.FS
 //go:embed verify.sql
 var verifySQL string
 
-// MigrationOptions returns the migration configuration shared by the standalone
-// and events commands.
 func MigrationOptions() migrate.Options {
 	return migrate.Options{
 		Owner:           "payments",

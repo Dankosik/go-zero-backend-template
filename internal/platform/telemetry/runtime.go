@@ -44,9 +44,6 @@ const (
 	runtimeSampleCount
 )
 
-// ObserveRuntime registers non-STW Go runtime/metrics observers on provider and
-// returns an idempotent unregister callback. For the go.schedule.duration
-// histogram, attach [NewSchedulerLatencyProducer] to the metric reader.
 func ObserveRuntime(provider metric.MeterProvider) (func(), error) {
 	if provider == nil {
 		return nil, ErrConfig
@@ -160,8 +157,6 @@ func ObserveRuntime(provider metric.MeterProvider) (func(), error) {
 		defer mu.Unlock()
 		metrics.Read(samples[:])
 
-		// Go charges total minus released heap against GOMEMLIMIT.
-		// Split that amount into stacks and all other managed memory.
 		total := readUint64(samples[idxMemTotal])
 		released := readUint64(samples[idxMemHeapReleased])
 		stacks := readUint64(samples[idxMemHeapStacks])
@@ -206,8 +201,6 @@ func ObserveRuntime(provider metric.MeterProvider) (func(), error) {
 
 const metricScheduleLatencies = "/sched/latencies:seconds"
 
-// Targets in ascending seconds cap the histogram at 12 finite native edges
-// plus the implicit +Inf bucket.
 var scheduleLatencyTargets = []float64{
 	0.0001,
 	0.00025,
@@ -229,8 +222,6 @@ type schedulerLatencyProducer struct {
 	samples   []metrics.Sample
 }
 
-// NewSchedulerLatencyProducer exports go.schedule.duration with bounded buckets.
-// StartTime marks producer creation. Go's cumulative counts can include earlier events.
 func NewSchedulerLatencyProducer() sdkmetric.Producer {
 	return &schedulerLatencyProducer{
 		startTime: time.Now(),
@@ -275,16 +266,12 @@ func rebinRuntimeHistogram(h *metrics.Float64Histogram, targets []float64, start
 	if h == nil || len(h.Counts) == 0 || len(h.Buckets) != len(h.Counts)+1 {
 		return metricdata.HistogramDataPoint[float64]{}, false
 	}
-	// Snap ascending targets up to distinct finite native edges so each
-	// native bucket contributes its entire count to one output bucket.
 	bounds := snapUpperBounds(h.Buckets[1:], targets)
 	if len(bounds) == 0 {
 		return metricdata.HistogramDataPoint[float64]{}, false
 	}
 	counts := make([]uint64, len(bounds)+1)
 	var total uint64
-	// Go supplies only counts and edges. Estimate the sum using finite,
-	// positive lower bounds of the original latency buckets.
 	var estimatedSum float64
 	dst := 0
 	for i, c := range h.Counts {

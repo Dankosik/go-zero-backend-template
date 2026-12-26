@@ -1,7 +1,5 @@
 package migrate
 
-// Each check is a standalone SchemaVerifySQL entry. Keep it independent of the
-// service's immutable snapshots so existing tables can adopt checks without DDL.
 const runtimeRoles = `WITH roles AS (
     SELECT to_regrole(current_database() || '_app') AS login, false AS worker
     UNION ALL SELECT to_regrole(current_database() || '_worker'), true
@@ -13,7 +11,6 @@ const runtimeRoles = `WITH roles AS (
 )
 `
 
-// VerifyReceiptSQL requires app-only append and replay access.
 const VerifyReceiptSQL = runtimeRoles + `
 SELECT bool_or(NOT worker) AND bool_and(scoped
     AND NOT has_table_privilege(login, 'app.request_receipt', 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
@@ -23,7 +20,6 @@ SELECT bool_or(NOT worker) AND bool_and(scoped
          AND has_table_privilege(login, 'app.request_receipt', 'INSERT') END)
 FROM rights`
 
-// VerifySessionsSQL requires app-only session access.
 const VerifySessionsSQL = runtimeRoles + `
 SELECT bool_or(NOT worker) AND bool_and(scoped
     AND NOT has_table_privilege(login, 'app.identity_sessions', 'TRUNCATE,TRIGGER,MAINTAIN')
@@ -35,7 +31,6 @@ SELECT bool_or(NOT worker) AND bool_and(scoped
          AND has_table_privilege(login, 'app.identity_sessions', 'UPDATE') END)
 FROM rights`
 
-// VerifyInboxSQL checks worker-only consumption and quarantine updates.
 const VerifyInboxSQL = runtimeRoles + `
 SELECT bool_or(worker) AND bool_and(scoped
     AND NOT has_table_privilege(login, attrelid, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
@@ -49,8 +44,6 @@ FROM rights CROSS JOIN pg_catalog.pg_attribute
 WHERE attrelid IN ('app.inbox'::regclass, 'app.inbox_quarantine'::regclass)
 AND attnum > 0 AND NOT attisdropped`
 
-// Mail privileges always include worker delivery. Choose the producer set
-// explicitly, independently of the provisioned logins.
 const (
 	VerifyMailDeliveryOnlySQL            = runtimeRoles + ", producers(app_enqueue, worker_enqueue) AS (VALUES (false, false))" + mailRights
 	VerifyMailWithAppEnqueueSQL          = runtimeRoles + ", producers(app_enqueue, worker_enqueue) AS (VALUES (true, false))" + mailRights

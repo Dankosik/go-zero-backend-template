@@ -24,8 +24,6 @@ func Listener(address string) (netip.AddrPort, error) {
 	return ap, nil
 }
 
-// ParsePort accepts decimal ports from 1 to 65535 without leading zeros.
-// It returns zero and false for an absent or invalid port.
 func ParsePort(raw string) (uint16, bool) {
 	n, err := strconv.ParseUint(raw, 10, 16)
 	if err != nil || n == 0 || raw[0] == '0' {

@@ -35,7 +35,7 @@
 ### Code, contracts, and documentation rules
 
 * Build directly on Go stdlib, mature libraries, and official SDKs; document concrete missing guarantees before adding thin platform glue.
-* Express invariants through clear names, types, and falsifiable tests, and architectural rationale in `docs/`; document exported platform API contracts with concise `go doc` comments while avoiding noisy inline comments inside function bodies (except required tool directives or non-obvious invariants).
+* Express invariants through clear names, types, and falsifiable tests, and architectural rationale in `docs/`; keep handwritten source and tests free of comments except required tool directives.
 * Never hand-edit generated OpenAPI or Protobuf bindings; edit the contract source, regenerate cleanly, and verify a clean second pass. Preserve applied migration history in adopting products.
 * Keep documentation strictly high-level and durable: update ADRs or architectural docs when high-level contracts, boundaries, or recovery models change, without adding links to source files, Go symbols, versions, or test inventories.
 
