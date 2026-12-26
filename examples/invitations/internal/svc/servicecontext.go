@@ -12,6 +12,7 @@ import (
 
 var (
 	ErrForbidden             = errors.New("access denied")
+	ErrResendLimited         = errors.New("invitation resend rate exceeded")
 	ErrNotFound              = errors.New("invitation not found")
 	ErrInvalidReply          = errors.New("invalid dependency reply")
 	ErrDependencyUnavailable = errors.New("dependency unavailable")
@@ -31,5 +32,6 @@ type ServiceContext struct {
 	Auth      func(http.Handler) http.Handler
 	Authorize func(context.Context, Action) (Actor, error)
 	Create    func(ctx context.Context, actor Actor, key, email string) (api.Created, idempotency.Outcome, error)
+	Resend    func(ctx context.Context, actor Actor, key, invitationID string) (ResendAccepted, idempotency.Outcome, error)
 	Get       func(ctx context.Context, actor Actor, id string) (api.Invitation, error)
 }

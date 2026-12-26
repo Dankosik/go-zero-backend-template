@@ -24,6 +24,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	invapi "example.com/backend/examples/invitations/internal/api"
+	"example.com/backend/examples/invitations/internal/notice"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/internal/platform/idempotency"
@@ -91,20 +92,22 @@ func seedSite(t *testing.T, db *testDB) *invitationSite {
 func openInvitations(t *testing.T, pool *pgxpool.Pool, mail bool, hook svc.EnqueueTx) *svc.OpenedInvitations {
 	t.Helper()
 	profile := svc.WithDelivery(func(extra *proc.Scope, pool *pgxpool.Pool) (svc.EnqueueTx, error) {
-		if !mail {
-			return hook, nil
-		}
-		enqueue, err := producer.Attach(extra, pool)
-		if err != nil || hook == nil {
-			return enqueue, err
-		}
-		return func(ctx context.Context, tx pgx.Tx, id string) error {
-			if err := enqueue(ctx, tx, id); err != nil {
-				return err
-			}
-			return hook(ctx, tx, id)
-		}, nil
+		return hook, nil
 	})
+	if mail {
+		profile = svc.WithMail(func(extra *proc.Scope, pool *pgxpool.Pool) (svc.EnqueueMailTx, error) {
+			enqueue, err := producer.Attach(extra, pool)
+			if err != nil || hook == nil {
+				return enqueue, err
+			}
+			return func(ctx context.Context, tx pgx.Tx, mail notice.Mail) error {
+				if err := enqueue(ctx, tx, mail); err != nil {
+					return err
+				}
+				return hook(ctx, tx, mail.InvitationID)
+			}, nil
+		})
+	}
 	opened, err := profile.Open(pool)
 	check(t, err)
 	t.Cleanup(opened.Close)

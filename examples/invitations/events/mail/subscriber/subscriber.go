@@ -10,6 +10,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"example.com/backend/examples/invitations/events/contract"
+	"example.com/backend/examples/invitations/internal/notice"
 	"example.com/backend/examples/invitations/jobs/intent"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
@@ -69,7 +70,7 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	spec := intent.DeliverySpec(inv.InvitationID, inv.OccurredAt)
+	spec := intent.DeliverySpec(notice.Initial(inv.InvitationID), inv.OccurredAt)
 	var (
 		got          deliveryIdentity
 		jobAccounted bool
@@ -108,7 +109,7 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 }
 
 func recordMail(ctx context.Context, tx pgx.Tx, inserter *river.Client[pgx.Tx], inv contract.InvitationCreated) error {
-	spec := intent.DeliverySpec(inv.InvitationID, inv.OccurredAt)
+	spec := intent.DeliverySpec(notice.Initial(inv.InvitationID), inv.OccurredAt)
 	created, err := mailenqueue.RecordTx(ctx, tx, inserter, spec)
 	if err != nil {
 		return err

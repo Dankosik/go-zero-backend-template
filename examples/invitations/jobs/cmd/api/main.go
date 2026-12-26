@@ -7,5 +7,5 @@ import (
 )
 
 func main() {
-	app.Main(svc.WithDelivery(producer.Attach))
+	app.Main(svc.WithMail(producer.Attach))
 }

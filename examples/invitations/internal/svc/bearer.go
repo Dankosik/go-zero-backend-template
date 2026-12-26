@@ -27,7 +27,7 @@ func NewServiceContext(maxBytes int64, teamID string, inv Invitations) (*Service
 	if maxBytes <= 0 || !strict.ValidUUID(teamID) || inv.DB == nil {
 		return nil, errors.New("invitations requires a body limit, team and database")
 	}
-	return &ServiceContext{
+	service := &ServiceContext{
 		MaxBytes: maxBytes,
 		Auth:     requireCaller,
 		Authorize: func(ctx context.Context, action Action) (Actor, error) {
@@ -42,7 +42,11 @@ func NewServiceContext(maxBytes int64, teamID string, inv Invitations) (*Service
 		},
 		Create: inv.Create,
 		Get:    inv.Get,
-	}, nil
+	}
+	if inv.enqueueMailTx != nil {
+		service.Resend = inv.resend
+	}
+	return service, nil
 }
 
 func (inv Invitations) AuthorizeCaller(ctx context.Context, caller Caller, action Action) (Actor, error) {

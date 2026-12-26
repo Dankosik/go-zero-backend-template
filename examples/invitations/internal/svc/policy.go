@@ -9,6 +9,7 @@ type Action string
 
 const (
 	CreateInvitation Action = "invitations.create"
+	ResendInvitation Action = "invitations.resend"
 	GetInvitation    Action = "invitations.get"
 )
 
@@ -75,7 +76,7 @@ func (a Action) requirements() permissions {
 	switch a {
 	case GetInvitation:
 		return permissions{read: true}
-	case CreateInvitation:
+	case CreateInvitation, ResendInvitation:
 		return permissions{read: true, create: true}
 	default:
 		return permissions{}
