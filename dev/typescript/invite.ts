@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import createClient from "openapi-fetch";
 import type { paths } from "./invitations.js";
+import { newIdempotencyParams } from "./idempotency.ts";
 import { nextAction } from "./recovery.ts";
 
 const client = createClient<paths>({
@@ -12,14 +13,19 @@ const client = createClient<paths>({
 });
 
 // Keep the original request in memory for the same caller and team.
-const params = { header: { "Idempotency-Key": JSON.stringify(crypto.randomUUID()) } };
+const params = newIdempotencyParams();
 const body = { email: "alex@example.test" };
-const created = await client.POST("/v1/invitations", { params, body });
+
+function submit() {
+  return client.POST("/v1/invitations", { params, body });
+}
+
+const created = await submit();
 assert.equal(created.response.status, 201);
 assert.ok(created.data);
 assert.equal(created.response.headers.get("Location"), "/v1/invitations/" + created.data.id);
 
-const replay = await client.POST("/v1/invitations", { params, body });
+const replay = await submit();
 assert.equal(replay.response.status, 201);
 assert.equal(replay.data?.id, created.data.id);
 
