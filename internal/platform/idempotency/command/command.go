@@ -80,9 +80,7 @@ func Run[T any](ctx context.Context, db postgres.Operation, scope idempotency.Sc
 		if metric == "" && applyAttempted {
 			metric = idempotency.OutcomeAborted
 		}
-		if metric != "" {
-			idempotency.RecordOutcome(ctx, scope.Operation, metric)
-		}
+		idempotency.RecordOutcome(ctx, scope.Operation, metric)
 		var zero T
 		return zero, "", err
 	}

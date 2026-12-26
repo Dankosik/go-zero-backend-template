@@ -54,9 +54,7 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 		return reserveResult{reservation: res, outcome: idempotency.OutcomeCreated}, true, nil
 	})
 	if err != nil {
-		if outcome := command.ErrorOutcome(err, ErrForbidden); outcome != "" {
-			idempotency.RecordOutcome(parent, string(ActionReserve), outcome)
-		}
+		idempotency.RecordOutcome(parent, string(ActionReserve), command.ErrorOutcome(err, ErrForbidden))
 		return Reservation{}, "", err
 	}
 	idempotency.RecordOutcome(parent, string(ActionReserve), result.outcome)

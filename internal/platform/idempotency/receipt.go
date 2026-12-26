@@ -33,6 +33,7 @@ const (
 	OutcomeAborted      Outcome = "aborted"
 )
 
+// RecordOutcome records a valid outcome for the operation. Empty outcomes are ignored.
 func RecordOutcome(ctx context.Context, operation string, outcome Outcome) {
 	if !validOperation(operation) || !validOutcome(outcome) {
 		return

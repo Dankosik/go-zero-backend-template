@@ -158,7 +158,6 @@ type readyDelivery struct {
 type deliveryRow struct {
 	attempt deliveryAttempt
 	status  string
-	found   bool
 }
 
 func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mailenqueue.Args]) (*readyDelivery, error) {
@@ -168,12 +167,12 @@ func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mail
 	localMode := w.PrepareTx != nil
 	err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		row, err := loadDelivery(ctx, tx, job.Args.DeliveryID, localMode)
-		if err != nil {
-			return err
-		}
-		if !row.found {
+		if errors.Is(err, pgx.ErrNoRows) {
 			jobErr = river.JobCancel(mail.ErrPermanent)
 			return nil
+		}
+		if err != nil {
+			return err
 		}
 		if row.status != "pending" {
 			_, err = river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
@@ -286,19 +285,21 @@ func (w *Worker) handleSendError(ctx context.Context, job *river.Job[mailenqueue
 		}
 		return river.JobCancel(mail.ErrPermanent)
 	}
-	var code reason.Error
-	if rl, ok := errors.AsType[*mail.RateLimitError](sendErr); ok && rl != nil {
-		code = mail.ErrRateLimited
-		if rl.RetryAfter > 0 {
-			job.Args.RetryAt = time.Now().Add(rl.RetryAfter)
-		}
-	} else {
-		code = safeReason(sendErr, mail.ErrRetryable)
+	code, delay := sendRetry(sendErr)
+	if delay > 0 {
+		job.Args.RetryAt = time.Now().Add(delay)
 	}
 	if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, code) }); err != nil {
 		return err
 	}
 	return code
+}
+
+func sendRetry(err error) (reason.Error, time.Duration) {
+	if rl, ok := errors.AsType[*mail.RateLimitError](err); ok && rl != nil {
+		return mail.ErrRateLimited, rl.RetryAfter
+	}
+	return safeReason(err, mail.ErrRetryable), 0
 }
 
 func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliveryRow, error) {
@@ -317,9 +318,6 @@ func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliver
 		&delivery.SourceID, &delivery.TemplateName, &delivery.TemplateVersion,
 		&sendBy, &status, &dbStatementStart,
 	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return deliveryRow{}, nil
-	}
 	if err != nil {
 		return deliveryRow{}, err
 	}
@@ -328,7 +326,6 @@ func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliver
 	return deliveryRow{
 		attempt: deliveryAttempt{delivery: delivery, sendDeadline: queryStart.Add(sendBy.Sub(dbStatementStart))},
 		status:  status,
-		found:   true,
 	}, nil
 }
 

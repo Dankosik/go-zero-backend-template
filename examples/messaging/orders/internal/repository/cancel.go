@@ -149,9 +149,7 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 		return cancelTx(ctx, tx, scope, req, candResp, candReceipt)
 	})
 	if err != nil {
-		if outcome := cancelIdempotencyOutcome(err); outcome != "" {
-			idempotency.RecordOutcome(parent, CancelOperation, outcome)
-		}
+		idempotency.RecordOutcome(parent, CancelOperation, cancelIdempotencyOutcome(err))
 		return CancelResponse{}, "", err
 	}
 	idempotency.RecordOutcome(parent, CancelOperation, got.outcome)
