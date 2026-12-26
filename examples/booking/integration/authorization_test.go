@@ -528,7 +528,7 @@ func TestBookingProtectedBoundary(t *testing.T) {
 	applied, err := migrate.Run(t.Context(), migrate.Options{
 		Owner:  "booking",
 		Roles:  []string{"app"},
-		Base:   migrate.Input{FS: bookingschema.MigrationsFS, VerifySQL: bookingschema.VerifySQL},
+		Base:   bookingschema.Migrations(),
 		Config: cluster.Config("booking_migrator"),
 	})
 	check(t, err)

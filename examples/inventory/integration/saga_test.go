@@ -41,7 +41,6 @@ import (
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/broker"
@@ -177,19 +176,15 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 	if _, err := migrate.Run(ctx, migrate.Options{
 		Owner:  "inventory",
 		Roles:  []string{"app", "worker"},
-		Base:   migrate.Input{FS: inventory.MigrationsFS, VerifySQL: inventory.VerifySQL},
+		Base:   inventory.Migrations(),
 		Extra:  []migrate.Input{{FS: inventoryevents.MigrationsFS, VerifySQL: inventoryevents.VerifySQL}},
 		Config: cluster.Config("inventory_migrator"),
 	}); err != nil {
 		t.Fatalf("migrate inventory events: %v", err)
 	}
-	if _, err := migrate.Run(ctx, migrate.Options{
-		Owner:  "payments",
-		Roles:  []string{"app", "worker"},
-		River:  jobsmigrate.Apply,
-		Base:   migrate.Input{FS: payments.MigrationsFS, VerifySQL: payments.VerifySQL},
-		Config: cluster.Config("payments_migrator"),
-	}); err != nil {
+	migrationOpts := payments.MigrationOptions()
+	migrationOpts.Config = cluster.Config("payments_migrator")
+	if _, err := migrate.Run(ctx, migrationOpts); err != nil {
 		t.Fatalf("migrate payments events: %v", err)
 	}
 

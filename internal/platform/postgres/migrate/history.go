@@ -72,38 +72,30 @@ func reconcileChecksums(ctx context.Context, db *sql.DB, sources []source, hasRi
 	return nil
 }
 
+// planChecksumBackfill expects sources sorted by unique version and applied
+// to contain only applied Goose versions. Those versions must form a prefix.
 func planChecksumBackfill(sources []source, recorded map[int64]checksumRow, applied map[int64]bool) ([]source, error) {
-	byVersion := make(map[int64]source, len(sources))
-	for _, s := range sources {
-		byVersion[s.Version] = s
-	}
-	for version, row := range recorded {
-		src, ok := byVersion[version]
-		if !ok || src.Name != row.filename || src.SHA256 != row.sha256 || !applied[version] {
-			return nil, ErrHistory
-		}
-	}
-	var maxApplied int64
-	for version := range applied {
-		if _, ok := byVersion[version]; !ok {
-			return nil, ErrHistory
-		}
-		if version > maxApplied {
-			maxApplied = version
-		}
+	if len(applied) > len(sources) {
+		return nil, ErrHistory
 	}
 	var backfill []source
-	for _, src := range sources {
+	matched := 0
+	for _, src := range sources[:len(applied)] {
 		if !applied[src.Version] {
-			if src.Version < maxApplied {
-				return nil, ErrHistory
-			}
+			return nil, ErrHistory
+		}
+		row, ok := recorded[src.Version]
+		if !ok {
+			backfill = append(backfill, src)
 			continue
 		}
-		if _, ok := recorded[src.Version]; ok {
-			continue
+		if src.Name != row.filename || src.SHA256 != row.sha256 {
+			return nil, ErrHistory
 		}
-		backfill = append(backfill, src)
+		matched++
+	}
+	if matched != len(recorded) {
+		return nil, ErrHistory
 	}
 	return backfill, nil
 }

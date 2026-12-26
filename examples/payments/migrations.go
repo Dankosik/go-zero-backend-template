@@ -8,10 +8,10 @@ import (
 )
 
 //go:embed migrations/*.sql
-var MigrationsFS embed.FS
+var migrationFiles embed.FS
 
 //go:embed verify.sql
-var VerifySQL string
+var verifySQL string
 
 // MigrationOptions returns the migration configuration shared by the standalone
 // and events commands.
@@ -19,7 +19,7 @@ func MigrationOptions() migrate.Options {
 	return migrate.Options{
 		Owner: "payments",
 		Roles: []string{"app", "worker"},
-		Base:  migrate.Input{FS: MigrationsFS, VerifySQL: VerifySQL},
+		Base:  migrate.Input{FS: migrationFiles, VerifySQL: verifySQL},
 		River: jobsmigrate.Apply,
 	}
 }

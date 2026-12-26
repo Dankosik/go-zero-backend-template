@@ -186,7 +186,7 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 		Owner:  "booking",
 		Roles:  []string{"app", "worker"},
 		River:  jobsmigrate.Apply,
-		Base:   migrate.Input{FS: bookingschema.MigrationsFS, VerifySQL: bookingschema.VerifySQL},
+		Base:   bookingschema.Migrations(),
 		Extra:  []migrate.Input{{FS: bookingjobs.MigrationsFS, VerifySQL: bookingjobs.VerifySQL}},
 		Config: cluster.Config("booking_migrator"),
 	})

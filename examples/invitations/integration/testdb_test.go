@@ -8,7 +8,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -215,12 +214,12 @@ type testDB struct {
 	App, Admin *pgxpool.Pool
 }
 
-func migrateInvitations(t *testing.T, cluster *pgtest.Cluster, fsys fs.FS, verify string, want int) {
+func migrateInvitations(t *testing.T, cluster *pgtest.Cluster, input migrate.Input, want int) {
 	t.Helper()
 	applied, err := migrate.Run(t.Context(), migrate.Options{
 		Owner:  "invitations",
 		Roles:  []string{"app"},
-		Base:   migrate.Input{FS: fsys, VerifySQL: verify},
+		Base:   input,
 		Config: cluster.Config("invitations_migrator"),
 	})
 	check(t, err)
@@ -233,7 +232,7 @@ func startDB(t *testing.T) *testDB {
 	t.Helper()
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "invitations", "app")
-	migrateInvitations(t, cluster, invitations.MigrationsFS, invitations.VerifySQL, 2)
+	migrateInvitations(t, cluster, invitations.Migrations(), 2)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	admin, err := pgxpool.New(ctx, cluster.AdminDSN("invitations"))
@@ -246,13 +245,12 @@ func startDB(t *testing.T) *testDB {
 func provisionDelivery(t *testing.T, cluster *pgtest.Cluster, variant string) {
 	t.Helper()
 	cluster.Prepare(t, "invitations", "app,worker")
-	var extraFS fs.FS
-	var extraVerify string
+	var extra migrate.Input
 	switch variant {
 	case "../jobs", "jobs":
-		extraFS, extraVerify = invjobs.MigrationsFS, invjobs.VerifySQL
+		extra = migrate.Input{FS: invjobs.MigrationsFS, VerifySQL: invjobs.VerifySQL}
 	case "../events", "events":
-		extraFS, extraVerify = invevents.MigrationsFS, invevents.VerifySQL
+		extra = migrate.Input{FS: invevents.MigrationsFS, VerifySQL: invevents.VerifySQL}
 	default:
 		t.Fatalf("unknown invitations delivery variant %q", variant)
 	}
@@ -260,8 +258,8 @@ func provisionDelivery(t *testing.T, cluster *pgtest.Cluster, variant string) {
 		Owner:  "invitations",
 		Roles:  []string{"app", "worker"},
 		River:  jobsmigrate.Apply,
-		Base:   migrate.Input{FS: invitations.MigrationsFS, VerifySQL: invitations.VerifySQL},
-		Extra:  []migrate.Input{{FS: extraFS, VerifySQL: extraVerify}},
+		Base:   invitations.Migrations(),
+		Extra:  []migrate.Input{extra},
 		Config: cluster.Config("invitations_migrator"),
 	})
 	check(t, err)

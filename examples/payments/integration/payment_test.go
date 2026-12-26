@@ -29,7 +29,6 @@ import (
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
@@ -79,13 +78,9 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "payments", "app,worker")
 
-	_, err := migrate.Run(ctx, migrate.Options{
-		Owner:  "payments",
-		Roles:  []string{"app", "worker"},
-		River:  jobsmigrate.Apply,
-		Base:   migrate.Input{FS: payments.MigrationsFS, VerifySQL: payments.VerifySQL},
-		Config: cluster.Config("payments_migrator"),
-	})
+	migrationOpts := payments.MigrationOptions()
+	migrationOpts.Config = cluster.Config("payments_migrator")
+	_, err := migrate.Run(ctx, migrationOpts)
 	check(t, err)
 
 	admin := connectAdmin(t, ctx, cluster.AdminDSN("payments"))

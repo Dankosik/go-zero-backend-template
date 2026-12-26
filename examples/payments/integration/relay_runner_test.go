@@ -32,7 +32,6 @@ import (
 	"example.com/backend/internal/platform/inbox/runner"
 	"example.com/backend/internal/platform/jetstream"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -48,18 +47,14 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	cluster.Prepare(t, "payments", "app,worker")
 	cluster.Prepare(t, "inventory", "app,worker")
 
-	_, err := migrate.Run(ctx, migrate.Options{
-		Owner:  "payments",
-		Roles:  []string{"app", "worker"},
-		River:  jobsmigrate.Apply,
-		Base:   migrate.Input{FS: payments.MigrationsFS, VerifySQL: payments.VerifySQL},
-		Config: cluster.Config("payments_migrator"),
-	})
+	migrationOpts := payments.MigrationOptions()
+	migrationOpts.Config = cluster.Config("payments_migrator")
+	_, err := migrate.Run(ctx, migrationOpts)
 	check(t, err)
 	_, err = migrate.Run(ctx, migrate.Options{
 		Owner:  "inventory",
 		Roles:  []string{"app", "worker"},
-		Base:   migrate.Input{FS: inventory.MigrationsFS, VerifySQL: inventory.VerifySQL},
+		Base:   inventory.Migrations(),
 		Extra:  []migrate.Input{{FS: inventoryevents.MigrationsFS, VerifySQL: inventoryevents.VerifySQL}},
 		Config: cluster.Config("inventory_migrator"),
 	})

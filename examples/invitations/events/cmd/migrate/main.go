@@ -11,7 +11,7 @@ func main() {
 	migrate.Options{
 		Owner: "invitations",
 		Roles: []string{"app", "worker"},
-		Base:  migrate.Input{FS: invitations.MigrationsFS, VerifySQL: invitations.VerifySQL},
+		Base:  invitations.Migrations(),
 		Extra: []migrate.Input{{FS: events.MigrationsFS, VerifySQL: events.VerifySQL}},
 		River: jobsmigrate.Apply,
 	}.Main()

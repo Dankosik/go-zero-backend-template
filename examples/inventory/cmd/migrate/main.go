@@ -9,6 +9,6 @@ func main() {
 	migrate.Options{
 		Owner: "inventory",
 		Roles: []string{"app"},
-		Base:  migrate.Input{FS: inventory.MigrationsFS, VerifySQL: inventory.VerifySQL},
+		Base:  inventory.Migrations(),
 	}.Main()
 }
