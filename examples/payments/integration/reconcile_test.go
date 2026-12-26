@@ -54,7 +54,8 @@ func TestPaymentsReconciliation(t *testing.T) {
 
 	locked, overdue, active := uuid.NewV7().String(), uuid.NewV7().String(), uuid.NewV7().String()
 	expiring, processing, deadline := uuid.NewV7().String(), uuid.NewV7().String(), uuid.NewV7().String()
-	for _, id := range []string{locked, overdue, active, expiring, processing, deadline} {
+	malformed := uuid.NewV7().String()
+	for _, id := range []string{locked, overdue, active, expiring, processing, deadline, malformed} {
 		_, err = db.Exec(ctx, `INSERT INTO app.payments
 			(payment_id, tenant_id, principal_id, reservation_id, order_id, amount_minor, currency,
 				payment_token, status, dispatch_count, uncertain_since, pay_by)
@@ -102,6 +103,33 @@ func TestPaymentsReconciliation(t *testing.T) {
 		}))
 		return id
 	}
+	t.Run("not_accepted_with_provider_proof_cannot_redispatch", func(t *testing.T) {
+		gateway := newStubGateway()
+		gateway.statusFn = func(context.Context, string) (payworker.ChargeResult, bool, error) {
+			return payworker.ChargeResult{
+				Status: payworker.StatusNotAccepted, ProviderName: "stub", ProviderChargeID: "ref_1",
+			}, true, nil
+		}
+		gateway.chargeFn = func(payworker.ChargeRequest) (payworker.ChargeResult, error) {
+			return payworker.ChargeResult{}, errors.New("unexpected charge")
+		}
+		worker := payworker.Worker{Pool: pool, Gateway: gateway, OnSettledTx: payworker.RecordFactTx}
+		job := &river.Job[payenqueue.Args]{JobRow: &rivertype.JobRow{ID: 1}, Args: payenqueue.Args{PaymentID: malformed}}
+		err := worker.Work(t.Context(), job)
+		if !errors.Is(err, payworker.ErrInvalidReply) {
+			t.Errorf("malformed status inquiry returned %v, want %v", err, payworker.ErrInvalidReply)
+		}
+		if charges, statuses := gateway.counts(malformed); charges != 0 || statuses != 1 {
+			t.Errorf("malformed status inquiry called Charge=%d Status=%d, want 0/1", charges, statuses)
+		}
+		var held bool
+		check(t, db.QueryRow(t.Context(), `SELECT status='uncertain' AND dispatch_count=1 AND inquiry_count=1
+			AND last_error_code IS NOT DISTINCT FROM 'payment_invalid_reply'
+			FROM app.payments WHERE payment_id=$1`, malformed).Scan(&held))
+		if !held {
+			t.Error("malformed status inquiry did not retain the uncertain dispatch")
+		}
+	})
 	t.Run("inquiry_and_settlement_roll_back_together", func(t *testing.T) {
 		gateway := newStubGateway()
 		failSink := errors.New("publication unavailable")

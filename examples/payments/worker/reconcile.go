@@ -44,7 +44,7 @@ func (s settlement) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]
 	if !validTerminal(res) {
 		return river.JobCancel(ErrInvalidReply)
 	}
-	return s.settleTx(ctx, payment, res, EvidenceProviderInquiry, settlementWrite{})
+	return s.settleTx(ctx, payment, res, reviewInquiryWrite())
 }
 
 func (s settlement) beginReviewInquiry(ctx context.Context, id string) (paymentIdentity, error) {

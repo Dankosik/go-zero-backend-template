@@ -39,12 +39,41 @@ func (s settlement) inquire(ctx context.Context, paymentID string) (ChargeResult
 }
 
 type settlementWrite struct {
+	evidenceSource   string
 	inquiryIncrement int64
 	jobToComplete    *river.Job[payenqueue.Args]
-	preSendSnapshot  *dispatchSnapshot
+	preSendSnapshot  dispatchSnapshot
 }
 
-func (s settlement) settleTx(ctx context.Context, payment paymentIdentity, res ChargeResult, evidence string, write settlementWrite) error {
+func providerWrite(job *river.Job[payenqueue.Args], kind attemptKind) settlementWrite {
+	evidence := EvidenceProviderDirect
+	if kind == inquiryAttempt {
+		evidence = EvidenceProviderInquiry
+	}
+	return settlementWrite{
+		evidenceSource:   evidence,
+		inquiryIncrement: kind.inquiryIncrement(),
+		jobToComplete:    job,
+	}
+}
+
+func reviewInquiryWrite() settlementWrite {
+	return settlementWrite{evidenceSource: EvidenceProviderInquiry}
+}
+
+func preSendWrite(job *river.Job[payenqueue.Args], snapshot dispatchSnapshot) settlementWrite {
+	return settlementWrite{
+		evidenceSource:  EvidencePreSendRejected,
+		jobToComplete:   job,
+		preSendSnapshot: snapshot,
+	}
+}
+
+func (write settlementWrite) isPreSendRejected() bool {
+	return write.evidenceSource == EvidencePreSendRejected
+}
+
+func (s settlement) settleTx(ctx context.Context, payment paymentIdentity, res ChargeResult, write settlementWrite) error {
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
 	defer cancel()
 	decidedAt := time.Now().UTC()
@@ -58,10 +87,10 @@ func (s settlement) settleTx(ctx context.Context, payment paymentIdentity, res C
 		ProviderName:     res.ProviderName,
 		ProviderChargeID: res.ProviderChargeID,
 		DeclineCode:      res.DeclineCode,
-		EvidenceSource:   evidence,
+		EvidenceSource:   write.evidenceSource,
 		DecidedAt:        decidedAt,
 	}
-	var conflict bool
+	var markedForReview bool
 	err := postgres.Transact(persistCtx, s.pool, func(tx pgx.Tx) error {
 		updated, err := updateSettledPayment(persistCtx, tx, o, write)
 		if err != nil {
@@ -71,10 +100,13 @@ func (s settlement) settleTx(ctx context.Context, payment paymentIdentity, res C
 			if err := s.onSettledTx(persistCtx, tx, o); err != nil {
 				return err
 			}
-		} else if write.preSendSnapshot == nil {
-			conflict, err = reviewConflict(persistCtx, tx, payment.id, res, write.inquiryIncrement)
-			if err != nil || conflict {
+		} else if !write.isPreSendRejected() {
+			markedForReview, err = markReviewOnProviderConflict(persistCtx, tx, payment.id, res, write.inquiryIncrement)
+			if err != nil {
 				return err
+			}
+			if markedForReview {
+				return nil
 			}
 		}
 		if write.jobToComplete == nil {
@@ -83,13 +115,23 @@ func (s settlement) settleTx(ctx context.Context, payment paymentIdentity, res C
 		_, err = river.JobCompleteTx[*riverpgxv5.Driver](persistCtx, tx, write.jobToComplete)
 		return err
 	})
-	if err == nil && conflict {
-		return river.JobCancel(ErrInvalidReply)
-	}
-	return err
+	return settlementResult(markedForReview, err)
 }
 
-func reviewConflict(ctx context.Context, tx pgx.Tx, id string, res ChargeResult, inquiryIncrement int64) (bool, error) {
+func settlementResult(markedForReview bool, err error) error {
+	if err != nil {
+		return err
+	}
+	if markedForReview {
+		return river.JobCancel(ErrInvalidReply)
+	}
+	return nil
+}
+
+const processingProviderMatchSQL = "(status <> '" + string(paymentstate.StatusProcessing) + "' OR " +
+	"(provider_name = @provider_name AND provider_charge_id = @provider_charge_id))"
+
+func markReviewOnProviderConflict(ctx context.Context, tx pgx.Tx, id string, res ChargeResult, inquiryIncrement int64) (bool, error) {
 	tag, err := tx.Exec(ctx, `UPDATE app.payments SET last_error_code = '`+paymentstate.ReviewCode+`',
 			inquiry_count = inquiry_count + $4
 		WHERE payment_id = $1 AND status = '`+string(paymentstate.StatusProcessing)+`'
@@ -105,9 +147,10 @@ func updateSettledPayment(ctx context.Context, tx pgx.Tx, o Outcome, write settl
 	}
 	var priorStatus *string
 	var dispatchCount *int64
-	if snapshot := write.preSendSnapshot; snapshot != nil {
-		priorStatus = new(string(snapshot.status))
-		dispatchCount = &snapshot.dispatchCount
+	preSendRejected := write.isPreSendRejected()
+	if preSendRejected {
+		priorStatus = new(string(write.preSendSnapshot.status))
+		dispatchCount = &write.preSendSnapshot.dispatchCount
 	}
 	tag, err := tx.Exec(ctx, `UPDATE app.payments
 			SET status = @status, payment_token = NULL, provider_name = @provider_name,
@@ -116,9 +159,8 @@ func updateSettledPayment(ctx context.Context, tx pgx.Tx, o Outcome, write settl
 				evidence_source = @evidence_source, outcome_event_id = @outcome_event_id,
 				last_error_code = NULL, river_job_id = COALESCE(@river_job_id, river_job_id), finalized_at = @finalized_at
 			WHERE payment_id = @payment_id AND `+nonFinalPaymentSQL+`
-				AND (status <> '`+string(paymentstate.StatusProcessing)+`' OR
-					(provider_name = @provider_name AND provider_charge_id = @provider_charge_id))
-				AND (@evidence_source <> '`+EvidencePreSendRejected+`' OR
+				AND `+processingProviderMatchSQL+`
+				AND (NOT @pre_send_rejected OR
 					(status = @prior_status AND dispatch_count = @dispatch_count
 						AND last_error_code IS DISTINCT FROM '`+paymentstate.ReviewCode+`'))`, pgx.StrictNamedArgs{
 		"status":             string(o.Status),
@@ -129,6 +171,7 @@ func updateSettledPayment(ctx context.Context, tx pgx.Tx, o Outcome, write settl
 		"evidence_source":    o.EvidenceSource,
 		"outcome_event_id":   o.EventID,
 		"river_job_id":       settlementJobID,
+		"pre_send_rejected":  preSendRejected,
 		"prior_status":       priorStatus,
 		"dispatch_count":     dispatchCount,
 		"finalized_at":       o.DecidedAt,
