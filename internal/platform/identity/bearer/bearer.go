@@ -8,11 +8,11 @@ import (
 	"net/http"
 	"strings"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
+	"example.com/backend/internal/platform/runtime/otelmetric"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -57,11 +57,15 @@ const (
 	AuthSourceTimeout     AuthSourceReason = "source_timeout"
 )
 
+var sourceErrors = otelmetric.Bind(bearerScopeName, func(meter metric.Meter) (metric.Int64Counter, error) {
+	return meter.Int64Counter("auth_source_errors_total")
+})
+
 func RecordAuthSourceError(ctx context.Context, reason AuthSourceReason) {
 	if reason != AuthSourceUnavailable && reason != AuthSourceTimeout {
 		return
 	}
-	counter, err := otel.GetMeterProvider().Meter(bearerScopeName).Int64Counter("auth_source_errors_total")
+	counter, err := sourceErrors()
 	if err != nil {
 		return
 	}
