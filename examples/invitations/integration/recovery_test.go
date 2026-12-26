@@ -5,6 +5,7 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -86,6 +88,7 @@ func TestInvitationRequiresNewMail(t *testing.T) {
 		_, _ = admin.Exec(cleanCtx, "DROP INDEX IF EXISTS app.one_notice_per_kind")
 	}()
 	next := uuid.New().String()
+	reader := oteltest.RecordMetrics(t)
 	send(t, api, invite(next, changed), http.StatusInternalServerError, "internal")
 	checkState(1)
 	_, err = admin.Exec(ctx, "DROP INDEX app.one_notice_per_kind")
@@ -95,6 +98,18 @@ func TestInvitationRequiresNewMail(t *testing.T) {
 		t.Fatalf("replay after rollback returned %q, want %q", replay, id)
 	}
 	checkState(2)
+	outcomes := map[string]int64{}
+	for _, p := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "idempotency_outcomes_total") {
+		op, _ := p.Attributes.Value("operation")
+		outcome, _ := p.Attributes.Value("op_outcome")
+		if op.AsString() != "invitations.create" {
+			t.Fatalf("unexpected operation %q", op.AsString())
+		}
+		outcomes[outcome.AsString()] += p.Value
+	}
+	if !maps.Equal(outcomes, map[string]int64{"aborted": 1, "created": 1, "replayed": 1}) {
+		t.Fatalf("idempotency outcomes after failed enqueue, retry and replay = %v", outcomes)
+	}
 }
 
 type dispatchSuite struct {

@@ -7,8 +7,6 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/jackc/pgx/v5"
-
 	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/runtime/strict"
@@ -26,21 +24,6 @@ func receipt(created api.Created, email string) (idempotency.Receipt, error) {
 	return idempotency.Receipt{
 		ComparisonVersion: 1, Intent: intent, ResponseVersion: 1, HTTPStatus: http.StatusCreated, Response: response,
 	}, nil
-}
-
-func (Invitations) lookup(ctx context.Context, db idempotency.RowQuerier, actor Actor, scope idempotency.Scope, email string) (api.Created, bool, error) {
-	saved, err := idempotency.Lookup(ctx, db, scope)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return api.Created{}, false, nil
-	}
-	if err != nil {
-		return api.Created{}, false, err
-	}
-	result, err := replay(ctx, db, actor, saved, email)
-	if err != nil {
-		return api.Created{}, false, err
-	}
-	return result, true, nil
 }
 
 func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, email string) (api.Created, error) {

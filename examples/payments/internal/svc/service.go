@@ -16,6 +16,7 @@ import (
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
@@ -136,11 +137,6 @@ func (s *Service) Ready(ctx context.Context) bool {
 	return s.CheckAccess(ctx) == nil
 }
 
-type startResult struct {
-	accepted AcceptedPayment
-	outcome  idempotency.Outcome
-}
-
 func (s *Service) StartPayment(parent context.Context, actor Actor, key string, req StartRequest) (AcceptedPayment, idempotency.Outcome, error) {
 	if !actor.valid() {
 		return AcceptedPayment{}, "", ErrForbidden
@@ -160,77 +156,38 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		Operation:   OperationStartPayment,
 		Key:         key,
 	}
-	if correlation.OperationRef(parent) == "" {
-		parent = correlation.WithOperationRef(parent, scope.Ref())
-	}
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	db := s.db()
-	lookup := func(ctx context.Context, conn *pgx.Conn) (startResult, bool, error) {
-		saved, err := idempotency.Lookup(ctx, conn, scope)
-		if errors.Is(err, pgx.ErrNoRows) {
-			if req.OrderID == "" {
-				return startResult{}, false, ErrInvalid
-			}
-			return startResult{}, false, nil
+	prepare := func(ctx context.Context, tx pgx.Tx) (command.Candidate[AcceptedPayment], error) {
+		// Old receipts without an order are replayable, but new payments require one.
+		if req.OrderID == "" {
+			return command.Candidate[AcceptedPayment]{}, ErrInvalid
 		}
+		accepted := AcceptedPayment{
+			PaymentID:     uuid.NewV7().String(),
+			ReservationID: req.ReservationID,
+			OrderID:       req.OrderID,
+			Status:        "pending",
+		}
+		saved, err := marshalReceipt(req, accepted)
 		if err != nil {
-			return startResult{}, false, err
+			return command.Candidate[AcceptedPayment]{}, ErrInvalid
 		}
-		replayed, err := s.replay(ctx, conn, actor, saved, req)
-		return startResult{accepted: replayed, outcome: idempotency.OutcomeReplayed}, true, err
+		return command.Candidate[AcceptedPayment]{
+			Value: accepted, Receipt: saved,
+			Apply: func() error { return s.enqueue(ctx, tx, actor, accepted.PaymentID, req) },
+		}, nil
 	}
-	res, err := db.Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (startResult, bool, error) {
-		return s.startPaymentTx(ctx, db.Observer, tx, actor, scope, req)
-	})
-	if err != nil {
-		recordPaymentOutcome(parent, err)
-		return AcceptedPayment{}, "", err
-	}
-	idempotency.RecordOutcome(parent, OperationStartPayment, res.outcome)
-	return res.accepted, res.outcome, nil
+	return command.Run(op, s.db(), scope, ErrForbidden, prepare,
+		func(ctx context.Context, db idempotency.RowQuerier, saved idempotency.Receipt) (AcceptedPayment, error) {
+			return s.replay(ctx, db, actor, saved, req)
+		})
 }
 
-func recordPaymentOutcome(ctx context.Context, err error) {
-	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		idempotency.RecordOutcome(ctx, OperationStartPayment, idempotency.OutcomeUnknown)
-	case errors.Is(err, idempotency.ErrMismatch):
-		idempotency.RecordOutcome(ctx, OperationStartPayment, idempotency.OutcomeMismatch)
-	case errors.Is(err, ErrForbidden):
-		idempotency.RecordOutcome(ctx, OperationStartPayment, idempotency.OutcomeDenied)
-	case errors.Is(err, postgres.ErrCommitAborted):
-		idempotency.RecordOutcome(ctx, OperationStartPayment, idempotency.OutcomeAborted)
-	}
-}
-
-func (s *Service) startPaymentTx(ctx context.Context, db postgres.Observer, tx pgx.Tx, actor Actor, scope idempotency.Scope, req StartRequest) (startResult, bool, error) {
-	accepted := AcceptedPayment{
-		PaymentID:     uuid.NewV7().String(),
-		ReservationID: req.ReservationID,
-		OrderID:       req.OrderID,
-		Status:        "pending",
-	}
-	candidate, err := marshalReceipt(req, accepted)
-	if err != nil {
-		return startResult{}, false, ErrInvalid
-	}
-	saved, inserted, err := idempotency.SaveTx(ctx, tx, scope, candidate)
-	if err != nil {
-		return startResult{}, false, err
-	}
-	if !inserted {
-		replayStart := time.Now()
-		winner, err := s.replay(ctx, tx, actor, saved, req)
-		if err != nil {
-			return startResult{}, false, err
-		}
-		_ = db.Observe(ctx, "replay", replayStart, nil)
-		return startResult{accepted: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil
-	}
+func (s *Service) enqueue(ctx context.Context, tx pgx.Tx, actor Actor, paymentID string, req StartRequest) error {
 	payBySec := cmp.Or(req.PayBySeconds, defaultPayBySeconds)
-	_, err = payenqueue.StartTx(ctx, tx, s.Inserter, payenqueue.Spec{
-		PaymentID:     accepted.PaymentID,
+	_, err := payenqueue.StartTx(ctx, tx, s.Inserter, payenqueue.Spec{
+		PaymentID:     paymentID,
 		TenantID:      actor.TenantID,
 		PrincipalID:   actor.PrincipalID,
 		ReservationID: req.ReservationID,
@@ -240,17 +197,14 @@ func (s *Service) startPaymentTx(ctx context.Context, db postgres.Observer, tx p
 		PaymentToken:  req.PaymentToken,
 		PayBy:         time.Now().UTC().Add(time.Duration(payBySec) * time.Second),
 	})
-	if err != nil {
-		switch {
-		case errors.Is(err, payenqueue.ErrReservationPaymentExists):
-			return startResult{}, false, ErrConflict
-		case errors.Is(err, payenqueue.ErrInvalid):
-			return startResult{}, false, ErrInvalid
-		default:
-			return startResult{}, false, err
-		}
+	switch {
+	case errors.Is(err, payenqueue.ErrReservationPaymentExists):
+		return ErrConflict
+	case errors.Is(err, payenqueue.ErrInvalid):
+		return ErrInvalid
+	default:
+		return err
 	}
-	return startResult{accepted: accepted, outcome: idempotency.OutcomeCreated}, true, nil
 }
 
 func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID string) (PaymentView, error) {
@@ -285,7 +239,8 @@ func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Act
 	var accepted AcceptedPayment
 	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusAccepted ||
 		json.Unmarshal(saved.Response, &accepted, json.RejectUnknownMembers(true)) != nil ||
-		!strict.ValidUUID(accepted.PaymentID) || !strict.ValidUUID(accepted.ReservationID) {
+		!strict.ValidUUID(accepted.PaymentID) || !strict.ValidUUID(accepted.ReservationID) ||
+		accepted.Status != "pending" || (accepted.OrderID != "" && !strict.ValidUUID(accepted.OrderID)) {
 		return AcceptedPayment{}, idempotency.ErrUnresolved
 	}
 	var ownerExists bool
@@ -301,7 +256,9 @@ func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Act
 	}
 	_, err = saved.Match(func(version int, raw jsontext.Value) (bool, error) {
 		var orig storedIntent
-		if version != 1 || json.Unmarshal(raw, &orig, json.RejectUnknownMembers(true)) != nil {
+		if version != 1 || json.Unmarshal(raw, &orig, json.RejectUnknownMembers(true)) != nil ||
+			orig.ReservationID != accepted.ReservationID || orig.OrderID != accepted.OrderID ||
+			orig.AmountMinor <= 0 || !payenqueue.ValidCurrency(orig.Currency) {
 			return false, idempotency.ErrUnresolved
 		}
 		return orig == req.storedIntent(), nil

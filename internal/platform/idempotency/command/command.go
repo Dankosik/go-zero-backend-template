@@ -1,0 +1,101 @@
+// Package command coordinates scoped request receipts and transactional work.
+package command
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/correlation"
+)
+
+// Candidate pairs a new response with its durable receipt and required writes.
+// Apply runs only for the winner, synchronously inside the preparing transaction.
+type Candidate[T any] struct {
+	Value   T
+	Receipt idempotency.Receipt
+	Apply   func() error
+}
+
+// Run looks up a receipt before starting a transaction. On a miss, prepare
+// must recheck mutable preconditions and defer all effects to Apply. Both
+// fast and racing replays must authorize the saved object before comparing
+// intent. denied identifies the service's permission error for metrics.
+// Any error returns a zero value and empty outcome, including commit uncertainty.
+func Run[T any](ctx context.Context, db postgres.Operation, scope idempotency.Scope, denied error,
+	prepare func(context.Context, pgx.Tx) (Candidate[T], error),
+	replay func(context.Context, idempotency.RowQuerier, idempotency.Receipt) (T, error),
+) (T, idempotency.Outcome, error) {
+	if correlation.OperationRef(ctx) == "" {
+		ctx = correlation.WithOperationRef(ctx, scope.Ref())
+	}
+	var zero T
+	var outcome idempotency.Outcome
+	lookup := func(ctx context.Context, conn *pgx.Conn) (T, bool, error) {
+		saved, err := idempotency.Lookup(ctx, conn, scope)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return zero, false, nil
+		}
+		if err != nil {
+			return zero, false, err
+		}
+		value, err := replay(ctx, conn, saved)
+		outcome = idempotency.OutcomeReplayed
+		return value, true, err
+	}
+	value, err := db.Write(ctx, lookup, func(ctx context.Context, tx pgx.Tx) (T, bool, error) {
+		candidate, err := prepare(ctx, tx)
+		if err != nil {
+			return zero, false, err
+		}
+		saved, inserted, err := idempotency.SaveTx(ctx, tx, scope, candidate.Receipt)
+		if err != nil {
+			return zero, false, err
+		}
+		if !inserted {
+			start := time.Now()
+			winner, err := replay(ctx, tx, saved)
+			if err != nil {
+				return zero, false, err
+			}
+			_ = db.Observe(ctx, "replay", start, nil)
+			outcome = idempotency.OutcomeReplayedRace
+			return winner, false, nil
+		}
+		outcome = idempotency.OutcomeCreated
+		return candidate.Value, true, candidate.Apply()
+	})
+	metric := outcome
+	if err != nil {
+		metric = ErrorOutcome(err, denied)
+		if metric == "" && outcome == idempotency.OutcomeCreated {
+			metric = idempotency.OutcomeAborted
+		}
+		outcome = ""
+	}
+	if metric != "" {
+		idempotency.RecordOutcome(ctx, scope.Operation, metric)
+	}
+	return value, outcome, err
+}
+
+// ErrorOutcome classifies receipt and commit failures for service diagnostics.
+// Other failures have no receipt outcome.
+func ErrorOutcome(err, denied error) idempotency.Outcome {
+	switch {
+	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+		return idempotency.OutcomeUnknown
+	case errors.Is(err, idempotency.ErrMismatch):
+		return idempotency.OutcomeMismatch
+	case errors.Is(err, denied):
+		return idempotency.OutcomeDenied
+	case errors.Is(err, postgres.ErrCommitAborted):
+		return idempotency.OutcomeAborted
+	default:
+		return ""
+	}
+}
