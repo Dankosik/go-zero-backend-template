@@ -1,0 +1,21 @@
+unleash:
+  workers: 2
+  test-map-workers: 2
+  test-cpu: 1
+  test-selection: true
+  schemata: true
+  timeout-min: 5s
+  timeout-coefficient: 5
+  retry-timed-out: true
+  fail-on: errored
+  exclude-files:
+    - (^|/)[^/]*test/
+    - '[.](gen|pb)[.]go$'
+  output-statuses: lctkvref
+mutants:
+  invert-assignments:
+    enabled: false
+  invert-bwassign:
+    enabled: false
+  remove-self-assignments:
+    enabled: false

@@ -95,6 +95,22 @@ build-linux:
 test:
     GOFLAGS=-race go run ./dev/checknoskip -- go test -race -count=1 ./...
 
+# Review changed platform lines and packages with test-only changes.
+mutate-diff base="origin/main":
+    bash dev/mutate.sh diff "$1"
+
+# Exercise a package directory and its subpackages.
+mutate-pkg directory:
+    bash dev/mutate.sh package "$1"
+
+# Replay one report ID. Add 'cross' to include dependent packages.
+mutate-one id scope="local":
+    bash dev/mutate.sh one "$1" "$2"
+
+# Inspect the entire platform without Docker.
+mutate-platform:
+    bash dev/mutate.sh package internal/platform
+
 test-integration:
     go mod tidy -diff
     go run ./dev/checknoskip -- go test -race -count=1 -p=2 -parallel=1 -tags=integration -timeout=20m ./...

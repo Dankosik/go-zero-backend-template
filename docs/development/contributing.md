@@ -50,3 +50,11 @@ Give every invariant one clear owner at the real boundary that makes the promise
 * **Falsifiable assertions:** Pair every negative or refusal test with a positive control so an unconditional refusal cannot pass silently; test redaction with realistic secret canaries across error, panic, and unmatched-route paths.
 * **Real seams and deterministic waits:** Exercise real transport and database boundaries rather than internal mocks; share disposable containers per integration package with isolated data; synchronize asynchronous states via explicit barriers or state polling rather than fixed sleeps.
 * **No silent skips:** Use only registered build tags and verify that every targeted test suite runs without skips or empty selections.
+
+### Mutation review
+
+Use mutation testing to challenge assertions on handwritten platform code. Start with the changed lines. When only tests change, review the affected package. The regular test suites remain authoritative. Keep the mutation report advisory because package tests see only part of a cross-boundary contract.
+
+* Establish a passing baseline and check that the report reached the intended code. Distinguish uncovered code, empty selections, timeouts and tool failures from a tested mutation.
+* Replay a survivor against the suite that owns the promise, including dependent packages where appropriate. Add the smallest observable example only if a reachable defect still passes. Verify the original passes and the same mutation fails for the intended reason. Explain equivalent behavior instead of duplicating assertions or suppressing mutations.
+* For changes to transaction order, SQL predicates, acknowledgements or defensive copies that the operators miss, introduce one fault in a disposable copy and exercise the real boundary. Keep this evidence separate from automated results.
