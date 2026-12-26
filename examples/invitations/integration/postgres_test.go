@@ -19,6 +19,7 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -306,8 +307,23 @@ func TestInvitationsDatabase(t *testing.T) {
 	t.Run("beforeCommit", s.testBeforeCommit)
 	t.Run("reserves", s.testReserves)
 	t.Run("readOnly", s.testReadOnly)
+	t.Run("mailSourceDiagnostics", s.testMailSourceDiagnostics)
 	t.Run("phaseDurations", s.testPhaseDurations)
 	t.Run("ownership", s.testOwnership)
+}
+
+func (s *invitationsDBSuite) testMailSourceDiagnostics(t *testing.T) {
+	s.site.exec(t, "REVOKE SELECT (email) ON app.invitations FROM invitations_app")
+	before := s.logs.String()
+	err := s.inv.CheckMailSource(t.Context())
+	s.site.exec(t, "GRANT SELECT (email) ON app.invitations TO invitations_app")
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+		t.Fatalf("mail source access error = %v", err)
+	}
+	assertPoolDiagnostic(t, strings.TrimPrefix(s.logs.String(), before), "ready", "unavailable", "42501", 1, 0)
+	before = s.logs.String()
+	check(t, s.inv.CheckMailSource(t.Context()))
+	assertPoolDiagnostic(t, strings.TrimPrefix(s.logs.String(), before), "ready", "ok", "none", 1, 0)
 }
 
 func (s *invitationsDBSuite) testAcquire(t *testing.T) {

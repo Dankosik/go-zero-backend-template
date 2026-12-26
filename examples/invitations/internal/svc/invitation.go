@@ -3,6 +3,7 @@ package svc
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -62,8 +63,9 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (api.
 }
 
 func (inv Invitations) CheckMailSource(ctx context.Context) error {
+	start := time.Now()
 	_, err := inv.DB.Exec(ctx, mailSourceSQL+" LIMIT 0", nil)
-	return err
+	return inv.observer().Observe(ctx, "ready", start, err)
 }
 
 func (inv Invitations) MailSource(parent context.Context, id string) (MailSource, error) {
