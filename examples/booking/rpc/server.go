@@ -84,7 +84,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, poo
 	}))
 }
 
-func (h *Handler) authorizeStaff(ctx context.Context, required string, extra ...string) (svc.Staff, error) {
+func (h *Handler) authorizeStaff(ctx context.Context, required []string) (svc.Staff, error) {
 	if h == nil || h.pool == nil {
 		peer.MarkUncommitted(ctx)
 		return svc.Staff{}, status.Error(codes.Unavailable, "unavailable")
@@ -96,13 +96,8 @@ func (h *Handler) authorizeStaff(ctx context.Context, required string, extra ...
 	deny := func() (svc.Staff, error) {
 		return svc.Staff{}, status.Error(codes.PermissionDenied, "forbidden")
 	}
-	if !d.Access.HasScope(required) {
+	if !d.Access.HasAllScopes(required) {
 		return deny()
-	}
-	for _, scope := range extra {
-		if !d.Access.HasScope(scope) {
-			return deny()
-		}
 	}
 	customerID, err := svc.CustomerID(ctx, h.pool, d.Access.Issuer, d.Access.Subject)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -122,8 +117,7 @@ func (h *Handler) authorizeStaff(ctx context.Context, required string, extra ...
 }
 
 func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateReservationRequest) (*bookingv1.CreateReservationResponse, error) {
-	scopes := svc.CreateScopes()
-	member, err := h.authorizeStaff(ctx, scopes[0], scopes[1:]...)
+	member, err := h.authorizeStaff(ctx, svc.CreateScopes())
 	if err != nil {
 		return nil, err
 	}
@@ -140,8 +134,7 @@ func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateRe
 }
 
 func (h *Handler) GetReservation(ctx context.Context, req *bookingv1.GetReservationRequest) (*bookingv1.GetReservationResponse, error) {
-	scopes := svc.ReadScopes()
-	member, err := h.authorizeStaff(ctx, scopes[0], scopes[1:]...)
+	member, err := h.authorizeStaff(ctx, svc.ReadScopes())
 	if err != nil {
 		return nil, err
 	}

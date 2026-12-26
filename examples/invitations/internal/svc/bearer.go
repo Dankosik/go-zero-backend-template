@@ -53,8 +53,7 @@ func (inv Invitations) AuthorizeCaller(ctx context.Context, caller Caller, actio
 	if err != nil {
 		return Actor{}, err
 	}
-	caller.AccountID = accountID
-	actor, err := caller.Candidate(action)
+	actor, err := caller.Candidate(action, accountID)
 	if err != nil {
 		return Actor{}, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc"
@@ -59,13 +60,16 @@ func MountPortal(ctx context.Context, cfg PortalConfig, trust *identity.Trust, e
 }
 
 func createPortalHandler(limit int64, target string, now func() time.Time, exchanger *delegation.Exchanger, client invitationsv1.InvitationsServiceClient) http.HandlerFunc {
+	scopes := svc.CreateInvitation.RequiredScopes()
+	// Preserve create before get in the exchange request.
+	slices.Sort(scopes)
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())
 		if !ok {
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
-		if !caller.HasScope(string(svc.CreateInvitation)) || !caller.HasScope(string(svc.GetInvitation)) {
+		if !caller.HasAllScopes(scopes) {
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
@@ -86,7 +90,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 		stageCtx, cancel := rpcclient.WithReserve(r.Context(), local.CallerReserve)
 		defer cancel()
 
-		creds, err := exchanger.Exchange(stageCtx, target, string(svc.CreateInvitation), string(svc.GetInvitation))
+		creds, err := exchanger.Exchange(stageCtx, target, scopes...)
 		if err != nil {
 			delegation.WriteExchangeProblem(w, r, err)
 			return
@@ -114,13 +118,14 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 }
 
 func getPortalHandler(target string, now func() time.Time, exchanger *delegation.Exchanger, client invitationsv1.InvitationsServiceClient) http.HandlerFunc {
+	scopes := svc.GetInvitation.RequiredScopes()
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())
 		if !ok {
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
-		if !caller.HasScope(string(svc.GetInvitation)) {
+		if !caller.HasAllScopes(scopes) {
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
@@ -136,7 +141,7 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 		stageCtx, cancel := rpcclient.WithReserve(r.Context(), local.CallerReserve)
 		defer cancel()
 
-		creds, err := exchanger.Exchange(stageCtx, target, string(svc.GetInvitation))
+		creds, err := exchanger.Exchange(stageCtx, target, scopes...)
 		if err != nil {
 			delegation.WriteExchangeProblem(w, r, err)
 			return

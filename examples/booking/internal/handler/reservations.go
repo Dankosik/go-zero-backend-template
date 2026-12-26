@@ -47,11 +47,9 @@ func (s *server) staffPolicy(scopes ...string) web.RoutePolicy {
 				web.Problem(w, http.StatusInternalServerError)
 				return
 			}
-			for _, scope := range scopes {
-				if !caller.HasScope(scope) {
-					web.Problem(w, http.StatusForbidden)
-					return
-				}
+			if !caller.HasAllScopes(scopes) {
+				web.Problem(w, http.StatusForbidden)
+				return
 			}
 			member, ok := lookupStaff(w, r, s.svc)
 			if !ok {

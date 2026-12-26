@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -73,16 +74,20 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 	})
 
 	iss := bearertest.NewIssuer(t)
+	var exchangeScope atomic.Value
+	exchangeScope.Store("")
 	iss.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		scope := r.PostForm.Get("scope")
+		exchangeScope.Store(scope)
 		nowSec := iss.Clock.Load()
 		tok, err := iss.SignToken(map[string]any{
 			"iss": iss.URL, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
 			"sub": "admin", "sid": "s1", "jti": uuid.New().String(),
-			"scope": r.PostForm.Get("scope"), "iat": nowSec, "exp": nowSec + 30,
+			"scope": scope, "iat": nowSec, "exp": nowSec + 30,
 		})
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -213,6 +218,9 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		if badW.Code != http.StatusForbidden || badBody.Len() != 1 || badW.Header().Get("Connection") != "close" {
 			t.Fatalf("read-only scope with bad key/body: HTTP %d unread=%d conn=%q", badW.Code, badBody.Len(), badW.Header().Get("Connection"))
 		}
+		if got := exchangeScope.Load(); got != "" {
+			t.Fatalf("read-only caller contacted token exchange with scope %q", got)
+		}
 		if w := call(t, fullTok, "bad", `{"email":"alex@example.test"}`); w.Code != http.StatusBadRequest {
 			t.Fatalf("bad key HTTP %d, want 400", w.Code)
 		}
@@ -245,6 +253,9 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		if w.Code != http.StatusCreated || w.Header().Get("Location") != "/v1/invitations/"+createdID {
 			t.Fatalf("created HTTP %d loc=%q", w.Code, w.Header().Get("Location"))
 		}
+		if got := exchangeScope.Swap(""); got != "invitations.create invitations.get" {
+			t.Fatalf("create exchange scope = %q, want invitations.create invitations.get", got)
+		}
 		getReply, getErr, rpcTrailer = &invitationsv1.GetInvitationResponse{Id: new(createdID), Email: new("alex@example.test")}, nil, nil
 		for _, tok := range []string{fullTok, readTok} {
 			getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, w.Header().Get("Location"), http.NoBody)
@@ -258,6 +269,9 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 			if getW.Code != http.StatusOK || getW.Header().Get("Cache-Control") != "no-store" ||
 				json.Unmarshal(getW.Body.Bytes(), &got) != nil || got.ID != createdID || got.Email != "alex@example.test" {
 				t.Fatalf("GET Location HTTP %d body=%s", getW.Code, getW.Body.String())
+			}
+			if got := exchangeScope.Swap(""); got != "invitations.get" {
+				t.Fatalf("get exchange scope = %q, want invitations.get", got)
 			}
 		}
 	})

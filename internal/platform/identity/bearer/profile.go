@@ -80,13 +80,25 @@ func (a Access) HasScope(scope string) bool {
 	return false
 }
 
-// HasExactScopes reports whether a.Scope and want contain the same scopes.
-// Order and duplicates are ignored. Empty scope entries are rejected.
-func (a Access) HasExactScopes(want []string) bool {
-	for _, scope := range want {
+// HasAllScopes reports whether a.Scope contains every required scope.
+// An empty list of requirements is denied.
+func (a Access) HasAllScopes(required []string) bool {
+	if len(required) == 0 {
+		return false
+	}
+	for _, scope := range required {
 		if !a.HasScope(scope) {
 			return false
 		}
+	}
+	return true
+}
+
+// HasExactScopes reports whether a.Scope and want contain the same scopes.
+// Order and duplicates are ignored. Empty scope entries are rejected.
+func (a Access) HasExactScopes(want []string) bool {
+	if !a.HasAllScopes(want) {
+		return false
 	}
 	for scope := range strings.SplitSeq(a.Scope, " ") {
 		if !slices.Contains(want, scope) {

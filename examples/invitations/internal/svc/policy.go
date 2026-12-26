@@ -21,11 +21,11 @@ const (
 )
 
 type Caller struct {
-	Kind              CallerKind
-	AccountID, TeamID string
-	Access            identity.Access
-	Peer              string
-	PeerAction        Action
+	Kind       CallerKind
+	TeamID     string
+	Access     identity.Access
+	Peer       string
+	PeerAction Action
 }
 
 func (c Caller) permissions() permissions {
@@ -35,7 +35,7 @@ func (c Caller) permissions() permissions {
 	}
 }
 
-func (c Caller) Candidate(action Action) (Actor, error) {
+func (c Caller) Candidate(action Action, accountID string) (Actor, error) {
 	switch c.Kind {
 	case User:
 		if c.Peer != "" || c.PeerAction != "" {
@@ -48,7 +48,7 @@ func (c Caller) Candidate(action Action) (Actor, error) {
 	default:
 		return Actor{}, ErrForbidden
 	}
-	actor := Actor{TenantID: c.TeamID, PrincipalID: c.AccountID}
+	actor := Actor{TenantID: c.TeamID, PrincipalID: accountID}
 	if !actor.valid() || !action.permittedBy(c.permissions()) {
 		return Actor{}, ErrForbidden
 	}

@@ -73,11 +73,9 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			return
 		}
 		scopes := svc.CreateScopes()
-		for _, scope := range scopes {
-			if !caller.HasScope(scope) {
-				web.Problem(w, http.StatusForbidden)
-				return
-			}
+		if !caller.HasAllScopes(scopes) {
+			web.Problem(w, http.StatusForbidden)
+			return
 		}
 		if r.URL.RawQuery != "" {
 			web.Problem(w, http.StatusBadRequest)
@@ -139,11 +137,9 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 			return
 		}
 		scopes := svc.ReadScopes()
-		for _, scope := range scopes {
-			if !caller.HasScope(scope) {
-				web.Problem(w, http.StatusForbidden)
-				return
-			}
+		if !caller.HasAllScopes(scopes) {
+			web.Problem(w, http.StatusForbidden)
+			return
 		}
 		if !web.NoBody(w, r) {
 			return
