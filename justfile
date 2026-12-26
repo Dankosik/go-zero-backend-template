@@ -63,17 +63,22 @@ boundaries:
 check-migrations:
     #!/usr/bin/env bash
     set -euo pipefail
-    in_tx=()
-    no_tx=()
-    while IFS= read -r f; do
-        if rg -q -- '-- \+goose NO TRANSACTION' "$f"; then
-            no_tx+=("$f")
-        else
-            in_tx+=("$f")
-        fi
-    done < <(rg --files -g '*.sql' examples tests/fixtures internal/platform | rg '(^internal/platform/|/migrations/|/0[0-9]{4}_)' | sort)
-    if (( ${#in_tx[@]} > 0 )); then squawk check --include=require-table-schema "${in_tx[@]}"; fi
-    if (( ${#no_tx[@]} > 0 )); then squawk check --include=require-table-schema --no-assume-in-transaction "${no_tx[@]}"; fi
+    find examples tests/fixtures internal/platform -name '.*' -prune -o -type f -name '*.sql' -print0 | {
+        in_tx=()
+        no_tx=()
+        while IFS= read -r -d '' f; do
+            [[ $f =~ (^internal/platform/|/migrations/|/0[0-9]{4}_) ]] || continue
+            if grep -F -- '-- +goose NO TRANSACTION' "$f" >/dev/null; then
+                no_tx+=("$f")
+            elif [[ $? == 1 ]]; then
+                in_tx+=("$f")
+            else
+                exit 1
+            fi
+        done
+        if (( ${#in_tx[@]} > 0 )); then squawk check --include=require-table-schema "${in_tx[@]}"; fi
+        if (( ${#no_tx[@]} > 0 )); then squawk check --include=require-table-schema --no-assume-in-transaction "${no_tx[@]}"; fi
+    }
 
 check-gen: boundaries check-migrations
     go run ./dev/generate check
