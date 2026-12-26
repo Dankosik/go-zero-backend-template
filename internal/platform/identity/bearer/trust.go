@@ -264,7 +264,8 @@ func (t *Trust) snapshot(ctx context.Context) keySnapshot {
 	if err := ctx.Err(); err != nil {
 		return keySnapshot{refreshErr: err}
 	}
-	if t.pending == nil && !t.cfg.Now().Before(t.nextAttempt) {
+	now := t.cfg.Now()
+	if t.pending == nil && !now.Before(t.nextAttempt) {
 		t.pending = make(chan struct{})
 		go t.refresh(context.WithoutCancel(ctx))
 	}
@@ -276,6 +277,7 @@ func (t *Trust) snapshot(ctx context.Context) keySnapshot {
 		case <-pending:
 		}
 		t.mu.Lock()
+		now = t.cfg.Now()
 	}
 	if t.ctx.Err() != nil {
 		return keySnapshot{refreshErr: ErrUnavailable}
@@ -284,7 +286,7 @@ func (t *Trust) snapshot(ctx context.Context) keySnapshot {
 		return keySnapshot{refreshErr: err}
 	}
 	keys := t.keys
-	if !t.cfg.Now().Before(t.validUntil) {
+	if !now.Before(t.validUntil) {
 		keys = nil
 	}
 	if pending == nil && t.failed {

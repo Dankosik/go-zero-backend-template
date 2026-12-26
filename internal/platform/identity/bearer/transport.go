@@ -73,7 +73,6 @@ func (t trustTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if t.maxBytes > 0 {
 		if resp.ContentLength > t.maxBytes {
-			_, _ = io.Copy(io.Discard, io.LimitReader(body, 4<<10))
 			_ = body.Close()
 			return nil, ErrUnavailable
 		}
