@@ -9,7 +9,9 @@ Use the smallest delivery mechanism that enforces the required business promise.
 | Need | Mechanism | Required infrastructure |
 | --- | --- | --- |
 | Harmless periodic poll where missed ticks do not matter | In-process post-completion timer loop | Process only |
+| Repeatable maintenance over current state | River periodic scan or an external scheduler | Existing store |
 | Durable local background task or delayed deadline | Transactional job queue (River) in the owning service's database | PostgreSQL |
+| Mandatory work for every elapsed period | Durable completion record per business key and period, with catch-up scans | PostgreSQL |
 | Required cross-service event after a write | Transactional outbox job committed with state, published by a separate relay | API: PostgreSQL; relay: PostgreSQL + JetStream |
 | Independent cross-service reaction | Durable pull subscription + transactional inbox ledger | JetStream + subscriber PostgreSQL |
 | Mandatory downstream follow-up from a consumer | Enqueue next job or outbox obligation inside the inbox effect transaction | Add River (+ relay if publishing) in the subscriber |
@@ -28,6 +30,12 @@ flowchart LR
         Sub --> CDB[(Subscriber PostgreSQL: inbox + effects + quarantine)]
     end
 ```
+
+## Scheduling and downtime
+
+* **Repeatable maintenance.** River keeps the schedule in the leader's memory. Share one schedule across all eligible leaders in a schema, including relays. Each needs permission to enqueue, while only the assigned worker polls the target queue. Leadership changes trigger a fresh scan. Outstanding scans coalesce and missed ticks can disappear. For example, expired browser sessions can be pruned in batches, leaving locked rows for the next pass. A service without River can invoke the same cleanup from an external scheduler under a bounded deadline.
+* **One deadline.** Commit a delayed job with the business change. On execution check the current status, revision and deadline. Extending a draft schedules a successor in the same transaction so the old job can safely finish without expiring the draft.
+* **Every period.** The product defines the calendar and the first period owed. On each scan find due periods without a completion record, including those missed during downtime. Commit each effect or durable follow-up with a unique record for that business key and period. Bound the batch and continue on subsequent scans.
 
 ## Distinct identities
 
