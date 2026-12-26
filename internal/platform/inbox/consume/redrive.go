@@ -34,7 +34,8 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 		return err
 	}
 	if inserted {
-		d.redrive = &redriveClaim{tx: tx, consumer: d.LogicalConsumer, identity: id}
+		claim := &redriveClaim{tx: tx, consumer: d.LogicalConsumer, identity: id}
+		ctx = context.WithValue(ctx, redriveKey{}, claim)
 		if err := apply(ctx, tx, d); err != nil {
 			return err
 		}
@@ -51,10 +52,20 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 	return nil
 }
 
+type redriveKey struct{}
+
 type redriveClaim struct {
 	tx       pgx.Tx
 	consumer string
 	identity event.Identity
+}
+
+func pendingRedrive(ctx context.Context, db RowQuerier, consumer string, id event.Identity) *redriveClaim {
+	claim, _ := ctx.Value(redriveKey{}).(*redriveClaim)
+	if claim != nil && claim.tx != nil && claim.tx == db && claim.consumer == consumer && claim.identity == id {
+		return claim
+	}
+	return nil
 }
 
 type redriveTarget struct {

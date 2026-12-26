@@ -356,7 +356,12 @@ func TestEventMailQuarantineRedrive(t *testing.T) {
 
 		callsBefore := s.mailSrv.callsTotal()
 		check(t, inbox.Transact(ctx, s.mailWorkerPool, func(tx pgx.Tx) error {
-			return inbox.RedriveTx(ctx, tx, case1, applyFn)
+			return inbox.RedriveTx(ctx, tx, case1, func(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
+				if _, err := mailsub.Match(ctx, tx, d); err != nil {
+					return err
+				}
+				return applyFn(ctx, tx, d)
+			})
 		}))
 		expect(t, s.mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
 			AND (SELECT resolution_state='resolved_redriven' FROM app.inbox_quarantine WHERE quarantine_id=$2)
