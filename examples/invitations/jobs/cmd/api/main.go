@@ -2,10 +2,10 @@ package main
 
 import (
 	"example.com/backend/examples/invitations/internal/app"
-	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/jobs/producer"
+	"example.com/backend/examples/invitations/jobs/mailapi"
+	"example.com/backend/internal/platform/bearerapi"
 )
 
 func main() {
-	app.Main(svc.WithMail(producer.Attach))
+	bearerapi.Main(app.Options(), mailapi.Mount())
 }

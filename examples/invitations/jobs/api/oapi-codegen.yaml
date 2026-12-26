@@ -1,0 +1,29 @@
+package: api
+output: ../internal/api/api.gen.go
+generate:
+  std-http-server: true
+  models: true
+  embedded-spec: false
+output-options:
+  user-templates:
+    # Only one explicit Bearer rule can supply scopes to a protected operation.
+    server-handler.tmpl: |
+      const (
+        {{- range .}}
+          Operation{{.HandlerName}} = {{.SpecOperationId | toGoString}}
+        {{- end}}
+      )
+
+      func (w ServerInterfaceWrapper) Register(handle func(pattern, operation string, scopes []string, next http.HandlerFunc)) {
+        {{- range .}}
+        {{- $rule := .Spec.Security }}
+        handle({{printf "%s %s" .Method (.Path | swaggerUriToStdHttpUri) | toGoString}}, Operation{{.HandlerName}}, []string{
+          {{- if and $rule (eq (len $rule) 1) (eq (len (index $rule 0)) 1) (eq (len .SecurityDefinitions) 1)}}
+            {{- range index (index $rule 0) "bearerAuth"}}{{. | toGoString}},{{end}}
+          {{- end -}}
+        }, w.{{.HandlerName}})
+        {{- end}}
+      }
+  name-normalizer: ToCamelCaseWithInitialisms
+import-mapping:
+  ../../api/openapi.yaml: example.com/backend/examples/invitations/internal/api

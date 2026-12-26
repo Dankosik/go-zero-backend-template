@@ -92,6 +92,10 @@ func VersionConflict(w http.ResponseWriter) {
 	writeProblem(w, http.StatusConflict, "version_conflict", "Check the latest version before retrying")
 }
 
+func RateLimited(w http.ResponseWriter) {
+	writeProblem(w, http.StatusTooManyRequests, "rate_limited", http.StatusText(http.StatusTooManyRequests))
+}
+
 func DependencyUnavailable(w http.ResponseWriter) {
 	writeProblem(w, http.StatusServiceUnavailable, "dependency_unavailable", "A dependency is unavailable")
 }

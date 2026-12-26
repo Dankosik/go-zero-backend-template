@@ -204,6 +204,15 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	if deliveryID == "" {
 		t.Fatal("missing enqueued mail delivery")
 	}
+	resend, err := http.NewRequestWithContext(ctx, http.MethodPost, apiBase+"/v1/invitations/"+created.ID+"/resends", http.NoBody)
+	check(t, err)
+	resend.Header.Set("Authorization", "Bearer "+validTok)
+	resend.Header.Set("Idempotency-Key", req.Header.Get("Idempotency-Key"))
+	if got := probe.SendWith(client, resend, 4096); got.Err != nil || got.Status != http.StatusAccepted {
+		t.Fatalf("local mail API resend: HTTP %d, %v", got.Status, got.Err)
+	}
+	expect(t, admin, `SELECT count(*) = 2 AND count(DISTINCT delivery_id) = 2
+		FROM app.mail_deliveries WHERE source_id=$1`, created.ID)
 
 	if err := apiProc.Stop(); err != nil {
 		t.Fatalf("invitations API did not stop cleanly: %v\n%s", err, apiProc.Output())

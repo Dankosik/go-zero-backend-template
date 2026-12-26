@@ -25,8 +25,8 @@ type server struct {
 func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
 	srv := &server{
 		svc:      s,
-		writes:   policy(s, svc.CreateInvitation),
-		reads:    policy(s, svc.GetInvitation),
+		writes:   Policy(s, svc.CreateInvitation),
+		reads:    Policy(s, svc.GetInvitation),
 		maxBytes: min(s.MaxBytes, maxInvitationBytes),
 	}
 	routes := api.ServerInterfaceWrapper{
@@ -39,7 +39,7 @@ func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
 	}))
 }
 
-func policy(s *svc.ServiceContext, action svc.Action) *web.ActorPolicy[svc.Actor] {
+func Policy(s *svc.ServiceContext, action svc.Action) *web.ActorPolicy[svc.Actor] {
 	return &web.ActorPolicy[svc.Actor]{
 		Scopes:       action.RequiredScopes(),
 		Authenticate: s.Auth,

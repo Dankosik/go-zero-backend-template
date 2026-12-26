@@ -69,6 +69,9 @@ func TestProblem(t *testing.T) {
 	web.OutcomeUnknown(w)
 	checkProblem(t, w, 500, "outcome_unknown")
 	w = httptest.NewRecorder()
+	web.RateLimited(w)
+	checkProblem(t, w, 429, "rate_limited")
+	w = httptest.NewRecorder()
 	web.Error(w, web.StatusError(http.StatusNotFound))
 	checkProblem(t, w, http.StatusNotFound, "not_found")
 }

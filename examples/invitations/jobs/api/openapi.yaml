@@ -1,0 +1,90 @@
+openapi: 3.0.3
+info:
+  title: Invitations local mail extension
+  version: 1.0.0
+  description: Only the local mail API serves these operations alongside the common Invitations API.
+paths:
+  /v1/invitations/{id}/resends:
+    post:
+      operationId: resendInvitation
+      summary: Request another email for an existing invitation
+      description: |
+        Only the original creator with current read and create permissions can
+        resend an invitation while access remains active. Send no body or query.
+        One new resend per invitation is allowed each minute, starting immediately
+        after creation. A 429 rate_limited response consumes no key or quota.
+        Save the invitation ID and key before sending. After a lost reply or
+        outcome_unknown, repeat with the same ID and key as the original user in
+        the same team while the receipt is retained. Replay consumes no quota.
+        On idempotency_in_progress wait before checking the same command.
+        Stop on forbidden or idempotency_payload_mismatch. If the recovery
+        window is uncertain, reconcile before making a new request.
+      security:
+        - bearerAuth:
+            - invitations.get
+            - invitations.create
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+            x-go-type: uuid.UUID
+            x-go-type-import:
+              path: uuid
+        - $ref: '../../api/openapi.yaml#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: Email queued or acceptance replayed. Location identifies the original invitation.
+          headers:
+            Cache-Control:
+              $ref: '../../api/openapi.yaml#/components/headers/NoStore'
+            Location:
+              required: true
+              schema:
+                type: string
+                pattern: '^/v1/invitations/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [request_id, invitation_id]
+                properties:
+                  request_id:
+                    type: string
+                    format: uuid
+                  invitation_id:
+                    type: string
+                    format: uuid
+        '400':
+          $ref: '../../api/openapi.yaml#/components/responses/Problem'
+        '401':
+          $ref: '../../api/openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../../api/openapi.yaml#/components/responses/Problem'
+        '404':
+          $ref: '../../api/openapi.yaml#/components/responses/Problem'
+        '405':
+          $ref: '../../api/openapi.yaml#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '../../api/openapi.yaml#/components/responses/Problem'
+        '422':
+          $ref: '../../api/openapi.yaml#/components/responses/Problem'
+        '429':
+          $ref: '../../api/openapi.yaml#/components/responses/Problem'
+        '500':
+          $ref: '../../api/openapi.yaml#/components/responses/Problem'
+        '503':
+          $ref: '../../api/openapi.yaml#/components/responses/Problem'
+        '504':
+          $ref: '../../api/openapi.yaml#/components/responses/Problem'
+        default:
+          $ref: '../../api/openapi.yaml#/components/responses/Problem'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT

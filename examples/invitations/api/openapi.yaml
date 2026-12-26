@@ -233,6 +233,7 @@ components:
         - unavailable
         - dependency_unavailable
         - timeout
+        - rate_limited
     Problem:
       description: |
         A 404 not_found response can conceal a resource. Stop on 403 forbidden.

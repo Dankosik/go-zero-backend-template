@@ -37,7 +37,11 @@ func Main(profile svc.Profile) {
 }
 
 func Mount(profile svc.Profile) bearerapi.Mount[Config] {
-	if profile == nil {
+	return Routes(profile, handler.Mount)
+}
+
+func Routes(profile svc.Profile, register func(*http.ServeMux, *svc.ServiceContext)) bearerapi.Mount[Config] {
+	if profile == nil || register == nil {
 		return nil
 	}
 	return func(mux *http.ServeMux, pool *pgxpool.Pool, c Config, extra *proc.Scope) (bearerapi.Checks, error) {
@@ -49,7 +53,7 @@ func Mount(profile svc.Profile) bearerapi.Mount[Config] {
 		if err != nil {
 			return bearerapi.Checks{}, bearerapi.ErrConfig
 		}
-		handler.Mount(mux, service)
+		register(mux, service)
 		return bearerapi.Checks{Schema: inv.CheckSchema, Access: inv.CheckStoreAccess}, nil
 	}
 }
