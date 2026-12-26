@@ -35,9 +35,6 @@ func CheckStartupAccess(ctx context.Context, pool *pgxpool.Pool, checkSink func(
 	return checkSink(startup, pool)
 }
 
-// One inquiry per tick fits the worker's existing per-job call budget.
-const scanInterval = time.Minute
-
 // NewRegistry registers settlement and inquiry jobs with the same gateway and settlement sink.
 // The concurrency passed by a command must be resolved by ResolveMaxWorkers.
 func NewRegistry(maxWorkers int, worker *Worker) *jobs.Registry {
@@ -45,7 +42,7 @@ func NewRegistry(maxWorkers int, worker *Worker) *jobs.Registry {
 	r.SetStopBudget(6*time.Second, 8*time.Second)
 	jobs.Register(r, payenqueue.Queue, maxWorkers, worker)
 	jobs.Register(r, payenqueue.Queue, maxWorkers, river.WorkFunc(worker.reconcile))
-	jobs.RegisterPeriodic[ReconcileArgs](r, payenqueue.Queue, scanInterval)
+	registerReconciliationSchedule(r)
 	return r
 }
 
@@ -53,5 +50,10 @@ func NewRegistry(maxWorkers int, worker *Worker) *jobs.Registry {
 func RegisterMaintenance(r *jobs.Registry) {
 	jobs.RegisterMaintenance[payenqueue.Args](r)
 	jobs.RegisterMaintenance[ReconcileArgs](r)
-	jobs.RegisterPeriodic[ReconcileArgs](r, payenqueue.Queue, scanInterval)
+	registerReconciliationSchedule(r)
+}
+
+func registerReconciliationSchedule(r *jobs.Registry) {
+	// One inquiry per tick fits the worker's existing per-job call budget.
+	jobs.RegisterPeriodic[ReconcileArgs](r, payenqueue.Queue, time.Minute)
 }

@@ -13,9 +13,10 @@ import (
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
-// ReconcileArgs requests a status inquiry on the payments queue. An operator
-// can repeat it with the original PaymentID after provider recovery. The zero
-// value scans for one overdue payment without a live settlement job.
+// ReconcileArgs requests a status inquiry for an uncertain or processing payment.
+// An operator can repeat it with the original PaymentID after provider recovery.
+// The zero value scans for one overdue payment without a review marker or a live
+// settlement job.
 type ReconcileArgs struct {
 	PaymentID string `json:"payment_id,omitempty"`
 }
@@ -53,16 +54,17 @@ func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) e
 	if !validTerminal(res) {
 		return river.JobCancel(ErrInvalidReply)
 	}
-	return w.settleTx(ctx, nil, payment, res, EvidenceProviderInquiry, nil)
+	return w.settleTx(ctx, payment, res, EvidenceProviderInquiry, settlementWrite{})
 }
 
 func (w *Worker) claimForReview(ctx context.Context, id string) (paymentIdentity, error) {
+	const reconcilableStatusesSQL = "('uncertain', 'processing')"
 	var payment paymentIdentity
 	err := w.Pool.QueryRow(ctx, `UPDATE app.payments
 		SET last_error_code = '`+paymentstate.ReviewCode+`', inquiry_count = inquiry_count + 1
-		WHERE status IN ('uncertain', 'processing') AND payment_id = COALESCE($1::uuid, (
+		WHERE status IN `+reconcilableStatusesSQL+` AND payment_id = COALESCE($1::uuid, (
 			SELECT p.payment_id FROM app.payments p
-			WHERE p.status IN ('uncertain', 'processing') AND p.pay_by <= now()
+			WHERE p.status IN `+reconcilableStatusesSQL+` AND p.pay_by <= now()
 				AND p.last_error_code IS DISTINCT FROM '`+paymentstate.ReviewCode+`'
 				AND NOT EXISTS (SELECT FROM app.river_job j WHERE j.id = p.river_job_id
 					AND j.state NOT IN ('discarded', 'cancelled', 'completed'))

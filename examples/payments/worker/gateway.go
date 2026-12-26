@@ -43,6 +43,20 @@ type ChargeResult struct {
 	DeclineCode      string
 }
 
+func validTerminal(res ChargeResult) bool {
+	if !ValidProviderProof(res.ProviderName, res.ProviderChargeID) {
+		return false
+	}
+	switch res.Status {
+	case StatusSucceeded:
+		return res.DeclineCode == ""
+	case StatusDeclined:
+		return strict.CleanBounded(res.DeclineCode, MaxDeclineCodeBytes)
+	default:
+		return false
+	}
+}
+
 // Gateway is the payment-provider boundary used by Worker.
 // Charge uses PaymentID as its stable idempotency key. Worker queries Status
 // with the same PaymentID before retrying an uncertain Charge.
