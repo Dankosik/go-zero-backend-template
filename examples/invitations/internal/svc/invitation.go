@@ -77,9 +77,6 @@ func (inv Invitations) MailSource(parent context.Context, id string) (MailSource
 	return inv.db().Read(ctx, "read", func(conn *pgx.Conn) (MailSource, error) {
 		var src MailSource
 		err := conn.QueryRow(ctx, mailSourceSQL, id).Scan(&src.ID, &src.Email, &src.AccessRevoked)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return MailSource{}, sourceError(ctx, err)
-		}
 		return src, err
 	})
 }

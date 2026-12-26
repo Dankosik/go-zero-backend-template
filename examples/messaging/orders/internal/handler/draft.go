@@ -92,9 +92,11 @@ func createDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 		}
 		if mismatch, ok := errors.AsType[*repository.MismatchError](err); ok {
 			if !buyer.CanOrder(mismatch.SavedProduct) {
+				idempotency.RecordOutcome(r.Context(), repository.CreateOperation, idempotency.OutcomeDenied)
 				web.Problem(w, http.StatusForbidden)
 				return
 			}
+			idempotency.RecordOutcome(r.Context(), repository.CreateOperation, idempotency.OutcomeMismatch)
 			web.PayloadMismatch(w)
 			return
 		}

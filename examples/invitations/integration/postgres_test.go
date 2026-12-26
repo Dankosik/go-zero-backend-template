@@ -212,7 +212,9 @@ func (s *invitationsDBSuite) cleanupAdmin(t *testing.T, sql string, args ...any)
 	t.Cleanup(func() {
 		cleanCtx, cancel := cleanupCtx(t)
 		defer cancel()
-		_, _ = s.site.Admin.Exec(cleanCtx, sql, args...)
+		if _, err := s.site.Admin.Exec(cleanCtx, sql, args...); err != nil {
+			t.Errorf("restore invitations database: %v", err)
+		}
 	})
 }
 
@@ -314,9 +316,14 @@ func TestInvitationsDatabase(t *testing.T) {
 
 func (s *invitationsDBSuite) testMailSourceDiagnostics(t *testing.T) {
 	s.site.exec(t, "REVOKE SELECT (email) ON app.invitations FROM invitations_app")
+	s.cleanupAdmin(t, "GRANT SELECT (email) ON app.invitations TO invitations_app")
 	before := s.logs.String()
 	err := s.inv.CheckMailSource(t.Context())
+	_, readErr := s.inv.MailSource(t.Context(), uuid.NewV7().String())
 	s.site.exec(t, "GRANT SELECT (email) ON app.invitations TO invitations_app")
+	if !errors.Is(readErr, svc.ErrDependencyUnavailable) || errors.Is(readErr, svc.ErrSourceUnavailable) {
+		t.Fatalf("mail data read = %v, want database dependency failure", readErr)
+	}
 	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
 		t.Fatalf("mail source access error = %v", err)
 	}
@@ -393,7 +400,9 @@ func (s *invitationsDBSuite) testReadOnly(t *testing.T) {
 	defer func() {
 		cleanCtx, cancel := cleanupCtx(t)
 		defer cancel()
-		_, _ = s.db.Exec(cleanCtx, "RESET default_transaction_read_only")
+		if _, err := s.db.Exec(cleanCtx, "RESET default_transaction_read_only"); err != nil {
+			t.Errorf("restore writable connection: %v", err)
+		}
 	}()
 	if _, err := s.db.Exec(ctx, "SET default_transaction_read_only=on"); err != nil || s.inv.CheckStoreAccess(ctx) == nil {
 		t.Fatal("read-only session admitted a writer")

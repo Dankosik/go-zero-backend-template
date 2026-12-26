@@ -271,6 +271,16 @@ func (l *lab) extendBoundaries(t *testing.T) {
 	l.assert(t, `SELECT revision=4 AND status='draft' AND (SELECT count(*)=1 FROM app.river_job) FROM app.order_draft`)
 
 	nextDeadline := time.Now().Add(10 * time.Minute).UTC().Truncate(time.Microsecond)
+	lock, err := l.db.Begin(ctx)
+	check(t, err)
+	defer rollback(t, lock)
+	_, err = lock.Exec(ctx, "SELECT FROM app.order_draft FOR UPDATE")
+	check(t, err)
+	blocked := attempt(l.args, nextDeadline)
+	check(t, lock.Rollback(ctx))
+	if kind, _ := postgres.Classify(ctx, blocked); kind != postgres.Unavailable || errors.Is(blocked, expiry.ErrChange) {
+		t.Fatalf("blocked extension = %v, want database unavailable", blocked)
+	}
 	check(t, attempt(l.args, nextDeadline))
 	l.assert(t, `SELECT count(*)=1 FROM app.order_draft d JOIN app.river_job j ON d.expires_at=j.scheduled_at
 		WHERE d.status='draft' AND d.revision=5 AND j.args->>'revision'='5' AND (SELECT count(*)=2 FROM app.river_job)`)

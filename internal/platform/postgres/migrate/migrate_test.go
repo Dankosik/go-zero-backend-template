@@ -5,16 +5,47 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/postgres/migrate"
 )
+
+type stalledSources struct{ fs.FS }
+
+func (stalledSources) ReadDir(string) ([]fs.DirEntry, error) {
+	time.Sleep(35 * time.Second)
+	return nil, fs.ErrInvalid
+}
+
+func TestMigrationCommandDeadline(t *testing.T) {
+	if os.Getenv("TEST_MIGRATION_DEADLINE") == "1" {
+		os.Args = os.Args[:1]
+		synctest.Test(t, func(*testing.T) {
+			migrate.Options{
+				Owner: "orders", Roles: []string{"app"},
+				Base: migrate.Input{FS: stalledSources{}},
+			}.Main()
+		})
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMigrationCommandDeadline$")
+	cmd.Env = append(os.Environ(), "TEST_MIGRATION_DEADLINE=1")
+	output, err := cmd.CombinedOutput()
+	if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 || string(output) != "migration_timeout\n" {
+		t.Fatalf("watchdog exit = %v, output = %q", err, output)
+	}
+}
 
 func noopRiver(context.Context, *pgxpool.Pool) error { return nil }
 

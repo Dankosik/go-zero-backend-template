@@ -28,6 +28,7 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/svc"
 	"example.com/backend/examples/rpc/gen/catalogv1"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -149,6 +150,40 @@ func serveCatalog(t *testing.T) (*controlledCatalog, string) {
 	return catalog, listener.Addr().String()
 }
 
+func TestExpiryEnqueueFailure(t *testing.T) {
+	ctx := t.Context()
+	cluster := pgtest.Start(t)
+	cluster.Provision(t, "../..", "orders", "app,worker")
+	_, target := serveCatalog(t)
+	_, serve := mount(t, cluster, target, "")
+	admin, err := pgx.Connect(ctx, cluster.AdminDSN("orders"))
+	check(t, err)
+	defer func() { _ = admin.Close(ctx) }()
+	_, err = admin.Exec(ctx, `CREATE FUNCTION app.hold_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM pg_advisory_xact_lock(777);
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER hold_expiry BEFORE INSERT ON app.river_job FOR EACH ROW
+			WHEN (NEW.kind = 'order_draft_expiry_v1') EXECUTE FUNCTION app.hold_expiry();
+		SELECT pg_advisory_lock(777)`)
+	check(t, err)
+	blocked := post(ctx, serve, body, key)
+	checkDrafts(t, cluster, 0)
+	problem(t, blocked, 503, "dependency_unavailable")
+	cfg := cluster.Config("orders_app")
+	cfg.WriteStatementTimeoutMillis = 200
+	_, short := mountWithConfig(t, cfg, target, buyer.Access(""))
+	problem(t, post(ctx, short, body, key), 504, "timeout")
+	checkDrafts(t, cluster, 0)
+	_, err = admin.Exec(ctx, "SELECT pg_advisory_unlock(777)")
+	check(t, err)
+	if retry := post(ctx, serve, body, key); retry.Code != http.StatusCreated {
+		t.Fatalf("retry after expiry lock timeout returned %d", retry.Code)
+	}
+	checkDrafts(t, cluster, 1)
+}
+
 func TestOrdersReplayProductAccess(t *testing.T) {
 	cluster := pgtest.Start(t)
 	cluster.Provision(t, "../..", "orders", "app,worker")
@@ -167,6 +202,7 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 	})
 	for _, path := range []string{"initial", "catalog failure", "conflicting insert"} {
 		t.Run(path, func(t *testing.T) {
+			reader := oteltest.RecordMetrics(t)
 			k := `"` + uuid.New().String() + `"`
 			revoked.Store(true)
 			ctx := t.Context()
@@ -218,6 +254,17 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 			problem(t, denied, 403, "forbidden")
 			revoked.Store(false)
 			problem(t, post(ctx, mux.ServeHTTP, changed, k), 422, "idempotency_payload_mismatch")
+			outcomes := map[string]int64{}
+			for _, point := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "idempotency_outcomes_total") {
+				if op, _ := point.Attributes.Value("operation"); op.AsString() != "create_draft" {
+					t.Fatalf("unexpected operation %q", op.AsString())
+				}
+				outcome, _ := point.Attributes.Value("op_outcome")
+				outcomes[outcome.AsString()] += point.Value
+			}
+			if outcomes["denied"] != 1 || outcomes["mismatch"] != 1 || outcomes["created"] != 1 {
+				t.Fatalf("create outcomes = %v, want one created, denied and mismatch", outcomes)
+			}
 			want := int32(2)
 			if path == "initial" {
 				want = 1

@@ -29,7 +29,7 @@ func TestMapErrorPreservesNonNotFoundDBFailures(t *testing.T) {
 		{"unclassified_db_error", errors.New("unexpected pg scan error"), codes.Internal, "internal"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := status.Convert(mapError(t.Context(), tc.err))
+			st := status.Convert(mapError(tc.err))
 			if st.Code() != tc.code || st.Message() != tc.msg {
 				t.Fatalf("mapError(%v) = (%s, %q), want (%s, %q)", tc.err, st.Code(), st.Message(), tc.code, tc.msg)
 			}

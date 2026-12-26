@@ -20,6 +20,7 @@ import (
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 type beforeTargetRead struct {
@@ -861,6 +862,7 @@ func (w *warehouse) runAfterDecisionHookCase(t *testing.T, tenant uuid.UUID, act
 		}
 		return s.Release(ctx, actor, req)
 	}
+	reader := oteltest.RecordMetrics(t)
 	dec1, err := invoke(hookStore, req1)
 	if err != nil || dec1.Replayed || calls.Load() != 1 || hookDec != dec1 {
 		t.Fatalf("fresh %s hook: dec=%+v hookDec=%+v err=%v calls=%d", tc.name, dec1, hookDec, err, calls.Load())
@@ -910,5 +912,15 @@ func (w *warehouse) runAfterDecisionHookCase(t *testing.T, tenant uuid.UUID, act
 	}, nil, false)
 	if raceErr != nil || !raceDec.Replayed || raceDec.ReservationID != h2.ID || raceCalls.Load() != 0 {
 		t.Fatalf("race %s replay hook: dec=%+v err=%v raceCalls=%d", tc.name, raceDec, raceErr, raceCalls.Load())
+	}
+	outcomes := map[string]int64{}
+	for _, point := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "idempotency_outcomes_total") {
+		if op, _ := point.Attributes.Value("operation"); op.AsString() == "stock."+tc.name {
+			outcome, _ := point.Attributes.Value("op_outcome")
+			outcomes[outcome.AsString()] += point.Value
+		}
+	}
+	if outcomes["created"] != 1 || outcomes["replayed"] != 1 || outcomes["replayed_race"] != 1 {
+		t.Fatalf("%s outcomes = %v, want one creation, one replay and one race replay", tc.name, outcomes)
 	}
 }

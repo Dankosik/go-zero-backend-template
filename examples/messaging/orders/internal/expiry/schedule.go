@@ -22,6 +22,13 @@ type reasonError string
 func (e reasonError) Error() string     { return string(e) }
 func (e reasonError) JobReason() string { return string(e) }
 
+type scheduleError struct {
+	reasonError
+	cause error
+}
+
+func (e scheduleError) Unwrap() []error { return []error{e.reasonError, e.cause} }
+
 const (
 	ErrSchedule reasonError = "expiry_schedule_failed"
 	ErrChange   reasonError = "draft_change_failed"
@@ -40,7 +47,7 @@ func Schedule(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], chec
 		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
 			return context.Canceled
 		}
-		return ErrSchedule
+		return scheduleError{reasonError: ErrSchedule, cause: err}
 	}
 	return nil
 }
@@ -55,8 +62,11 @@ func Extend(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], check 
 			AND expires_at < $4 AND now() < $4
 		RETURNING revision, expires_at`, check.TenantID, check.DraftID, check.Revision, deadline).
 		Scan(&check.Revision, &deadline)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrChange
+	}
+	if err != nil {
+		return err
 	}
 	return Schedule(ctx, tx, client, check, deadline)
 }

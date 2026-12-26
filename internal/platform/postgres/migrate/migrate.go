@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing/fstest"
 	"time"
 
@@ -83,12 +84,15 @@ func (o Options) Main() {
 		PasswordFile: os.Getenv("DATA_PASSWORD_FILE"),
 		CAFile:       os.Getenv("DATA_CA_FILE"),
 	}
-	watchdog := time.AfterFunc(35*time.Second, func() {
+	timeout := sync.OnceFunc(func() {
 		fmt.Fprintln(os.Stderr, "migration_timeout")
 		os.Exit(1)
 	})
+	watchdog := time.AfterFunc(35*time.Second, timeout)
 	applied, err := Run(context.Background(), opts)
-	watchdog.Stop()
+	if !watchdog.Stop() {
+		timeout()
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, errorCode(err))
 		os.Exit(1)

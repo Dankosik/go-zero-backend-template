@@ -25,6 +25,9 @@ func ResolveMaxWorkers(configured int) (int, error) {
 }
 
 func LocalWorker(ctx context.Context, pool *pgxpool.Pool, maxWorkers int, gateway Gateway) (*jobs.Registry, error) {
+	if maxWorkers < 1 || gateway == nil {
+		return nil, jobs.ErrRegistry
+	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := checkMode(startup, pool, paymentstate.SettlementLocal); err != nil {
@@ -39,7 +42,7 @@ func LocalWorker(ctx context.Context, pool *pgxpool.Pool, maxWorkers int, gatewa
 func EventsWorker(ctx context.Context, pool *pgxpool.Pool, maxWorkers int, gateway Gateway,
 	publication func(context.Context, *pgxpool.Pool) (OnSettledTx, error),
 ) (*jobs.Registry, error) {
-	if publication == nil {
+	if publication == nil || maxWorkers < 1 || gateway == nil {
 		return nil, jobs.ErrRegistry
 	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
