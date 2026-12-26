@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/mail"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	mailworker "example.com/backend/internal/platform/mail/worker"
@@ -27,8 +28,8 @@ import (
 
 type stubSender struct{}
 
-func (stubSender) Send(context.Context, mailworker.Message) (mailworker.Receipt, error) {
-	return mailworker.Receipt{Provider: "stub", MessageID: "msg-1"}, nil
+func (stubSender) Send(context.Context, mail.Message) (mail.Receipt, error) {
+	return mail.Receipt{Provider: "stub", MessageID: "msg-1"}, nil
 }
 
 func noopPrepareTx(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {

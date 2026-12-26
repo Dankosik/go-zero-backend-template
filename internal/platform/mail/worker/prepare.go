@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"errors"
 
+	"example.com/backend/internal/platform/mail"
+	"example.com/backend/internal/platform/mail/internal/reason"
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 )
 
@@ -55,7 +57,7 @@ func Cancel(reason string) Prepared { return Prepared{kind: preparedCancel, canc
 // Retry defers delivery when source data is transiently incomplete or unavailable.
 // Return this decision with a nil callback error to record an attempt in either preparation mode.
 func Retry(err error) Prepared {
-	return Prepared{kind: preparedRetry, retryErr: cmp.Or[error](err, ErrRetryable)}
+	return Prepared{kind: preparedRetry, retryErr: cmp.Or[error](err, mail.ErrRetryable)}
 }
 
 // IsReady reports whether p is eligible for sending and returns its recipient and rendered content.
@@ -94,19 +96,19 @@ const (
 type prepDecision struct {
 	action       prepAction
 	cancelReason string
-	reason       reasonError
+	reason       reason.Error
 }
 
 func classifyPrepared(prep Prepared, prepErr error) (prepDecision, error) {
 	if prepErr != nil {
 		if errors.Is(prepErr, mailtemplate.ErrUnknown) || errors.Is(prepErr, mailtemplate.ErrInvalid) {
-			return prepDecision{action: prepFailRender, reason: ErrRenderFailed}, nil
+			return prepDecision{action: prepFailRender}, nil
 		}
 		return prepDecision{}, prepErr
 	}
 	switch prep.kind {
 	case preparedRetry:
-		return prepDecision{action: prepRecordRetry, reason: safeReason(prep.retryErr, ErrRetryable)}, nil
+		return prepDecision{action: prepRecordRetry, reason: safeReason(prep.retryErr, mail.ErrRetryable)}, nil
 	case preparedReady:
 		return prepDecision{action: prepProceed}, nil
 	default:

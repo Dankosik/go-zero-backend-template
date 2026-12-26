@@ -11,14 +11,15 @@ import (
 	"github.com/riverqueue/river"
 
 	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/mail"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 )
 
 type stubSender struct{}
 
-func (stubSender) Send(context.Context, mailworker.Message) (mailworker.Receipt, error) {
-	return mailworker.Receipt{Provider: "stub", MessageID: "msg-1"}, nil
+func (stubSender) Send(context.Context, mail.Message) (mail.Receipt, error) {
+	return mail.Receipt{Provider: "stub", MessageID: "msg-1"}, nil
 }
 
 func TestWorkerValidation(t *testing.T) {
@@ -123,7 +124,7 @@ func TestInvalidDeliveryIDCancelsJob(t *testing.T) {
 	}
 	err := w.Work(t.Context(), &river.Job[mailenqueue.Args]{Args: mailenqueue.Args{DeliveryID: "not-a-uuid"}})
 	cancelErr, ok := errors.AsType[*river.JobCancelError](err)
-	if !ok || !errors.Is(cancelErr, mailworker.ErrPermanent) {
+	if !ok || !errors.Is(cancelErr, mail.ErrPermanent) {
 		t.Fatalf("Work() = %v, want JobCancel(ErrPermanent)", err)
 	}
 }
@@ -151,14 +152,14 @@ func TestResolveWorkerCount(t *testing.T) {
 }
 
 func TestReasonErrorsImplementJobReason(t *testing.T) {
-	rl := &mailworker.RateLimitError{RetryAfter: 3 * time.Second}
-	if !errors.Is(rl, mailworker.ErrRateLimited) {
+	rl := &mail.RateLimitError{RetryAfter: 3 * time.Second}
+	if !errors.Is(rl, mail.ErrRateLimited) {
 		t.Fatalf("RateLimitError does not match ErrRateLimited")
 	}
 	for _, err := range []jobs.ReasonError{
-		mailworker.ErrRetryable,
-		mailworker.ErrPermanent,
-		mailworker.ErrRateLimited,
+		mail.ErrRetryable,
+		mail.ErrPermanent,
+		mail.ErrRateLimited,
 		mailworker.ErrRenderFailed,
 		mailworker.ErrRecipientMissing,
 		mailworker.ErrSourceUnavailable,

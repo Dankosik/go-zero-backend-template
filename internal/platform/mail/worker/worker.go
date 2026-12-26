@@ -13,7 +13,9 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
 	jobs "example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/mail"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
+	"example.com/backend/internal/platform/mail/internal/reason"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
 )
@@ -22,67 +24,27 @@ const (
 	defaultPrepareTimeout = 1500 * time.Millisecond
 	// MaxPrepareTimeout bounds source-data lookup before outbound delivery.
 	MaxPrepareTimeout = 3 * time.Second
-	// DefaultSendTimeout is the default per-send deadline within one River attempt.
-	DefaultSendTimeout = 5 * time.Second
-	// MinSendTimeout is the minimum allowed positive per-send timeout for mail adapters.
-	MinSendTimeout = 100 * time.Millisecond
-	// MaxSendTimeout is the maximum allowed per-send timeout within one River attempt.
-	MaxSendTimeout = 7 * time.Second
-	maxWorkTimeout = 8500 * time.Millisecond
-	persistTimeout = 1500 * time.Millisecond
+	maxWorkTimeout    = 8500 * time.Millisecond
+	persistTimeout    = 1500 * time.Millisecond
 	// DefaultSoftStop is the recommended River soft-stop budget for mail workers.
 	DefaultSoftStop = 6 * time.Second
 	// DefaultDrain is the recommended River drain budget for mail workers.
 	DefaultDrain = 8 * time.Second
 )
 
-// ResolveSendTimeoutMillis converts a configured millisecond timeout into a bounded
-// per-send duration. Zero selects DefaultSendTimeout; values outside
-// [MinSendTimeout, MaxSendTimeout] return ok == false.
-func ResolveSendTimeoutMillis(ms int64) (time.Duration, bool) {
-	if ms == 0 {
-		return DefaultSendTimeout, true
-	}
-	d := time.Duration(ms) * time.Millisecond
-	if d < MinSendTimeout || d > MaxSendTimeout {
-		return 0, false
-	}
-	return d, true
-}
-
-// Message is the fully rendered email handed to a Sender adapter.
-type Message struct {
-	DeliveryID      string
-	From            string
-	ReplyTo         string
-	To              string
-	Subject         string
-	Text            string
-	HTML            string
-	TemplateName    string
-	TemplateVersion int64
-}
-
-// Receipt records acceptance for delivery. MessageID is Resend's provider ID
-// or the locally generated SMTP Message-ID.
-type Receipt struct {
-	Provider  string
-	MessageID string
-}
-
 // Sender transmits one rendered Message through a mail provider or SMTP server.
 // A send may be accepted before the worker can save its receipt. A retry uses
 // the same DeliveryID, which adapters should use when the provider supports
 // idempotency. SMTP can deliver duplicates on retry.
 //
-// A successful receipt must satisfy strict.CleanBounded for Provider (64 bytes)
-// and MessageID (256 bytes). Return ErrPermanent for a permanent refusal and
-// *RateLimitError for throttling, with a positive RetryAfter to snooze the job.
+// A successful receipt must pass [mail.Receipt.Valid]. Return [mail.ErrPermanent]
+// for a permanent refusal and a *mail.RateLimitError for throttling, with a
+// positive RetryAfter to snooze the job.
 // Other failures use the normal River retry schedule. If the parent context
 // and the send both report cancellation, the worker returns context.Canceled
 // without recording an attempt.
 type Sender interface {
-	Send(ctx context.Context, msg Message) (Receipt, error)
+	Send(ctx context.Context, msg mail.Message) (mail.Receipt, error)
 }
 
 // CheckAccess verifies that pool holds the worker's required privileges on app.mail_deliveries.
@@ -102,11 +64,11 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 // ValidateTimeouts checks that prepare and send budgets fit within a single River attempt.
-// Zero values are replaced with defaultPrepareTimeout (1.5s) and DefaultSendTimeout (5s)
-// before checking prepare <= MaxPrepareTimeout, send <= MaxSendTimeout, and sum <= 8.5s.
+// Zero values are replaced with defaultPrepareTimeout (1.5s) and mail.DefaultSendTimeout (5s)
+// before checking prepare <= MaxPrepareTimeout, send <= mail.MaxSendTimeout, and sum <= 8.5s.
 func ValidateTimeouts(prepare, send time.Duration) error {
-	if prepare < 0 || prepare > MaxPrepareTimeout || send < 0 || send > MaxSendTimeout ||
-		cmp.Or(prepare, defaultPrepareTimeout)+cmp.Or(send, DefaultSendTimeout) > maxWorkTimeout {
+	if prepare < 0 || prepare > MaxPrepareTimeout || send < 0 || send > mail.MaxSendTimeout ||
+		cmp.Or(prepare, defaultPrepareTimeout)+cmp.Or(send, mail.DefaultSendTimeout) > maxWorkTimeout {
 		return jobs.ErrRegistry
 	}
 	return nil
@@ -145,28 +107,25 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 		return jobs.ErrRegistry
 	}
 	if !strict.ValidUUID(job.Args.DeliveryID) {
-		return river.JobCancel(ErrPermanent)
+		return river.JobCancel(mail.ErrPermanent)
 	}
-	ready, err := w.loadAndPrepare(ctx, job)
+	ready, err := w.prepareOrFinishAttempt(ctx, job)
 	if err != nil || ready == nil {
 		return err
 	}
 	deliveryID := ready.delivery.ID
 	msg, err := buildMessage(ready.delivery, ready.prepared)
 	if err != nil {
-		if persistErr := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return failTx(ctx, tx, deliveryID, job.ID, ErrRenderFailed) }); persistErr != nil {
-			return persistErr
-		}
-		return river.JobCancel(ErrRenderFailed)
+		return w.finishPreparation(ctx, job, deliveryID, prepDecision{action: prepFailRender})
 	}
-	sendCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.SendTimeout, DefaultSendTimeout))
+	sendCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.SendTimeout, mail.DefaultSendTimeout))
 	receipt, sendErr := w.Sender.Send(sendCtx, msg)
 	cancel()
 	if sendErr == nil {
-		if strict.CleanBounded(receipt.Provider, 64) && strict.CleanBounded(receipt.MessageID, 256) {
+		if receipt.Valid() {
 			return w.markSent(ctx, job, deliveryID, receipt)
 		}
-		sendErr = ErrRetryable
+		sendErr = mail.ErrRetryable
 	}
 	return w.handleSendError(ctx, deliveryID, job.ID, sendErr)
 }
@@ -183,7 +142,7 @@ type deliveryRow struct {
 	found    bool
 }
 
-func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.Args]) (*readyDelivery, error) {
+func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mailenqueue.Args]) (*readyDelivery, error) {
 	var ready *readyDelivery
 	var pendingRPC *Delivery
 	var jobErr error
@@ -194,7 +153,7 @@ func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.
 			return err
 		}
 		if !row.found {
-			jobErr = river.JobCancel(ErrPermanent)
+			jobErr = river.JobCancel(mail.ErrPermanent)
 			return nil
 		}
 		if row.status != "pending" {
@@ -230,8 +189,12 @@ func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.
 		return ready, jobErr
 	}
 
+	return w.prepareRemote(ctx, job, *pendingRPC)
+}
+
+func (w *Worker) prepareRemote(ctx context.Context, job *river.Job[mailenqueue.Args], delivery Delivery) (*readyDelivery, error) {
 	prepCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.PrepareTimeout, defaultPrepareTimeout))
-	prep, prepErr := w.Prepare(prepCtx, *pendingRPC)
+	prep, prepErr := w.Prepare(prepCtx, delivery)
 	cancel()
 	if ctx.Err() == context.Canceled && errors.Is(prepErr, context.Canceled) {
 		return nil, context.Canceled
@@ -241,14 +204,22 @@ func (w *Worker) loadAndPrepare(ctx context.Context, job *river.Job[mailenqueue.
 		decision = prepDecision{action: prepRecordRetry, reason: safeReason(err, ErrSourceUnavailable)}
 	}
 	if decision.action == prepProceed {
-		return &readyDelivery{delivery: *pendingRPC, prepared: prep}, nil
+		return &readyDelivery{delivery: delivery, prepared: prep}, nil
 	}
-	err = postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
+	return nil, w.finishPreparation(ctx, job, delivery.ID, decision)
+}
+
+func (w *Worker) finishPreparation(ctx context.Context, job *river.Job[mailenqueue.Args], deliveryID string, decision prepDecision) error {
+	var jobErr error
+	err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		var txErr error
-		jobErr, txErr = finishPreparationTx(ctx, tx, job, pendingRPC.ID, decision)
+		jobErr, txErr = finishPreparationTx(ctx, tx, job, deliveryID, decision)
 		return txErr
 	})
-	return nil, cmp.Or(err, jobErr)
+	if err != nil {
+		return err
+	}
+	return jobErr
 }
 
 // finishPreparationTx reports the job outcome separately from a persistence error.
@@ -260,7 +231,7 @@ func finishPreparationTx(
 	case prepCancel:
 		return nil, cancelTx(ctx, tx, job, deliveryID, decision.cancelReason)
 	case prepFailRender:
-		return river.JobCancel(decision.reason), failTx(ctx, tx, deliveryID, job.ID, decision.reason)
+		return river.JobCancel(ErrRenderFailed), failTx(ctx, tx, deliveryID, job.ID, ErrRenderFailed)
 	case prepRecordRetry:
 		return decision.reason, recordAttemptTx(ctx, tx, deliveryID, job.ID, decision.reason)
 	default:
@@ -268,7 +239,7 @@ func finishPreparationTx(
 	}
 }
 
-func (w *Worker) markSent(ctx context.Context, job *river.Job[mailenqueue.Args], deliveryID string, r Receipt) error {
+func (w *Worker) markSent(ctx context.Context, job *river.Job[mailenqueue.Args], deliveryID string, r mail.Receipt) error {
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
 	defer cancel()
 	return postgres.Transact(persistCtx, w.Pool, func(tx pgx.Tx) error {
@@ -289,18 +260,18 @@ func (w *Worker) handleSendError(ctx context.Context, deliveryID string, jobID i
 	if ctx.Err() == context.Canceled && errors.Is(sendErr, context.Canceled) {
 		return context.Canceled
 	}
-	if errors.Is(sendErr, ErrPermanent) {
-		if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return failTx(ctx, tx, deliveryID, jobID, ErrPermanent) }); err != nil {
+	if errors.Is(sendErr, mail.ErrPermanent) {
+		if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return failTx(ctx, tx, deliveryID, jobID, mail.ErrPermanent) }); err != nil {
 			return err
 		}
-		return river.JobCancel(ErrPermanent)
+		return river.JobCancel(mail.ErrPermanent)
 	}
-	var code reasonError
+	var code reason.Error
 	var delay time.Duration
-	if rl, ok := errors.AsType[*RateLimitError](sendErr); ok && rl != nil {
-		code, delay = ErrRateLimited, rl.RetryAfter
+	if rl, ok := errors.AsType[*mail.RateLimitError](sendErr); ok && rl != nil {
+		code, delay = mail.ErrRateLimited, rl.RetryAfter
 	} else {
-		code = safeReason(sendErr, ErrRetryable)
+		code = safeReason(sendErr, mail.ErrRetryable)
 	}
 	if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, code) }); err != nil {
 		return err
@@ -348,32 +319,32 @@ func cancelTx(ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args], 
 	return err
 }
 
-func failTx(ctx context.Context, tx pgx.Tx, deliveryID string, jobID int64, code reasonError) error {
+func failTx(ctx context.Context, tx pgx.Tx, deliveryID string, jobID int64, code reason.Error) error {
 	_, err := tx.Exec(ctx, `UPDATE app.mail_deliveries
 		SET status = 'failed', attempt_count = attempt_count + 1,
 			last_error_code = $2, river_job_id = $3, finalized_at = now()
 		WHERE delivery_id = $1 AND status = 'pending'`,
-		deliveryID, string(code), jobID)
+		deliveryID, code.Error(), jobID)
 	return err
 }
 
-func recordAttemptTx(ctx context.Context, tx pgx.Tx, deliveryID string, jobID int64, code reasonError) error {
+func recordAttemptTx(ctx context.Context, tx pgx.Tx, deliveryID string, jobID int64, code reason.Error) error {
 	_, err := tx.Exec(ctx, `UPDATE app.mail_deliveries
 		SET attempt_count = attempt_count + 1, last_error_code = $2, river_job_id = $3
 		WHERE delivery_id = $1 AND status = 'pending'`,
-		deliveryID, string(code), jobID)
+		deliveryID, code.Error(), jobID)
 	return err
 }
 
-func buildMessage(d Delivery, p Prepared) (Message, error) {
+func buildMessage(d Delivery, p Prepared) (mail.Message, error) {
 	if !strict.ValidBareEmail(p.to) || (p.replyTo != "" && !strict.ValidBareEmail(p.replyTo)) {
-		return Message{}, ErrRenderFailed
+		return mail.Message{}, ErrRenderFailed
 	}
 	rendered, err := p.rendered.Normalize()
 	if err != nil {
-		return Message{}, ErrRenderFailed
+		return mail.Message{}, ErrRenderFailed
 	}
-	return Message{
+	return mail.Message{
 		DeliveryID:      d.ID,
 		To:              p.to,
 		ReplyTo:         p.replyTo,
@@ -385,12 +356,12 @@ func buildMessage(d Delivery, p Prepared) (Message, error) {
 	}, nil
 }
 
-func safeReason(err error, fallback reasonError) reasonError {
-	if r, ok := errors.AsType[reasonError](err); ok && r != "" {
+func safeReason(err error, fallback reason.Error) reason.Error {
+	if r, ok := errors.AsType[reason.Error](err); ok && r.Error() != "" {
 		return r
 	}
-	if errors.Is(err, ErrRateLimited) {
-		return ErrRateLimited
+	if errors.Is(err, mail.ErrRateLimited) {
+		return mail.ErrRateLimited
 	}
 	return fallback
 }

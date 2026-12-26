@@ -1,4 +1,4 @@
-// Package resend implements mailworker.Sender over the official Resend Go SDK.
+// Package resend sends rendered email over the official Resend Go SDK.
 package resend
 
 import (
@@ -10,7 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/mail"
+	netmail "net/mail"
 	"net/url"
 	"strconv"
 	"strings"
@@ -18,7 +18,7 @@ import (
 
 	resendapi "github.com/resend/resend-go/v4"
 
-	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/mail"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/secretfile"
 	"example.com/backend/internal/platform/tlsroots"
@@ -89,7 +89,7 @@ func newClient(cfg Config) (*Client, error) {
 	if !validSender(cfg.From) || (cfg.ReplyTo != "" && !validSender(cfg.ReplyTo)) {
 		return nil, ErrConfig
 	}
-	timeout, ok := mailworker.ResolveSendTimeoutMillis(cfg.RequestTimeoutMillis)
+	timeout, ok := mail.ResolveSendTimeoutMillis(cfg.RequestTimeoutMillis)
 	if !ok {
 		return nil, ErrConfig
 	}
@@ -145,14 +145,14 @@ func (c *Client) CloseIdleConnections() {
 
 // Send submits msg to Resend with DeliveryID as the Idempotency-Key.
 // The receipt contains the message ID returned by Resend.
-func (c *Client) Send(ctx context.Context, msg mailworker.Message) (mailworker.Receipt, error) {
+func (c *Client) Send(ctx context.Context, msg mail.Message) (mail.Receipt, error) {
 	if c == nil || c.sdk == nil || !strict.CleanBounded(msg.DeliveryID, 256) || !strict.ValidBareEmail(msg.To) {
-		return mailworker.Receipt{}, mailworker.ErrPermanent
+		return mail.Receipt{}, mail.ErrPermanent
 	}
 	from := cmp.Or(msg.From, c.from)
 	replyTo := cmp.Or(msg.ReplyTo, c.replyTo)
 	if !validSender(from) || (replyTo != "" && !validSender(replyTo)) {
-		return mailworker.Receipt{}, mailworker.ErrPermanent
+		return mail.Receipt{}, mail.ErrPermanent
 	}
 	tags := []resendapi.Tag{{Name: "delivery_id", Value: msg.DeliveryID}}
 	if msg.TemplateName != "" {
@@ -174,12 +174,13 @@ func (c *Client) Send(ctx context.Context, msg mailworker.Message) (mailworker.R
 	}
 	sent, err := c.sdk.Emails.SendWithOptions(ctx, params, &resendapi.SendEmailOptions{IdempotencyKey: msg.DeliveryID})
 	if err != nil {
-		return mailworker.Receipt{}, classifyError(ctx, err)
+		return mail.Receipt{}, classifyError(ctx, err)
 	}
-	if !strict.CleanBounded(sent.Id, 256) {
-		return mailworker.Receipt{}, mailworker.ErrRetryable
+	receipt := mail.Receipt{Provider: providerName, MessageID: sent.Id}
+	if !receipt.Valid() {
+		return mail.Receipt{}, mail.ErrRetryable
 	}
-	return mailworker.Receipt{Provider: providerName, MessageID: sent.Id}, nil
+	return receipt, nil
 }
 
 type hardenedTransport struct {
@@ -201,22 +202,22 @@ func (t *hardenedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 
 func classifyError(ctx context.Context, err error) error {
 	if rl, ok := errors.AsType[*resendapi.RateLimitError](err); ok {
-		return &mailworker.RateLimitError{RetryAfter: parseRetryAfter(rl.RetryAfter)}
+		return &mail.RateLimitError{RetryAfter: parseRetryAfter(rl.RetryAfter)}
 	}
 	if apiErr, ok := errors.AsType[*resendapi.ResendError](err); ok {
 		if apiErr.StatusCode == http.StatusRequestTimeout ||
 			(apiErr.StatusCode == http.StatusConflict && apiErr.Name == "concurrent_idempotent_requests") {
-			return mailworker.ErrRetryable
+			return mail.ErrRetryable
 		}
 		if apiErr.StatusCode >= http.StatusBadRequest && apiErr.StatusCode < http.StatusInternalServerError {
-			return mailworker.ErrPermanent
+			return mail.ErrPermanent
 		}
-		return mailworker.ErrRetryable
+		return mail.ErrRetryable
 	}
 	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
 		return context.Canceled
 	}
-	return mailworker.ErrRetryable
+	return mail.ErrRetryable
 }
 
 func parseRetryAfter(raw string) time.Duration {
@@ -254,6 +255,6 @@ func validSender(raw string) bool {
 	if raw == "" || !strict.CleanText(raw) {
 		return false
 	}
-	addr, err := mail.ParseAddress(raw)
+	addr, err := netmail.ParseAddress(raw)
 	return err == nil && addr.Address != ""
 }

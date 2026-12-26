@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/platform/mail"
 	"example.com/backend/internal/platform/mail/resend"
-	mailworker "example.com/backend/internal/platform/mail/worker"
 )
 
 func newTestServer(t *testing.T, h http.HandlerFunc) (*httptest.Server, resend.Config, string) {
@@ -119,7 +119,7 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 }
 
 func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
-	sample := mailworker.Message{
+	sample := mail.Message{
 		DeliveryID:      "019ff8c0-7248-795e-8260-53bec31e66a1",
 		To:              "alice@example.test",
 		Subject:         "Welcome",
@@ -189,8 +189,8 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 		defer client.CloseIdleConnections()
 
 		_, err = client.Send(t.Context(), sample)
-		rl, ok := errors.AsType[*mailworker.RateLimitError](err)
-		if !ok || !errors.Is(err, mailworker.ErrRateLimited) || rl.RetryAfter != 4*time.Second {
+		rl, ok := errors.AsType[*mail.RateLimitError](err)
+		if !ok || !errors.Is(err, mail.ErrRateLimited) || rl.RetryAfter != 4*time.Second {
 			t.Fatalf("Send(429) = %v (%T), want RateLimitError(4s)", err, err)
 		}
 	})
@@ -208,7 +208,7 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 					w.WriteHeader(http.StatusUnprocessableEntity)
 					_, _ = w.Write([]byte(`{"name":"validation_error","message":"bad domain"}`))
 				},
-				wantErr: mailworker.ErrPermanent,
+				wantErr: mail.ErrPermanent,
 			},
 			{
 				name: "409_concurrent_idempotent_retryable",
@@ -217,14 +217,14 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 					w.WriteHeader(http.StatusConflict)
 					_, _ = w.Write([]byte(`{"name":"concurrent_idempotent_requests","message":"in flight"}`))
 				},
-				wantErr: mailworker.ErrRetryable,
+				wantErr: mail.ErrRetryable,
 			},
 			{
 				name: "502_retryable",
 				handler: func(w http.ResponseWriter, _ *http.Request) {
 					w.WriteHeader(http.StatusBadGateway)
 				},
-				wantErr: mailworker.ErrRetryable,
+				wantErr: mail.ErrRetryable,
 			},
 			{
 				name: "redirect_refused_retryable",
@@ -232,7 +232,7 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 					w.Header().Set("Location", "https://evil.example/steal")
 					w.WriteHeader(http.StatusTemporaryRedirect)
 				},
-				wantErr: mailworker.ErrRetryable,
+				wantErr: mail.ErrRetryable,
 			},
 			{
 				name: "oversized_response_rejected",
@@ -240,7 +240,7 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write([]byte(`{"padding":"` + strings.Repeat("a", 70<<10) + `","id":"re_msg_42"}`))
 				},
-				wantErr: mailworker.ErrRetryable,
+				wantErr: mail.ErrRetryable,
 			},
 			{
 				name: "empty_message_id_rejected",
@@ -248,7 +248,7 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write([]byte(`{"id":""}`))
 				},
-				wantErr: mailworker.ErrRetryable,
+				wantErr: mail.ErrRetryable,
 			},
 		}
 		for _, tc := range cases {
@@ -284,7 +284,7 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 		}
 		defer client.CloseIdleConnections()
 
-		if _, err := client.Send(t.Context(), sample); !errors.Is(err, mailworker.ErrRetryable) {
+		if _, err := client.Send(t.Context(), sample); !errors.Is(err, mail.ErrRetryable) {
 			t.Fatalf("Send(dropped) = %v, want ErrRetryable", err)
 		}
 		if got := hits.Load(); got != 1 {

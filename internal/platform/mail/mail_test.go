@@ -1,0 +1,31 @@
+package mail_test
+
+import (
+	"strings"
+	"testing"
+
+	"example.com/backend/internal/platform/mail"
+)
+
+func TestReceiptValid(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		receipt mail.Receipt
+		want    bool
+	}{
+		{name: "accepted", receipt: mail.Receipt{Provider: "smtp", MessageID: "123@example.test"}, want: true},
+		{name: "at limits", receipt: mail.Receipt{Provider: strings.Repeat("x", 64), MessageID: strings.Repeat("y", 256)}, want: true},
+		{name: "missing provider", receipt: mail.Receipt{MessageID: "123@example.test"}},
+		{name: "missing message id", receipt: mail.Receipt{Provider: "resend"}},
+		{name: "provider too long", receipt: mail.Receipt{Provider: strings.Repeat("x", 65), MessageID: "id"}},
+		{name: "message id too long", receipt: mail.Receipt{Provider: "resend", MessageID: strings.Repeat("y", 257)}},
+		{name: "unsafe provider", receipt: mail.Receipt{Provider: "smtp\r\nsecret", MessageID: "id"}},
+		{name: "unsafe message id", receipt: mail.Receipt{Provider: "smtp", MessageID: "id\r\nsecret"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.receipt.Valid(); got != tc.want {
+				t.Fatalf("Receipt.Valid() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

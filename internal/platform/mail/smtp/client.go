@@ -1,4 +1,4 @@
-// Package smtp implements mailworker.Sender over mandatory-TLS SMTP via go-mail.
+// Package smtp sends rendered email over mandatory-TLS SMTP via go-mail.
 package smtp
 
 import (
@@ -7,13 +7,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"log/slog"
-	"net/mail"
+	netmail "net/mail"
 	"strings"
 	"time"
 
 	gomail "github.com/wneessen/go-mail"
 
-	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/mail"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/secretfile"
 	"example.com/backend/internal/platform/tlsroots"
@@ -91,7 +91,7 @@ func New(cfg Config) (*Client, error) {
 	if !validSender(cfg.From) || (cfg.ReplyTo != "" && !validSender(cfg.ReplyTo)) {
 		return nil, ErrConfig
 	}
-	timeout, ok := mailworker.ResolveSendTimeoutMillis(cfg.RequestTimeoutMillis)
+	timeout, ok := mail.ResolveSendTimeoutMillis(cfg.RequestTimeoutMillis)
 	if !ok {
 		return nil, ErrConfig
 	}
@@ -147,42 +147,43 @@ func (c *Client) Timeout() time.Duration {
 // Send formats msg as a plain+HTML MIME email and transmits it over mandatory TLS.
 // The receipt contains the Message-ID generated from DeliveryID and the sender
 // domain. A retry can deliver a duplicate even when it reuses that ID.
-func (c *Client) Send(ctx context.Context, msg mailworker.Message) (mailworker.Receipt, error) {
+func (c *Client) Send(ctx context.Context, msg mail.Message) (mail.Receipt, error) {
 	if c == nil || c.client == nil {
-		return mailworker.Receipt{}, mailworker.ErrPermanent
+		return mail.Receipt{}, mail.ErrPermanent
 	}
 	m, msgID, err := c.buildMIME(msg)
 	if err != nil {
-		return mailworker.Receipt{}, mailworker.ErrPermanent
+		return mail.Receipt{}, mail.ErrPermanent
 	}
 	if err := c.client.DialAndSendWithContext(ctx, m); err != nil {
-		return mailworker.Receipt{}, classifyError(ctx, err)
+		return mail.Receipt{}, classifyError(ctx, err)
 	}
-	return mailworker.Receipt{Provider: providerName, MessageID: msgID}, nil
+	return mail.Receipt{Provider: providerName, MessageID: msgID}, nil
 }
 
-func (c *Client) buildMIME(msg mailworker.Message) (*gomail.Msg, string, error) {
+func (c *Client) buildMIME(msg mail.Message) (*gomail.Msg, string, error) {
 	if !strict.CleanBounded(msg.DeliveryID, 256) || strings.ContainsAny(msg.DeliveryID, " <>@") ||
 		!strict.ValidBareEmail(msg.To) || !strict.CleanText(msg.Subject) || msg.Subject == "" {
-		return nil, "", mailworker.ErrPermanent
+		return nil, "", mail.ErrPermanent
 	}
-	from := cmp.Or(msg.From, c.from)
-	replyTo := cmp.Or(msg.ReplyTo, c.replyTo)
-	domain, ok := senderDomain(from)
-	if !ok || (replyTo != "" && !validSender(replyTo)) {
-		return nil, "", mailworker.ErrPermanent
+	from, domain := parseSender(cmp.Or(msg.From, c.from))
+	if from == nil {
+		return nil, "", mail.ErrPermanent
+	}
+	var replyTo *netmail.Address
+	if raw := cmp.Or(msg.ReplyTo, c.replyTo); raw != "" {
+		replyTo, _ = parseSender(raw)
+		if replyTo == nil {
+			return nil, "", mail.ErrPermanent
+		}
 	}
 	m := gomail.NewMsg()
-	if err := m.From(from); err != nil {
-		return nil, "", err
-	}
+	m.FromMailAddress(from)
 	if err := m.To(msg.To); err != nil {
 		return nil, "", err
 	}
-	if replyTo != "" {
-		if err := m.ReplyTo(replyTo); err != nil {
-			return nil, "", err
-		}
+	if replyTo != nil {
+		m.ReplyToMailAddress(replyTo)
 	}
 	msgID := msg.DeliveryID + "@" + domain
 	m.Subject(msg.Subject)
@@ -199,14 +200,14 @@ func (c *Client) buildMIME(msg mailworker.Message) (*gomail.Msg, string, error) 
 func classifyError(ctx context.Context, err error) error {
 	if sendErr, ok := errors.AsType[*gomail.SendError](err); ok {
 		if !sendErr.IsTemp() && sendErr.ErrorCode() >= 500 && sendErr.ErrorCode() < 600 {
-			return mailworker.ErrPermanent
+			return mail.ErrPermanent
 		}
-		return mailworker.ErrRetryable
+		return mail.ErrRetryable
 	}
 	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
 		return context.Canceled
 	}
-	return mailworker.ErrRetryable
+	return mail.ErrRetryable
 }
 
 func validHost(host string) bool {
@@ -214,18 +215,21 @@ func validHost(host string) bool {
 }
 
 func validSender(raw string) bool {
-	_, ok := senderDomain(raw)
-	return ok
+	addr, _ := parseSender(raw)
+	return addr != nil
 }
 
-func senderDomain(raw string) (string, bool) {
+func parseSender(raw string) (*netmail.Address, string) {
 	if raw == "" || !strict.CleanText(raw) {
-		return "", false
+		return nil, ""
 	}
-	addr, err := mail.ParseAddress(raw)
-	if err != nil || addr.Address == "" {
-		return "", false
+	addr, err := netmail.ParseAddress(raw)
+	if err != nil {
+		return nil, ""
 	}
 	_, domain, ok := strings.Cut(addr.Address, "@")
-	return domain, ok && domain != ""
+	if !ok || domain == "" {
+		return nil, ""
+	}
+	return addr, domain
 }

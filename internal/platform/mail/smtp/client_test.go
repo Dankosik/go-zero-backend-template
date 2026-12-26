@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	netmail "net/mail"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,8 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/platform/mail"
 	"example.com/backend/internal/platform/mail/smtp"
-	mailworker "example.com/backend/internal/platform/mail/worker"
 )
 
 type smtpServerMode int
@@ -266,7 +267,7 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 }
 
 func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
-	sample := mailworker.Message{
+	sample := mail.Message{
 		DeliveryID:      "019ff8c0-7248-795e-8260-53bec31e66a1",
 		To:              "alice@example.test",
 		Subject:         "Welcome aboard",
@@ -302,11 +303,16 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 			t.Fatalf("received %d messages, want 1", len(srv.received))
 		}
 		raw := srv.received[0]
-		for _, want := range []string{"Subject: Welcome aboard", "Plain hello", "<p>HTML hello</p>", "X-Entity-Ref-ID: " + sample.DeliveryID, "Reply-To:"} {
+		for _, want := range []string{"Subject: Welcome aboard", "Plain hello", "<p>HTML hello</p>", "X-Entity-Ref-ID: " + sample.DeliveryID} {
 			if !strings.Contains(raw, want) {
 				t.Fatalf("MIME body missing %q:\n%s", want, raw)
 			}
 		}
+		assertMIMEAddresses(t, raw, map[string]netmail.Address{
+			"From":     {Name: "Team", Address: "no-reply@example.test"},
+			"Reply-To": {Address: "support@example.test"},
+			"To":       {Address: "alice@example.test"},
+		})
 	})
 
 	t.Run("implicit_tls_sends_over_tls", func(t *testing.T) {
@@ -322,9 +328,25 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := client.Send(t.Context(), sample); err != nil {
+		msg := sample
+		msg.From = "Sender Name <sender@other.example.test>"
+		msg.ReplyTo = "Reply Name <reply@other.example.test>"
+		receipt, err := client.Send(t.Context(), msg)
+		if err != nil {
 			t.Fatalf("Send(ImplicitTLS) = %v", err)
 		}
+		if receipt.MessageID != msg.DeliveryID+"@other.example.test" {
+			t.Fatalf("MessageID = %q, want the override sender domain", receipt.MessageID)
+		}
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		if len(srv.received) != 1 {
+			t.Fatalf("received %d messages, want 1", len(srv.received))
+		}
+		assertMIMEAddresses(t, srv.received[0], map[string]netmail.Address{
+			"From":     {Name: "Sender Name", Address: "sender@other.example.test"},
+			"Reply-To": {Name: "Reply Name", Address: "reply@other.example.test"},
+		})
 	})
 
 	t.Run("plaintext_server_refused_without_downgrade", func(t *testing.T) {
@@ -339,7 +361,7 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := client.Send(t.Context(), sample); !errors.Is(err, mailworker.ErrRetryable) {
+		if _, err := client.Send(t.Context(), sample); !errors.Is(err, mail.ErrRetryable) {
 			t.Fatalf("Send(plaintext) = %v, want ErrRetryable", err)
 		}
 		srv.mu.Lock()
@@ -362,7 +384,7 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 		}
 		bad := sample
 		bad.Subject = "Hello\r\nBcc: evil@example.test"
-		if _, err := client.Send(t.Context(), bad); !errors.Is(err, mailworker.ErrPermanent) {
+		if _, err := client.Send(t.Context(), bad); !errors.Is(err, mail.ErrPermanent) {
 			t.Fatalf("Send(CRLF subject) = %v, want ErrPermanent", err)
 		}
 	})
@@ -372,8 +394,8 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 			code string
 			want error
 		}{
-			{"550 5.1.1 user unknown", mailworker.ErrPermanent},
-			{"451 4.7.1 try again later", mailworker.ErrRetryable},
+			{"550 5.1.1 user unknown", mail.ErrPermanent},
+			{"451 4.7.1 try again later", mail.ErrRetryable},
 		} {
 			srv := startTestSMTPServer(t, modeSTARTTLS, tc.code)
 			client, err := smtp.New(smtp.Config{
@@ -391,4 +413,18 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 			}
 		}
 	})
+}
+
+func assertMIMEAddresses(t *testing.T, raw string, want map[string]netmail.Address) {
+	t.Helper()
+	message, err := netmail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, address := range want {
+		got, err := netmail.ParseAddress(message.Header.Get(name))
+		if err != nil || *got != address {
+			t.Errorf("%s header = %v, %v, want %v", name, got, err, address)
+		}
+	}
 }
