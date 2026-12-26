@@ -49,33 +49,33 @@ func (t *Trust) access(ctx context.Context, raw, clientID, audience string, dele
 	if status == claimTimesInvalid {
 		return Access{}, ErrInvalid
 	}
-	sub, ok := stringClaim(claims, "sub")
+	sub, ok := stringClaim(claims.Subject)
 	if !ok || !validName(sub) {
 		return Access{}, ErrInvalid
 	}
-	jti, ok := stringClaim(claims, "jti")
+	jti, ok := stringClaim(claims.TokenID)
 	if !ok || !validName(jti) {
 		return Access{}, ErrInvalid
 	}
-	cid, ok := stringClaim(claims, "client_id")
+	cid, ok := stringClaim(claims.ClientID)
 	if !ok || cid != clientID {
 		return Access{}, ErrInvalid
 	}
 	var sid string
-	if _, present := claims["sid"]; present || delegated {
+	if claims.SessionID != nil || delegated {
 		var ok bool
-		sid, ok = stringClaim(claims, "sid")
+		sid, ok = stringClaim(claims.SessionID)
 		if !ok || !validName(sid) {
 			return Access{}, ErrInvalid
 		}
 	}
-	if _, present := claims["azp"]; present || delegated {
-		azp, ok := stringClaim(claims, "azp")
+	if claims.AuthorizedParty != nil || delegated {
+		azp, ok := stringClaim(claims.AuthorizedParty)
 		if !ok || azp != clientID {
 			return Access{}, ErrInvalid
 		}
 	}
-	scope, ok := parseScopes(claims)
+	scope, ok := parseScopes(claims.Scope)
 	if !ok {
 		return Access{}, ErrInvalid
 	}
@@ -92,11 +92,11 @@ func (t *Trust) access(ctx context.Context, raw, clientID, audience string, dele
 	}, nil
 }
 
-func parseScopes(claims map[string]jsontext.Value) (string, bool) {
-	if _, present := claims["scope"]; !present {
+func parseScopes(raw jsontext.Value) (string, bool) {
+	if raw == nil {
 		return "", true
 	}
-	scope, ok := stringClaim(claims, "scope")
+	scope, ok := stringClaim(raw)
 	if !ok {
 		return "", false
 	}

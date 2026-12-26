@@ -244,6 +244,9 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 		"invalid_sub":   func(c map[string]any) { c["sub"] = " " },
 		"blank_jti":     func(c map[string]any) { c["jti"] = " " },
 		"empty_sid":     func(c map[string]any) { c["sid"] = "" },
+		"null_sid":      func(c map[string]any) { c["sid"] = nil },
+		"null_azp":      func(c map[string]any) { c["azp"] = nil },
+		"null_scope":    func(c map[string]any) { c["scope"] = nil },
 		"blank_sid":     func(c map[string]any) { c["sid"] = " " },
 		"invalid_scope": func(c map[string]any) { c["scope"] = "read\twrite" },
 	} {
