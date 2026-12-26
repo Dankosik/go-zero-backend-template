@@ -195,7 +195,11 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	serveDone := make(chan error, 1)
-	go func() { serveDone <- httpSrv.ServeTLS(ln, "", "") }()
+	go func() {
+		serveErr := httpSrv.ServeTLS(ln, "", "")
+		ln.Close()
+		serveDone <- serveErr
+	}()
 	t.Cleanup(func() {
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Second)
 		defer cancel()
@@ -206,30 +210,42 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 	})
 
 	addr := ln.Addr().String()
+	dial := func(t *testing.T) net.Conn {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		return conn
+	}
 
 	t.Run("tls_1_2_refused", func(t *testing.T) {
-		conn, dialErr := tls.Dial("tcp", addr, &tls.Config{
+		conn := tls.Client(dial(t), &tls.Config{
 			RootCAs:    roots,
 			MaxVersion: tls.VersionTLS12,
 			ServerName: "localhost",
 		})
-		if dialErr == nil {
-			_ = conn.Close()
-			t.Fatal("protected HTTPS server accepted TLS 1.2")
+		defer conn.Close()
+		if err := conn.Handshake(); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected TLS 1.2 rejection, got %v", err)
 		}
 	})
 
 	t.Run("tls_1_3_alpn_http1_1_only", func(t *testing.T) {
-		conn, dialErr := tls.Dial("tcp", addr, &tls.Config{
+		conn := tls.Client(dial(t), &tls.Config{
 			RootCAs:    roots,
 			MinVersion: tls.VersionTLS13,
 			NextProtos: []string{"h2", "http/1.1"},
 			ServerName: "localhost",
 		})
-		if dialErr != nil {
-			t.Fatalf("TLS 1.3 handshake failed: %v", dialErr)
-		}
 		defer conn.Close()
+		if err := conn.Handshake(); err != nil {
+			t.Fatalf("TLS 1.3 handshake failed: %v", err)
+		}
 		state := conn.ConnectionState()
 		if state.Version != tls.VersionTLS13 || state.NegotiatedProtocol != "http/1.1" {
 			t.Fatalf("negotiated version=%x proto=%q, want TLS 1.3 + http/1.1", state.Version, state.NegotiatedProtocol)
@@ -249,12 +265,8 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 
 	t.Run("plaintext_http_returns_400_and_transport_errors_redacted", func(t *testing.T) {
 		const secretCanary = "SECRET_TRANSPORT_CANARY_991"
-		raw, dialErr := net.DialTimeout("tcp", addr, time.Second)
-		if dialErr != nil {
-			t.Fatal(dialErr)
-		}
+		raw := dial(t)
 		defer raw.Close()
-		_ = raw.SetDeadline(time.Now().Add(time.Second))
 		if _, err := raw.Write([]byte("GET /livez HTTP/1.1\r\nHost: " + secretCanary + "\r\n\r\n")); err != nil {
 			t.Fatal(err)
 		}
