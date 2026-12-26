@@ -18,18 +18,18 @@ func RecordAttempt(ctx context.Context, job *rivertype.JobRow, start time.Time, 
 	attempts, _ := meter.Int64Counter("jobs_attempts_total")
 	duration, _ := meter.Float64Histogram("jobs_attempt_duration_seconds",
 		metric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10))
-	attempts.Add(ctx, 1, metric.WithAttributes(
+	attempts.Add(ctx, 1, metric.WithAttributeSet(attribute.NewSet(
 		attribute.String("job.queue", job.Queue),
 		attribute.String("job.kind", job.Kind),
 		attribute.String("job.outcome", outcome),
 		attribute.Bool("job.exhausted", exhausted),
-	))
-	duration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(
+	)))
+	duration.Record(ctx, elapsed.Seconds(), metric.WithAttributeSet(attribute.NewSet(
 		attribute.String("job.queue", job.Queue),
 		attribute.String("job.kind", job.Kind),
 		attribute.String("job.outcome", outcome),
-	))
-	slog.InfoContext(ctx, "river attempt",
+	)))
+	slog.LogAttrs(ctx, slog.LevelInfo, "river attempt",
 		slog.Int64("job_id", job.ID),
 		slog.String("queue", job.Queue),
 		slog.String("kind", job.Kind),

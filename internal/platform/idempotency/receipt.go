@@ -41,10 +41,10 @@ func RecordOutcome(ctx context.Context, operation string, outcome Outcome) {
 	if err != nil {
 		return
 	}
-	counter.Add(ctx, 1, metric.WithAttributes(
+	counter.Add(ctx, 1, metric.WithAttributeSet(attribute.NewSet(
 		attribute.String("operation", operation),
 		attribute.String("op_outcome", string(outcome)),
-	))
+	)))
 }
 
 func validOutcome(outcome Outcome) bool {

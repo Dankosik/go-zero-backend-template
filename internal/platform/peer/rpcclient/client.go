@@ -209,19 +209,20 @@ type clientStatsHandler struct {
 
 func (h clientStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
 	if out, ok := metadata.FromOutgoingContext(ctx); ok {
-		cleaned := out.Copy()
-		cleaned.Delete("traceparent")
-		cleaned.Delete("tracestate")
-		cleaned.Delete("baggage")
-		ctx = metadata.NewOutgoingContext(ctx, cleaned)
+		before := len(out)
+		out.Delete("traceparent")
+		out.Delete("tracestate")
+		out.Delete("baggage")
+		if len(out) != before {
+			ctx = metadata.NewOutgoingContext(ctx, out)
+		}
 	}
 	ctx = h.inner.TagRPC(ctx, info)
 	if out, ok := metadata.FromOutgoingContext(ctx); ok {
 		if len(out.Get("tracestate")) > 0 || len(out.Get("baggage")) > 0 {
-			cleaned := out.Copy()
-			cleaned.Delete("tracestate")
-			cleaned.Delete("baggage")
-			ctx = metadata.NewOutgoingContext(ctx, cleaned)
+			out.Delete("tracestate")
+			out.Delete("baggage")
+			ctx = metadata.NewOutgoingContext(ctx, out)
 		}
 	}
 	return ctx

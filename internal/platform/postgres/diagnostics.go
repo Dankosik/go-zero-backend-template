@@ -201,18 +201,18 @@ func (o Observer) emit(ctx context.Context, phase string, elapsed time.Duration,
 	operations, _ := meter.Int64Counter("db_operations_total")
 	duration, _ := meter.Float64Histogram("db_operation_duration_seconds",
 		metric.WithExplicitBucketBoundaries(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
-	attrs := []attribute.KeyValue{
+	attrs := metric.WithAttributeSet(attribute.NewSet(
 		attribute.String("db.phase", phase),
 		attribute.String("db.outcome", outcome),
 		attribute.String("db.cause", cause),
-	}
-	operations.Add(ctx, 1, metric.WithAttributes(attrs...))
-	duration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attrs...))
+	))
+	operations.Add(ctx, 1, attrs)
+	duration.Record(ctx, elapsed.Seconds(), attrs)
 	if phase == "commit" {
 		commitOutcome, _ := meter.Int64Counter("db_commit_outcomes_total")
 		commitOutcome.Add(ctx, 1, metric.WithAttributes(attribute.String("db.outcome", outcome)))
 	}
-	slog.InfoContext(ctx, o.Message,
+	slog.LogAttrs(ctx, slog.LevelInfo, o.Message,
 		slog.String("phase", phase),
 		slog.String("outcome", outcome),
 		slog.String("cause", cause),
