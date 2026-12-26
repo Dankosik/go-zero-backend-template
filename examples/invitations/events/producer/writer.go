@@ -6,17 +6,27 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/events/contract"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox/record"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/proc"
 )
 
-const AccessSQL = "SELECT " + enqueue.InsertAccess
-
-func New() (func(context.Context, pgx.Tx, string) error, error) {
+func Attach(extra *proc.Scope, pool *pgxpool.Pool) (func(context.Context, pgx.Tx, string) error, error) {
+	if pool == nil {
+		return nil, proc.ErrRegistration
+	}
 	client, err := enqueue.NewInserter()
 	if err != nil {
+		return nil, err
+	}
+	if err := extra.Require(func(ctx context.Context) error {
+		observer := postgres.Observer{Pool: pool, Message: "invitations postgres"}
+		return observer.CheckPredicate(ctx, "delivery", "SELECT "+enqueue.InsertAccess)
+	}); err != nil {
 		return nil, err
 	}
 	return func(ctx context.Context, tx pgx.Tx, invitation string) error {

@@ -246,7 +246,8 @@ func loadServerCert(files TLS) (*tls.Certificate, error) {
 	}
 	leaf, now := cert.Leaf, time.Now()
 	if leaf == nil || now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) ||
-		len(leaf.ExtKeyUsage) > 0 && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
+		(len(leaf.ExtKeyUsage) > 0 || len(leaf.UnknownExtKeyUsage) > 0) &&
+			!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
 		return nil, ErrTrust
 	}
 	return &cert, nil
@@ -271,10 +272,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		TLS:        r.TLS,
 		URL:        &url.URL{},
 		Body:       http.NoBody,
-		Header:     make(http.Header, 1),
 	}
 	if tp := r.Header.Get("Traceparent"); tp != "" {
-		obsReq.Header.Set("Traceparent", tp)
+		obsReq.Header = http.Header{"Traceparent": {tp}}
 	}
 	ctx := context.WithValue(r.Context(), requestKey{}, r)
 	s.otel.ServeHTTP(w, obsReq.WithContext(ctx))
@@ -380,7 +380,7 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, interrupted *e
 }
 
 func isExactProbe(r *http.Request, target string) bool {
-	return r.Method == http.MethodGet && r.URL.EscapedPath() == target
+	return r.Method == http.MethodGet && r.URL.Path == target && r.URL.EscapedPath() == target
 }
 
 func CloseUnread(w http.ResponseWriter, r *http.Request) {

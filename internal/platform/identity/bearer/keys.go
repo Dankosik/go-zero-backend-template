@@ -185,11 +185,19 @@ type parsedJWS struct {
 }
 
 func parseJWS(raw string, allowed []jose.SignatureAlgorithm) (parsedJWS, error) {
-	if !uniqueJWTFields(raw) {
+	head, _, ok := strings.Cut(raw, ".")
+	if !ok {
+		return parsedJWS{}, ErrInvalid
+	}
+	header, err := base64.RawURLEncoding.DecodeString(head)
+	if err != nil || !jsontext.Value(header).IsValid() {
 		return parsedJWS{}, ErrInvalid
 	}
 	jws, err := jose.ParseSignedCompact(raw, allowed)
 	if err != nil || len(jws.Signatures) != 1 || len(jws.Signatures[0].Signature) == 0 {
+		return parsedJWS{}, ErrInvalid
+	}
+	if !jsontext.Value(jws.UnsafePayloadWithoutVerification()).IsValid() {
 		return parsedJWS{}, ErrInvalid
 	}
 	hdr := jws.Signatures[0].Header
@@ -202,22 +210,4 @@ func parseJWS(raw string, allowed []jose.SignatureAlgorithm) (parsedJWS, error) 
 		}
 	}
 	return parsedJWS{signature: jws, header: hdr}, nil
-}
-
-func uniqueJWTFields(raw string) bool {
-	head, rest, ok := strings.Cut(raw, ".")
-	if !ok {
-		return false
-	}
-	payload, sig, ok := strings.Cut(rest, ".")
-	if !ok || sig == "" || strings.Contains(sig, ".") {
-		return false
-	}
-	for _, part := range [2]string{head, payload} {
-		b, err := base64.RawURLEncoding.DecodeString(part)
-		if err != nil || !jsontext.Value(b).IsValid() {
-			return false
-		}
-	}
-	return true
 }

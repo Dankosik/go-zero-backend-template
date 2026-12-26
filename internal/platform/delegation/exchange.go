@@ -360,6 +360,6 @@ func classifyExchangeStatus(status int, body []byte) (string, error) {
 }
 
 func recordExchange(ctx context.Context, outcome string) {
-	slog.InfoContext(ctx, "delegation exchange", slog.String("outcome", outcome))
+	slog.LogAttrs(ctx, slog.LevelInfo, "delegation exchange", slog.String("outcome", outcome))
 	trace.SpanFromContext(ctx).AddEvent("delegation exchange", trace.WithAttributes(attribute.String("outcome", outcome)))
 }

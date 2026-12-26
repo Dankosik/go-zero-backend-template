@@ -630,6 +630,13 @@ func ServiceOnlyInterceptor(allowedPeers, allowedMethods []string) (grpc.UnarySe
 func unaryServer(slots chan struct{}, timeout time.Duration, isDraining func() bool, allowedPeers []string) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
 		start := time.Now()
+		var busy bool
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			busy = true
+		}
 		defer func() {
 			if recover() != nil {
 				reply, err = nil, status.Error(codes.Internal, "internal error")
@@ -641,13 +648,6 @@ func unaryServer(slots chan struct{}, timeout time.Duration, isDraining func() b
 			)
 		}()
 
-		var busy bool
-		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
-		default:
-			busy = true
-		}
 		if isDraining != nil && isDraining() {
 			MarkUncommitted(ctx)
 			return nil, status.Error(codes.Unavailable, "shutting down")

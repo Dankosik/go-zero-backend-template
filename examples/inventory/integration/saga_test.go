@@ -157,7 +157,6 @@ type sagaEnv struct {
 
 	invStore    stock.Store
 	payInserter *river.Client[pgx.Tx]
-	onSettled   payworker.OnSettledTx
 
 	payRelayBin string
 	invSubBin   string
@@ -185,7 +184,7 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 	}); err != nil {
 		t.Fatalf("migrate inventory events: %v", err)
 	}
-	migrationOpts := payments.MigrationOptions()
+	migrationOpts := payments.EventsMigrations()
 	migrationOpts.Config = cluster.Config("payments_migrator")
 	if _, err := migrate.Run(ctx, migrationOpts); err != nil {
 		t.Fatalf("migrate payments events: %v", err)
@@ -277,10 +276,6 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	onSettled, err := outcome.NewOnSettledTx()
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	gw := newSagaGateway()
 	brk := broker.StartPayments(t)
@@ -318,7 +313,6 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 		payWorkerPool: payWorkerPool,
 		invStore:      invStore,
 		payInserter:   payInserter,
-		onSettled:     onSettled,
 		payRelayBin:   bins[0].out,
 		invSubBin:     bins[1].out,
 		tenant:        tenant,
@@ -330,13 +324,13 @@ func newSagaEnv(t *testing.T) *sagaEnv {
 func (e *sagaEnv) startPaymentsWorker(t *testing.T, parent context.Context) func() {
 	t.Helper()
 	runCtx, cancel := context.WithCancel(parent)
+	r, err := jobregistry.PaymentWorker(runCtx, e.payWorkerPool, 2, e.gw)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() {
-		r := jobregistry.PaymentWorker(2, &payworker.Worker{
-			Pool:        e.payWorkerPool,
-			Gateway:     e.gw,
-			OnSettledTx: e.onSettled,
-		})
 		done <- jobs.Run(runCtx, e.payWorkerPool, r)
 	}()
 	var once sync.Once

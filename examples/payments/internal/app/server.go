@@ -86,10 +86,8 @@ func Mount(c local.Config, service *svc.Service, actor svc.Actor) (*web.Server, 
 	}
 	mux := http.NewServeMux()
 	api.HandlerWithOptions(&demoServer{service: service, actor: actor, limit: c.MaxBytes}, api.StdHTTPServerOptions{
-		BaseRouter: mux,
-		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			web.Problem(w, http.StatusBadRequest)
-		},
+		BaseRouter:       mux,
+		ErrorHandlerFunc: web.BindingError,
 	})
 	return web.New(c.Server(), mux, web.WithNoStore(), web.WithReady(service.Ready))
 }

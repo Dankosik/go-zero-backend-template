@@ -184,7 +184,7 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 	planOut := strings.TrimSpace(runInDir(t, serviceDir, migrateBin, "--plan"))
 	if err := json.Unmarshal([]byte(planOut), &plan); err != nil ||
 		!slices.Equal(plan.Roles, []string{"app", "worker"}) ||
-		!plan.River || len(plan.Files) != 2 {
+		!plan.River || !slices.Equal(plan.Files, []string{"00001_river.sql", "00002_payment_review.sql", "00003_settlement_mode.sql", "00004_local.sql"}) {
 		t.Fatalf("unexpected standalone payments-migrate --plan output: %s (err=%v)", planOut, err)
 	}
 
@@ -211,7 +211,7 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 	payAdmin := connectAdmin(t, ctx, cluster.AdminDSN("payments"))
 
 	migCfg := cluster.Config("payments_migrator")
-	for _, want := range []string{"applied=2", "applied=0"} {
+	for _, want := range []string{"applied=4", "applied=0"} {
 		out, migErr := runCommandCleanPG(t, serviceDir, migrateBin,
 			"DATA_ADDRESS="+migCfg.Address,
 			"DATA_PASSWORD_FILE="+migCfg.PasswordFile,
@@ -314,6 +314,7 @@ MaxWorkers: 2
 
 	awaitSQLOrDone(t, ctx, payAdmin, workerProc.Done(), workerProc.Wait, 20*time.Second, 50*time.Millisecond, `SELECT p.status = 'succeeded'
 		AND p.payment_token IS NULL
+		AND NOT EXISTS (SELECT FROM app.river_job WHERE queue='publish')
 		AND EXISTS (SELECT 1 FROM app.payment_facts f WHERE f.payment_id = p.payment_id AND f.outcome = 'succeeded')
 		FROM app.payments p WHERE p.payment_id = $1`, accepted.PaymentID)
 

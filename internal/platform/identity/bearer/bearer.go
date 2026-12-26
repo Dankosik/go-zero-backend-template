@@ -8,11 +8,11 @@ import (
 	"net/http"
 	"strings"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
+	"example.com/backend/internal/platform/runtime/otelmetric"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -57,11 +57,15 @@ const (
 	AuthSourceTimeout     AuthSourceReason = "source_timeout"
 )
 
+var sourceErrors = otelmetric.Bind(bearerScopeName, func(meter metric.Meter) (metric.Int64Counter, error) {
+	return meter.Int64Counter("auth_source_errors_total")
+})
+
 func RecordAuthSourceError(ctx context.Context, reason AuthSourceReason) {
 	if reason != AuthSourceUnavailable && reason != AuthSourceTimeout {
 		return
 	}
-	counter, err := otel.GetMeterProvider().Meter(bearerScopeName).Int64Counter("auth_source_errors_total")
+	counter, err := sourceErrors()
 	if err != nil {
 		return
 	}
@@ -82,7 +86,7 @@ func Bearer(trust *Trust, profile Profile, scope string) (func(http.Handler) htt
 				return
 			}
 			ctx := r.Context()
-			slog.InfoContext(ctx, "bearer authentication", slog.String("outcome", auth.outcome))
+			slog.LogAttrs(ctx, slog.LevelInfo, "bearer authentication", slog.String("outcome", auth.outcome))
 			trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", auth.outcome)))
 			w.Header().Set("Cache-Control", "no-store")
 			if auth.status != http.StatusOK {

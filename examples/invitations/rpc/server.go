@@ -3,7 +3,6 @@ package invitationsrpc
 import (
 	"context"
 	"errors"
-	"log/slog"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -18,7 +17,6 @@ import (
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
@@ -43,11 +41,11 @@ func NewHandler(teamID string, inv svc.Invitations) (*Handler, error) {
 	return &Handler{teamID: teamID, inv: inv}, nil
 }
 
-func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv svc.Invitations) (*peer.Server, error) {
+func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, opened *svc.OpenedInvitations) (*peer.Server, error) {
 	if cfg.Server.TimeoutMillis <= svc.WriteReserve.Milliseconds() {
 		return nil, errors.New("TimeoutMillis must leave time for a write")
 	}
-	handler, err := NewHandler(cfg.TeamID, inv)
+	handler, err := NewHandler(cfg.TeamID, opened.Service())
 	if err != nil {
 		return nil, err
 	}
@@ -58,13 +56,13 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv
 	if err != nil {
 		return nil, err
 	}
-	if err := inv.CheckStartup(ctx); err != nil {
+	if err := opened.CheckStartup(ctx); err != nil {
 		return nil, err
 	}
 	return peer.NewTLSServer(cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
 		invitationsv1.RegisterInvitationsServiceServer(g, handler)
 	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
-		return (trust == nil || trust.Ready(ctx) == nil) && inv.Ready(ctx)
+		return (trust == nil || trust.Ready(ctx) == nil) && opened.Ready(ctx)
 	}))
 }
 
@@ -102,18 +100,10 @@ func (h *Handler) CreateInvitation(ctx context.Context, req *invitationsv1.Creat
 	if !strict.ValidUUID(key) || !strict.ValidBareEmail(email) {
 		return nil, status.Error(codes.InvalidArgument, "invalid_request")
 	}
-	opRef := actor.CreateInvitationScope(key).Ref()
-	ctx = correlation.WithOperationRef(ctx, opRef)
-	if !svc.CanInviteEmail(email) {
-		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(idempotency.OutcomeDenied)))
-		return nil, status.Error(codes.PermissionDenied, "forbidden")
-	}
-	created, outcome, err := h.inv.Create(ctx, actor, key, email)
+	created, _, err := h.inv.Create(ctx, actor, key, email)
 	if err != nil {
-		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", svc.OperationOutcome(err)))
 		return nil, rpcError(ctx, err)
 	}
-	slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(outcome)))
 	return &invitationsv1.CreateInvitationResponse{Id: new(created.ID)}, nil
 }
 

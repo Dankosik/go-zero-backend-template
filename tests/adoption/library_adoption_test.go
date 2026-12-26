@@ -5,6 +5,7 @@ package adoption_test
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"io/fs"
 	"net/http"
 	"os"
@@ -68,7 +69,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 	if wholeLibrary {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform"), os.DirFS(filepath.Join(root, "internal", "platform"))))
 	} else {
-		for _, pkg := range []string{"endpoint", "regfile", "runtime", "web"} {
+		for _, pkg := range []string{"endpoint", "httpapi", "regfile", "runtime", "web"} {
 			check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 		}
 	}
@@ -103,13 +104,13 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 
 	required := []adoptiontest.RequiredTest{
 		{Package: module + "/internal/platform/endpoint", Test: "TestTarget"},
-		{Package: module + "/internal/platform/regfile", Test: "TestReadAcceptsRegularFilesAndSymlinks"},
 		{Package: module + "/internal/platform/runtime", Test: "TestServerConfig"},
 		{Package: module + "/internal/platform/runtime", Test: "TestLoggerRedactsSecretsAndCorrelatesContext"},
 		{Package: module + "/internal/platform/runtime", Test: "TestLoadStrictnessPointersMapsAndSideEffectFree"},
 		{Package: module + "/internal/platform/runtime/correlation", Test: "TestParseTraceparentMatchesOTelExtractor"},
 		{Package: module + "/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
 		{Package: module + "/internal/platform/web", Test: "TestLocalServer"},
+		{Package: module + "/" + standaloneProductApp + "/cmd/standalone", Test: "TestLoadsCheckedInConfig"},
 		{Package: module + "/" + standaloneProductApp + "/internal/handler", Test: "TestHTTPOperation"},
 	}
 	if wholeLibrary {
@@ -125,6 +126,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/mail/worker", Test: "TestWorkerValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/outbox/record", Test: "TestPublicationMessage"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/postgres", Test: "TestCommitOutcome"},
+			adoptiontest.RequiredTest{Package: module + "/internal/platform/regfile", Test: "TestReadAcceptsRegularFilesAndSymlinks"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/redis", Test: "TestNewClientRejectsInvalidConfig"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/telemetry", Test: "TestConfigValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/worker", Test: "TestRunLifecycleAndDrainTimeoutLeakGuard"},
@@ -192,6 +194,7 @@ func assertStandaloneExecutedTests(t *testing.T, full, selected *adoptedStandalo
 
 	shared := func(rel string) bool {
 		return rel == "internal/platform/endpoint" ||
+			rel == "internal/platform/httpapi" ||
 			rel == "internal/platform/regfile" ||
 			rel == "internal/platform/runtime" ||
 			strings.HasPrefix(rel, "internal/platform/runtime/") ||
@@ -253,6 +256,7 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 		"internal/platform/peer",
 		"internal/platform/postgres",
 		"internal/platform/redis",
+		"internal/platform/regfile",
 		"internal/platform/telemetry",
 		"internal/platform/worker",
 	}
@@ -262,6 +266,9 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 		mods := adoptiontest.Paths(product.mods)
 		deps.Reject(t, forbiddenModules...)
 		mods.Reject(t, forbiddenModules...)
+		if !deps.Has(product.module + "/internal/platform/httpapi") {
+			t.Fatalf("%s Standalone does not use the product's HTTP runner", product.name)
+		}
 		for _, unused := range unusedPlatform {
 			p := product.module + "/" + unused
 			deps.Reject(t, p, p+"/")
@@ -282,10 +289,14 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 
 func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone) {
 	t.Helper()
-	missingCmd := exec.CommandContext(t.Context(), product.bin)
+	missingCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	missingCmd := exec.CommandContext(missingCtx, product.bin)
 	missingCmd.Dir = product.dir
 	missingCmd.Env = strippedStandaloneEnv(t)
-	if out, err := missingCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "standalone failed to start or close") {
+	out, err := missingCmd.CombinedOutput()
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if missingCtx.Err() != nil || !ok || exitErr.ExitCode() != 1 || !strings.Contains(string(out), "standalone failed to start or close") {
 		t.Fatalf("%s without -f got err=%v out=%q, want startup failure", product.name, err, out)
 	}
 
@@ -305,10 +316,10 @@ func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone) {
 	check(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	res := probe.Send(req, 8192)
-	var out struct {
+	var doubled struct {
 		Result int64 `json:"result"`
 	}
-	if res.Err != nil || res.Status != http.StatusOK || json.Unmarshal(res.Body, &out) != nil || out.Result != 10 {
+	if res.Err != nil || res.Status != http.StatusOK || json.Unmarshal(res.Body, &doubled) != nil || doubled.Result != 10 {
 		t.Fatalf("POST /v1/double = status=%d body=%s err=%v, want 200 result=10", res.Status, res.Body, res.Err)
 	}
 

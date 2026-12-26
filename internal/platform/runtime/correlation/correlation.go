@@ -55,13 +55,37 @@ func OperationRef(ctx context.Context) string {
 	return ref
 }
 
+type traceparentCarrier struct {
+	parent string
+}
+
+func (c *traceparentCarrier) Get(key string) string {
+	if key == "traceparent" {
+		return c.parent
+	}
+	return ""
+}
+
+func (c *traceparentCarrier) Set(key, value string) {
+	if key == "traceparent" {
+		c.parent = value
+	}
+}
+
+func (c *traceparentCarrier) Keys() []string {
+	if c.parent == "" {
+		return nil
+	}
+	return []string{"traceparent"}
+}
+
 func Traceparent(ctx context.Context) string {
 	if !trace.SpanContextFromContext(ctx).IsValid() {
 		return ""
 	}
-	carrier := propagation.MapCarrier{}
-	propagation.TraceContext{}.Inject(ctx, carrier)
-	return carrier["traceparent"]
+	var carrier traceparentCarrier
+	propagation.TraceContext{}.Inject(ctx, &carrier)
+	return carrier.parent
 }
 
 func ParseTraceparent(s string) trace.SpanContext {
@@ -69,7 +93,7 @@ func ParseTraceparent(s string) trace.SpanContext {
 		return trace.SpanContext{}
 	}
 	return trace.SpanContextFromContext(
-		(propagation.TraceContext{}).Extract(context.Background(), propagation.MapCarrier{"traceparent": s}),
+		(propagation.TraceContext{}).Extract(context.Background(), &traceparentCarrier{parent: s}),
 	)
 }
 

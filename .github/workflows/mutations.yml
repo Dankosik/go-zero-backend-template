@@ -1,0 +1,137 @@
+name: Mutation review
+on:
+  pull_request:
+    paths:
+      - internal/platform/**/*.go
+      - .github/workflows/mutations.yml
+      - .gremlins.yaml
+      - dev/mutate.sh
+      - dev/mutation-summary.jq
+      - justfile
+  merge_group:
+  schedule:
+    - cron: 43 2 * * *
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mutations-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  GOWORK: off
+  GOTOOLCHAIN: local
+  GOENV: off
+  GOTELEMETRY: off
+jobs:
+  review:
+    name: Advisory mutations (${{ matrix.scope }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.scope == 'diff' && 20 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["identity","web","other"]' || '["diff"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          version: 2026.12.9
+          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
+          cache: false
+          install_args: --locked go just jq github:go-gremlins/gremlins
+      - name: Restore Go modules
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'dev/tools/go.sum') }}
+          restore-keys: |
+            go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-restore
+          restore-keys: |
+            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore identity test maps
+        if: matrix.scope == 'identity' || matrix.scope == 'diff'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/maps
+          key: mutation-map-v1-identity-${{ hashFiles('mise.lock', '.gremlins.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            mutation-map-v1-identity-${{ hashFiles('mise.lock', '.gremlins.yaml') }}-
+      - name: Restore web test maps
+        if: matrix.scope == 'web' || matrix.scope == 'diff'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/maps
+          key: mutation-map-v1-web-${{ hashFiles('mise.lock', '.gremlins.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            mutation-map-v1-web-${{ hashFiles('mise.lock', '.gremlins.yaml') }}-
+      - name: Restore other test maps
+        if: matrix.scope == 'other' || matrix.scope == 'diff'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/maps
+          key: mutation-map-v1-other-${{ hashFiles('mise.lock', '.gremlins.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            mutation-map-v1-other-${{ hashFiles('mise.lock', '.gremlins.yaml') }}-
+      - name: Run mutation review
+        id: mutate
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          SCOPE: ${{ matrix.scope }}
+          MUTATION_REPORT_DIR: ${{ runner.temp }}/reports
+          GREMLINS_UNLEASH_TEST_MAP_DIR: ${{ runner.temp }}/maps
+        run: |-
+          mkdir -p "$MUTATION_REPORT_DIR"
+          case "$SCOPE" in
+            diff)
+              just mutate-diff "${BASE:?}"
+              if git diff --quiet "$BASE" HEAD -- internal/platform && ! git diff --quiet "$BASE" HEAD -- .github/workflows/mutations.yml .gremlins.yaml dev/mutate.sh dev/mutation-summary.jq justfile; then
+                just mutate-pkg internal/platform/idempotency
+              fi
+              ;;
+            identity|web) just mutate-pkg "internal/platform/$SCOPE" ;;
+            other)
+              targets=()
+              for dir in internal/platform/*/; do
+                case "$dir" in
+                  internal/platform/identity/|internal/platform/web/) continue ;;
+                esac
+                targets+=("$dir")
+              done
+              just mutate-pkg "${targets[@]}"
+              ;;
+          esac
+      - name: Summarize findings
+        if: always() && steps.mutate.outcome != 'skipped'
+        shell: bash
+        run: |-
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/reports/*/*.json)
+          if (( ${#reports[@]} )); then
+            jq -r -f dev/mutation-summary.jq "${reports[@]}" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No report produced. Check the selected scope and baseline in the run log." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload mutation reports
+        if: always() && steps.mutate.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutations-${{ matrix.scope }}
+          path: ${{ runner.temp }}/reports/*/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Save test maps from protected main
+        if: success() && github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/maps
+          key: mutation-map-v1-${{ matrix.scope }}-${{ hashFiles('mise.lock', '.gremlins.yaml') }}-${{ github.sha }}

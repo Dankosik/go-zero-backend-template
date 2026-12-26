@@ -158,7 +158,7 @@ func validOrigin(raw string) bool {
 }
 
 func record(ctx context.Context, action, outcome string) {
-	slog.InfoContext(ctx, "browser authentication", slog.String("action", action), slog.String("outcome", outcome))
+	slog.LogAttrs(ctx, slog.LevelInfo, "browser authentication", slog.String("action", action), slog.String("outcome", outcome))
 	trace.SpanFromContext(ctx).AddEvent("browser authentication", trace.WithAttributes(
 		attribute.String("action", action), attribute.String("outcome", outcome)))
 }

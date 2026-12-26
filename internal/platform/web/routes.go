@@ -11,6 +11,10 @@ type RoutePolicy struct {
 	Protect func(http.Handler) http.Handler
 }
 
+func BindingError(w http.ResponseWriter, _ *http.Request, _ error) {
+	Problem(w, http.StatusBadRequest)
+}
+
 func MustProtect(mux *http.ServeMux, policies map[string]RoutePolicy) func(pattern, operation string, scopes []string, next http.HandlerFunc) {
 	return func(pattern, operation string, scopes []string, next http.HandlerFunc) {
 		if operation == "" {

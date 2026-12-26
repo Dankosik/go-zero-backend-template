@@ -856,17 +856,36 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 }
 
 func TestForcedDrainReturnsBeforeBlockedHandler(t *testing.T) {
+	t.Run("business_operation", func(t *testing.T) { testBlockedDrain(t, false) })
+	t.Run("completion_log", func(t *testing.T) { testBlockedDrain(t, true) })
+}
+
+func testBlockedDrain(t *testing.T, blockLog bool) {
 	discardLogs(t)
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
 	entered, release, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	block := sync.OnceFunc(func() {
+		close(entered)
+		<-release
+		close(exited)
+	})
 	srv, err := NewServer(local.Config{
 		Profile: "local", ListenOn: addr, TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 1,
 	}, func(g *grpc.Server) {
 		g.RegisterService(&workServiceDesc, unaryHandler[healthpb.HealthCheckRequest, healthpb.HealthCheckResponse](func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
-			close(entered)
-			defer close(exited)
-			<-release
+			if blockLog {
+				slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{
+					ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+						if attr.Key == slog.MessageKey {
+							block()
+						}
+						return attr
+					},
+				})))
+			} else {
+				block()
+			}
 			return &healthpb.HealthCheckResponse{}, nil
 		}))
 	})

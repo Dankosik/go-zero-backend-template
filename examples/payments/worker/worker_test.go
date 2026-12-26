@@ -20,13 +20,13 @@ func TestStartupChecksPreserveCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	pool := postgrestest.ClosedPool(t)
-	for _, check := range []func(context.Context, *pgxpool.Pool) error{payworker.CheckAccess, payworker.CheckFactAccess} {
+	for _, check := range []func(context.Context, *pgxpool.Pool) error{payworker.CheckEventsMode, payworker.CheckAccess, payworker.CheckFactAccess} {
 		if err := check(ctx, pool); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled access check returned %v", err)
 		}
 	}
-	if err := payworker.CheckStartupAccess(t.Context(), nil, nil); !errors.Is(err, jobs.ErrRegistry) {
-		t.Fatalf("missing sink check returned %v", err)
+	if registry, err := payworker.EventsWorker(t.Context(), nil, 1, nil, nil); registry != nil || !errors.Is(err, jobs.ErrRegistry) {
+		t.Fatalf("missing publication returned registry=%v, err=%v", registry, err)
 	}
 }
 

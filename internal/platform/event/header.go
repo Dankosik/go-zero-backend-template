@@ -9,53 +9,93 @@ import (
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
-func attributes(header map[string][]string) (map[string]string, string, error) {
-	h := make(map[string]string, len(header))
-	var timeRaw string
+type headerValue struct {
+	text    string
+	present bool
+}
+
+type eventHeaders struct {
+	specVersion, id, source, eventType, subject, time headerValue
+	schema, dataContentType, revision, cause          headerValue
+	messageID, parent, contentType                    headerValue
+	timeRaw                                           string
+}
+
+func attributes(header map[string][]string) (eventHeaders, error) {
+	var h eventHeaders
+	var other map[string]bool
 	unsupported := false
 	for name, values := range header {
 		if name == "" || !printable(name) || strings.ContainsAny(name, " :") || len(values) != 1 || !printable(values[0]) {
-			return nil, "", ErrInvalid
+			return eventHeaders{}, ErrInvalid
 		}
 		key := strings.ToLower(name)
-		if _, exists := h[key]; exists {
-			return nil, "", ErrInvalid
-		}
+		var field *headerValue
 		value := values[0]
-		if key == "ce-time" {
-			timeRaw = value
-		}
 		switch key {
-		case "ce-specversion", "ce-id", "ce-source", "ce-type", "ce-subject", "ce-time", "ce-dataschema",
-			"ce-datacontenttype", "ce-entityrevision", "ce-causationid":
-			decoded, err := decodeAttribute(value)
-			if err != nil {
-				return nil, "", err
-			}
-			value = decoded
+		case "ce-specversion":
+			field = &h.specVersion
+		case "ce-id":
+			field = &h.id
+		case "ce-source":
+			field = &h.source
+		case "ce-type":
+			field = &h.eventType
+		case "ce-subject":
+			field = &h.subject
+		case "ce-time":
+			field = &h.time
+			h.timeRaw = value
+		case "ce-dataschema":
+			field = &h.schema
+		case "ce-datacontenttype":
+			field = &h.dataContentType
+		case "ce-entityrevision":
+			field = &h.revision
+		case "ce-causationid":
+			field = &h.cause
+		case "nats-msg-id":
+			field = &h.messageID
+		case "traceparent":
+			field = &h.parent
 		case "content-type":
+			field = &h.contentType
 			if !strict.EqualFoldASCII(value, contentType) {
 				unsupported = true
 			}
 		default:
+			if other[key] {
+				return eventHeaders{}, ErrInvalid
+			}
+			if other == nil {
+				other = make(map[string]bool)
+			}
+			other[key] = true
 			if strings.HasPrefix(key, "ce-") {
 				unsupported = true
 			}
+			continue
 		}
-		h[key] = value
+		if field.present {
+			return eventHeaders{}, ErrInvalid
+		}
+		if strings.HasPrefix(key, "ce-") {
+			decoded, err := decodeAttribute(value)
+			if err != nil {
+				return eventHeaders{}, err
+			}
+			value = decoded
+		}
+		*field = headerValue{text: value, present: true}
 	}
 	if unsupported {
-		return nil, "", ErrUnsupported
+		return eventHeaders{}, ErrUnsupported
 	}
-	for _, key := range []string{
-		"ce-specversion", "ce-id", "ce-source", "ce-type", "ce-subject", "ce-time",
-		"ce-dataschema", "ce-datacontenttype", "nats-msg-id",
-	} {
-		if h[key] == "" {
-			return nil, "", ErrInvalid
-		}
+	if h.specVersion.text == "" || h.id.text == "" || h.source.text == "" || h.eventType.text == "" ||
+		h.subject.text == "" || h.time.text == "" || h.schema.text == "" || h.dataContentType.text == "" || h.messageID.text == "" {
+		return eventHeaders{}, ErrInvalid
 	}
-	return h, timeRaw, nil
+	return h, nil
 }
 
 func printable(s string) bool {

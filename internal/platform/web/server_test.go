@@ -117,6 +117,16 @@ func get(h http.Handler, path string) *httptest.ResponseRecorder {
 	return w
 }
 
+func TestUninitializedServer(t *testing.T) {
+	var s web.Server
+	checkProblem(t, get(&s, "/"), http.StatusInternalServerError, "internal")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := s.Serve(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("Serve returned %v with context %v", err, ctx.Err())
+	}
+}
+
 func TestLocalServer(t *testing.T) {
 	c := config()
 	c.TimeoutMillis = 1000
@@ -360,6 +370,43 @@ func TestDeadlinePreservesServiceResponse(t *testing.T) {
 	}
 	checkProblem(t, upload("/unknown"), 500, "outcome_unknown")
 	checkProblem(t, upload("/none"), 500, "internal")
+}
+
+func TestEmptyWriteDoesNotInventContentType(t *testing.T) {
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /empty", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(nil) })
+		mux.HandleFunc("GET /text", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") })
+	})
+	srv := httptest.NewServer(serve)
+	defer srv.Close()
+	for path, want := range map[string]string{"/empty": "", "/text": "text/plain; charset=utf-8"} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+path, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got := resp.Header.Get("Content-Type"); resp.StatusCode != http.StatusOK || got != want {
+			t.Errorf("%s status=%d type=%q, want 200 %q", path, resp.StatusCode, got, want)
+		}
+	}
+}
+
+func TestCommittedResponseOwnsCompletionCode(t *testing.T) {
+	logs := captureLogs(t)
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /done", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			web.Problem(w, http.StatusInternalServerError)
+		})
+	})
+	if w := get(serve, "/done"); w.Code != http.StatusAccepted {
+		t.Fatalf("committed status changed to %d", w.Code)
+	}
+	checkCompletion(t, logs.Bytes(), "GET", "/done", http.StatusAccepted, "", false)
 }
 
 func TestEarlyHintsDoNotCommitFinalResponse(t *testing.T) {
@@ -957,8 +1004,15 @@ func TestAllowAndMethodNotAllowedContracts(t *testing.T) {
 		mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, r.PathValue("id"))
 		})
-		mux.HandleFunc("PATCH /items/{id}", func(w http.ResponseWriter, _ *http.Request) {
+		mux.HandleFunc("PATCH /items/{id}", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Allow", "GET")
+			if r.PathValue("id") == "custom" {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_, _ = io.WriteString(w, `{"reason":"locked"}`)
+				return
+			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			_, _ = io.WriteString(w, "handler rejection")
@@ -969,6 +1023,11 @@ func TestAllowAndMethodNotAllowedContracts(t *testing.T) {
 	serve.ServeHTTP(rejected, httptest.NewRequest(http.MethodDelete, "/items/42", http.NoBody))
 	checkProblem(t, rejected, 405, "method_not_allowed")
 	checkAllow(t, rejected.Header(), "GET", "HEAD", "PATCH")
+	custom := httptest.NewRecorder()
+	serve.ServeHTTP(custom, httptest.NewRequest(http.MethodPatch, "/items/custom", http.NoBody))
+	if custom.Code != http.StatusMethodNotAllowed || custom.Body.String() != `{"reason":"locked"}` {
+		t.Fatalf("custom rejection replaced: %d %q", custom.Code, custom.Body)
+	}
 	checkProblem(t, get(serve, "/items/42/extra"), 404, "not_found")
 	if w := get(serve, "/items/42"); w.Code != 200 || w.Body.String() != "42" {
 		t.Errorf("GET returned %d %q", w.Code, w.Body)
@@ -1480,10 +1539,11 @@ func TestResponseControllerFlush(t *testing.T) {
 		if !w.Flushed || w.Code != http.StatusOK {
 			t.Fatalf("Flushed=%v Code=%d, want true and 200", w.Flushed, w.Code)
 		}
-		if got := w.Header().Get("Traceparent"); got == "" {
+		headers := w.Result().Header
+		if got := headers.Get("Traceparent"); got == "" {
 			t.Fatal("Flush() before WriteHeader dropped Traceparent")
 		}
-		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+		if got := headers.Get("Cache-Control"); got != "no-store" {
 			t.Fatalf("Cache-Control = %q, want no-store", got)
 		}
 		checkCompletion(t, logs.Bytes(), http.MethodGet, "/implicit", http.StatusOK, "", false)

@@ -24,6 +24,7 @@ func TestErrorOutcome(t *testing.T) {
 		{errors.Join(errors.New("replay refused"), denied), "denied"},
 		{idempotency.ErrUnresolved, "unknown"},
 		{idempotency.ErrMismatch, "mismatch"},
+		{idempotency.ErrInProgress, "in_progress"},
 		{context.DeadlineExceeded, ""},
 	} {
 		if got := command.ErrorOutcome(tc.err, denied); got != tc.want {

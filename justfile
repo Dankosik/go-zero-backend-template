@@ -99,9 +99,9 @@ test:
 mutate-diff base="origin/main":
     bash dev/mutate.sh diff "$1"
 
-# Exercise a package directory and its subpackages.
-mutate-pkg directory:
-    bash dev/mutate.sh package "$1"
+# Exercise one or more package directories and their subpackages.
+mutate-pkg +directories:
+    bash dev/mutate.sh package "$@"
 
 # Replay one report ID. Add 'cross' to include dependent packages.
 mutate-one id scope="local":

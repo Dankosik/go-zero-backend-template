@@ -121,12 +121,33 @@ type deliveryRow struct {
 }
 
 func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mailenqueue.Args]) (*readyDelivery, error) {
+	if w.PrepareTx == nil {
+		var row deliveryRow
+		err := w.Pool.AcquireFunc(ctx, func(conn *pgxpool.Conn) error {
+			var err error
+			row, err = loadDelivery(ctx, conn, job.Args.DeliveryID, false)
+			return err
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, river.JobCancel(mail.ErrPermanent)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if row.canPrepare() {
+			return w.prepareRemote(ctx, job, row.attempt)
+		}
+		return nil, postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
+			return row.finishTx(ctx, tx, job)
+		})
+	}
 	var ready *readyDelivery
-	var pendingRPC *deliveryAttempt
 	var jobErr error
-	localMode := w.PrepareTx != nil
 	err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
-		row, err := loadDelivery(ctx, tx, job.Args.DeliveryID, localMode)
+		row, err := loadDelivery(ctx, tx, job.Args.DeliveryID, true)
 		if errors.Is(err, pgx.ErrNoRows) {
 			jobErr = river.JobCancel(mail.ErrPermanent)
 			return nil
@@ -134,16 +155,8 @@ func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mail
 		if err != nil {
 			return err
 		}
-		if row.status != "pending" {
-			_, err = river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
-			return err
-		}
-		if row.attempt.expiredAt(time.Now()) {
-			return cancelTx(ctx, tx, job, row.attempt.delivery.ID, expiredReason)
-		}
-		if !localMode {
-			pendingRPC = &row.attempt
-			return nil
+		if !row.canPrepare() {
+			return row.finishTx(ctx, tx, job)
 		}
 		prepCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.PrepareTimeout, defaultPrepareTimeout))
 		prep, prepErr := w.PrepareTx(prepCtx, tx, row.attempt.delivery)
@@ -163,11 +176,19 @@ func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mail
 	if err != nil {
 		return nil, err
 	}
-	if pendingRPC == nil {
-		return ready, jobErr
-	}
+	return ready, jobErr
+}
 
-	return w.prepareRemote(ctx, job, *pendingRPC)
+func (row deliveryRow) canPrepare() bool {
+	return row.status == "pending" && !row.attempt.expiredAt(time.Now())
+}
+
+func (row deliveryRow) finishTx(ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args]) error {
+	if row.status == "pending" {
+		return cancelTx(ctx, tx, job, row.attempt.delivery.ID, expiredReason)
+	}
+	_, err := river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
+	return err
 }
 
 func (w *Worker) prepareRemote(ctx context.Context, job *river.Job[mailenqueue.Args], attempt deliveryAttempt) (*readyDelivery, error) {
@@ -263,18 +284,23 @@ func sendRetry(err error) (reason.Error, time.Duration) {
 	return safeReason(err, mail.ErrRetryable), 0
 }
 
-func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliveryRow, error) {
-	query := `SELECT source_id, template_name, template_version,
+type rowQuerier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func loadDelivery(ctx context.Context, db rowQuerier, id string, lock bool) (deliveryRow, error) {
+	const read = `SELECT source_id, template_name, template_version,
 		send_by, status, statement_timestamp()
 		FROM app.mail_deliveries WHERE delivery_id = $1`
+	query := read
 	if lock {
-		query += ` FOR UPDATE`
+		query = read + ` FOR UPDATE`
 	}
 	delivery := Delivery{ID: id}
 	var status string
 	var sendBy, dbStatementStart time.Time
 	queryStart := time.Now()
-	err := tx.QueryRow(ctx, query, id).Scan(
+	err := db.QueryRow(ctx, query, id).Scan(
 		&delivery.SourceID, &delivery.TemplateName, &delivery.TemplateVersion,
 		&sendBy, &status, &dbStatementStart,
 	)

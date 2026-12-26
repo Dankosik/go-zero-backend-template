@@ -1,55 +1,10 @@
 package main
 
 import (
-	"context"
-	"errors"
-	"fmt"
-	"log/slog"
-	"net/http"
-	"os"
-	"os/signal"
-	"syscall"
-
-	"example.com/backend/examples/standalone/internal/config"
 	"example.com/backend/examples/standalone/internal/handler"
-	"example.com/backend/examples/standalone/internal/svc"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
+	"example.com/backend/internal/platform/httpapi"
 )
 
 func main() {
-	slog.SetDefault(local.NewLogger(os.Stdout))
-	file, err := local.ParseConfigFlag("standalone", "examples/standalone/etc/standalone.yaml", os.Args[1:])
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "standalone failed to start or close, check configuration and local ports")
-		os.Exit(1)
-	}
-	if err := run(file); err != nil {
-		if errors.Is(err, web.ErrListen) {
-			fmt.Fprintln(os.Stderr, "standalone listen_failed")
-		} else {
-			fmt.Fprintln(os.Stderr, "standalone failed to start or close, check configuration and local ports")
-		}
-		os.Exit(1)
-	}
-}
-
-func run(file string) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	var c config.Config
-	if err := local.Load(file, &c); err != nil {
-		return err
-	}
-
-	svcCtx := svc.NewServiceContext(c)
-
-	mux := http.NewServeMux()
-	handler.Mount(mux, svcCtx)
-	s, err := web.New(c.Server(), mux)
-	if err != nil {
-		return err
-	}
-	return s.Serve(ctx)
+	httpapi.Main("standalone", "examples/standalone/etc/standalone.yaml", handler.Mount)
 }

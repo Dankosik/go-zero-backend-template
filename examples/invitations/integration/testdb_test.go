@@ -26,14 +26,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations"
-	invevents "example.com/backend/examples/invitations/events"
-	invmail "example.com/backend/examples/invitations/events/mail"
-	invjobs "example.com/backend/examples/invitations/jobs"
+	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/jetstream"
-	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
+	"example.com/backend/internal/platform/proc"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -234,6 +232,11 @@ func startDB(t *testing.T) *testDB {
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "invitations", "app")
 	migrateInvitations(t, cluster, invitations.Migrations(), 2)
+	return openDB(t, cluster)
+}
+
+func openDB(t *testing.T, cluster *pgtest.Cluster) *testDB {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	admin, err := pgxpool.New(ctx, cluster.AdminDSN("invitations"))
@@ -245,38 +248,26 @@ func startDB(t *testing.T) *testDB {
 
 func provisionDelivery(t *testing.T, cluster *pgtest.Cluster, variant string) {
 	t.Helper()
-	cluster.Prepare(t, "invitations", "app,worker")
-	var extra migrate.Input
-	switch variant {
-	case "../jobs", "jobs":
-		extra = migrate.Input{FS: invjobs.MigrationsFS, VerifySQL: invjobs.VerifySQL}
-	case "../events", "events":
-		extra = migrate.Input{FS: invevents.MigrationsFS, VerifySQL: invevents.VerifySQL}
-	default:
-		t.Fatalf("unknown invitations delivery variant %q", variant)
-	}
-	_, err := migrate.Run(t.Context(), migrate.Options{
-		Owner:  "invitations",
-		Roles:  []string{"app", "worker"},
-		River:  jobsmigrate.Apply,
-		Base:   invitations.Migrations(),
-		Extra:  []migrate.Input{extra},
-		Config: cluster.Config("invitations_migrator"),
-	})
-	check(t, err)
+	cluster.Provision(t, variant, "invitations", "app,worker")
 }
 
 func provisionMailDB(t *testing.T, cluster *pgtest.Cluster) {
 	t.Helper()
-	cluster.Prepare(t, "mail", "worker")
-	_, err := migrate.Run(t.Context(), migrate.Options{
-		Owner:  "mail",
-		Roles:  []string{"worker"},
-		River:  jobsmigrate.Apply,
-		Base:   migrate.Input{FS: invmail.MigrationsFS, VerifySQL: invmail.VerifySQL},
-		Config: cluster.Config("mail_migrator"),
+	cluster.Provision(t, "../events/mail", "mail", "worker")
+}
+
+func openProducer(t *testing.T, pool *pgxpool.Pool, attach func(*proc.Scope, *pgxpool.Pool) (svc.EnqueueTx, error)) svc.EnqueueTx {
+	t.Helper()
+	var enqueue svc.EnqueueTx
+	resources, err := proc.Assemble(func(extra *proc.Scope) error {
+		var err error
+		enqueue, err = attach(extra, pool)
+		return err
 	})
+	t.Cleanup(resources.Close)
 	check(t, err)
+	check(t, resources.CheckAccess(t.Context()))
+	return enqueue
 }
 
 func createInvitationWithMail(t *testing.T, enqueueCtx context.Context, appPool *pgxpool.Pool, admin *pgx.Conn, enqueue func(context.Context, pgx.Tx, string) error, invID, recipient string) string {

@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"testing"
@@ -35,6 +36,7 @@ func TestAccessRejectsAmbiguousSignedFields(t *testing.T) {
 	for _, tt := range []struct {
 		header, claims string
 	}{
+		{`{"typ":"at+jwt","alg":"RS256"}`, string(c)},
 		{`{"typ":"JWT",` + header[1:], string(c)},
 		{header, `{"sub":"other",` + string(c[1:])},
 		{`{"jwk":{},` + header[1:], string(c)},
@@ -106,6 +108,38 @@ func TestAccessSupportsMultiAlgorithmAndThumbprintHeaders(t *testing.T) {
 				t.Fatalf("%s Access = (%+v, %v)", tc.name, got, err)
 			}
 		})
+	}
+}
+
+func TestSigningKeyAlgorithmMetadata(t *testing.T) {
+	t.Parallel()
+	iss := bearertest.NewIssuer(t)
+	profile := identity.Profile{ClientID: "web", Audience: "api"}
+	rsaKey := bearertest.NewRSAKey(t, "rsa")
+	edKey := bearertest.NewEdDSAKey(t, "ed")
+	for _, k := range []bearertest.Key{rsaKey, bearertest.NewECDSAKey(t, "ec"), edKey} {
+		pub := k.Public
+		pub.Algorithm = ""
+		iss.PublishKeys(pub)
+		token := k.Sign(t, "at+jwt", iss.Claims("at+jwt"))
+		if _, err := iss.Trust(t).Access(t.Context(), token, profile); err != nil {
+			t.Errorf("key %q without algorithm rejected: %v", pub.KeyID, err)
+		}
+	}
+	inconsistent := edKey.Public
+	inconsistent.Algorithm = "RS256"
+	iss.PublishKeys(inconsistent)
+	if err := iss.Trust(t).Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("mismatched key type and algorithm: %v", err)
+	}
+
+	pub := rsaKey.Public
+	pub.Algorithm = "RS512"
+	iss.PublishKeys(pub)
+	trust := iss.Trust(t, func(c *identity.Config) { c.AllowedAlgs = []string{"RS256", "RS512"} })
+	token := rsaKey.Sign(t, "at+jwt", iss.Claims("at+jwt"))
+	if _, err := trust.Access(t.Context(), token, profile); !errors.Is(err, identity.ErrInvalid) {
+		t.Errorf("conflicting key and token algorithms: %v", err)
 	}
 }
 
@@ -204,11 +238,15 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 		"future_iat":    func(c map[string]any) { c["iat"] = iss.Clock.Load() + 10 },
 		"future_nbf":    func(c map[string]any) { c["nbf"] = iss.Clock.Load() + 10 },
 		"null_nbf":      func(c map[string]any) { c["nbf"] = nil },
+		"overflow_nbf":  func(c map[string]any) { c["nbf"] = jsontext.Value("1e400") },
 		"wrong_client":  func(c map[string]any) { c["client_id"] = "other" },
 		"wrong_azp":     func(c map[string]any) { c["azp"] = "other" },
 		"invalid_sub":   func(c map[string]any) { c["sub"] = " " },
 		"blank_jti":     func(c map[string]any) { c["jti"] = " " },
 		"empty_sid":     func(c map[string]any) { c["sid"] = "" },
+		"null_sid":      func(c map[string]any) { c["sid"] = nil },
+		"null_azp":      func(c map[string]any) { c["azp"] = nil },
+		"null_scope":    func(c map[string]any) { c["scope"] = nil },
 		"blank_sid":     func(c map[string]any) { c["sid"] = " " },
 		"invalid_scope": func(c map[string]any) { c["scope"] = "read\twrite" },
 	} {

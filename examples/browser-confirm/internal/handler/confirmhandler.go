@@ -19,10 +19,8 @@ type server struct {
 
 func Mount(mux *http.ServeMux, service *svc.ServiceContext) {
 	api.HandlerWithOptions(&server{service: service}, api.StdHTTPServerOptions{
-		BaseRouter: mux,
-		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			web.Problem(w, http.StatusBadRequest)
-		},
+		BaseRouter:       mux,
+		ErrorHandlerFunc: web.BindingError,
 	})
 }
 

@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -24,11 +25,14 @@ import (
 
 	invapi "example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
 )
 
@@ -47,6 +51,7 @@ type invitationSite struct {
 	*testDB
 	issuer        *identitytest.Provider
 	team, account string
+	mail          bool
 }
 
 func (site *invitationSite) exec(t *testing.T, sql string, args ...any) {
@@ -58,8 +63,22 @@ func (site *invitationSite) exec(t *testing.T, sql string, args ...any) {
 
 func newSite(t *testing.T) *invitationSite {
 	t.Helper()
+	return seedSite(t, startDB(t))
+}
+
+func newMailSite(t *testing.T) *invitationSite {
+	t.Helper()
+	cluster := pgtest.Start(t)
+	provisionDelivery(t, cluster, "../jobs")
+	site := seedSite(t, openDB(t, cluster))
+	site.mail = true
+	return site
+}
+
+func seedSite(t *testing.T, db *testDB) *invitationSite {
+	t.Helper()
 	site := &invitationSite{
-		testDB: startDB(t),
+		testDB: db,
 		issuer: identitytest.New(t, "team-web", "team-api", "invitations.get invitations.create"),
 		team:   uuid.New().String(), account: uuid.New().String(),
 	}
@@ -67,6 +86,29 @@ func newSite(t *testing.T) *invitationSite {
 	site.exec(t, `INSERT INTO app.team_members (team_id,account_id,active,can_invite,can_read_invitations)
         VALUES ($1,$2,true,true,true)`, site.team, site.account)
 	return site
+}
+
+func openInvitations(t *testing.T, pool *pgxpool.Pool, mail bool, hook svc.EnqueueTx) *svc.OpenedInvitations {
+	t.Helper()
+	profile := svc.WithDelivery(func(extra *proc.Scope, pool *pgxpool.Pool) (svc.EnqueueTx, error) {
+		if !mail {
+			return hook, nil
+		}
+		enqueue, err := producer.Attach(extra, pool)
+		if err != nil || hook == nil {
+			return enqueue, err
+		}
+		return func(ctx context.Context, tx pgx.Tx, id string) error {
+			if err := enqueue(ctx, tx, id); err != nil {
+				return err
+			}
+			return hook(ctx, tx, id)
+		}, nil
+	})
+	opened, err := profile.Open(pool)
+	check(t, err)
+	t.Cleanup(opened.Close)
+	return opened
 }
 
 type replica struct {
@@ -87,17 +129,14 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 	}
 	t.Cleanup(trust.Close)
 	api := new(replica)
-	inv := svc.Invitations{
-		DB: pool,
-		AfterCreate: func(context.Context, pgx.Tx, string) error {
-			api.writes.Add(1)
-			if api.beforeCommit != nil {
-				return api.beforeCommit()
-			}
-			return nil
-		},
-	}
-	service, err := newServiceContext(4096, trust, identity.Profile{ClientID: "team-web", Audience: "team-api"}, team, inv)
+	opened := openInvitations(t, pool, site.mail, func(context.Context, pgx.Tx, string) error {
+		api.writes.Add(1)
+		if api.beforeCommit != nil {
+			return api.beforeCommit()
+		}
+		return nil
+	})
+	service, err := newServiceContext(4096, trust, identity.Profile{ClientID: "team-web", Audience: "team-api"}, team, opened.Service())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,11 +149,11 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 		}
 		return result, outcome, err
 	}
-	if err := inv.CheckStartup(t.Context()); err != nil {
+	if err := opened.CheckStartup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	ready := func(ctx context.Context) bool {
-		return trust.Ready(ctx) == nil && inv.Ready(ctx)
+		return trust.Ready(ctx) == nil && opened.Ready(ctx)
 	}
 	api.Server = mountInvitations(t, service, ready, &api.reads)
 	return api
@@ -149,6 +188,18 @@ func (site *invitationSite) count(t *testing.T, n int) {
 	if err != nil || records != n || receipts != n || matched != n {
 		t.Fatalf("got invitations=%d, receipts=%d, matching=%d, want %d each: %v", records, receipts, matched, n, err)
 	}
+	if site.mail {
+		var ok bool
+		check(t, site.Admin.QueryRow(t.Context(), `SELECT
+			(SELECT count(*) FROM app.mail_deliveries) = $1 AND (SELECT count(*) FROM app.river_job) = $1
+			AND count(DISTINCT i.id) = $1 FROM app.invitations i
+			JOIN app.mail_deliveries d ON d.source_id = i.id AND d.delivery_key = 'invitation:' || i.id::text
+			JOIN app.river_job j ON j.args->>'delivery_id' = d.delivery_id::text
+			WHERE j.kind='mail_send_v1' AND j.queue='mail'`, n).Scan(&ok))
+		if !ok {
+			t.Fatalf("expected one delivery and job per invitation for %d invitations", n)
+		}
+	}
 }
 
 func TestProtectedInvitation(t *testing.T) {
@@ -173,13 +224,16 @@ func TestProtectedInvitation(t *testing.T) {
 	if api.reads.Load() != 0 || api.attempts.Load() != 0 {
 		t.Fatal("read or started creation before action approval")
 	}
+	site.exec(t, "REVOKE SELECT ON app.request_receipt FROM invitations_app")
 	send(t, api.Server, site.post(t, api, `{"email":"guest@outside.test"}`), 403, "forbidden")
-	if api.reads.Load() == 0 || api.attempts.Load() != 0 {
-		t.Fatal("recipient denial must precede creation")
+	if api.reads.Load() == 0 || api.attempts.Load() != 1 || api.writes.Load() != 0 {
+		t.Fatal("recipient denial must reach the operation without starting a write")
 	}
+	send(t, api.Server, site.post(t, api, payload), 503, "dependency_unavailable")
+	site.exec(t, "GRANT SELECT ON app.request_receipt TO invitations_app")
 	site.count(t, 0)
 	id := create(t, api.Server, site.post(t, api, payload))
-	if api.attempts.Load() != 1 || api.writes.Load() != 1 {
+	if api.attempts.Load() != 3 || api.writes.Load() != 1 {
 		t.Fatal("expected one creation and follow-up")
 	}
 	site.count(t, 1)
@@ -200,7 +254,7 @@ func TestProtectedInvitation(t *testing.T) {
 	for _, body := range []string{payload, changed, "{"} {
 		send(t, api.Server, site.post(t, api, body), 403, "forbidden").hides(t, id)
 	}
-	if api.reads.Load() != before || api.attempts.Load() != 1 {
+	if api.reads.Load() != before || api.attempts.Load() != 3 {
 		t.Fatal("revocation did not stop access before reading the body")
 	}
 	checkRead(site.signed(t, get(), "admin"))
@@ -237,6 +291,7 @@ func TestProtectedInvitation(t *testing.T) {
 		{403, "forbidden"},
 		{403, "forbidden"},
 		{403, "forbidden"},
+		{503, "dependency_unavailable"},
 		{201, ""},
 		{200, ""},
 		{403, "forbidden"},
@@ -276,6 +331,33 @@ func TestProtectedInvitation(t *testing.T) {
 	}.Ref()
 	if dbOpRef != wantOpRef || !strings.Contains(signals, `"op_ref":"`+wantOpRef+`"`) || !strings.Contains(signals, `"phase":"membership"`) || !strings.Contains(signals, `"cause":"`+pgerrcode.InsufficientPrivilege+`"`) {
 		t.Fatalf("missing correlated op_ref %q (db=%q) or membership 42501 diagnostic", wantOpRef, dbOpRef)
+	}
+	requireInvitationOutcomes(t, signals, wantOpRef, "denied", "unavailable", "created", "denied", "denied", "replayed", "mismatch")
+	outcomes := map[string]int64{}
+	for _, p := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "idempotency_outcomes_total") {
+		outcome, _ := p.Attributes.Value("op_outcome")
+		outcomes[outcome.AsString()] += p.Value
+	}
+	if !maps.Equal(outcomes, map[string]int64{"denied": 3, "created": 1, "replayed": 1, "mismatch": 1}) {
+		t.Fatalf("idempotency outcomes for protected creation = %v", outcomes)
+	}
+}
+
+func requireInvitationOutcomes(t *testing.T, logs, ref string, want ...string) {
+	t.Helper()
+	var got []string
+	for line := range strings.Lines(logs) {
+		var event struct {
+			Msg     string `json:"msg"`
+			Ref     string `json:"op_ref"`
+			Outcome string `json:"op_outcome"`
+		}
+		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "create invitation" && ref != "" && event.Ref == ref {
+			got = append(got, event.Outcome)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("logged creation outcomes = %q, want %q", got, want)
 	}
 }
 
@@ -348,7 +430,7 @@ func pending(t *testing.T, api *replica, r *http.Request) func(int, string) repl
 func TestLostInvitationReply(t *testing.T) {
 	for _, phase := range []string{"Commit", "HTTP"} {
 		t.Run(phase, func(t *testing.T) {
-			site := newSite(t)
+			site := newMailSite(t)
 			gate := site.Cluster.Gate(t, "invitations_app")
 			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			defer stop()
@@ -428,6 +510,13 @@ func TestInvitationReadiness(t *testing.T) {
 	}
 	probe("/readyz", 200)
 	id := create(t, api.Server, site.post(t, api, payload))
+	site.issuer.Down(true)
+	site.issuer.Advance(time.Hour)
+	probe("/readyz", 503)
+	probe("/livez", 200)
+	site.issuer.Down(false)
+	site.issuer.Advance(time.Minute)
+	probe("/readyz", 200)
 	for _, priv := range []string{"SELECT (active)", "UPDATE (lock_anchor)"} {
 		site.exec(t, "REVOKE "+priv+" ON app.team_members FROM invitations_app")
 		if err := site.App.Ping(t.Context()); err != nil {
@@ -507,7 +596,7 @@ type holdWriter struct {
 }
 
 func (h *holdWriter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
-	if strings.HasPrefix(q.SQL, "begin") {
+	if fields := strings.Fields(q.SQL); len(fields) > 0 && strings.EqualFold(fields[0], "BEGIN") {
 		select {
 		case h.arrived <- struct{}{}:
 		case <-ctx.Done():
@@ -523,7 +612,7 @@ func (h *holdWriter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.Tra
 func (*holdWriter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 func TestInvitationWinner(t *testing.T) {
-	site := newSite(t)
+	site := newMailSite(t)
 	winner := site.mount(t, site.App, site.team)
 	for _, tc := range []struct {
 		name string
@@ -594,7 +683,14 @@ func TestInvitationScope(t *testing.T) {
 	team, account := uuid.New().String(), uuid.New().String()
 	a := site.mount(t, site.App, site.team)
 	b := site.mount(t, site.App, team)
-	original := create(t, a.Server, site.post(t, a, payload))
+	const scopeKey = `"30000000-0000-4000-8000-0000000000cd"`
+	attempt := func(api *replica, subject, value string) string {
+		t.Helper()
+		r := site.signed(t, post(t, api.Server, payload), subject)
+		r.Header.Set("Idempotency-Key", value)
+		return create(t, api.Server, r)
+	}
+	original := attempt(a, "admin", scopeKey)
 	send(t, b.Server, site.post(t, b, "{"), 403, "forbidden")
 	if b.reads.Load() != 0 || b.attempts.Load() != 0 {
 		t.Fatal("switched teams without membership")
@@ -608,10 +704,9 @@ func TestInvitationScope(t *testing.T) {
 		subject string
 	}{{a, "peer"}, {b, "admin"}} {
 		s := viewer.api.Server
-		signed := func(r *http.Request) *http.Request { return site.signed(t, r, viewer.subject) }
-		send(t, s, signed(request(t, s, "GET", collection+"/"+original, "")), 404, "not_found").hides(t, original)
-		id := create(t, s, signed(post(t, s, payload)))
-		if seen[id] || create(t, s, signed(post(t, s, payload))) != id {
+		send(t, s, site.signed(t, request(t, s, "GET", collection+"/"+original, ""), viewer.subject), 404, "not_found").hides(t, original)
+		id := attempt(viewer.api, viewer.subject, scopeKey)
+		if seen[id] || attempt(viewer.api, viewer.subject, strings.ToUpper(scopeKey)) != id {
 			t.Fatal("receipt crossed a scope or changed on replay")
 		}
 		seen[id] = true

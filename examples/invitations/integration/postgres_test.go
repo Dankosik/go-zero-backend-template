@@ -19,6 +19,7 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -161,7 +162,7 @@ func newInvitationsDBSuite(t *testing.T) *invitationsDBSuite {
 	}
 	t.Cleanup(db.Close)
 	inv := svc.Invitations{DB: db}
-	if !inv.Ready(t.Context()) {
+	if err := inv.CheckStoreAccess(t.Context()); err != nil {
 		t.Fatal("application login not ready")
 	}
 	return &invitationsDBSuite{
@@ -306,8 +307,23 @@ func TestInvitationsDatabase(t *testing.T) {
 	t.Run("beforeCommit", s.testBeforeCommit)
 	t.Run("reserves", s.testReserves)
 	t.Run("readOnly", s.testReadOnly)
+	t.Run("mailSourceDiagnostics", s.testMailSourceDiagnostics)
 	t.Run("phaseDurations", s.testPhaseDurations)
 	t.Run("ownership", s.testOwnership)
+}
+
+func (s *invitationsDBSuite) testMailSourceDiagnostics(t *testing.T) {
+	s.site.exec(t, "REVOKE SELECT (email) ON app.invitations FROM invitations_app")
+	before := s.logs.String()
+	err := s.inv.CheckMailSource(t.Context())
+	s.site.exec(t, "GRANT SELECT (email) ON app.invitations TO invitations_app")
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+		t.Fatalf("mail source access error = %v", err)
+	}
+	assertPoolDiagnostic(t, strings.TrimPrefix(s.logs.String(), before), "ready", "unavailable", "42501", 1, 0)
+	before = s.logs.String()
+	check(t, s.inv.CheckMailSource(t.Context()))
+	assertPoolDiagnostic(t, strings.TrimPrefix(s.logs.String(), before), "ready", "ok", "none", 1, 0)
 }
 
 func (s *invitationsDBSuite) testAcquire(t *testing.T) {
@@ -379,10 +395,10 @@ func (s *invitationsDBSuite) testReadOnly(t *testing.T) {
 		defer cancel()
 		_, _ = s.db.Exec(cleanCtx, "RESET default_transaction_read_only")
 	}()
-	if _, err := s.db.Exec(ctx, "SET default_transaction_read_only=on"); err != nil || s.inv.Ready(ctx) {
+	if _, err := s.db.Exec(ctx, "SET default_transaction_read_only=on"); err != nil || s.inv.CheckStoreAccess(ctx) == nil {
 		t.Fatal("read-only session admitted a writer")
 	}
-	if _, err := s.db.Exec(ctx, "RESET default_transaction_read_only"); err != nil || !s.inv.Ready(ctx) {
+	if _, err := s.db.Exec(ctx, "RESET default_transaction_read_only"); err != nil || s.inv.CheckStoreAccess(ctx) != nil {
 		t.Fatal("writer failed to recover")
 	}
 }
@@ -934,17 +950,20 @@ func (s *invitationsDBSuite) testAfterConnectTargetAndClosedPool(t *testing.T) {
 	check(t, err)
 	defer targetPool.Close()
 
-	_, _, targetErr := (svc.Invitations{DB: targetPool}).Create(ctx, member, uuid.New().String(), "target-fail@example.test")
-	if !errors.Is(targetErr, svc.ErrDependencyUnavailable) || svc.OperationOutcome(targetErr) != "unavailable" {
-		t.Fatalf("AfterConnect ErrTarget returned (%v, outcome=%q), want ErrDependencyUnavailable/unavailable", targetErr, svc.OperationOutcome(targetErr))
+	key := uuid.New().String()
+	_, _, targetErr := (svc.Invitations{DB: targetPool}).Create(ctx, member, key, "target-fail@example.test")
+	if !errors.Is(targetErr, svc.ErrDependencyUnavailable) {
+		t.Fatalf("AfterConnect ErrTarget returned %v, want ErrDependencyUnavailable", targetErr)
 	}
+	requireInvitationOutcomes(t, s.logs.String(), member.CreateInvitationScope(key).Ref(), "unavailable")
 
 	closedPool := s.newSingleSlot(t, s.site.Cluster.Config("invitations_app"), nil)
 	closedPool.Close()
-	_, _, closedErr := (svc.Invitations{DB: closedPool}).Create(ctx, member, uuid.New().String(), "closed-pool@example.test")
-	if !errors.Is(closedErr, svc.ErrDependencyUnavailable) || svc.OperationOutcome(closedErr) != "unavailable" {
-		t.Fatalf("closed pool Create returned (%v, outcome=%q), want ErrDependencyUnavailable/unavailable", closedErr, svc.OperationOutcome(closedErr))
+	_, _, closedErr := (svc.Invitations{DB: closedPool}).Create(ctx, member, key, "closed-pool@example.test")
+	if !errors.Is(closedErr, svc.ErrDependencyUnavailable) {
+		t.Fatalf("closed pool Create returned %v, want ErrDependencyUnavailable", closedErr)
 	}
+	requireInvitationOutcomes(t, s.logs.String(), member.CreateInvitationScope(key).Ref(), "unavailable", "unavailable")
 }
 
 func (s *invitationsDBSuite) testAcquireDiagnosticPanicReleasesSlot(t *testing.T) {

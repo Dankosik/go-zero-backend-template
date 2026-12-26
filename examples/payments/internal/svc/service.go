@@ -151,46 +151,54 @@ func (s *Service) Ready(ctx context.Context) bool {
 }
 
 func (s *Service) StartPayment(parent context.Context, actor Actor, key string, req StartRequest) (AcceptedPayment, idempotency.Outcome, error) {
-	if !actor.valid() {
-		return AcceptedPayment{}, "", ErrForbidden
-	}
-	if !strict.ValidUUID(key) {
-		return AcceptedPayment{}, "", ErrInvalid
-	}
-	if err := validateStartRequest(req); err != nil {
-		return AcceptedPayment{}, "", err
-	}
-	if s == nil || s.Pool == nil || s.Inserter == nil {
+	if s == nil {
 		return AcceptedPayment{}, "", ErrDependencyUnavailable
 	}
-	scope := actor.StartPaymentScope(key)
-	op, cancel := correlation.OperationContext(parent, writeTimeout)
-	defer cancel()
-	prepare := func(context.Context, pgx.Tx) (command.Candidate[AcceptedPayment], error) {
-		if req.OrderID == "" {
-			return command.Candidate[AcceptedPayment]{}, ErrInvalid
-		}
-		accepted := AcceptedPayment{
-			PaymentID:     uuid.NewV7().String(),
-			ReservationID: req.ReservationID,
-			OrderID:       req.OrderID,
-			Status:        api.AcceptedPaymentStatusPending,
-		}
-		candidateReceipt, err := marshalReceipt(req, accepted)
-		if err != nil {
-			return command.Candidate[AcceptedPayment]{}, ErrInvalid
-		}
-		return command.Candidate[AcceptedPayment]{
-			Value: accepted, Receipt: candidateReceipt,
-			Apply: func(ctx context.Context, tx pgx.Tx, accepted AcceptedPayment) error {
-				return s.startPaymentTx(ctx, tx, actor, accepted.PaymentID, req)
-			},
-		}, nil
-	}
-	return command.Run(op, s.db(), scope, ErrForbidden, prepare,
-		func(ctx context.Context, db idempotency.RowQuerier, saved idempotency.Receipt) (AcceptedPayment, error) {
+	return command.Run(parent, s.db(), command.Op[AcceptedPayment]{
+		Scope:       actor.StartPaymentScope(key),
+		Timeout:     writeTimeout,
+		Message:     "payment start",
+		Denied:      ErrForbidden,
+		TimedOut:    ErrDependencyTimeout,
+		Unavailable: ErrDependencyUnavailable,
+		CheckBeforeLookup: func() error {
+			if !actor.valid() {
+				return ErrForbidden
+			}
+			if !strict.ValidUUID(key) {
+				return ErrInvalid
+			}
+			if err := validateStartRequest(req); err != nil {
+				return err
+			}
+			if s.Pool == nil || s.Inserter == nil {
+				return ErrDependencyUnavailable
+			}
+			return nil
+		},
+		PrepareCandidateTx: func(context.Context, pgx.Tx) (AcceptedPayment, idempotency.Receipt, error) {
+			if req.OrderID == "" {
+				return AcceptedPayment{}, idempotency.Receipt{}, ErrInvalid
+			}
+			accepted := AcceptedPayment{
+				PaymentID:     uuid.NewV7().String(),
+				ReservationID: req.ReservationID,
+				OrderID:       req.OrderID,
+				Status:        api.AcceptedPaymentStatusPending,
+			}
+			candidateReceipt, err := marshalReceipt(req, accepted)
+			if err != nil {
+				return AcceptedPayment{}, idempotency.Receipt{}, ErrInvalid
+			}
+			return accepted, candidateReceipt, nil
+		},
+		ApplyWinnerTx: func(ctx context.Context, tx pgx.Tx, accepted AcceptedPayment) error {
+			return s.startPaymentTx(ctx, tx, actor, accepted.PaymentID, req)
+		},
+		Replay: func(ctx context.Context, db idempotency.RowQuerier, saved idempotency.Receipt) (AcceptedPayment, error) {
 			return s.replay(ctx, db, actor, saved, req)
-		})
+		},
+	})
 }
 
 func (s *Service) startPaymentTx(ctx context.Context, tx pgx.Tx, actor Actor, paymentID string, req StartRequest) error {

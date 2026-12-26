@@ -69,10 +69,20 @@ For an uncertain result, use the read-only mail backlog to correlate the deliver
 2. Stop further sends when permission is revoked or `send_by` expires. Each preparation checks current eligibility. A revocation after that check or a deadline after dispatch cannot recall an in-flight message. Escalate an unmet mandatory notice to its owner.
 3. If acceptance is uncertain, parameters changed or the deduplication window may have elapsed, escalate before authorizing any additional send. Preserve the original evidence. Never rotate the key, switch transports or extend the deadline to bypass a refusal.
 
+### Payments settlement mode
+
+The release owner chooses `local` for standalone settlement or `events` when settlement must also enqueue publication. Older databases have no declaration. Tables, grants and past jobs cannot establish the intended obligation. Confirm it with the owner before running the selected migrator, even for an empty database.
+
+1. Pause intake. Reconcile open payments against provider evidence, outstanding publications against broker acknowledgements and dependent reservations against their decisions. Drain workers and relays and disable restarts of old binaries. Earlier builds can claim work without checking the mode. Verify the backlog again after shutdown.
+2. For a first installation or upgrade, run the chosen profile. Its initial declaration becomes part of the migration history. Reusing the opposite profile fails the history check. To switch later, retain the original migration files and checksums in every subsequent release. Append a migration that checks the previous mode and changes it under release authority. Update the expected mode in the postconditions. Postpone the switch while any outstanding obligation or retained job needs a reader the new profile lacks.
+3. Rerun the release migrator, verify one matching declaration and read-only worker access, then start compatible workers and the relay for `events`. Check reconciliation and trace a payment through its fact and any required publication and reservation decision before reopening intake.
+
+Rollback requires a build that enforces the declared mode and understands every retained obligation. If none is available, keep processing stopped and repair forward. Never reconnect an unchecked binary or edit the migration ledger to force a profile change.
+
 ### Overdue payments
 
 Payments owns manual review. Use the read-only saga view to count uncertain or processing payments past their payment deadline and find the oldest delay. An overdue payment without a live settlement job gets one automatic status inquiry, even if queue history is missing. A scan takes one unlocked payment at a time. Size the scan cadence against the product backlog and provider limits.
 
 The worker marks the payment for review before contacting the provider. If the inquiry is interrupted or inconclusive, keep the reservation held. After provider recovery, an authorized Payments operator can enqueue a reconciliation job through River with the original payment ID. This job only requests status. Verify the terminal fact, any required publication and the dependent reservation decision separately. Escalate missing or conflicting evidence to the provider.
 
-The schedule starts on leader acquisition. For the first upgrade, drain all older payment workers and relays, install compatible binaries for every leader role, then start the settlement worker and relay. Once new jobs or review markers exist, keep compatible readers and repair forward without deleting obligations.
+The schedule starts on leader acquisition. Keep compatible readers for every leader role once new jobs or review markers exist.

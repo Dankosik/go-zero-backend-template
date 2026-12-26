@@ -1,110 +1,95 @@
 package app_test
 
 import (
-	"context"
 	"errors"
+	"net/http"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/internal/app"
+	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/internal/platform/bearerapi"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/telemetry"
 )
 
 func validConfig() app.Config {
-	c := app.Config{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 2000, ShutdownWaitMillis: 5000}
-	c.TeamID = "10000000-0000-4000-8000-000000000001"
-	c.Identity.TrustSource = identity.TrustSource{
-		Issuer: "https://127.0.0.1:9443/realms/test",
-		CAFile: "/config/issuer.crt",
-	}
+	c := app.Config{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 601, ShutdownWaitMillis: 5000, TeamID: "10000000-0000-4000-8000-000000000001"}
+	c.TLS.CertFile, c.TLS.KeyFile = "server.pem", "server.key"
+	c.Identity.TrustSource = identity.TrustSource{Issuer: "https://127.0.0.1:9443/realms/test", CAFile: "/config/issuer.crt"}
 	c.Identity.Profile = identity.Profile{ClientID: "team-web", Audience: "team-api"}
 	return c
 }
 
-func TestServerRequiresEnoughTimeToWrite(t *testing.T) {
-	c := validConfig()
-	c.TimeoutMillis = 600
-	if c.Validate() == nil {
-		t.Fatal("configuration cannot leave time for a write")
-	}
-	c.TimeoutMillis = 2000
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	c.ShutdownWaitMillis = 4000
-	if c.Validate() == nil {
-		t.Fatal("drain cannot cover HTTPS setup and cleanup")
-	}
+func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 	for name, mutate := range map[string]func(*app.Config){
+		"invalid_team":    func(c *app.Config) { c.TeamID = "bad" },
+		"no_write_time":   func(c *app.Config) { c.TimeoutMillis = 600 },
+		"short_drain":     func(c *app.Config) { c.TimeoutMillis, c.ShutdownWaitMillis = 2000, 4000 },
 		"empty_client_id": func(c *app.Config) { c.Identity.ClientID = "" },
 		"http_issuer":     func(c *app.Config) { c.Identity.Issuer = "http://127.0.0.1:9443/realms/test" },
+		"missing_tls":     func(c *app.Config) { c.TLS.KeyFile = "" },
+		"invalid_telemetry": func(c *app.Config) {
+			c.Telemetry = &telemetry.Config{Enabled: true, Endpoint: "https://collector.test:4318"}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			cfg := validConfig()
-			mutate(&cfg)
-			if err := cfg.Validate(); !errors.Is(err, identity.ErrConfig) {
-				t.Fatalf("Validate(%s) = %v, want identity.ErrConfig", name, err)
+			c := validConfig()
+			mutate(&c)
+			err := bearerapi.Run(t.Context(), app.Options(), c, app.Mount(svc.NoDelivery))
+			if !errors.Is(err, bearerapi.ErrConfig) {
+				t.Fatalf("invalid configuration reached PostgreSQL: %v", err)
+			}
+			_, cause := bearerapi.Failure(err)
+			switch name {
+			case "http_issuer", "empty_client_id":
+				if !errors.Is(err, identity.ErrConfig) || cause != identity.ErrConfig.Error() {
+					t.Fatalf("identity configuration error: %v, cause=%s", err, cause)
+				}
+			case "invalid_telemetry":
+				if !errors.Is(err, telemetry.ErrConfig) || cause != telemetry.ErrConfig.Error() {
+					t.Fatalf("telemetry configuration error: %v, cause=%s", err, cause)
+				}
 			}
 		})
 	}
-}
-
-func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	c := validConfig()
-	c.TimeoutMillis = 600
-	if err := app.Run(ctx, c, nil); !errors.Is(err, app.ErrConfig) {
-		t.Fatalf("600 ms leaves no time for a write, got %v", err)
+	if err := bearerapi.Run(t.Context(), app.Options(), validConfig(), app.Mount(nil)); !errors.Is(err, bearerapi.ErrConfig) {
+		t.Fatal("missing delivery profile did not prevent startup")
 	}
-	c.TimeoutMillis = 601
-	for _, delivery := range []*app.Delivery{
-		{AccessSQL: "SELECT true"},
-		{Enqueue: func(context.Context, pgx.Tx, string) error { return nil }},
-	} {
-		if err := app.Run(ctx, c, delivery); !errors.Is(err, app.ErrConfig) {
-			t.Fatal("incomplete delivery must stop startup before opening PostgreSQL")
-		}
-	}
-	badID := c
-	badID.TeamID = "invalid"
-	if err := app.Run(ctx, badID, nil); !errors.Is(err, app.ErrConfig) {
-		t.Errorf("invalid team reached PostgreSQL setup: %v", err)
-	}
-	badID = c
-	badID.Identity.Issuer = "http://127.0.0.1:9443/realms/test"
-	if err := app.Run(ctx, badID, nil); !errors.Is(err, app.ErrConfig) || !errors.Is(err, identity.ErrConfig) {
-		t.Fatalf("invalid identity config was not rejected before opening PostgreSQL: %v", err)
-	} else if _, cause := app.Failure(err); cause != identity.ErrConfig.Error() {
-		t.Errorf("identity failure reported as %s", cause)
-	}
-	if err := app.Run(ctx, c, nil); !errors.Is(err, postgres.ErrConfig) {
+	if err := bearerapi.Run(t.Context(), app.Options(), validConfig(), app.Mount(svc.NoDelivery)); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatalf("expected PostgreSQL configuration check after validating server settings, got %v", err)
 	}
-	c.Telemetry = &telemetry.Config{Enabled: true, Endpoint: "https://collector.test:4318"}
-	if err := app.Run(ctx, c, nil); !errors.Is(err, app.ErrConfig) {
-		t.Fatalf("invalid telemetry config was not rejected before opening PostgreSQL: %v", err)
-	}
 }
 
-func TestLoadConfigRejectsDuplicateFlag(t *testing.T) {
-	const cfgPath = "../../cmd/api/invitations.yaml"
-	if _, err := app.LoadConfig([]string{"-f", cfgPath}); err != nil {
-		t.Fatalf("LoadConfig valid yaml = %v", err)
+func TestRequiredDelivery(t *testing.T) {
+	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/invitations")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, args := range [][]string{
-		nil,
-		{"-f", ""},
-		{"-f", "   "},
-		{"-f", cfgPath, "-f", cfgPath},
-		{"-f", cfgPath, "extra"},
-	} {
-		if _, err := app.LoadConfig(args); !errors.Is(err, app.ErrConfig) {
-			t.Fatalf("LoadConfig(%v) = %v, want app.ErrConfig", args, err)
+	defer pool.Close()
+	mount := func(profile svc.Profile) error {
+		resources, err := proc.Assemble(func(extra *proc.Scope) error {
+			_, err := app.Mount(profile)(http.NewServeMux(), pool, validConfig(), extra)
+			return err
+		})
+		resources.Close()
+		return err
+	}
+	if err := mount(svc.NoDelivery); err != nil {
+		t.Fatal(err)
+	}
+	if err := mount(svc.WithDelivery(nil)); !errors.Is(err, proc.ErrRegistration) {
+		t.Fatalf("missing producer returned %v", err)
+	}
+	for _, failure := range []error{nil, errors.New("producer unavailable")} {
+		err := mount(svc.WithDelivery(func(*proc.Scope, *pgxpool.Pool) (svc.EnqueueTx, error) {
+			return nil, failure
+		}))
+		if err == nil || failure != nil && !errors.Is(err, failure) {
+			t.Fatalf("invalid producer returned %v", err)
 		}
 	}
 }

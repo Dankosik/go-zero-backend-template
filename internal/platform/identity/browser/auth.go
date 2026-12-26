@@ -87,10 +87,10 @@ func (s *Server) Handler(protected http.Handler) http.Handler {
 }
 
 func matchAuthRoute(r *http.Request, specs []authRoute, origin string) (spec authRoute, matched, valid bool) {
-	clean, escaped := path.Clean(r.URL.Path), r.URL.EscapedPath()
+	clean := path.Clean(r.URL.Path)
 	for _, spec := range specs {
 		if r.Method == spec.method && clean == spec.path {
-			ok := escaped == spec.path &&
+			ok := r.URL.EscapedPath() == spec.path &&
 				(!spec.returning || ("https://"+r.Host == origin && (r.URL.Scheme == "" || r.URL.Scheme == "https")))
 			return spec, true, ok
 		}

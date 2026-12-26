@@ -45,10 +45,10 @@ func (Config) GoString() string { return "smtp.Config{[redacted]}" }
 func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 type Client struct {
-	client  *gomail.Client
-	from    string
-	replyTo string
-	timeout time.Duration
+	client        *gomail.Client
+	from, replyTo *netmail.Address
+	domain        string
+	timeout       time.Duration
 }
 
 func (Client) String() string { return "[redacted]" }
@@ -75,7 +75,9 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Username != "" && !strict.CleanText(cfg.Username) {
 		return nil, ErrConfig
 	}
-	if !validSender(cfg.From) || (cfg.ReplyTo != "" && !validSender(cfg.ReplyTo)) {
+	from, domain := parseSender(cfg.From)
+	replyTo, _ := parseSender(cfg.ReplyTo)
+	if from == nil || (cfg.ReplyTo != "" && replyTo == nil) {
 		return nil, ErrConfig
 	}
 	timeout, ok := mail.ResolveSendTimeoutMillis(cfg.RequestTimeoutMillis)
@@ -119,8 +121,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	return &Client{
 		client:  mc,
-		from:    cfg.From,
-		replyTo: cfg.ReplyTo,
+		from:    from,
+		domain:  domain,
+		replyTo: replyTo,
 		timeout: timeout,
 	}, nil
 }
@@ -164,22 +167,23 @@ func (c *Client) buildMIME(msg mail.Message) (*gomail.Msg, string, error) {
 		!strict.ValidBareEmail(msg.To) || !strict.CleanText(msg.Subject) || msg.Subject == "" {
 		return nil, "", mail.ErrPermanent
 	}
-	from, domain := parseSender(cmp.Or(msg.From, c.from))
+	from, domain := c.from, c.domain
+	if msg.From != "" {
+		from, domain = parseSender(msg.From)
+	}
 	if from == nil {
 		return nil, "", mail.ErrPermanent
 	}
-	var replyTo *netmail.Address
-	if raw := cmp.Or(msg.ReplyTo, c.replyTo); raw != "" {
-		replyTo, _ = parseSender(raw)
+	replyTo := c.replyTo
+	if msg.ReplyTo != "" {
+		replyTo, _ = parseSender(msg.ReplyTo)
 		if replyTo == nil {
 			return nil, "", mail.ErrPermanent
 		}
 	}
 	m := gomail.NewMsg()
 	m.FromMailAddress(from)
-	if err := m.To(msg.To); err != nil {
-		return nil, "", err
-	}
+	m.ToMailAddress(&netmail.Address{Address: msg.To})
 	if replyTo != nil {
 		m.ReplyToMailAddress(replyTo)
 	}
@@ -209,11 +213,6 @@ func classifyError(ctx context.Context, err error) error {
 
 func validHost(host string) bool {
 	return host != "" && strict.CleanText(host) && !strings.ContainsAny(host, " /:\\")
-}
-
-func validSender(raw string) bool {
-	addr, _ := parseSender(raw)
-	return addr != nil
 }
 
 func parseSender(raw string) (*netmail.Address, string) {

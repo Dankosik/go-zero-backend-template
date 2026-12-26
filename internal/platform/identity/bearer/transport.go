@@ -10,9 +10,11 @@ import (
 
 func newTrustClient(cfg Config) (*http.Transport, http.Client) {
 	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{RootCAs: cfg.Roots.Clone(), MinVersion: tls.VersionTLS13},
-		Proxy:           nil,
-		IdleConnTimeout: 90 * time.Second,
+		TLSClientConfig:     &tls.Config{RootCAs: cfg.Roots.Clone(), MinVersion: tls.VersionTLS13},
+		Proxy:               nil,
+		MaxIdleConnsPerHost: 8,
+		MaxIdleConns:        16,
+		IdleConnTimeout:     90 * time.Second,
 	}
 	client := http.Client{
 		Transport:     transport,

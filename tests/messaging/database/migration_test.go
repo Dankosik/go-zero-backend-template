@@ -435,8 +435,16 @@ func TestLocalMailPrivilegesUpgrade(t *testing.T) {
 			assert(t, worker, "SELECT count(*)=1 AND bool_and(status='pending') FROM app.mail_deliveries")
 			migration(t, run(), "applied=0")
 			admin := connect(t, c.AdminDSN(owner))
-			sql(t, admin, "GRANT INSERT(send_by) ON app.mail_deliveries TO "+owner+"_worker")
-			migration(t, run(), "migration_postconditions")
+			for _, change := range []struct{ breakGrant, restore string }{
+				{"REVOKE USAGE ON SEQUENCE app.river_job_id_seq FROM " + owner + "_app", "GRANT USAGE ON SEQUENCE app.river_job_id_seq TO " + owner + "_app"},
+				{"REVOKE UPDATE(provider_message_id) ON app.mail_deliveries FROM " + owner + "_worker", "GRANT UPDATE(provider_message_id) ON app.mail_deliveries TO " + owner + "_worker"},
+				{"GRANT INSERT(send_by) ON app.mail_deliveries TO " + owner + "_worker", "REVOKE INSERT(send_by) ON app.mail_deliveries FROM " + owner + "_worker"},
+			} {
+				sql(t, admin, change.breakGrant)
+				migration(t, run(), "migration_postconditions")
+				sql(t, admin, change.restore)
+				migration(t, run(), "applied=0")
+			}
 		})
 	}
 }

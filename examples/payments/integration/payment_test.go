@@ -24,7 +24,6 @@ import (
 	"example.com/backend/examples/payments"
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/events/jobregistry"
-	"example.com/backend/examples/payments/events/outcome"
 	"example.com/backend/examples/payments/internal/api"
 	"example.com/backend/examples/payments/internal/app"
 	"example.com/backend/examples/payments/internal/svc"
@@ -80,7 +79,7 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "payments", "app,worker")
 
-	migrationOpts := payments.MigrationOptions()
+	migrationOpts := payments.EventsMigrations()
 	migrationOpts.Config = cluster.Config("payments_migrator")
 	_, err := migrate.Run(ctx, migrationOpts)
 	check(t, err)
@@ -224,11 +223,14 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		gwMu.Lock()
 		defer gwMu.Unlock()
 		switch req.PaymentToken {
-		case "tok_lost_reply_succeeded":
+		case "tok_lost_reply_succeeded", "tok_outbox_failure":
 			settledAtGW[req.PaymentID] = payworker.ChargeResult{
 				Status:           payworker.StatusSucceeded,
 				ProviderName:     "stubpay",
 				ProviderChargeID: "chg_lost_" + req.PaymentID[:8],
+			}
+			if req.PaymentToken == "tok_outbox_failure" {
+				return settledAtGW[req.PaymentID], nil
 			}
 			return payworker.ChargeResult{}, errors.New("connection reset after charge committed")
 		case "tok_lost_before_provider":
@@ -257,14 +259,9 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		return payworker.ChargeResult{}, false, nil
 	}
 
-	onSettled, err := outcome.NewOnSettledTx()
+	r, err := jobregistry.PaymentWorker(ctx, workerPool, 2, gw)
 	check(t, err)
 	done, runErr, stopWorker := startBackground(t, ctx, func(runCtx context.Context) error {
-		r := jobregistry.PaymentWorker(2, &payworker.Worker{
-			Pool:        workerPool,
-			Gateway:     gw,
-			OnSettledTx: onSettled,
-		})
 		return jobs.Run(runCtx, workerPool, r)
 	})
 
@@ -362,6 +359,36 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		})
 	}
 
+	t.Run("publication_failure_rolls_back_settlement", func(t *testing.T) {
+		ctx := t.Context()
+		_, err := admin.Exec(ctx, `ALTER TABLE app.river_job ADD CONSTRAINT refuse_publication
+			CHECK (kind <> 'publish_event_v1') NOT VALID`)
+		check(t, err)
+		status, body, _ := postPayment(t, baseURL, uuid.NewV7().String(), map[string]any{
+			"reservation_id": uuid.NewV7().String(), "order_id": uuid.NewV7().String(),
+			"amount_minor": 2500, "currency": "USD", "payment_token": "tok_outbox_failure",
+		})
+		if status != http.StatusAccepted {
+			t.Fatalf("acceptance before publication failure returned %d", status)
+		}
+		var payment api.AcceptedPayment
+		check(t, json.Unmarshal(body, &payment))
+		awaitSQLOrDone(t, ctx, reader, done, runErr, 15*time.Second, 25*time.Millisecond,
+			`SELECT status='uncertain' AND dispatch_count=1 AND payment_job_state='retryable'
+				AND outcome_event_id IS NULL AND fact_event_id IS NULL AND outbox_job_id IS NULL
+				FROM diagnostics.payments_saga WHERE payment_id=$1`, payment.PaymentID)
+		_, err = admin.Exec(ctx, "ALTER TABLE app.river_job DROP CONSTRAINT refuse_publication")
+		check(t, err)
+		_, err = admin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now()
+			WHERE kind='payment_settle_v1' AND args->>'payment_id'=$1`, payment.PaymentID)
+		check(t, err)
+		awaitSQLOrDone(t, ctx, reader, done, runErr, 15*time.Second, 25*time.Millisecond,
+			`SELECT status='succeeded' AND payment_job_state='completed' AND fact_event_id=outcome_event_id
+				AND outbox_job_id IS NOT NULL FROM diagnostics.payments_saga WHERE payment_id=$1`, payment.PaymentID)
+		if charges, statuses := gw.counts(payment.PaymentID); charges != 1 || statuses < 1 {
+			t.Fatalf("publication recovery called Charge=%d Status=%d", charges, statuses)
+		}
+	})
 	check(t, stopWorker())
 	t.Run("dispatch_deadline", func(t *testing.T) {
 		for _, tc := range []struct {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -140,6 +141,31 @@ func TestRetainedPublication(t *testing.T) {
 			mutate(&bad)
 			if _, err := bad.Message(); !errors.Is(err, outbox.ErrInvalid) {
 				t.Fatalf("invalid job returned %v", err)
+			}
+		})
+	}
+}
+
+func BenchmarkPublicationBinding(b *testing.B) {
+	binding := event.Binding{
+		Subject: "records.created.v1",
+		Source:  "urn:example:records",
+		Type:    "example.records.created.v1",
+		Schema:  "urn:example:records:created:v1",
+	}
+	const id = "019ff8c0-7248-795e-8260-53bec31e66a1"
+	for _, size := range []int{128, 4096, 65536} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			msg, err := binding.Encode(id, id, 1, time.Now().UTC(), make([]byte, size))
+			if err != nil {
+				b.Fatal(err)
+			}
+			pub, err := outbox.New("RECORDS", msg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for b.Loop() {
+				pub.Binding()
 			}
 		})
 	}

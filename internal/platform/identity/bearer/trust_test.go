@@ -558,6 +558,32 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	}
 }
 
+func TestClientPreservesRequestCancellation(t *testing.T) {
+	iss := bearertest.NewIssuer(t)
+	trust := iss.Trust(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	iss.SetCertsHandler(func(_ http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, iss.JWKSURL, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := trust.Client(2 * time.Second).Do(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("request cancellation: %v", err)
+	}
+	iss.PublishKeys(iss.Key.Public)
+	if err := trust.Ready(t.Context()); err != nil {
+		t.Fatalf("request cancellation affected trust: %v", err)
+	}
+}
+
 func TestShutdownAndTimeoutCancelProviderRequest(t *testing.T) {
 	for _, stop := range []bool{false, true} {
 		iss := bearertest.NewIssuer(t)

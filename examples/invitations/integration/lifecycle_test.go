@@ -24,9 +24,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/internal/app"
+	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/internal/platform/bearerapi"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/pgapi"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/tlsroots"
@@ -106,11 +109,17 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			t.Fatal("PostgreSQL or issuer connection survived startup failure")
 		}
 	}
-	t.Run("drainTimeout", func(t *testing.T) {
+	drain := func(t *testing.T, complete bool) {
+		t.Helper()
 		oteltest.IsolateGlobals(t)
 		trust, err := identity.OpenTrust(c.Identity.TrustSource)
 		check(t, err)
-		defer trust.Close()
+		var closed atomic.Int32
+		defer func() {
+			if closed.Load() == 0 {
+				trust.Close()
+			}
+		}()
 		check(t, trust.Ready(t.Context()))
 		cfg := c.Server
 		cfg.ListenOn = freeAddress(t)
@@ -119,7 +128,8 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 		var wg sync.WaitGroup
 		defer wg.Wait()
 		release := make(chan struct{})
-		defer close(release)
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		entered := make(chan struct{})
@@ -141,7 +151,13 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 					close(entered)
 					<-release
 				}))
-				return s, trust.Close, err
+				return s, func() {
+					closed.Add(1)
+					if p.Stat().AcquiredConns() != 0 {
+						t.Error("closing resources before handler finished")
+					}
+					trust.Close()
+				}, err
 			})
 		})
 		if got := probe.WaitReady(ctx, base, 200, 4096); got.Status != 200 {
@@ -154,8 +170,20 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			t.Fatal("request did not acquire a connection")
 		}
 		cancel()
+		if got := probe.Get(t.Context(), base+"/readyz", 4096); got.Status != 503 || closed.Load() != 0 {
+			t.Fatalf("drain readiness %d, resource closes %d", got.Status, closed.Load())
+		}
+		if complete {
+			unblock()
+		}
 		select {
 		case err := <-done:
+			if complete {
+				if err != nil || closed.Load() != 1 || trust.Ready(t.Context()) == nil {
+					t.Fatalf("graceful shutdown error %v, closes %d", err, closed.Load())
+				}
+				return
+			}
 			if !errors.Is(err, web.ErrDrainTimeout) || pool.Stat().AcquiredConns() != 1 {
 				t.Fatalf("expected drain timeout with active lease, got %v", err)
 			}
@@ -164,7 +192,9 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 		}
 		check(t, trust.Ready(t.Context()))
 		check(t, pool.Ping(t.Context()))
-	})
+	}
+	t.Run("drainTimeout", func(t *testing.T) { drain(t, false) })
+	t.Run("drainComplete", func(t *testing.T) { drain(t, true) })
 	for _, tc := range []struct {
 		name, key string
 		failure   error
@@ -179,7 +209,16 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			connected.Store(false)
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			err := app.Run(ctx, cfg, nil)
+			var released int
+			err := bearerapi.Run(ctx, app.Options(), cfg, func(mux *http.ServeMux, pool *pgxpool.Pool, config app.Config, extra *proc.Scope) (bearerapi.Checks, error) {
+				if err := extra.OnClose(func() { released++ }); err != nil {
+					return bearerapi.Checks{}, err
+				}
+				return app.Mount(svc.NoDelivery)(mux, pool, config, extra)
+			})
+			if released != 1 {
+				t.Fatalf("release count %d", released)
+			}
 			if !errors.Is(err, tc.failure) || !connected.Load() {
 				t.Fatalf("expected a session before %v, got %v", tc.failure, err)
 			}
@@ -202,9 +241,9 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			cfg.Postgres = gate.Config
 			startup, cancel := context.WithTimeout(t.Context(), tc.budget)
 			defer cancel()
-			err := app.Run(startup, cfg, nil)
+			err := bearerapi.Run(startup, app.Options(), cfg, app.Mount(svc.NoDelivery))
 			gate.Wait(t)
-			phase, cause := app.Failure(err)
+			phase, cause := bearerapi.Failure(err)
 			if phase != "startup" || cause != tc.cause || (startup.Err() != nil) != (tc.cause == "startup_timeout") {
 				t.Fatalf("got %s/%s with startup=%v, want %s", phase, cause, startup.Err(), tc.cause)
 			}
@@ -227,9 +266,9 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 				jwksHits.Store(0)
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 				defer cancel()
-				err := app.Run(ctx, cfg, nil)
+				err := bearerapi.Run(ctx, app.Options(), cfg, app.Mount(svc.NoDelivery))
 				if !errors.Is(err, identity.ErrConfig) || errors.Is(err, web.ErrTrust) {
-					t.Fatalf("app.Run(%s) = %v, want identity.ErrConfig", tc.name, err)
+					t.Fatalf("bearerapi.Run(%s) = %v, want identity.ErrConfig", tc.name, err)
 				}
 				assertClosed(t)
 				refuseStartup(t, bin, cfg, "identity_config", nil)
@@ -245,9 +284,9 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			defer provider.Down(false)
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			err := app.Run(ctx, c, nil)
+			err := bearerapi.Run(ctx, app.Options(), c, app.Mount(svc.NoDelivery))
 			if !errors.Is(err, web.ErrTrust) || errors.Is(err, identity.ErrConfig) {
-				t.Fatalf("app.Run(outage) = %v, want web.ErrTrust", err)
+				t.Fatalf("bearerapi.Run(outage) = %v, want web.ErrTrust", err)
 			}
 			assertClosed(t)
 			refuseStartup(t, bin, c, "trust_unavailable", nil)

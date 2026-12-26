@@ -3,25 +3,34 @@
 package integration_test
 
 import (
+	"encoding/json/v2"
 	"errors"
+	"log/slog"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 	"uuid"
 
 	"example.com/backend/examples/payments"
+	"example.com/backend/examples/payments/internal/app"
 	"example.com/backend/examples/payments/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 func TestPaymentReceipt(t *testing.T) {
 	ctx := t.Context()
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "payments", "app,worker")
-	opts := payments.MigrationOptions()
+	opts := payments.LocalMigrations()
 	opts.Config = cluster.Config("payments_migrator")
 	_, err := migrate.Run(ctx, opts)
 	check(t, err)
@@ -34,6 +43,10 @@ func TestPaymentReceipt(t *testing.T) {
 		ReservationID: uuid.New().String(), OrderID: uuid.New().String(),
 		AmountMinor: 1250, Currency: "USD", PaymentToken: "tok_private_canary",
 	}
+	var logs probe.SyncBuffer
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -75,11 +88,61 @@ func TestPaymentReceipt(t *testing.T) {
 		t.Fatal("expected one payment, its settlement job and one token-free receipt")
 	}
 
+	srv, err := app.Mount(local.Config{
+		Profile: "local", ListenOn: freePort(t), TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 16,
+	}, service, actor)
+	check(t, err)
+	api := httptest.NewServer(srv)
+	defer api.Close()
+	const replacement = "tok_replacement_canary"
+	payload := map[string]any{
+		"reservation_id": req.ReservationID, "order_id": req.OrderID,
+		"amount_minor": req.AmountMinor, "currency": req.Currency,
+		"payment_token": replacement, "pay_by_seconds": 30,
+	}
+	var deadline time.Time
+	check(t, admin.QueryRow(ctx, "SELECT pay_by FROM app.payments").Scan(&deadline))
+	status, body, location := postPayment(t, api.URL, key, payload)
+	var accepted svc.AcceptedPayment
+	check(t, json.Unmarshal(body, &accepted))
+	if status != http.StatusAccepted || location != "/v1/payments/"+a.result.PaymentID || accepted != a.result {
+		t.Fatalf("replayed payment = %d %q %+v", status, location, accepted)
+	}
+	check(t, admin.QueryRow(ctx, "SELECT payment_token=$1 AND pay_by=$2 FROM app.payments", req.PaymentToken, deadline).Scan(&safe))
+	if !safe {
+		t.Fatal("replay changed the payment token or dispatch deadline")
+	}
+	for _, tc := range []struct {
+		field  string
+		value  any
+		status int
+	}{
+		{"reservation_id", uuid.New().String(), 422},
+		{"order_id", uuid.New().String(), 422},
+		{"order_id", nil, 422},
+		{"amount_minor", 1251, 422},
+		{"currency", "EUR", 422},
+		{"payment_token", nil, 400},
+		{"payment_token", " ", 400},
+		{"pay_by_seconds", 86401, 400},
+	} {
+		modified := maps.Clone(payload)
+		if tc.value == nil {
+			delete(modified, tc.field)
+		} else {
+			modified[tc.field] = tc.value
+		}
+		if status, _, location := postPayment(t, api.URL, key, modified); status != tc.status || location != "" {
+			t.Fatalf("replay with %s=%v returned %d %q, want %d", tc.field, tc.value, status, location, tc.status)
+		}
+	}
+	delete(payload, "order_id")
+	if status, _, _ := postPayment(t, api.URL, uuid.New().String(), payload); status != http.StatusBadRequest {
+		t.Fatalf("new payment without order returned %d", status)
+	}
+
 	legacy := req
 	legacy.OrderID = ""
-	if _, _, err := service.StartPayment(ctx, actor, uuid.New().String(), legacy); !errors.Is(err, svc.ErrInvalid) {
-		t.Fatalf("new payment without order = %v", err)
-	}
 	_, err = admin.Exec(ctx, `UPDATE app.request_receipt SET response=response-'order_id', intent=intent-'order_id'`)
 	check(t, err)
 	got, outcome, err := service.StartPayment(ctx, actor, key, legacy)
@@ -100,10 +163,26 @@ func TestPaymentReceipt(t *testing.T) {
 	_, err = admin.Exec(ctx, `UPDATE app.payments SET principal_id=gen_random_uuid()`)
 	check(t, err)
 	refuse(svc.ErrForbidden)
-	_, err = admin.Exec(ctx, `UPDATE app.request_receipt SET intent='{}'`)
+	_, err = admin.Exec(ctx, "UPDATE app.request_receipt SET response_version=2")
+	check(t, err)
+	refuse(idempotency.ErrUnresolved)
+	_, err = admin.Exec(ctx, `UPDATE app.request_receipt SET response_version=1, intent='{}'`)
 	check(t, err)
 	refuse(svc.ErrForbidden)
 	_, err = admin.Exec(ctx, `UPDATE app.payments SET principal_id=$1`, actor.PrincipalID)
 	check(t, err)
 	refuse(idempotency.ErrUnresolved)
+	signals := logs.String()
+	for _, private := range []string{key, req.PaymentToken, replacement} {
+		if strings.Contains(signals, private) {
+			t.Fatal("payment logs contain a raw key or token")
+		}
+	}
+	if !strings.Contains(signals, `"op_ref":"`+actor.StartPaymentScope(key).Ref()+`"`) ||
+		strings.Count(signals, `"op_outcome":"created"`) != 1 ||
+		strings.Count(signals, `"op_outcome":"replayed_race"`) != 1 ||
+		strings.Count(signals, `"op_outcome":"replayed"`) != 2 ||
+		strings.Count(signals, `"op_outcome":"unknown"`) != 2 {
+		t.Fatal("expected correlated payment outcomes exactly once per creation, replay and corrupt receipt")
+	}
 }

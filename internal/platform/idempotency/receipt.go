@@ -10,9 +10,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+
+	"example.com/backend/internal/platform/runtime/otelmetric"
 )
 
 const (
@@ -33,18 +34,22 @@ const (
 	OutcomeAborted      Outcome = "aborted"
 )
 
+var outcomeCounter = otelmetric.Bind(scopeName, func(meter metric.Meter) (metric.Int64Counter, error) {
+	return meter.Int64Counter("idempotency_outcomes_total")
+})
+
 func RecordOutcome(ctx context.Context, operation string, outcome Outcome) {
 	if !validOperation(operation) || !validOutcome(outcome) {
 		return
 	}
-	counter, err := otel.GetMeterProvider().Meter(scopeName).Int64Counter("idempotency_outcomes_total")
+	counter, err := outcomeCounter()
 	if err != nil {
 		return
 	}
-	counter.Add(ctx, 1, metric.WithAttributes(
+	counter.Add(ctx, 1, metric.WithAttributeSet(attribute.NewSet(
 		attribute.String("operation", operation),
 		attribute.String("op_outcome", string(outcome)),
-	))
+	)))
 }
 
 func validOutcome(outcome Outcome) bool {

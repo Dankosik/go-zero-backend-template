@@ -4,7 +4,7 @@
 
 Use this guide and the nilshift platform packages to build a backend with a coding agent. Start with one user action and decide who can perform it, what must commit together, and what the caller can do after a lost reply. The examples verify these guarantees across the platform.
 
-**Start at Layer 2, drop to Layer 1 only when needed:** Use the platform's thin assembly chassis (process runners, idempotency orchestrators, outbox/inbox runners, migrator entrypoints) as the default path for standard APIs and workers so startup, shutdown, auth, telemetry, and retry safety cannot drift. Drop directly to independent Layer 1 bricks only when a service or endpoint genuinely diverges (for example, a stateless HTTP service without a database, domain-keyed uniqueness instead of separate receipts, or a custom transport flow).
+**Start at Layer 2.** Use the platform's process runners and workflow helpers for standard APIs, workers and migrators. Use individual Layer 1 bricks when the product needs different semantics, such as a reservation whose business key already enforces uniqueness or a transport with its own shutdown protocol.
 
 ## 1. Start from one shared platform copy per product
 
@@ -28,19 +28,29 @@ Start with what must survive a successful commit. A file importer that finishes 
 | Optional display cache | Valkey direct client for small, public, delay-tolerant reads outside authorization and write correctness |
 | Common external SaaS (email, payments) | Thin provider adapters over official SDKs or standard protocols with explicit delivery and reconciliation rules |
 
-**Choose one settlement mode per Payments database.** Standalone Payments records the outcome locally. When Inventory depends on the outcome, every settlement worker must also enqueue publication in the settlement transaction. Either worker can claim the first payment on a fresh database. Mixing the two can leave a paid reservation on hold even with a healthy relay.
+**Choose one settlement mode per Payments database.** Run the matching migrator and worker. The `local` profile records a payment fact. When Inventory depends on payment outcomes, choose `events` to commit the fact and publication job together and run the relay. Workers and relays check the database mode before starting River. Only the release owner can select the mode for an [existing database](operations/README.md#payments-settlement-mode).
 
-Exercise the selected binaries on a fresh database before release. For event delivery, follow a successful payment through to a confirmed reservation and replay the retained event. The reservation must stay confirmed with a single inbox receipt. During upgrades, deploy readers for every retained job kind to all potential River leaders before enabling new writers. Once publication jobs exist, keep compatible workers through rollback ([ADR 005](decisions/005-delivery-profile.md)).
+Exercise the selected binaries on a fresh database before release. For event delivery, follow a successful payment through to a confirmed reservation and replay the retained event. The reservation must stay confirmed with a single inbox receipt. Every potential River leader must recognize all retained job kinds and schedule payment reconciliation, including during rollback ([ADR 005](decisions/005-delivery-profile.md)).
 
 ## 3. Assemble each executable in four steps
 
 1. **Define wire contracts first:** Write OpenAPI schemas for external HTTP routes (for both frontend client generation and server bindings) and Protobuf schemas for inter-service RPCs and versioned events ([ADR 004](decisions/004-contracts.md)). Generate wire bindings with standard tooling and never hand-edit generated output.
-2. **Define storage and privileges:** Write service-local SQL schemas, expand-first migrations, and least-privilege role grants (`app`, `worker`, `migrate`) ([ADR 011](decisions/011-postgres.md)).
-3. **Wire the process entrypoint.** Validate strict exact-case YAML configuration, initialize redacted logging and derive a signal-cancellation context ([ADR 012](decisions/012-runtime.md)).
-   * A stateless local HTTP process can serve its multiplexer directly through the HTTP server brick without database or identity credentials.
-   * For a PostgreSQL API, let the shared runner manage the application pool, telemetry and HTTP lifecycle. During startup, check application access, mount routes and configure authentication and readiness. Hand back the trust cleanup function even if mounting fails.
+2. **Define storage and privileges.** For durable state, supply service-owned schemas, expand-first migrations and least-privilege grants ([ADR 011](decisions/011-postgres.md)). When the application queues mail, use the local mail migration profile to install River and verify both roles. The worker can complete deliveries. A subscriber that creates deliveries needs a different profile.
+3. **Choose a process runner.** The runner owns strict configuration loading, redacted diagnostics and signal handling ([ADR 012](decisions/012-runtime.md)).
+   * For loopback HTTP, supply the service name, default configuration path and route registration. Handlers receive the configured limits. No database or identity provider is required.
+   * For a Bearer API backed by PostgreSQL, supply the service settings and base scope, validate product settings and mount routes using the application pool. Supply a startup schema check and a storage access check that runs at startup and on every readiness probe. The runner owns identity trust. Register any additional access checks and cleanup actions during assembly.
    * For custom lifecycles, unwind partial startup in reverse order. After a successful drain, release clients and trust, flush telemetry and close storage pools last under a deadline. If handlers outlive the drain budget, exit with a failure while their dependencies remain available.
-4. **Keep business handlers strictly about business logic:** Inside each handler, check resource permissions, decode the body strictly after authentication, run atomic database transactions (never holding transactions open across remote calls), and map domain outcomes to uniform RFC 9457 problems or explicit unknown-outcome responses. Do not scatter manual telemetry, audit, or shutdown hooks through handlers—those belong to automatic middleware and platform bricks. Size explicit admission limits, worker concurrency, and connection pools from each service's bottleneck resource (database connection budget, external provider rate limits, per-operation peak memory, or CPU budget) rather than host CPU counts, and never put secrets or personal data into goroutine labels or panic payloads.
+4. **Connect each operation to its policy.** For a protected JSON command, register the generated route with the action's required scopes and authorization check. The policy admits the caller before parameter binding. The typed adapter uses that policy's caller, normalizes the bound operation key and strictly decodes the body within the route and server limits. Supply the product operation, the error mapping and the success writer. Only one path writes a response. For a bodyless operation, use the policy directly, validate the bound parameters and reject any body.
+
+Size admission limits, worker concurrency and connection pools against the service's bottleneck resource. Keep telemetry and shutdown hooks at the process boundary. Keep secrets and personal data out of diagnostics.
+
+### Recover a write by key
+
+Scope each key to the tenant, caller and operation. Check shared domain rules before receipt lookup. On a miss, recheck mutable permissions in the transaction and prepare the response and receipt without writing business data. The runner elects a single writer. Only that writer applies the change and queues any required work in the same transaction.
+
+Choose the obligation when assembling the executable. A local mail producer registers its delivery and queue access checks for startup and readiness. Supply the product's delivery identity, template and deadline. A new command must create a new delivery and job or roll back. For an independent subscriber, the producer records a publication job instead. The subscriber verifies duplicate events against its inbox before acknowledging them. Keep provider and broker calls outside the transaction and their credentials with the processes that use them.
+
+On replay, validate the saved response and check current access to the original object before comparing intent. The product decides which fields change the meaning of the request. If the commit or saved result is uncertain, reconcile under the original key ([ADR 004](decisions/004-contracts.md)).
 
 ### Optional TypeScript client
 

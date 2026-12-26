@@ -47,7 +47,7 @@ func TestPaymentsRelayLifecycleAndRecovery(t *testing.T) {
 	cluster.Prepare(t, "payments", "app,worker")
 	cluster.Prepare(t, "inventory", "app,worker")
 
-	migrationOpts := payments.MigrationOptions()
+	migrationOpts := payments.EventsMigrations()
 	migrationOpts.Config = cluster.Config("payments_migrator")
 	_, err := migrate.Run(ctx, migrationOpts)
 	check(t, err)

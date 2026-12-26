@@ -104,44 +104,44 @@ func Parse(m Message) (Identity, error) {
 	if !validSubject(m.Subject) {
 		return Identity{}, ErrInvalid
 	}
-	h, timeRaw, err := attributes(m.Header)
+	h, err := attributes(m.Header)
 	if err != nil {
 		return Identity{}, err
 	}
-	if h["ce-specversion"] != "1.0" || h["ce-datacontenttype"] != contentType {
+	if h.specVersion.text != "1.0" || h.dataContentType.text != contentType {
 		return Identity{}, ErrUnsupported
 	}
-	if !ValidID(h["ce-id"]) || h["ce-id"] != h["nats-msg-id"] {
+	if !ValidID(h.id.text) || h.id.text != h.messageID.text {
 		return Identity{}, ErrInvalid
 	}
-	if cause, ok := h["ce-causationid"]; ok && (!ValidID(cause) || cause == h["ce-id"]) {
+	if h.cause.present && (!ValidID(h.cause.text) || h.cause.text == h.id.text) {
 		return Identity{}, ErrInvalid
 	}
-	if !validReferences(h["ce-source"], h["ce-dataschema"]) {
+	if !validReferences(h.source.text, h.schema.text) {
 		return Identity{}, ErrInvalid
 	}
-	if _, err := parseTime(h["ce-time"]); err != nil {
+	if _, err := parseTime(h.time.text); err != nil {
 		return Identity{}, ErrInvalid
 	}
 	var revision int64
-	if v, ok := h["ce-entityrevision"]; ok {
+	if v := h.revision.text; h.revision.present {
 		revision, err = strconv.ParseInt(v, 10, 64)
 		if err != nil || revision <= 0 || strconv.FormatInt(revision, 10) != v {
 			return Identity{}, ErrInvalid
 		}
 	}
-	if v, ok := h["traceparent"]; ok && !correlation.ParseTraceparent(v).IsValid() {
+	if h.parent.present && !correlation.ParseTraceparent(h.parent.text).IsValid() {
 		return Identity{}, ErrInvalid
 	}
 	return Identity{
 		Subject:     m.Subject,
-		ID:          h["ce-id"],
-		CausationID: h["ce-causationid"],
-		Source:      h["ce-source"],
-		Type:        h["ce-type"],
-		Entity:      h["ce-subject"],
-		TimeRaw:     timeRaw,
-		Schema:      h["ce-dataschema"],
+		ID:          h.id.text,
+		CausationID: h.cause.text,
+		Source:      h.source.text,
+		Type:        h.eventType.text,
+		Entity:      h.subject.text,
+		TimeRaw:     h.timeRaw,
+		Schema:      h.schema.text,
 		Revision:    revision,
 		SHA256:      m.PayloadSHA256(),
 	}, nil

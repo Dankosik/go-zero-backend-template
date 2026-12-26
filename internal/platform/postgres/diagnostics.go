@@ -15,6 +15,8 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+
+	"example.com/backend/internal/platform/runtime/otelmetric"
 )
 
 const dbScopeName = "example.com/backend/internal/platform/postgres"
@@ -145,6 +147,12 @@ func (o Observer) Acquire(ctx context.Context, maxWait, slowThreshold time.Durat
 	return nil, o.Observe(ctx, "acquire", start, err)
 }
 
+func (o Observer) CheckPredicate(ctx context.Context, phase, query string) error {
+	start := time.Now()
+	err := CheckPredicate(ctx, o.Pool, query)
+	return o.Observe(ctx, phase, start, err)
+}
+
 func (o Observer) Observe(ctx context.Context, phase string, start time.Time, err error) error {
 	return o.observe(ctx, phase, time.Since(start), err)
 }
@@ -192,27 +200,37 @@ func (o Observer) classify(ctx context.Context, err error) Result {
 	return Result{Outcome: outcome, Cause: cause, Err: err}
 }
 
+type operationMetrics struct {
+	operations metric.Int64Counter
+	duration   metric.Float64Histogram
+	commits    metric.Int64Counter
+}
+
+var dbMetrics = otelmetric.Bind(dbScopeName, func(meter metric.Meter) (operationMetrics, error) {
+	operations, opsErr := meter.Int64Counter("db_operations_total")
+	duration, durationErr := meter.Float64Histogram("db_operation_duration_seconds",
+		metric.WithExplicitBucketBoundaries(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
+	commits, commitErr := meter.Int64Counter("db_commit_outcomes_total")
+	return operationMetrics{operations, duration, commits}, errors.Join(opsErr, durationErr, commitErr)
+})
+
 func (o Observer) emit(ctx context.Context, phase string, elapsed time.Duration, outcome, cause string) {
 	if o.Pool == nil || o.Message == "" {
 		return
 	}
 	stat := o.Pool.Stat()
-	meter := otel.GetMeterProvider().Meter(dbScopeName)
-	operations, _ := meter.Int64Counter("db_operations_total")
-	duration, _ := meter.Float64Histogram("db_operation_duration_seconds",
-		metric.WithExplicitBucketBoundaries(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
-	attrs := []attribute.KeyValue{
+	metrics, _ := dbMetrics()
+	attrs := metric.WithAttributeSet(attribute.NewSet(
 		attribute.String("db.phase", phase),
 		attribute.String("db.outcome", outcome),
 		attribute.String("db.cause", cause),
-	}
-	operations.Add(ctx, 1, metric.WithAttributes(attrs...))
-	duration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attrs...))
+	))
+	metrics.operations.Add(ctx, 1, attrs)
+	metrics.duration.Record(ctx, elapsed.Seconds(), attrs)
 	if phase == "commit" {
-		commitOutcome, _ := meter.Int64Counter("db_commit_outcomes_total")
-		commitOutcome.Add(ctx, 1, metric.WithAttributes(attribute.String("db.outcome", outcome)))
+		metrics.commits.Add(ctx, 1, metric.WithAttributes(attribute.String("db.outcome", outcome)))
 	}
-	slog.InfoContext(ctx, o.Message,
+	slog.LogAttrs(ctx, slog.LevelInfo, o.Message,
 		slog.String("phase", phase),
 		slog.String("outcome", outcome),
 		slog.String("cause", cause),

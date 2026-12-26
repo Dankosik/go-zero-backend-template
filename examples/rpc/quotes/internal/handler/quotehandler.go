@@ -24,10 +24,8 @@ func Mount(mux *http.ServeMux, svcCtx *svc.ServiceContext) {
 		quotes:   logic.QuoteLogic{LookupRate: rates.LookupRate},
 	}
 	api.HandlerWithOptions(s, api.StdHTTPServerOptions{
-		BaseRouter: mux,
-		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			web.Problem(w, http.StatusBadRequest)
-		},
+		BaseRouter:       mux,
+		ErrorHandlerFunc: web.BindingError,
 	})
 }
 

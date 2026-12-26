@@ -107,6 +107,17 @@ func (s authSuite) testLocalLogoutSurvivesUnavailableProviderAndStoreRecovery(t 
 	checkSession(t, peer, f.login(t, "device-b"))
 }
 
+func (s authSuite) testFailedReplacementPreservesSession(t *testing.T) {
+	f := s.setup(t)
+	old := f.login(t, "device-a")
+	location, binding := begin(t, f.api, old)
+	callback := f.idp.Authorize(t, location, "employee", "device-b")
+	f.exec(t, "ALTER TABLE identity_sessions ADD CHECK (sid <> 'device-b')")
+	expect(t, f.api, get(callback, old, binding), http.StatusServiceUnavailable)
+	checkSession(t, f.api, old)
+	f.count(t, "SELECT count(*) FROM identity_sessions", 1)
+}
+
 func (s authSuite) testLoginSucceedsAfterPriorSessionPrunedOrRevoked(t *testing.T) {
 	for _, cause := range []string{"expired-pruned", "already-logged-out", "backchannel-revoked", "other-client"} {
 		t.Run(cause, func(t *testing.T) {
