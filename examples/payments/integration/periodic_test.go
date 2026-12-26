@@ -66,6 +66,7 @@ func TestPeriodicMaintenanceAcrossPaymentLeaders(t *testing.T) {
 	_, err = db.Exec(ctx, "GRANT USAGE ON SEQUENCE app.river_job_id_seq TO payments_worker")
 	check(t, err)
 	stopRelay := start(relay, `SELECT EXISTS (SELECT FROM app.river_leader WHERE expires_at > now())
+		AND EXISTS (SELECT FROM app.river_job WHERE kind='payment_reconcile_v1' AND queue='payments' AND attempt=0)
 		AND EXISTS (SELECT FROM app.river_job WHERE kind='test_close_periods_v1' AND queue='payments' AND attempt=0)`)
 	var first int64
 	check(t, db.QueryRow(ctx, `SELECT min(id) FROM app.river_job WHERE kind='test_close_periods_v1'`).Scan(&first))

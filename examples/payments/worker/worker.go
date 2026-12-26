@@ -150,7 +150,6 @@ type paymentRow struct {
 	id, tenantID, reservationID, orderID, currency, token, status string
 	amountMinor                                                   int64
 	dispatchCount                                                 int64
-	expired                                                       bool
 	review                                                        bool
 }
 
@@ -191,16 +190,20 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 		}
 	}
 
-	if row.expired {
-		return w.settlePreSendDecline(ctx, job, row, "expired_before_dispatch")
-	}
-	if row.token == "" {
-		return w.settlePreSendDecline(ctx, job, row, "payment_token_missing")
-	}
-
 	// Durability barrier: mark uncertain BEFORE Charge so crashes or lost replies trigger Status inquiry on retry.
-	if claimed, err := w.markDispatching(ctx, row, job.ID); err != nil || !claimed {
+	decision, err := w.markDispatching(ctx, row, job.ID)
+	if err != nil {
 		return err
+	}
+	switch decision {
+	case dispatchExpired:
+		return w.settlePreSendDecline(ctx, job, row, "expired_before_dispatch")
+	case dispatchMissingToken:
+		return w.settlePreSendDecline(ctx, job, row, "payment_token_missing")
+	case dispatchClaimed:
+		// Only the winning claim permits Charge.
+	default:
+		return nil
 	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	res, chargeErr := w.Gateway.Charge(callCtx, ChargeRequest{
@@ -317,11 +320,11 @@ func (w *Worker) settleTx(ctx context.Context, job *river.Job[payenqueue.Args], 
 func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, bool, error) {
 	r := paymentRow{id: id}
 	err := w.Pool.QueryRow(ctx, `SELECT tenant_id::text, reservation_id::text, order_id::text,
-		amount_minor, currency, COALESCE(payment_token, ''), status, (now() > pay_by),
+		amount_minor, currency, COALESCE(payment_token, ''), status,
 		dispatch_count, last_error_code IS NOT DISTINCT FROM 'payment_review'
 		FROM app.payments WHERE payment_id = $1`, id).Scan(
 		&r.tenantID, &r.reservationID, &r.orderID, &r.amountMinor,
-		&r.currency, &r.token, &r.status, &r.expired, &r.dispatchCount, &r.review,
+		&r.currency, &r.token, &r.status, &r.dispatchCount, &r.review,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return paymentRow{}, false, nil
@@ -329,18 +332,46 @@ func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, bool, erro
 	return r, err == nil, err
 }
 
-func (w *Worker) markDispatching(ctx context.Context, row paymentRow, jobID int64) (bool, error) {
-	var claimed bool
+type dispatchDecision uint8
+
+const (
+	dispatchLost dispatchDecision = iota
+	dispatchExpired
+	dispatchMissingToken
+	dispatchClaimed
+)
+
+func (w *Worker) markDispatching(ctx context.Context, row paymentRow, jobID int64) (dispatchDecision, error) {
+	decision := dispatchLost
 	err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE app.payments
+		// Acquire the row before consulting the wall clock. Both provider inquiry
+		// and lock waits can cross pay_by. A stale claim cannot decline or charge.
+		tag, err := tx.Exec(ctx, `SELECT FROM app.payments
+			WHERE payment_id = $1 AND status = $2 AND dispatch_count = $3 AND `+automaticPaymentSQL+`
+			FOR UPDATE`, row.id, row.status, row.dispatchCount)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		if row.token == "" {
+			var expired bool
+			err := tx.QueryRow(ctx, "SELECT pay_by <= clock_timestamp() FROM app.payments WHERE payment_id = $1", row.id).Scan(&expired)
+			decision = dispatchMissingToken
+			if expired {
+				decision = dispatchExpired
+			}
+			return err
+		}
+		tag, err = tx.Exec(ctx, `UPDATE app.payments
 			SET status = 'uncertain', dispatch_count = dispatch_count + 1,
-				uncertain_since = COALESCE(uncertain_since, now()), river_job_id = $2
-			WHERE payment_id = $1 AND status = $3 AND dispatch_count = $4 AND `+automaticPaymentSQL,
-			row.id, jobID, row.status, row.dispatchCount)
-		claimed = tag.RowsAffected() == 1
+				uncertain_since = COALESCE(uncertain_since, clock_timestamp()), river_job_id = $2
+			WHERE payment_id = $1 AND pay_by > clock_timestamp()`, row.id, jobID)
+		decision = dispatchExpired
+		if tag.RowsAffected() == 1 {
+			decision = dispatchClaimed
+		}
 		return err
 	})
-	return claimed, err
+	return decision, err
 }
 
 func (w *Worker) markProcessing(ctx context.Context, id string, jobID int64, res ChargeResult, kind attemptKind) error {

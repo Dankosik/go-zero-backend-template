@@ -40,16 +40,17 @@ func TestPaymentsReconciliation(t *testing.T) {
 	sink, err := outcome.NewOnSettledTx()
 	check(t, err)
 
-	// Restore three uncertain payments without River history. Lock the oldest,
-	// leave the next for automatic inquiry, and race a normal retry on the third.
+	// Restore uncertain payments without River history. Lock the oldest,
+	// leave the next for automatic inquiry and race the remaining retries.
 	locked, overdue, active := uuid.NewV7().String(), uuid.NewV7().String(), uuid.NewV7().String()
-	for _, id := range []string{locked, overdue, active} {
+	expiring := uuid.NewV7().String()
+	for _, id := range []string{locked, overdue, active, expiring} {
 		_, err = db.Exec(ctx, `INSERT INTO app.payments
 			(payment_id, tenant_id, principal_id, reservation_id, order_id, amount_minor, currency,
 				payment_token, status, dispatch_count, uncertain_since, pay_by)
 			VALUES ($1, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 100,
 				'USD', 'tok_secret', 'uncertain', 1, now() - interval '1 hour',
-				CASE WHEN $1 = $2::uuid THEN now() + interval '1 hour' ELSE now() - interval '5 minutes' END)`, id, active)
+				CASE WHEN $1 IN ($2::uuid, $3::uuid) THEN now() + interval '1 hour' ELSE now() - interval '5 minutes' END)`, id, active, expiring)
 		check(t, err)
 	}
 	lock, err := connectAdmin(t, ctx, c.AdminDSN("payments")).Begin(ctx)
@@ -75,6 +76,7 @@ func TestPaymentsReconciliation(t *testing.T) {
 		return id
 	}
 	stale, release := make(chan struct{}), make(chan struct{})
+	clock := connectAdmin(t, ctx, c.AdminDSN("payments"))
 	gw := newStubGateway()
 	gw.chargeFn = func(payworker.ChargeRequest) (payworker.ChargeResult, error) {
 		t.Error("attempted a second charge")
@@ -82,6 +84,11 @@ func TestPaymentsReconciliation(t *testing.T) {
 	}
 	gw.statusFn = func(id string) (payworker.ChargeResult, bool, error) {
 		_, calls := gw.counts(id)
+		if id == expiring {
+			// The provider confirms absence only after the dispatch deadline.
+			_, err := clock.Exec(ctx, "UPDATE app.payments SET pay_by=clock_timestamp() WHERE payment_id=$1", id)
+			return payworker.ChargeResult{}, false, err
+		}
 		if id == active && calls == 1 {
 			close(stale)
 			select {
@@ -153,7 +160,16 @@ func TestPaymentsReconciliation(t *testing.T) {
 	waitJob(enqueueJob(payworker.ReconcileArgs{PaymentID: active}), "completed")
 	close(release)
 	waitJob(retry, "completed")
+	waitJob(enqueueJob(payenqueue.Args{PaymentID: expiring}), "completed")
 	check(t, stop())
+	var expired bool
+	check(t, db.QueryRow(ctx, `SELECT p.status='declined' AND p.decline_code='expired_before_dispatch'
+		AND p.dispatch_count=1 AND p.inquiry_count=1 AND f.evidence_source='pre_send_rejected'
+		FROM app.payments p JOIN app.payment_facts f ON f.event_id=p.outcome_event_id
+		WHERE p.payment_id=$1`, expiring).Scan(&expired))
+	if !expired {
+		t.Fatal("expected a pre-send decline without another dispatch after the deadline")
+	}
 	for _, id := range []string{overdue, active} {
 		var settled bool
 		check(t, reader.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(status='declined'
