@@ -129,19 +129,25 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 		TemplateVersion: 1,
 	}
 
-	t.Run("invalid_subject", func(t *testing.T) {
+	t.Run("invalid_message", func(t *testing.T) {
 		_, cfg, _ := newTestServer(t, func(http.ResponseWriter, *http.Request) {
-			t.Error("invalid subject reached provider")
+			t.Error("invalid message reached provider")
 		})
 		client, err := resend.New(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer client.CloseIdleConnections()
-		msg := sample
-		msg.Subject = "Hello\r\nBcc: other@example.test"
-		if _, err := client.Send(t.Context(), msg); !errors.Is(err, mail.ErrPermanent) {
-			t.Fatalf("invalid subject returned %v", err)
+		for name, invalidate := range map[string]func(*mail.Message){
+			"subject":   func(m *mail.Message) { m.Subject = "Hello\r\nBcc: other@example.test" },
+			"recipient": func(m *mail.Message) { m.To = "invalid" },
+			"delivery":  func(m *mail.Message) { m.DeliveryID = "" },
+		} {
+			msg := sample
+			invalidate(&msg)
+			if _, err := client.Send(t.Context(), msg); !errors.Is(err, mail.ErrPermanent) {
+				t.Errorf("invalid %s returned %v", name, err)
+			}
 		}
 	})
 

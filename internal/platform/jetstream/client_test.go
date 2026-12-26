@@ -217,12 +217,16 @@ func TestPublishOutcomes(t *testing.T) {
 
 	t.Run("unconfirmed_after_publish_timeout", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
 			c := &Client{JS: &stubJS{publishFn: func(ctx context.Context, _ *nats.Msg, _ ...js.PublishOpt) (*js.PubAck, error) {
 				<-ctx.Done()
 				return nil, ctx.Err()
 			}}}
 			if _, err := c.Publish(t.Context(), "SAMPLE", validMsg()); !errors.Is(err, ErrUnconfirmed) {
 				t.Fatalf("Publish returned %v, want ErrUnconfirmed", err)
+			}
+			if elapsed := time.Since(start); elapsed != 3*time.Second {
+				t.Fatalf("publish budget = %v, want 3s", elapsed)
 			}
 		})
 	})

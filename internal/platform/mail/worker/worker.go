@@ -247,11 +247,11 @@ func (w *Worker) handleSendError(ctx context.Context, job *river.Job[mailenqueue
 		return river.JobCancel(mail.ErrPermanent)
 	}
 	code, delay := sendRetry(sendErr)
-	if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, code) }); err != nil {
-		return err
-	}
 	if delay > 0 {
 		job.Args.RetryAt = time.Now().Add(delay)
+	}
+	if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, code) }); err != nil {
+		return err
 	}
 	return code
 }

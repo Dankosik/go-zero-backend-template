@@ -56,6 +56,7 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 		mutate func(*smtp.Config)
 	}{
 		{"empty_host", func(c *smtp.Config) { c.Host = "" }},
+		{"control_in_host", func(c *smtp.Config) { c.Host = "smtp\x00.test" }},
 		{"unix_socket_rejected", func(c *smtp.Config) { c.Host = "unix:///tmp/mail.sock" }},
 		{"port_out_of_range", func(c *smtp.Config) { c.Port = 70000 }},
 		{"username_without_password", func(c *smtp.Config) { c.PasswordFile = "" }},

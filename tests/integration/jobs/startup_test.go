@@ -393,6 +393,11 @@ func TestRiverStartupInterruptionAndCleanup(t *testing.T) {
 					}
 				}()
 				checkErr := jobs.CheckWorkerAccess(t.Context(), workerPool)
+				startup, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				if err := jobs.Run(startup, workerPool, newStartupRegistry()); !errors.Is(err, jobs.ErrAccess) {
+					t.Fatalf("Run(%s) = %v, want ErrAccess before worker startup", tc.name, err)
+				}
 				if tc.wantCode != "" {
 					if pgErr, ok := errors.AsType[*pgconn.PgError](checkErr); !ok || pgErr.Code != tc.wantCode {
 						t.Fatalf("CheckWorkerAccess(%s) = %v, want SQLSTATE %s", tc.name, checkErr, tc.wantCode)

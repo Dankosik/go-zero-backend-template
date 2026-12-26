@@ -13,6 +13,7 @@ func TestRunUsesDeclaredModule(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
 	t.Setenv("GOWORK", "off")
+	t.Setenv("CGO_ENABLED", "1")
 	t.Setenv("GOFLAGS", "-race")
 	write := func(name, content string) {
 		t.Helper()

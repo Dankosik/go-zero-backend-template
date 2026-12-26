@@ -31,6 +31,7 @@ import (
 	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/mail/smtp"
 	"example.com/backend/internal/platform/mail/smtp/smtptest"
+	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
@@ -209,6 +210,34 @@ func TestInvitationDispatch(t *testing.T) {
 	t.Run("renderFailureAndInvalidReply", s.testRenderFailureAndInvalidReply)
 	t.Run("prepareCallbackErrors", s.testPrepareCallbackErrors)
 	t.Run("nonFiniteSendBy", s.testNonFiniteSendBy)
+	t.Run("retryAfterSurvivesAttemptWriteFailure", s.testRetryAfterWriteFailure)
+}
+
+func (s *dispatchSuite) testRetryAfterWriteFailure(t *testing.T) {
+	ctx := t.Context()
+	id := s.createInvitation(t, uuid.New().String(), "limited@example.test")
+	var jobID int64
+	check(t, s.admin.QueryRow(ctx, "SELECT id FROM app.river_job WHERE args->>'delivery_id'=$1", id).Scan(&jobID))
+	job := &river.Job[mailenqueue.Args]{JobRow: &rivertype.JobRow{ID: jobID}, Args: mailenqueue.Args{DeliveryID: id}}
+	worker := mailworker.Worker{
+		Pool: s.pool, Sender: s.client,
+		Prepare: func(context.Context, mailworker.Delivery) (mailworker.Prepared, error) {
+			return mailworker.Ready("limited@example.test", mailtemplate.Rendered{Subject: "Welcome", Text: "Hello", HTML: "<p>Hello</p>"}), nil
+		},
+	}
+	s.mailSrv.queue(id, stubMailAction{status: 429, errorName: "rate_limit_exceeded", retryAfter: "60"})
+	lock, err := s.admin.Begin(ctx)
+	check(t, err)
+	defer func() { _ = postgres.Rollback(ctx, lock) }()
+	_, err = lock.Exec(ctx, "SELECT FROM app.mail_deliveries WHERE delivery_id=$1 FOR UPDATE", id)
+	check(t, err)
+	earliest := time.Now().Add(time.Minute)
+	err = worker.Work(ctx, job)
+	if err == nil || worker.NextRetry(job).Before(earliest) || s.mailSrv.callsFor(id) != 1 {
+		t.Fatalf("failed attempt write returned %v with next retry %v", err, worker.NextRetry(job))
+	}
+	check(t, lock.Rollback(ctx))
+	s.assertSQL(t, "SELECT status='pending' AND attempt_count=0 FROM app.mail_deliveries WHERE delivery_id=$1", id)
 }
 
 func (s *dispatchSuite) testSMTPDispatch(t *testing.T) {

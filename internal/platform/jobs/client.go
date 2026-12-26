@@ -81,12 +81,7 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool, query string) error {
 	return nil
 }
 
-func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if pool == nil {
-		return ErrAccess
-	}
-	var allowed bool
-	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.river_job', 'SELECT')
+const workerAccessSQL = `has_table_privilege('app.river_job', 'SELECT')
 		AND has_table_privilege('app.river_job', 'DELETE')
 		AND (SELECT bool_and(has_column_privilege('app.river_job', col, 'UPDATE'))
 			FROM unnest(ARRAY['state','attempt','attempted_at','attempted_by',
@@ -100,7 +95,14 @@ func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
 			FROM unnest(ARRAY['leader_id','elected_at','expires_at']) AS col)
 		AND has_column_privilege('app.river_leader', 'expires_at', 'UPDATE')
 		AND has_table_privilege('app.river_leader', 'DELETE')
-		AND has_function_privilege('app.river_job_state_in_bitmask(bit, app.river_job_state)', 'EXECUTE')`).Scan(&allowed)
+		AND has_function_privilege('app.river_job_state_in_bitmask(bit, app.river_job_state)', 'EXECUTE')`
+
+func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	if pool == nil {
+		return ErrAccess
+	}
+	var allowed bool
+	err := pool.QueryRow(ctx, "SELECT "+workerAccessSQL).Scan(&allowed)
 	if err != nil {
 		return err
 	}
@@ -164,10 +166,13 @@ func (r *Registry) checkDatabase(ctx context.Context, pool *pgxpool.Pool) error 
 	var unknown, allowed bool
 	if err := pool.QueryRow(ctx, `SELECT EXISTS (
 		SELECT FROM app.river_job WHERE kind <> ALL($1::text[])
-	), NOT $2::boolean OR (`+enqueue.InsertAccess+`)`,
+	), (`+workerAccessSQL+`) AND (NOT $2::boolean OR (`+enqueue.InsertAccess+`))`,
 		slices.Collect(maps.Keys(r.queueByKind)), len(r.periodic) > 0).Scan(&unknown, &allowed); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
+		}
+		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == pgerrcode.InsufficientPrivilege {
+			return ErrAccess
 		}
 		return errStartup
 	}
