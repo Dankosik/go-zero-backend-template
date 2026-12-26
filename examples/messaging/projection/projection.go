@@ -24,11 +24,11 @@ import (
 var (
 	amended = event.Binding{
 		Subject: "orders.amended.v1", Source: "urn:example:orders",
-		Type: "example.orders.amended.v1", Schema: "urn:example:orders:drafted:v1",
+		Type: "example.orders.amended.v1", Schema: drafted.Schema,
 	}
 	applied = event.Binding{
 		Subject: "projection.applied.v1", Source: "urn:example:projection",
-		Type: "example.projection.applied.v1", Schema: "urn:example:orders:drafted:v1",
+		Type: "example.projection.applied.v1", Schema: drafted.Schema,
 	}
 )
 
@@ -52,8 +52,7 @@ func decode(d inbox.Delivery) (event.Identity, *v1.OrderDrafted, error) {
 	if err != nil {
 		return event.Identity{}, nil, err
 	}
-	if id.Revision < 2 || id.CausationID != "" ||
-		id.Entity != p.GetDraftId() || drafted.Validate(p) != nil {
+	if id.Revision < 2 || id.CausationID != "" || drafted.ValidateSnapshot(id.Entity, p) != nil {
 		return event.Identity{}, nil, inbox.ErrInvalid
 	}
 	return id, p, nil
