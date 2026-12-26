@@ -17,7 +17,17 @@ const (
 	responseV1   = 1
 )
 
-func receipt(status int, input string, result any) (idempotency.Receipt, error) {
+type receiptFormat[T any] struct {
+	httpStatus      int
+	responseVersion int
+}
+
+var (
+	createReceipt = receiptFormat[api.Created]{httpStatus: http.StatusCreated, responseVersion: responseV1}
+	resendReceipt = receiptFormat[ResendAccepted]{httpStatus: http.StatusAccepted, responseVersion: responseV1}
+)
+
+func (format receiptFormat[T]) encode(input string, result T) (idempotency.Receipt, error) {
 	intent, err := json.Marshal(input)
 	if err != nil {
 		return idempotency.Receipt{}, err
@@ -28,22 +38,39 @@ func receipt(status int, input string, result any) (idempotency.Receipt, error) 
 	}
 	return idempotency.Receipt{
 		ComparisonVersion: comparisonV1, Intent: intent,
-		ResponseVersion: responseV1, HTTPStatus: status, Response: response,
+		ResponseVersion: format.responseVersion, HTTPStatus: format.httpStatus, Response: response,
 	}, nil
 }
 
+func (format receiptFormat[T]) decodeResponse(saved idempotency.Receipt) (T, error) {
+	var result T
+	if saved.ResponseVersion != format.responseVersion || saved.HTTPStatus != format.httpStatus ||
+		json.Unmarshal(saved.Response, &result, json.RejectUnknownMembers(true)) != nil {
+		var zero T
+		return zero, idempotency.ErrUnresolved
+	}
+	return result, nil
+}
+
+func decodeIntentV1(version int, intent jsontext.Value) (string, error) {
+	var original string
+	if version != comparisonV1 || json.Unmarshal(intent, &original) != nil {
+		return "", idempotency.ErrUnresolved
+	}
+	return original, nil
+}
+
 func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, email string) (api.Created, error) {
-	var created api.Created
-	if saved.ResponseVersion != responseV1 || saved.HTTPStatus != http.StatusCreated ||
-		json.Unmarshal(saved.Response, &created, json.RejectUnknownMembers(true)) != nil || !strict.ValidUUID(created.ID) {
+	created, err := createReceipt.decodeResponse(saved)
+	if err != nil || !strict.ValidUUID(created.ID) {
 		return api.Created{}, idempotency.ErrUnresolved
 	}
 	if err := authorizeReplay(ctx, db, actor, CreateInvitation, created.ID); err != nil {
 		return api.Created{}, err
 	}
-	_, err := saved.Match(func(version int, intent jsontext.Value) (bool, error) {
-		var original string
-		if version != comparisonV1 || json.Unmarshal(intent, &original) != nil || original == "" {
+	_, err = saved.Match(func(version int, intent jsontext.Value) (bool, error) {
+		original, err := decodeIntentV1(version, intent)
+		if err != nil || original == "" {
 			return false, idempotency.ErrUnresolved
 		}
 		return original == email, nil
@@ -62,7 +89,7 @@ func authorizeReplay(ctx context.Context, db idempotency.RowQuerier, actor Actor
 	if err != nil {
 		return sourceError(ctx, err)
 	}
-	if !rec.member.Allows(action) || !rec.member.CanReadInvitation(actor, rec.target) {
+	if !rec.member.allowsInvitationAction(action, actor, rec.target) {
 		return ErrReplayDenied
 	}
 	return nil

@@ -3,16 +3,16 @@ package svc
 import (
 	"context"
 	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
-	"net/http"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/internal/notice"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/idempotency/command"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
@@ -23,9 +23,7 @@ type ResendAccepted struct {
 
 func (inv Invitations) resend(parent context.Context, actor Actor, key, invitationID string) (ResendAccepted, idempotency.Outcome, error) {
 	return command.Run(parent, inv.db(), command.Op[ResendAccepted]{
-		Scope: idempotency.Scope{
-			TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(ResendInvitation), Key: key,
-		},
+		Scope:       actor.InvitationScope(ResendInvitation, key),
 		Timeout:     writeTimeout,
 		Message:     "resend invitation",
 		Denied:      ErrForbidden,
@@ -39,28 +37,26 @@ func (inv Invitations) resend(parent context.Context, actor Actor, key, invitati
 		},
 		PrepareCandidateTx: func(context.Context, pgx.Tx) (ResendAccepted, idempotency.Receipt, error) {
 			accepted := ResendAccepted{InvitationID: invitationID, RequestID: uuid.New().String()}
-			candidate, err := receipt(http.StatusAccepted, invitationID, accepted)
+			candidate, err := resendReceipt.encode(invitationID, accepted)
 			return accepted, candidate, err
 		},
 		ApplyWinnerTx: func(ctx context.Context, tx pgx.Tx, accepted ResendAccepted) error {
-			if err := reserveResend(ctx, tx, actor, invitationID); err != nil {
+			if err := authorizeAndClaimResendSlot(ctx, tx, actor, accepted.InvitationID); err != nil {
 				return err
 			}
-			return inv.enqueueMailTx(ctx, tx, notice.Resend(invitationID, accepted.RequestID))
+			return inv.enqueueMailTx(ctx, tx, notice.Resend(accepted.InvitationID, accepted.RequestID))
 		},
 		Replay: func(ctx context.Context, db idempotency.RowQuerier, saved idempotency.Receipt) (ResendAccepted, error) {
-			var accepted ResendAccepted
-			if saved.ResponseVersion != responseV1 || saved.HTTPStatus != http.StatusAccepted ||
-				json.Unmarshal(saved.Response, &accepted, json.RejectUnknownMembers(true)) != nil ||
-				!strict.ValidUUID(accepted.InvitationID) || !strict.ValidUUID(accepted.RequestID) {
+			accepted, err := resendReceipt.decodeResponse(saved)
+			if err != nil || !strict.ValidUUID(accepted.InvitationID) || !strict.ValidUUID(accepted.RequestID) {
 				return ResendAccepted{}, idempotency.ErrUnresolved
 			}
 			if err := authorizeReplay(ctx, db, actor, ResendInvitation, accepted.InvitationID); err != nil {
 				return ResendAccepted{}, err
 			}
-			_, err := saved.Match(func(version int, intent jsontext.Value) (bool, error) {
-				var original string
-				if version != comparisonV1 || json.Unmarshal(intent, &original) != nil || original != accepted.InvitationID {
+			_, err = saved.Match(func(version int, intent jsontext.Value) (bool, error) {
+				original, err := decodeIntentV1(version, intent)
+				if err != nil || original != accepted.InvitationID {
 					return false, idempotency.ErrUnresolved
 				}
 				return original == invitationID, nil
@@ -70,7 +66,15 @@ func (inv Invitations) resend(parent context.Context, actor Actor, key, invitati
 	})
 }
 
-func reserveResend(ctx context.Context, tx pgx.Tx, actor Actor, id string) error {
+func CheckResendAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	observer := postgres.Observer{Pool: pool, Message: "invitation resend"}
+	return observer.CheckPredicate(ctx, "delivery", `SELECT has_table_privilege('app.invitation_resend_source', 'SELECT')
+			AND has_table_privilege('app.invitation_resends', 'SELECT')
+			AND has_table_privilege('app.invitation_resends', 'INSERT')
+			AND has_column_privilege('app.invitation_resends', 'requested_at', 'UPDATE')`)
+}
+
+func authorizeAndClaimResendSlot(ctx context.Context, tx pgx.Tx, actor Actor, id string) error {
 	var target InvitationAccess
 	var member Membership
 	err := tx.QueryRow(ctx, `SELECT i.team_id, i.created_by, i.access_revoked,
@@ -85,7 +89,7 @@ func reserveResend(ctx context.Context, tx pgx.Tx, actor Actor, id string) error
 	if err != nil {
 		return sourceError(ctx, err)
 	}
-	if !member.Allows(ResendInvitation) || !member.CanReadInvitation(actor, target) {
+	if !member.allowsInvitationAction(ResendInvitation, actor, target) {
 		return ErrForbidden
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO app.invitation_resends (invitation_id) VALUES ($1)

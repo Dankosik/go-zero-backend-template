@@ -85,6 +85,9 @@ func TestInvitationResend(t *testing.T) {
 		}
 	}
 	requireRefusal(actor, key, missingID, idempotency.ErrMismatch)
+	s.exec(t, "UPDATE app.request_receipt SET intent=to_jsonb($1::text) WHERE operation='invitations.resend'", missingID)
+	requireRefusal(actor, key, missingID, idempotency.ErrUnresolved)
+	s.exec(t, "UPDATE app.request_receipt SET intent=to_jsonb($1::text) WHERE operation='invitations.resend'", id)
 	requireRefusal(actor, uuid.New().String(), missingID, svc.ErrForbidden)
 	for _, other := range []svc.Actor{
 		{TenantID: uuid.New().String(), PrincipalID: actor.PrincipalID},

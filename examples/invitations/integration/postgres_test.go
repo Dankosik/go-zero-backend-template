@@ -955,7 +955,7 @@ func (s *invitationsDBSuite) testAfterConnectTargetAndClosedPool(t *testing.T) {
 	if !errors.Is(targetErr, svc.ErrDependencyUnavailable) {
 		t.Fatalf("AfterConnect ErrTarget returned %v, want ErrDependencyUnavailable", targetErr)
 	}
-	requireInvitationOutcomes(t, s.logs.String(), member.CreateInvitationScope(key).Ref(), "unavailable")
+	requireInvitationOutcomes(t, s.logs.String(), member.InvitationScope(svc.CreateInvitation, key).Ref(), "unavailable")
 
 	closedPool := newSingleSlot(t, s.site.Cluster.Config("invitations_app"), nil)
 	closedPool.Close()
@@ -963,7 +963,7 @@ func (s *invitationsDBSuite) testAfterConnectTargetAndClosedPool(t *testing.T) {
 	if !errors.Is(closedErr, svc.ErrDependencyUnavailable) {
 		t.Fatalf("closed pool Create returned %v, want ErrDependencyUnavailable", closedErr)
 	}
-	requireInvitationOutcomes(t, s.logs.String(), member.CreateInvitationScope(key).Ref(), "unavailable", "unavailable")
+	requireInvitationOutcomes(t, s.logs.String(), member.InvitationScope(svc.CreateInvitation, key).Ref(), "unavailable", "unavailable")
 }
 
 func (s *invitationsDBSuite) testAcquireDiagnosticPanicReleasesSlot(t *testing.T) {
