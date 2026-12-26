@@ -1,3 +1,4 @@
+-- +goose Up
 -- Schema-agnostic template: products qualify or target via search_path.
 -- squawk-ignore require-table-schema
 CREATE TABLE identity_sessions (

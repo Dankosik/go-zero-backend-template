@@ -8,9 +8,10 @@ import (
 
 func main() {
 	migrate.Options{
-		Owner: "inventory",
-		Roles: []string{"app", "worker"},
-		Base:  inventory.Migrations(),
-		Extra: []migrate.Input{{FS: events.MigrationsFS, VerifySQL: events.VerifySQL}},
+		Owner:           "inventory",
+		Roles:           []string{"app", "worker"},
+		Base:            inventory.Migrations(),
+		Extra:           []migrate.Input{{FS: events.MigrationsFS, VerifySQL: events.VerifySQL}},
+		SchemaVerifySQL: []string{migrate.VerifyInboxSQL},
 	}.Main()
 }

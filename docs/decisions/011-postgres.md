@@ -13,6 +13,12 @@ Isolate relational state per service and separate schema management strictly fro
 * **Idempotency receipts:** Elect a single winning writer via scoped database uniqueness; under Read Committed isolation, a losing concurrent transaction reads the committed winner in a subsequent statement and compares semantic intent before replaying or rejecting.
 * **Out-of-band serialized migrations:** Ship versioned SQL migrations and postcondition verification queries embedded inside a separate one-shot migrator command—never run DDL during API or worker startup and never link migration engines into request-serving binaries. Lint migration DDL statically in CI, and execute migrations under a single verified database session holding an advisory lock across applied-migration checksum verification, job-queue schema updates, append-only SQL migrations, invalid-index checks, and postcondition verification (including on no-op runs).
 
+## Reusing platform SQL
+
+Copy each selected platform schema or grant as a complete, newly numbered service migration at assembly time. Commit that snapshot and embed it in the migrator. This keeps the plan and the checksum ledger on the same files, with no second version registry or dependency on a later platform release. Keep a single service sequence across all inputs. Install tables before their grants and enable the River migration hook before granting queue access.
+
+Select producer rights explicitly. A service can have both application and worker logins while only its worker creates jobs or mail. Pair the selected rights with the matching platform privilege checks and the service's own schema checks on every run. When a table already exists, retain its original migration, adopt checks directly and append only the necessary corrections. Never replay a creation script or regenerate a historical snapshot.
+
 ## Rejected alternatives and trade-offs
 
 * **Framework SQL wrappers and ORMs:** Rejected because wrapping `database/sql` hides native transaction handles required by transactional job enqueues and obscures constraint and commit classification.

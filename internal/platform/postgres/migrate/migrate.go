@@ -41,6 +41,11 @@ var (
 // When River is non-nil, Roles must include "worker" and the merged sources
 // must contain a *_river.sql file. The hook creates River objects before the
 // service SQL runs, so that SQL can grant access to them.
+//
+// For new platform tables, copy the brick's schema.sql and any selected grants
+// once into the service's numbered files. For example, copy jobs/migrate/schema.sql
+// as 00002_river.sql and optionally enqueue_app.sql as 00003_enqueue_app.sql.
+// Include matching privilege checks in SchemaVerifySQL even for existing tables.
 type Options struct {
 	Owner           string
 	Roles           []string
