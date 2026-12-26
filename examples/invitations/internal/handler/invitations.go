@@ -34,8 +34,8 @@ func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
 		},
 	}
 	routes.Register(web.MustProtect(mux, map[string]web.RoutePolicy{
-		"createInvitation": srv.policy(svc.CreateInvitation),
-		"getInvitation":    srv.policy(svc.GetInvitation),
+		api.OperationCreateInvitation: srv.policy(svc.CreateInvitation),
+		api.OperationGetInvitation:    srv.policy(svc.GetInvitation),
 	}))
 }
 

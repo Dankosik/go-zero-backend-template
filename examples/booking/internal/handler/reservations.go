@@ -31,11 +31,11 @@ func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
 			web.Problem(w, http.StatusBadRequest)
 		},
 	}
-	read := srv.staffPolicy("booking.read")
+	read := srv.staffPolicy(svc.ReadScopes()...)
 	routes.Register(web.MustProtect(mux, map[string]web.RoutePolicy{
-		"countReservations": read,
-		"getReservation":    read,
-		"createReservation": srv.staffPolicy("booking.read", "booking.write"),
+		api.OperationCountReservations: read,
+		api.OperationGetReservation:    read,
+		api.OperationCreateReservation: srv.staffPolicy(svc.CreateScopes()...),
 	}))
 }
 
@@ -53,7 +53,7 @@ func (s *server) staffPolicy(scopes ...string) web.RoutePolicy {
 					return
 				}
 			}
-			member, ok := employee(w, r, s.svc)
+			member, ok := lookupStaff(w, r, s.svc)
 			if !ok {
 				return
 			}
@@ -66,10 +66,10 @@ func requireStaff(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext)
 	if member, ok := r.Context().Value(staffKey{}).(svc.Staff); ok {
 		return member, true
 	}
-	return employee(w, r, s)
+	return lookupStaff(w, r, s)
 }
 
-func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
+func lookupStaff(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
 	id, err := s.Customer(r.Context())
 	if errors.Is(err, pgx.ErrNoRows) {
 		web.Problem(w, http.StatusForbidden)
