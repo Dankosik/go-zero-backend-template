@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 )
 
 func checkValidIndexes(ctx context.Context, db *sql.DB) error {
@@ -14,8 +15,11 @@ func checkValidIndexes(ctx context.Context, db *sql.DB) error {
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = 'app' AND NOT i.indisvalid
 	)`).Scan(&valid)
-	if err != nil || !valid {
-		return failure(ctx, ErrPostconditions)
+	if err != nil {
+		return failure(ctx, fmt.Errorf("query app index validity: %w", ErrPostconditions))
+	}
+	if !valid {
+		return failure(ctx, fmt.Errorf("invalid index in app schema: %w", ErrPostconditions))
 	}
 	return nil
 }
@@ -36,9 +40,9 @@ func verifyPostconditions(ctx context.Context, db *sql.DB, queries []string) (er
 			err = errors.Join(err, errSession)
 		}
 	}()
-	for _, query := range queries {
+	for i, query := range queries {
 		if !passesCheck(ctx, tx, query) {
-			return failure(ctx, ErrPostconditions)
+			return failure(ctx, fmt.Errorf("postcondition check %d failed: %w", i+1, ErrPostconditions))
 		}
 	}
 	return ctx.Err()

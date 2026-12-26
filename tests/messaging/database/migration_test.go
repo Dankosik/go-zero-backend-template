@@ -16,6 +16,7 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -192,12 +193,23 @@ func TestMigrationChecksumsAndPostconditions(t *testing.T) {
 	}
 
 	sql(t, admin, "REVOKE SELECT ON app.initial FROM orders_app")
-	if _, err := migrate.Run(t.Context(), opts(baseFS())); !errors.Is(err, migrate.ErrPostconditions) {
-		t.Fatalf("noop verify.sql failure got %v, want ErrPostconditions", err)
+	if _, err := migrate.Run(t.Context(), opts(baseFS())); !errors.Is(err, migrate.ErrPostconditions) || !strings.Contains(err.Error(), "postcondition check 1 failed") {
+		t.Errorf("noop verify.sql failure got %v, want ErrPostconditions for check 1", err)
 	}
 	sql(t, admin, "GRANT SELECT ON app.initial TO orders_app")
 	if applied, err := migrate.Run(t.Context(), opts(baseFS())); applied != 0 || err != nil {
 		t.Fatalf("restored noop run: applied=%d err=%v", applied, err)
+	}
+	const privateTable = "private_postcondition_canary"
+	badCheck := opts(baseFS())
+	badCheck.SchemaVerifySQL = []string{" ", "SELECT true FROM app." + privateTable}
+	applied, err = migrate.Run(t.Context(), badCheck)
+	if applied != 0 || !errors.Is(err, migrate.ErrPostconditions) || !strings.Contains(err.Error(), "postcondition check 2 failed") {
+		t.Errorf("second postcondition got applied=%d err=%v, want applied=0 with ErrPostconditions for check 2", applied, err)
+	}
+	_, hasDriverError := errors.AsType[*pgconn.PgError](err)
+	if hasDriverError || (err != nil && strings.Contains(err.Error(), privateTable)) {
+		t.Errorf("postcondition leaked a PostgreSQL error: %v", err)
 	}
 
 	edited := baseFS()
@@ -257,8 +269,8 @@ func TestMigrationChecksumsAndPostconditions(t *testing.T) {
 		t.Fatal("expected concurrent unique index build on duplicate rows to fail")
 	}
 	assert(t, admin, "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid WHERE c.relname='initial_code_idx' AND NOT i.indisvalid)")
-	if _, err := migrate.Run(t.Context(), opts(withInvalidIdx)); !errors.Is(err, migrate.ErrPostconditions) {
-		t.Fatalf("rerun with invalid index got %v, want ErrPostconditions", err)
+	if _, err := migrate.Run(t.Context(), opts(withInvalidIdx)); !errors.Is(err, migrate.ErrPostconditions) || !strings.Contains(err.Error(), "invalid index in app schema") || strings.Contains(err.Error(), "initial_code_idx") {
+		t.Errorf("rerun with invalid index got %v, want redacted ErrPostconditions for index validity", err)
 	}
 	sql(t, admin, "DROP INDEX app.initial_code_idx; DELETE FROM app.initial WHERE id=2")
 	if applied, err := migrate.Run(t.Context(), opts(withInvalidIdx)); applied != 1 || err != nil {

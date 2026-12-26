@@ -24,40 +24,43 @@ type Input struct {
 func (o Options) collectSources() ([]source, error) {
 	all, err := readSourcesFS(o.Base.FS)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("migration input Base: %w", err)
 	}
-	for _, extra := range o.Extra {
+	for i, extra := range o.Extra {
 		more, err := readSourcesFS(extra.FS)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("migration input Extra[%d]: %w", i, err)
 		}
 		all = append(all, more...)
 	}
 	slices.SortFunc(all, func(a, b source) int { return cmp.Compare(a.Version, b.Version) })
 	for i := 1; i < len(all); i++ {
 		if all[i-1].Version == all[i].Version {
-			return nil, ErrSources
+			return nil, fmt.Errorf("duplicate version %05d across inputs (%s and %s): %w", all[i].Version, all[i-1].Name, all[i].Name, ErrSources)
 		}
 	}
 	if o.River != nil && !slices.ContainsFunc(all, func(s source) bool {
 		return strings.HasSuffix(s.Name, "_river.sql")
 	}) {
-		return nil, ErrSources
+		return nil, fmt.Errorf("missing *_river.sql migration for River: %w", ErrSources)
 	}
 	return all, nil
 }
 
 func readSourcesFS(fsys fs.FS) ([]source, error) {
 	if fsys == nil {
-		return nil, ErrSources
+		return nil, fmt.Errorf("missing migration filesystem: %w", ErrSources)
 	}
 	dirFS, err := unwrapMigrationsDir(fsys)
 	if err != nil {
-		return nil, ErrSources
+		return nil, fmt.Errorf("open migration directory: %w", ErrSources)
 	}
 	entries, err := fs.ReadDir(dirFS, ".")
-	if err != nil || len(entries) == 0 {
-		return nil, ErrSources
+	if err != nil {
+		return nil, fmt.Errorf("read migration directory: %w", ErrSources)
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("no migration files: %w", ErrSources)
 	}
 	sources := make([]source, 0, len(entries))
 	var previous int64
@@ -65,15 +68,24 @@ func readSourcesFS(fsys fs.FS) ([]source, error) {
 		name := entry.Name()
 		match := fileName.FindStringSubmatch(name)
 		if entry.IsDir() || match == nil {
-			return nil, ErrSources
+			return nil, fmt.Errorf("invalid migration entry, expected a file named 00001_example.sql: %w", ErrSources)
 		}
 		version, err := strconv.ParseInt(match[1], 10, 64)
-		if err != nil || version <= previous {
-			return nil, ErrSources
+		if err != nil || version == 0 {
+			return nil, fmt.Errorf("invalid version %s: %w", match[1], ErrSources)
+		}
+		if version == previous {
+			return nil, fmt.Errorf("duplicate version %s: %w", match[1], ErrSources)
+		}
+		if version < previous {
+			return nil, fmt.Errorf("out-of-order version %s: %w", match[1], ErrSources)
 		}
 		data, err := fs.ReadFile(dirFS, name)
-		if err != nil || len(data) == 0 {
-			return nil, ErrSources
+		if err != nil {
+			return nil, fmt.Errorf("read migration file %s: %w", name, ErrSources)
+		}
+		if len(data) == 0 {
+			return nil, fmt.Errorf("empty migration file %s: %w", name, ErrSources)
 		}
 		sources = append(sources, source{
 			Version: version,

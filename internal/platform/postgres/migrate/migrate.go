@@ -34,6 +34,7 @@ var (
 // across all filesystems. After migration, verification queries run in Base,
 // Extra, then SchemaVerifySQL order.
 // Each non-empty check must be a single query returning exactly one row with boolean true.
+// Diagnostic check numbers count non-empty queries starting at 1.
 //
 // Roles declares the runtime roles for configuration validation and the plan.
 // It must be one of the exact ordered slices ["app"], ["worker"], or ["app", "worker"].
@@ -235,7 +236,10 @@ func validRoles(roles []string, hasRiver bool) error {
 	if !hasRiver && slices.Equal(roles, []string{"app"}) {
 		return nil
 	}
-	return ErrSources
+	if hasRiver {
+		return fmt.Errorf("invalid Roles, River requires [worker] or [app worker]: %w", ErrSources)
+	}
+	return fmt.Errorf("invalid Roles, expected [app], [worker], or [app worker]: %w", ErrSources)
 }
 
 func (o Options) verifyQueries() []string {
