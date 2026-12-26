@@ -539,15 +539,21 @@ func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T
 		_, _ = e.owner.Exec(cleanCtx, `DROP TRIGGER IF EXISTS trg_fail_bkg_unclassified ON reservations; DROP FUNCTION IF EXISTS fail_bkg_unclassified()`)
 	})
 	var unclassifiedTrailer metadata.MD
+	rejectedKey := uuid.New().String()
 	_, unclassifiedErr := portalRPC.CreateReservation(e.delegatedWriteCtx(t), &bookingv1.CreateReservationRequest{
-		RequestKey: new(uuid.New().String()),
+		RequestKey: new(rejectedKey),
 		Room:       new("R2"),
 	}, grpc.Trailer(&unclassifiedTrailer))
-	if status.Code(unclassifiedErr) != codes.Internal || peer.Uncommitted(unclassifiedTrailer) {
-		t.Fatalf("unclassified RPC error = %v trailer=%v, want Internal without uncommitted", unclassifiedErr, unclassifiedTrailer)
+	if status.Code(unclassifiedErr) != codes.Internal || !peer.Uncommitted(unclassifiedTrailer) {
+		t.Fatalf("before-insert rejection = %v trailer=%v, want Internal with uncommitted", unclassifiedErr, unclassifiedTrailer)
 	}
-	st, h, body = e.post(t, e.empToken, uuid.New().String(), "R2")
-	checkDelegatedProblem(t, st, h, body, http.StatusInternalServerError, "outcome_unknown", e.resID, "R1")
+	st, h, body = e.post(t, e.empToken, rejectedKey, "R2")
+	checkDelegatedProblem(t, st, h, body, http.StatusInternalServerError, "internal", e.resID, "R1", rejectedKey, "unclassified trigger failure")
+	var absent bool
+	check(t, e.owner.QueryRow(ctx, "SELECT NOT EXISTS(SELECT FROM reservations WHERE request_key=$1)", rejectedKey).Scan(&absent))
+	if !absent {
+		t.Fatal("uncommitted trailer contradicted a persisted reservation")
+	}
 	_, err = e.owner.Exec(ctx, `DROP TRIGGER trg_fail_bkg_unclassified ON reservations; DROP FUNCTION fail_bkg_unclassified()`)
 	check(t, err)
 
