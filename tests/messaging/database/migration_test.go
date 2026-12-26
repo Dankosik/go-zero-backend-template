@@ -400,14 +400,17 @@ func TestPlatformSnapshots(t *testing.T) {
 
 func TestLocalMailPrivilegesUpgrade(t *testing.T) {
 	c := pgtest.Start(t)
-	for _, owner := range []string{"booking", "invitations"} {
+	for _, tc := range []struct {
+		owner, base, wantUpgrade string
+	}{
+		{"booking", "booking/schema", "applied=1"},
+		{"invitations", "invitations", "applied=2"},
+	} {
+		owner := tc.owner
 		t.Run(owner, func(t *testing.T) {
 			c.Prepare(t, owner, "app,worker")
-			base := "../../../examples/" + owner
-			jobs := base + "/jobs"
-			if owner == "booking" {
-				base += "/schema"
-			}
+			base := "../../../examples/" + tc.base
+			jobs := "../../../examples/" + owner + "/jobs"
 			const legacy = "00003_river.sql"
 			n, err := migrate.Run(t.Context(), migrate.Options{
 				Owner:  owner,
@@ -430,7 +433,7 @@ func TestLocalMailPrivilegesUpgrade(t *testing.T) {
 			sql(t, app, insert)
 			assert(t, worker, "SELECT has_any_column_privilege('app.mail_deliveries', 'INSERT')")
 			run := func() *exec.Cmd { return c.Migration(t, jobs, owner) }
-			migration(t, run(), "applied=1")
+			migration(t, run(), tc.wantUpgrade)
 			deny(t, worker, insert)
 			assert(t, worker, "SELECT count(*)=1 AND bool_and(status='pending') FROM app.mail_deliveries")
 			migration(t, run(), "applied=0")
