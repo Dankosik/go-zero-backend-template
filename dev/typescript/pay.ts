@@ -66,7 +66,7 @@ assert.equal(nextAction(409, conflict.error), "reconcile");
 assert.equal(nextAction(409, { ...conflict.error, code: "idempotency_in_progress" }), "wait");
 
 // Same HTTP status, different next steps. A future code must remain readable.
-const problem = { status: 500, code: "outcome_unknown", title: "Unknown" };
+const problem = { status: 500, code: "outcome_unknown" };
 assert.equal(nextAction(500, problem), "recover-original");
 assert.equal(nextAction(500, { ...problem, code: "internal" }), "reconcile");
 assert.equal(nextAction(500, { ...problem, code: "future_code" }), "reconcile");
