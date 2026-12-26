@@ -139,11 +139,11 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 	}
 
 	if row.status == paymentstate.StatusUncertain || row.status == paymentstate.StatusProcessing {
-		res, exists, inqErr := w.inquire(ctx, row.id)
-		if inqErr != nil || (!exists && row.status == paymentstate.StatusProcessing) {
+		res, exists, inqErr := w.settlement().inquire(ctx, row.id)
+		if inqErr != nil || !exists {
 			return w.recordUnconfirmed(ctx, row.id, job.ID, inquiryAttempt)
 		}
-		if exists {
+		if row.status != paymentstate.StatusUncertain || res != (ChargeResult{Status: StatusNotAccepted}) {
 			return w.applyResult(ctx, job, row.paymentIdentity, res, inquiryAttempt)
 		}
 		if err := w.recordAttempt(ctx, row.id, job.ID, inquiryAttempt, ""); err != nil {
@@ -179,14 +179,8 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 	return w.applyResult(ctx, job, row.paymentIdentity, res, dispatchAttempt)
 }
 
-func (w *Worker) inquire(ctx context.Context, paymentID string) (ChargeResult, bool, error) {
-	callCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.CallTimeout, defaultCallTimeout))
-	defer cancel()
-	return w.Gateway.Status(callCtx, paymentID)
-}
-
 func (w *Worker) settlePreSendDecline(ctx context.Context, job *river.Job[payenqueue.Args], row paymentRow, code string) error {
-	return w.settleTx(ctx, row.paymentIdentity, ChargeResult{Status: StatusDeclined, DeclineCode: code},
+	return w.settlement().settleTx(ctx, row.paymentIdentity, ChargeResult{Status: StatusDeclined, DeclineCode: code},
 		EvidencePreSendRejected, settlementWrite{jobToComplete: job, preSendSnapshot: &row.dispatchSnapshot})
 }
 
@@ -207,7 +201,7 @@ func (w *Worker) applyResult(ctx context.Context, job *river.Job[payenqueue.Args
 	if kind == inquiryAttempt {
 		evidence = EvidenceProviderInquiry
 	}
-	return w.settleTx(ctx, payment, res, evidence, settlementWrite{jobToComplete: job, inquiryIncrement: kind.inquiryIncrement()})
+	return w.settlement().settleTx(ctx, payment, res, evidence, settlementWrite{jobToComplete: job, inquiryIncrement: kind.inquiryIncrement()})
 }
 
 func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, error) {
@@ -278,15 +272,27 @@ func claimDispatchTx(ctx context.Context, tx pgx.Tx, row paymentRow, jobID int64
 }
 
 func (w *Worker) markProcessing(ctx context.Context, id string, jobID int64, res ChargeResult, kind attemptKind) error {
-	return postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE app.payments
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+	defer cancel()
+	var conflict bool
+	err := postgres.Transact(persistCtx, w.Pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(persistCtx, `UPDATE app.payments
 			SET status = '`+string(paymentstate.StatusProcessing)+`', inquiry_count = inquiry_count + $5,
 				provider_name = $2, provider_charge_id = $3,
 				last_error_code = $6, river_job_id = $4
-			WHERE payment_id = $1 AND `+automaticPaymentSQL,
+			WHERE payment_id = $1 AND `+automaticPaymentSQL+`
+				AND (status <> '`+string(paymentstate.StatusProcessing)+`' OR
+					(provider_name = $2 AND provider_charge_id = $3))`,
 			id, res.ProviderName, res.ProviderChargeID, jobID, kind.inquiryIncrement(), string(ErrProcessing))
+		if err == nil && tag.RowsAffected() == 0 {
+			conflict, err = reviewConflict(persistCtx, tx, id, res, kind.inquiryIncrement())
+		}
 		return err
 	})
+	if err == nil && conflict {
+		return river.JobCancel(ErrInvalidReply)
+	}
+	return err
 }
 
 type attemptKind uint8

@@ -40,7 +40,7 @@ import (
 type stubGateway struct {
 	mu          sync.Mutex
 	chargeFn    func(payworker.ChargeRequest) (payworker.ChargeResult, error)
-	statusFn    func(string) (payworker.ChargeResult, bool, error)
+	statusFn    func(context.Context, string) (payworker.ChargeResult, bool, error)
 	chargeCalls map[string]int
 	statusCalls map[string]int
 }
@@ -60,12 +60,12 @@ func (g *stubGateway) Charge(_ context.Context, req payworker.ChargeRequest) (pa
 	return fn(req)
 }
 
-func (g *stubGateway) Status(_ context.Context, key string) (payworker.ChargeResult, bool, error) {
+func (g *stubGateway) Status(ctx context.Context, key string) (payworker.ChargeResult, bool, error) {
 	g.mu.Lock()
 	g.statusCalls[key]++
 	fn := g.statusFn
 	g.mu.Unlock()
-	return fn(key)
+	return fn(ctx, key)
 }
 
 func (g *stubGateway) counts(key string) (charges, statuses int) {
@@ -235,6 +235,7 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 			return payworker.ChargeResult{}, errors.New("connection reset after charge committed")
 		case "tok_lost_before_provider":
 			if charges, _ := gw.counts(req.PaymentID); charges == 1 {
+				settledAtGW[req.PaymentID] = payworker.ChargeResult{Status: payworker.StatusNotAccepted}
 				return payworker.ChargeResult{}, errors.New("dial reset before reaching provider")
 			}
 			return payworker.ChargeResult{
@@ -250,7 +251,7 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 			}, nil
 		}
 	}
-	gw.statusFn = func(key string) (payworker.ChargeResult, bool, error) {
+	gw.statusFn = func(_ context.Context, key string) (payworker.ChargeResult, bool, error) {
 		gwMu.Lock()
 		defer gwMu.Unlock()
 		if res, ok := settledAtGW[key]; ok {

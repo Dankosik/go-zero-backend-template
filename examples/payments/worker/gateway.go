@@ -10,9 +10,10 @@ import (
 type ChargeStatus string
 
 const (
-	StatusProcessing ChargeStatus = "processing"
-	StatusSucceeded  ChargeStatus = "succeeded"
-	StatusDeclined   ChargeStatus = "declined"
+	StatusNotAccepted ChargeStatus = "not_accepted"
+	StatusProcessing  ChargeStatus = "processing"
+	StatusSucceeded   ChargeStatus = "succeeded"
+	StatusDeclined    ChargeStatus = "declined"
 
 	MaxProviderNameBytes     = 64
 	MaxProviderChargeIDBytes = 256

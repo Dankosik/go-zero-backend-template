@@ -85,4 +85,6 @@ Payments owns manual review. Use the read-only saga view to count uncertain or p
 
 The worker marks the payment for review before contacting the provider. If the inquiry is interrupted or inconclusive, keep the reservation held. After provider recovery, an authorized Payments operator can enqueue a reconciliation job through River with the original payment ID. This job only requests status. Verify the terminal fact, any required publication and the dependent reservation decision separately. Escalate missing or conflicting evidence to the provider.
 
+Only the execution worker may resume an uncertain dispatch. The provider must confirm that the previous attempt was never accepted and cannot take effect later. Its adapter must distinguish this guarantee from an empty lookup. Reuse the original payment ID and terms within the provider's deduplication window and recheck the dispatch deadline after locking the payment. Once processing is confirmed, use inquiries only and require the same provider and charge reference. An expired deadline alone cannot release a reservation after dispatch. To redeliver a notification, recover the original publication with its event identity.
+
 The schedule starts on leader acquisition. Keep compatible readers for every leader role once new jobs or review markers exist.
