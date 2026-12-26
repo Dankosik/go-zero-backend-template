@@ -256,6 +256,9 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 			problem(t, post(ctx, mux.ServeHTTP, changed, k), 422, "idempotency_payload_mismatch")
 			outcomes := map[string]int64{}
 			for _, point := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "idempotency_outcomes_total") {
+				if op, _ := point.Attributes.Value("operation"); op.AsString() != "create_draft" {
+					t.Fatalf("unexpected operation %q", op.AsString())
+				}
 				outcome, _ := point.Attributes.Value("op_outcome")
 				outcomes[outcome.AsString()] += point.Value
 			}

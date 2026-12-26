@@ -75,7 +75,7 @@ func (h *Handler) GetInvitationMailData(ctx context.Context, req *invitationsmai
 	}
 	src, err := h.inv.MailSource(ctx, id)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, mapError(err)
 	}
 	if src.AccessRevoked {
 		return &invitationsmailv1.GetInvitationMailDataResponse{
@@ -90,15 +90,13 @@ func (h *Handler) GetInvitationMailData(ctx context.Context, req *invitationsmai
 	}, nil
 }
 
-func mapError(ctx context.Context, err error) error {
+func mapError(err error) error {
 	switch {
 	case errors.Is(err, svc.ErrNotFound):
 		return status.Error(codes.NotFound, "not_found")
 	case errors.Is(err, svc.ErrDependencyTimeout):
-		svc.RecordSourceError(ctx, err)
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case errors.Is(err, svc.ErrDependencyUnavailable):
-		svc.RecordSourceError(ctx, err)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, "canceled")
