@@ -6,13 +6,10 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -27,7 +24,7 @@ import (
 // Pool constructors require ctx to carry a deadline, reject ambient PG* environment
 // variables, and require CAFile to be an explicit PEM regular file path (never "system").
 // Zero timeout fields select platform defaults; out-of-range values fail with ErrConfig.
-// The write timeouts apply to Write when Observer.Pool supplied the connection.
+// The write timeouts apply to Write on connections borrowed from runtime pools.
 // Transact uses the pool's session timeouts.
 type Config struct {
 	Address                     string `json:"Address" yaml:"Address"`
@@ -58,6 +55,7 @@ const (
 	maxLockTimeoutMillis         = 60000
 	maxStatementTimeoutMillis    = 300000
 	maxIdleInTxTimeoutMillis     = 300000
+	writeTimeoutsKey             = "example.com/backend/internal/platform/postgres.writeTimeouts"
 )
 
 type writeTimeouts struct {
@@ -77,7 +75,6 @@ var (
 	ErrTarget         = errors.New("postgres_target")
 	ErrAcquireTimeout = errors.New("postgres acquire wait exceeded")
 	ownerName         = regexp.MustCompile("^[a-z][a-z0-9]{0,30}$")
-	poolWriteTimeouts sync.Map
 )
 
 func resolveMillis(val, def, maxVal int) (int, bool) {
@@ -114,28 +111,6 @@ func formatPGMillis(ms int) string {
 	return strconv.Itoa(ms) + "ms"
 }
 
-func recordWriteTimeouts(pool *pgxpool.Pool, wt writeTimeouts) {
-	key := weak.Make(pool)
-	poolWriteTimeouts.Store(key, wt)
-	runtime.AddCleanup(pool, func(k weak.Pointer[pgxpool.Pool]) {
-		poolWriteTimeouts.Delete(k)
-	}, key)
-}
-
-func lookupWriteTimeouts(pool *pgxpool.Pool) writeTimeouts {
-	if pool != nil {
-		if raw, ok := poolWriteTimeouts.Load(weak.Make(pool)); ok {
-			if wt, ok := raw.(writeTimeouts); ok {
-				return wt
-			}
-		}
-	}
-	return writeTimeouts{
-		lockMillis:      defaultWriteLockTimeoutMs,
-		statementMillis: defaultWriteStatementMs,
-	}
-}
-
 func NewPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	return runtimePool(ctx, owner, owner+"_app", cfg)
 }
@@ -148,7 +123,6 @@ func ClosePool(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return nil
 	}
-	poolWriteTimeouts.Delete(weak.Make(pool))
 	done := make(chan struct{})
 	go func() {
 		pool.Close()
@@ -225,6 +199,7 @@ func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool
 	var verified atomic.Bool
 	check := checkTarget(owner, login, false)
 	poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		conn.PgConn().CustomData()[writeTimeoutsKey] = timeouts.write
 		if verified.Load() {
 			return nil
 		}
@@ -234,17 +209,11 @@ func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool
 		verified.Store(true)
 		return nil
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
-	if err != nil {
-		return nil, err
-	}
-	recordWriteTimeouts(pool, timeouts.write)
-	return pool, nil
+	return pgxpool.NewWithConfig(ctx, poolCfg)
 }
 
 // NewMigrationPool requires MaxConns to be 1 and validates the shared pool
-// configuration. It applies the connect, lock, and statement timeouts and
-// leaves write timeout registration to runtime pools.
+// configuration. It applies the connect, lock, and statement timeouts.
 func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	if cfg.MaxConns != 1 {
 		return nil, ErrConfig

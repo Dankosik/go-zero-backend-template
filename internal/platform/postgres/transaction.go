@@ -39,9 +39,9 @@ type writeConn interface {
 }
 
 // Write executes save inside a READ COMMITTED transaction on conn, reserving
-// commitReserve from op's deadline for Commit. To apply the configured local lock
-// and statement timeouts, obs.Pool must be the pool that supplied conn.
-// A nil or unregistered observer pool selects the default write timeouts.
+// commitReserve from op's deadline for Commit. The local lock and statement
+// timeouts follow the borrowed connection. Connections without configured write
+// timeouts use platform defaults.
 //
 // Write takes unconditional ownership of conn and always releases it before returning.
 // When save returns shouldCommit == true and err == nil, Write commits the transaction.
@@ -55,10 +55,12 @@ func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Dur
 	if conn == nil {
 		return result, ErrTarget
 	}
-	return write(op, conn, commitReserve, obs, save)
+	wt, _ := conn.Conn().PgConn().CustomData()[writeTimeoutsKey].(writeTimeouts)
+	return write(op, conn, commitReserve, wt, obs, save)
 }
 
 func write[T any](op context.Context, conn writeConn, commitReserve time.Duration,
+	wt writeTimeouts,
 	obs Observer,
 	save func(context.Context, pgx.Tx) (T, bool, error),
 ) (result T, err error) {
@@ -95,7 +97,9 @@ func write[T any](op context.Context, conn writeConn, commitReserve time.Duratio
 		return result, err
 	}
 	phase, start = "write", time.Now()
-	wt := lookupWriteTimeouts(obs.Pool)
+	if wt == (writeTimeouts{}) {
+		wt = writeTimeouts{lockMillis: defaultWriteLockTimeoutMs, statementMillis: defaultWriteStatementMs}
+	}
 	setLocal := fmt.Sprintf("SET LOCAL lock_timeout='%s'; SET LOCAL statement_timeout='%s'",
 		formatPGMillis(wt.lockMillis), formatPGMillis(wt.statementMillis))
 	if _, err = tx.Exec(work, setLocal); err != nil {

@@ -246,14 +246,17 @@ func TestPoolCheckTargetOnceAndTimeouts(t *testing.T) {
 
 	conn2, err := pool.Acquire(ctx)
 	check(t, err)
+	defer conn2.Release()
 	var pid2 int32
 	check(t, conn2.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid2))
-	conn2.Release()
 	if pid2 == pid1 {
 		t.Fatalf("expected second distinct backend connection while conn1 held, got same pid %d", pid1)
 	}
 
-	freshPool, err := postgres.NewPool(ctx, "orders", cfg)
+	otherCfg := cfg
+	otherCfg.WriteLockTimeoutMillis = 410
+	otherCfg.WriteStatementTimeoutMillis = 510
+	freshPool, err := postgres.NewPool(ctx, "orders", otherCfg)
 	check(t, err)
 	defer freshPool.Close()
 	if err := freshPool.Ping(ctx); !errors.Is(err, postgres.ErrTarget) {
@@ -261,18 +264,45 @@ func TestPoolCheckTargetOnceAndTimeouts(t *testing.T) {
 	}
 
 	sql(t, owner, "REVOKE TEMP ON DATABASE orders FROM orders_app")
-	conn3, err := pool.Acquire(ctx)
-	check(t, err)
-	var writeLockT, writeStmtT string
-	_, err = postgres.Write(ctx, conn3, 250*time.Millisecond, postgres.Observer{Pool: pool, Message: "timeout_check"},
-		func(wctx context.Context, tx pgx.Tx) (struct{}, bool, error) {
-			err := tx.QueryRow(wctx, `SELECT current_setting('lock_timeout'), current_setting('statement_timeout')`).Scan(&writeLockT, &writeStmtT)
-			return struct{}{}, true, err
-		})
-	check(t, err)
-	if writeLockT != "820ms" || writeStmtT != "930ms" {
-		t.Fatalf("unexpected write timeouts: lock=%q stmt=%q, want 820ms / 930ms", writeLockT, writeStmtT)
+	check(t, freshPool.Ping(ctx))
+	assertWriteTimeouts := func(t *testing.T, conn *pgxpool.Conn, obs postgres.Observer, wantLock, wantStmt string) {
+		t.Helper()
+		var lock, stmt string
+		_, err := postgres.Write(ctx, conn, 250*time.Millisecond, obs,
+			func(wctx context.Context, tx pgx.Tx) (struct{}, bool, error) {
+				err := tx.QueryRow(wctx, `SELECT current_setting('lock_timeout'), current_setting('statement_timeout')`).Scan(&lock, &stmt)
+				return struct{}{}, true, err
+			})
+		check(t, err)
+		if lock != wantLock || stmt != wantStmt {
+			t.Fatalf("write timeouts: lock=%q stmt=%q, want %s / %s", lock, stmt, wantLock, wantStmt)
+		}
 	}
+
+	t.Run("second_connection_without_observer_pool", func(t *testing.T) {
+		assertWriteTimeouts(t, conn2, postgres.Observer{}, "820ms", "930ms")
+	})
+	t.Run("observer_uses_another_pool", func(t *testing.T) {
+		conn, err := pool.Acquire(ctx)
+		check(t, err)
+		assertWriteTimeouts(t, conn, postgres.Observer{Pool: freshPool}, "820ms", "930ms")
+	})
+	t.Run("outside_platform_pool_uses_defaults", func(t *testing.T) {
+		rawPool, err := pgxpool.New(ctx, c.DSN("orders_app"))
+		check(t, err)
+		defer rawPool.Close()
+		conn, err := rawPool.Acquire(ctx)
+		check(t, err)
+		assertWriteTimeouts(t, conn, postgres.Observer{Pool: freshPool}, "650ms", "750ms")
+	})
+	t.Run("closing_pool_keeps_timeout_on_borrowed_connection", func(t *testing.T) {
+		closeCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := postgres.ClosePool(closeCtx, pool); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ClosePool with a borrowed connection = %v, want context.Canceled", err)
+		}
+		assertWriteTimeouts(t, conn1, postgres.Observer{Pool: pool, Message: "timeout_check"}, "820ms", "930ms")
+	})
 }
 
 type task struct{}
