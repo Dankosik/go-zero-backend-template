@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	netmail "net/mail"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -27,6 +28,8 @@ import (
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
+	"example.com/backend/internal/platform/mail/smtp"
+	"example.com/backend/internal/platform/mail/smtp/smtptest"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
@@ -184,10 +187,113 @@ func (s *dispatchSuite) runUntil(t *testing.T, sender mailworker.Sender, cond st
 func TestInvitationDispatch(t *testing.T) {
 	s := newDispatchSuite(t)
 	t.Run("schemaAndAccessGuards", s.testSchemaAndAccessGuards)
+	t.Run("smtpDispatch", s.testSMTPDispatch)
 	t.Run("coreDispatchOutcomesAndRetries", s.testCoreDispatchOutcomesAndRetries)
+	t.Run("changedPayloadAfterLostReply", s.testChangedPayloadAfterLostReply)
+	t.Run("expiresDuringPreparation", s.testExpiresDuringPreparation)
 	t.Run("renderFailureAndInvalidReply", s.testRenderFailureAndInvalidReply)
 	t.Run("prepareCallbackErrors", s.testPrepareCallbackErrors)
 	t.Run("nonFiniteSendBy", s.testNonFiniteSendBy)
+}
+
+func (s *dispatchSuite) testSMTPDispatch(t *testing.T) {
+	srv := smtptest.Start(t, smtptest.ImplicitTLS, "")
+	client, err := smtp.New(smtp.Config{
+		Host: "127.0.0.1", Port: srv.Port, ImplicitTLS: true,
+		CAFile: srv.CAFile, From: "sender@example.test",
+	})
+	check(t, err)
+	revoked := uuid.New().String()
+	cancelled := s.createInvitation(t, revoked, "revoked-smtp@example.test")
+	s.exec(t, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", revoked)
+	s.runUntil(t, client, `SELECT status='cancelled' AND last_error_code='revoked' AND attempt_count=0
+		FROM app.mail_deliveries WHERE delivery_id=$1`, cancelled)
+	if len(srv.Messages()) != 0 {
+		t.Fatal("SMTP received a revoked invitation")
+	}
+
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"success", 1},
+		{"lostReplyAfterDATA", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(srv.Messages())
+			if tc.want == 2 {
+				srv.DropNextReply()
+			}
+			id := s.createInvitation(t, uuid.New().String(), "smtp@example.test")
+			s.runUntil(t, client, `SELECT EXISTS(
+				SELECT FROM app.mail_deliveries d JOIN app.river_job j ON j.id=d.river_job_id
+				WHERE d.delivery_id=$1 AND d.status='sent' AND j.state='completed')`, id)
+			messages := srv.Messages()[before:]
+			if len(messages) != tc.want {
+				t.Fatalf("SMTP accepted %d messages, want %d", len(messages), tc.want)
+			}
+			wantID := id + "@example.test"
+			for _, raw := range messages {
+				msg, err := netmail.ReadMessage(strings.NewReader(raw))
+				check(t, err)
+				if msg.Header.Get("Message-ID") != "<"+wantID+">" {
+					t.Fatal("SMTP Message-ID does not match the delivery and sender domain")
+				}
+			}
+			s.assertSQL(t, `SELECT provider_name='smtp' AND provider_message_id=$2 AND attempt_count=$3 AND last_error_code IS NULL
+				FROM app.mail_deliveries WHERE delivery_id=$1`, id, wantID, tc.want)
+		})
+	}
+}
+
+func (s *dispatchSuite) testChangedPayloadAfterLostReply(t *testing.T) {
+	id := s.createInvitation(t, uuid.New().String(), "drift@example.test")
+	s.mailSrv.queue(id, stubMailAction{dropAfterAccept: true})
+	drift := *s
+	var prepared atomic.Int32
+	drift.mailWorker.PrepareTx = func(ctx context.Context, tx pgx.Tx, d mailworker.Delivery) (mailworker.Prepared, error) {
+		p, err := prepare.Prepare(ctx, tx, d)
+		if d.ID == id && prepared.Add(1) > 1 {
+			p = p.WithReplyTo("changed@example.test")
+		}
+		return p, err
+	}
+	drift.runUntil(t, s.client, `SELECT status <> 'pending' FROM app.mail_deliveries WHERE delivery_id=$1`, id)
+	if _, ok := s.mailSrv.byKey(id); !ok || s.mailSrv.callsFor(id) != 2 {
+		t.Fatal("expected acceptance followed by one retry with the original key")
+	}
+	s.assertSQL(t, `SELECT status='failed' AND provider_message_id IS NULL AND attempt_count=2
+		AND last_error_code='mail_permanent' FROM app.mail_deliveries WHERE delivery_id=$1`, id)
+}
+
+func (s *dispatchSuite) testExpiresDuringPreparation(t *testing.T) {
+	id := s.createInvitation(t, uuid.New().String(), "expires@example.test")
+	var prepared atomic.Bool
+	slow := *s
+	slow.mailWorker.PrepareTx = func(ctx context.Context, tx pgx.Tx, d mailworker.Delivery) (mailworker.Prepared, error) {
+		p, err := prepare.Prepare(ctx, tx, d)
+		if err != nil {
+			return p, err
+		}
+		var now, deadline time.Time
+		if err := tx.QueryRow(ctx, "SELECT clock_timestamp(), send_by FROM app.mail_deliveries WHERE delivery_id=$1", d.ID).Scan(&now, &deadline); err != nil {
+			return p, err
+		}
+		select {
+		case <-ctx.Done():
+			return p, ctx.Err()
+		case <-time.After(deadline.Sub(now)):
+			prepared.Store(true)
+			return p, nil
+		}
+	}
+	s.exec(t, "UPDATE app.mail_deliveries SET send_by=clock_timestamp()+interval '1 second' WHERE delivery_id=$1", id)
+	slow.runUntil(t, slow.client, "SELECT status <> 'pending' FROM app.mail_deliveries WHERE delivery_id=$1", id)
+	if !prepared.Load() || s.mailSrv.callsFor(id) != 0 {
+		t.Fatalf("prepared=%t, provider calls=%d, want prepared with no send", prepared.Load(), s.mailSrv.callsFor(id))
+	}
+	s.assertSQL(t, `SELECT status='cancelled' AND last_error_code='expired' AND attempt_count=0
+		FROM app.mail_deliveries WHERE delivery_id=$1`, id)
 }
 
 func (s *dispatchSuite) testNonFiniteSendBy(t *testing.T) {
@@ -256,6 +362,9 @@ func (s *dispatchSuite) testPrepareCallbackErrors(t *testing.T) {
 	}
 	if err := remote.Work(ctx, job); !errors.Is(err, mailworker.ErrSourceUnavailable) {
 		t.Fatalf("remote Work error = %v, want %v", err, mailworker.ErrSourceUnavailable)
+	}
+	if !remote.NextRetry(job).IsZero() {
+		t.Fatal("source failure without a provider delay should use River's retry policy")
 	}
 	s.assertSQL(t, `SELECT status='pending' AND attempt_count=1 AND last_error_code='mail_source_unavailable'
 		AND river_job_id=$2 FROM app.mail_deliveries WHERE delivery_id=$1`, deliveryID, jobID)
@@ -382,6 +491,12 @@ func (s *dispatchSuite) testCoreDispatchOutcomesAndRetries(t *testing.T) {
 	s.runUntil(t, s.client, `SELECT (SELECT status='sent' AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$1)
 		AND (SELECT status='sent' AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$2)`,
 		lostDelivery, concurrentDelivery)
+	accepted, ok := s.mailSrv.byKey(lostDelivery)
+	if !ok || s.mailSrv.callsFor(lostDelivery) != 2 || s.mailSrv.callsFor(activeDelivery) != 1 {
+		t.Fatal("expected two POSTs with the lost delivery key and one for the normal delivery")
+	}
+	s.assertSQL(t, `SELECT provider_name='resend' AND provider_message_id=$2 AND last_error_code IS NULL
+		FROM app.mail_deliveries WHERE delivery_id=$1`, lostDelivery, accepted.ID)
 
 	if !strings.Contains(s.logs.String(), `"op_ref":"`+opRef+`"`) || !strings.Contains(s.logs.String(), `"job_id":`) {
 		t.Fatalf("missing correlated op_ref or job_id in river attempt logs: %s", s.logs.String())

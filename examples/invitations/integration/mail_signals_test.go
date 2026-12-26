@@ -94,6 +94,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 	roConn := pgtest.DiagnosticReader(t, admin, "mail_backlog.sql", "river_backlog.sql", "request_receipt_by_op_ref.sql")
 	for _, stmt := range []string{
 		"SELECT email FROM app.invitations",
+		"SELECT provider_message_id FROM app.mail_deliveries",
 		"SELECT principal_id FROM app.request_receipt",
 		"SELECT idempotency_key FROM app.request_receipt",
 		"SELECT response FROM app.request_receipt",
@@ -220,16 +221,25 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 
 	t.Run("exhausted_429_triggers_metric_and_backlog", func(t *testing.T) {
 		_, delID := createInvitation(t, "exhausted-429@example.test")
-		_, err := admin.Exec(ctx, `UPDATE app.river_job SET max_attempts = 1
+		_, err := admin.Exec(ctx, `UPDATE app.river_job SET max_attempts = 2
 			WHERE kind = 'mail_send_v1' AND queue = 'mail' AND args @> jsonb_build_object('delivery_id', $1::text)`, delID)
 		check(t, err)
-		mailSrv.queue(delID, stubMailAction{status: 429, errorName: "rate_limit_exceeded"})
+		throttle := stubMailAction{status: 429, errorName: "rate_limit_exceeded", retryAfter: "60"}
+		mailSrv.queue(delID, throttle, throttle)
 
-		runWorkerUntil(t, `SELECT EXISTS(
-			SELECT 1 FROM app.river_job j
-			JOIN app.mail_deliveries d ON d.river_job_id = j.id
-			WHERE d.delivery_id = $1 AND j.state = 'discarded'
-		)`, delID)
+		const settled = `SELECT EXISTS(
+			SELECT FROM app.river_job j JOIN app.mail_deliveries d ON d.river_job_id = j.id
+			WHERE d.delivery_id = $1 AND d.attempt_count = $2 AND j.state <> 'running'
+		)`
+		runWorkerUntil(t, settled, delID, 1)
+		expect(t, admin, `SELECT state='retryable' AND attempt=1 AND scheduled_at >= attempted_at + interval '60 seconds'
+			FROM app.river_job WHERE args->>'delivery_id'=$1`, delID)
+		_, err = admin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1`, delID)
+		check(t, err)
+		runWorkerUntil(t, settled, delID, 2)
+		if got := mailSrv.callsFor(delID); got != 2 {
+			t.Fatalf("throttled requests = %d, want 2", got)
+		}
 
 		counts := collectJobAttempts(t, reader)
 		wantExhausted := jobAttemptKey{queue: "mail", kind: "mail_send_v1", outcome: "failed", exhausted: "true"}
@@ -237,7 +247,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("expected exhausted mail job metric, got %v", counts)
 		}
 		backlog := queryMailBacklogRO(t, ctx, roConn, "invitation")
-		if len(backlog) != 1 || backlog[0].DeliveryID != delID || backlog[0].Status != "pending" ||
+		if len(backlog) != 1 || backlog[0].DeliveryID != delID || backlog[0].Status != "pending" || backlog[0].AttemptCount != 2 ||
 			backlog[0].LastErrorCode == nil || *backlog[0].LastErrorCode != "mail_rate_limited" ||
 			backlog[0].JobState == nil || *backlog[0].JobState != "discarded" ||
 			backlog[0].MatchedJobID == nil {

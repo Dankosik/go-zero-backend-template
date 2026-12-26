@@ -40,7 +40,22 @@ Never treat connection-pool exhaustion as a SQL error, and never raise pool limi
 Inspect authoritative state before authorizing any repair—never mutate queue rows manually or auto-replay malformed records:
 
 * **Stalled or exhausted local jobs:** Check maintenance leader liveness, overdue queue age, and retained discarded or cancelled rows directly in the owning database. Separate transient pre-dispatch failures from post-dispatch uncertainty.
-* **External provider uncertainty (email, payments):** Email delivery relies on provider idempotency keys and bounded queue retries—inspect open or failed rows directly when backlog grows. Payment settlement holds dependent business state (such as reserved stock) and queries the gateway under the original stable reference before retrying or confirming settlement.
+* **Payment uncertainty:** Hold dependent business state (such as reserved stock) and query the gateway under the original stable reference before retrying or confirming settlement.
 * **Outbox and broker delivery:** Verify retained publication jobs, retained broker stream history (using standard NATS stream inspection tooling), and subscriber inbox receipts independently. Republishing uses original immutable bytes and event identity only after confirming absence within surviving history.
 * **Subscriber quarantine and redrive:** Inspect open quarantine rows through read-only diagnostic views and check broker streams and consumer advisories when investigating exhausted or missed final deliveries. Fix root causes before replaying quarantined records transactionally through the affected subscriber's inbox redrive path so business effects, deduplication receipts, and quarantine closure commit atomically.
 * **Independent store rollback:** Whenever any database, broker stream, or durable consumer may have rolled back or diverged in time, stop writers and follow [Independent restore](restore.md).
+
+### Mail acceptance and duplicate risk
+
+`sent` records acceptance by the provider or SMTP relay. Only independent delivery evidence can establish what reached the recipient. The provider can accept mail before the worker receives the reply or commits its receipt. A pending, failed or cancelled row can therefore coexist with an accepted message. The attempt counter measures locally recorded outcomes, including preparation failures, and can miss a crash after submission.
+
+Choose the transport according to the product's tolerance for duplicates.
+
+* **Resend HTTP** uses the delivery ID as the idempotency key. [Resend documents a 24-hour window](https://resend.com/docs/dashboard/emails/idempotency-keys) for returning the original acceptance on an identical request. Keep the same account, sender settings, recipient, template version, inputs and rendered content across retries and rollouts. Preparation runs again. A concurrent request can be retried, while changed parameters under the same key cause a terminal conflict. After the window, the same key can send another message. Keep the entire retry horizon within that window if relying on deduplication.
+* **SMTP** derives Message-ID from the delivery ID and sender domain for correlation. If the relay accepts the message and its final reply is lost, a retry can submit a second copy with the same Message-ID. [SMTP acceptance](https://www.rfc-editor.org/rfc/rfc5321.html#section-6.1) provides no general deduplication guarantee.
+
+For an uncertain result, use the read-only mail backlog to correlate the delivery ID, deadline, reason code and queue state. Include expired mandatory notices for the product's source kinds. Keep addresses, message bodies, raw job data and provider replies out of incident reports.
+
+1. Check the original submission against the provider or relay records. Leave eligible retries to the existing job within its attempt limit, including any provider retry delay. A missing or discarded job requires investigation.
+2. Stop further sends when permission is revoked or `send_by` expires. Each preparation checks current eligibility. A revocation after that check or a deadline after dispatch cannot recall an in-flight message. Escalate an unmet mandatory notice to its owner.
+3. If acceptance is uncertain, parameters changed or the deduplication window may have elapsed, escalate before authorizing any additional send. Preserve the original evidence. Never rotate the key, switch transports or extend the deadline to bypass a refusal.
