@@ -109,13 +109,9 @@ func newEventMailSuite(t *testing.T) *eventMailSuite {
 	check(t, err)
 	t.Cleanup(trust.Close)
 
-	enqueueEvent, err := producer.New()
+	invSvc, err := svc.WithDelivery(producer.Attach).Open(invAppPool)
 	check(t, err)
-	invSvc := svc.Invitations{
-		DB:                invAppPool,
-		AfterCreate:       enqueueEvent,
-		DeliveryAccessSQL: producer.AccessSQL,
-	}
+	t.Cleanup(invSvc.Close)
 	check(t, invSvc.CheckStartup(t.Context()))
 	serviceCtx, err := newServiceContext(4096, trust, identity.Profile{ClientID: "team-web", Audience: "team-api"}, teamID, invSvc)
 	check(t, err)
@@ -294,6 +290,23 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 
 func (s *eventMailSuite) testSchemaAndBoundaryAccess(t *testing.T) {
 	ctx := t.Context()
+	for _, permission := range []struct {
+		privilege string
+		ready     bool
+	}{
+		{"INSERT (args) ON app.river_job", true},
+		{"INSERT ON app.request_receipt", true},
+		{"SELECT (email) ON app.invitations", false},
+	} {
+		_, err := s.invAdmin.Exec(ctx, "REVOKE "+permission.privilege+" FROM invitations_app")
+		check(t, err)
+		ready := rpcclient.Ready(ctx, s.workerConn)
+		_, err = s.invAdmin.Exec(ctx, "GRANT "+permission.privilege+" TO invitations_app")
+		check(t, err)
+		if ready != permission.ready || !rpcclient.Ready(ctx, s.workerConn) {
+			t.Fatalf("mail data RPC readiness without %s: %v", permission.privilege, ready)
+		}
+	}
 	invVerify, err := os.ReadFile("../events/verify.sql")
 	check(t, err)
 	expect(t, s.invAdmin, string(invVerify))

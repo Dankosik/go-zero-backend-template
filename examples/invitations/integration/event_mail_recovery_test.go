@@ -271,8 +271,7 @@ func newEventMailRecoverySuite(t *testing.T) *eventMailRecoverySuite {
 
 	mailSrv := startResendStub(t)
 	resendClient := newResendClient(t, mailSrv.config("Invitations <no-reply@example.test>"))
-	enqueueEvent, err := producer.New()
-	check(t, err)
+	enqueueEvent := openProducer(t, invAppPool, producer.Attach)
 
 	return &eventMailRecoverySuite{
 		cluster:        cluster,

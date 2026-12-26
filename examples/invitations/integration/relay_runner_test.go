@@ -66,9 +66,8 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 
 	invAdmin := connectConn(t, cluster.AdminDSN("invitations"))
 	auditAdmin := connectConn(t, cluster.AdminDSN("audit"))
-	writer := connectConn(t, cluster.DSN("invitations_app"))
-	recordInv, err := producer.New()
-	check(t, err)
+	writer := openPool(t, "invitations", cluster.Config("invitations_app"))
+	recordInv := openProducer(t, writer, producer.Attach)
 
 	brokerSrv := broker.StartInvitations(t)
 	baseCfg := relay.Config{

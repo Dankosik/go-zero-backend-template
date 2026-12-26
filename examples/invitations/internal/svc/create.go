@@ -61,8 +61,8 @@ func (inv Invitations) insert(ctx context.Context, tx pgx.Tx, actor Actor, id, e
 	if tag.RowsAffected() != 1 {
 		return postgres.ErrTarget
 	}
-	if inv.AfterCreate != nil {
-		return inv.AfterCreate(ctx, tx, id)
+	if inv.enqueueNewTx != nil {
+		return inv.enqueueNewTx(ctx, tx, id)
 	}
 	return nil
 }

@@ -4,11 +4,11 @@ import (
 	"context"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
@@ -22,9 +22,9 @@ const (
 )
 
 type Invitations struct {
-	DB                *pgxpool.Pool
-	AfterCreate       func(context.Context, pgx.Tx, string) error
-	DeliveryAccessSQL string
+	DB           *pgxpool.Pool
+	enqueueNewTx EnqueueTx
+	resources    *proc.Resources
 }
 
 func (inv Invitations) observer() postgres.Observer {
@@ -51,7 +51,7 @@ func (inv Invitations) CheckStartup(ctx context.Context) error {
 
 func (inv Invitations) CheckSchema(ctx context.Context) error {
 	start := time.Now()
-	err := inv.checkTargetQuery(ctx, `SELECT count(*) = 22 FROM pg_catalog.pg_attribute
+	err := postgres.CheckTargetQuery(ctx, inv.DB, `SELECT count(*) = 22 FROM pg_catalog.pg_attribute
 		WHERE attnotnull AND NOT attisdropped AND CASE attrelid
 		WHEN 'app.invitations'::regclass THEN
 			(attname IN ('id', 'team_id', 'created_by') AND atttypid = 'uuid'::regtype)
@@ -77,18 +77,21 @@ func (inv Invitations) Ready(ctx context.Context) bool {
 }
 
 func (inv Invitations) checkAccess(ctx context.Context) error {
+	if inv.enqueueNewTx != nil && inv.resources == nil {
+		return proc.ErrRegistration
+	}
 	if err := inv.CheckStoreAccess(ctx); err != nil {
 		return err
 	}
-	if inv.DeliveryAccessSQL != "" {
-		return inv.CheckDeliveryAccess(ctx)
+	if inv.resources != nil {
+		return inv.resources.CheckAccess(ctx)
 	}
 	return nil
 }
 
 func (inv Invitations) CheckStoreAccess(ctx context.Context) error {
 	start := time.Now()
-	err := inv.checkTargetQuery(ctx, `SELECT NOT pg_is_in_recovery()
+	err := postgres.CheckTargetQuery(ctx, inv.DB, `SELECT NOT pg_is_in_recovery()
 		AND NOT current_setting('transaction_read_only')::boolean
 		AND has_column_privilege('app.invitations', 'id', 'INSERT')
 		AND has_column_privilege('app.invitations', 'team_id', 'INSERT')
@@ -105,21 +108,4 @@ func (inv Invitations) CheckStoreAccess(ctx context.Context) error {
 		err = idempotency.CheckReplay(ctx, inv.DB)
 	}
 	return inv.observer().Observe(ctx, "ready", start, err)
-}
-
-func (inv Invitations) CheckDeliveryAccess(ctx context.Context) error {
-	start := time.Now()
-	err := inv.checkTargetQuery(ctx, inv.DeliveryAccessSQL)
-	return inv.observer().Observe(ctx, "delivery", start, err)
-}
-
-func (inv Invitations) checkTargetQuery(ctx context.Context, query string) error {
-	var ok bool
-	if err := inv.DB.QueryRow(ctx, query).Scan(&ok); err != nil {
-		return err
-	}
-	if !ok {
-		return postgres.ErrTarget
-	}
-	return nil
 }

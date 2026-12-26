@@ -61,6 +61,11 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (api.
 	return rec.invitation, nil
 }
 
+func (inv Invitations) CheckMailSource(ctx context.Context) error {
+	_, err := inv.DB.Exec(ctx, mailSourceSQL+" LIMIT 0", nil)
+	return err
+}
+
 func (inv Invitations) MailSource(parent context.Context, id string) (MailSource, error) {
 	if !strict.ValidUUID(id) {
 		return MailSource{}, ErrNotFound

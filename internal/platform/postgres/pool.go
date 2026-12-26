@@ -219,6 +219,17 @@ func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool
 	return pgxpool.NewWithConfig(ctx, poolCfg)
 }
 
+func CheckTargetQuery(ctx context.Context, pool *pgxpool.Pool, query string) error {
+	var ok bool
+	if err := pool.QueryRow(ctx, query).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return ErrTarget
+	}
+	return nil
+}
+
 func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	if cfg.MaxConns != 1 {
 		return nil, ErrConfig
