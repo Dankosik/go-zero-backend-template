@@ -187,6 +187,36 @@ func TestInvitationDispatch(t *testing.T) {
 	t.Run("coreDispatchOutcomesAndRetries", s.testCoreDispatchOutcomesAndRetries)
 	t.Run("renderFailureAndInvalidReply", s.testRenderFailureAndInvalidReply)
 	t.Run("prepareCallbackErrors", s.testPrepareCallbackErrors)
+	t.Run("nonFiniteSendBy", s.testNonFiniteSendBy)
+}
+
+func (s *dispatchSuite) testNonFiniteSendBy(t *testing.T) {
+	ctx := t.Context()
+	id := s.createInvitation(t, uuid.New().String(), "deadline@example.test")
+	var jobID int64
+	check(t, s.admin.QueryRow(ctx, "SELECT id FROM app.river_job WHERE args->>'delivery_id'=$1", id).Scan(&jobID))
+	job := &river.Job[mailenqueue.Args]{JobRow: &rivertype.JobRow{ID: jobID}, Args: mailenqueue.Args{DeliveryID: id}}
+	prepared := false
+	w := mailworker.Worker{
+		Pool:   s.pool,
+		Sender: s.client,
+		Prepare: func(context.Context, mailworker.Delivery) (mailworker.Prepared, error) {
+			prepared = true
+			return mailworker.Retry(mailworker.ErrRecipientMissing), nil
+		},
+	}
+
+	s.exec(t, "UPDATE app.mail_deliveries SET send_by='infinity' WHERE delivery_id=$1", id)
+	err := w.Work(ctx, job)
+	if scan, ok := errors.AsType[pgx.ScanArgError](err); !ok || scan.FieldName != "send_by" || prepared {
+		t.Fatalf("infinite deadline: prepared=%v err=%v, want send_by scan failure before preparation", prepared, err)
+	}
+	s.assertSQL(t, "SELECT status='pending' AND attempt_count=0 FROM app.mail_deliveries WHERE delivery_id=$1", id)
+
+	s.exec(t, "UPDATE app.mail_deliveries SET send_by=now()+interval '1 hour' WHERE delivery_id=$1", id)
+	if err := w.Work(ctx, job); !errors.Is(err, mailworker.ErrRecipientMissing) || !prepared {
+		t.Fatalf("finite deadline: prepared=%v err=%v, want preparation retry", prepared, err)
+	}
 }
 
 func (s *dispatchSuite) testPrepareCallbackErrors(t *testing.T) {
