@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/web"
 )
@@ -17,7 +18,7 @@ import (
 func Handle(ctx context.Context, w http.ResponseWriter, err error) bool {
 	kind, _ := postgres.Classify(context.WithoutCancel(ctx), err)
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+	case command.IsOutcomeUnknown(err):
 		web.OutcomeUnknown(w)
 	case errors.Is(err, idempotency.ErrMismatch):
 		web.PayloadMismatch(w)

@@ -30,12 +30,7 @@ func (s *demoServer) StartPayment(w http.ResponseWriter, r *http.Request, _ api.
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
-	opRef := idempotency.Scope{
-		TenantID:    s.actor.TenantID,
-		PrincipalID: s.actor.PrincipalID,
-		Operation:   svc.OperationStartPayment,
-		Key:         key,
-	}.Ref()
+	opRef := s.actor.StartPaymentScope(key).Ref()
 	ctx := correlation.WithOperationRef(r.Context(), opRef)
 	var req api.StartPaymentRequest
 	if !web.Decode(w, r, s.limit, &req) {
@@ -72,7 +67,7 @@ func (s *demoServer) GetPayment(w http.ResponseWriter, r *http.Request, id api.I
 		writeError(w, r, err)
 		return
 	}
-	if view.Status == "pending" || view.Status == "processing" {
+	if view.Status == api.PaymentStatusPending || view.Status == api.PaymentStatusProcessing {
 		w.Header().Set("Retry-After", pollDelaySeconds)
 	}
 	web.JSON(w, http.StatusOK, view, "")

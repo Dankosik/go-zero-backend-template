@@ -118,11 +118,16 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 			return command.Candidate[api.Created]{}, err
 		}
 		created := api.Created{ID: uuid.New().String()}
-		saved, err := receipt(created, email)
+		candidateReceipt, err := receipt(created, email)
+		if err != nil {
+			return command.Candidate[api.Created]{}, err
+		}
 		return command.Candidate[api.Created]{
-			Value: created, Receipt: saved,
-			Apply: func() error { return inv.insert(ctx, tx, actor, created.ID, email) },
-		}, err
+			Value: created, Receipt: candidateReceipt,
+			Apply: func(ctx context.Context, tx pgx.Tx, created api.Created) error {
+				return inv.insert(ctx, tx, actor, created.ID, email)
+			},
+		}, nil
 	}
 	return command.Run(op, inv.db(), scope, ErrForbidden, prepare,
 		func(ctx context.Context, db idempotency.RowQuerier, saved idempotency.Receipt) (api.Created, error) {
