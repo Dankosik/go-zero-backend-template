@@ -58,6 +58,20 @@ func TestOperationContextRespectsCallerReserve(t *testing.T) {
 	})
 }
 
+func TestTraceparentPropagatesOnlyTheParent(t *testing.T) {
+	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-03"
+	ctx := propagation.TraceContext{}.Extract(t.Context(), propagation.MapCarrier{
+		"traceparent": parent,
+		"tracestate":  "vendor=private",
+	})
+	if got := correlation.Traceparent(ctx); got != parent {
+		t.Fatalf("traceparent = %q, want %q", got, parent)
+	}
+	if got := correlation.Traceparent(t.Context()); got != "" {
+		t.Fatalf("traceparent without a span = %q", got)
+	}
+}
+
 func TestParseTraceparentMatchesOTelExtractor(t *testing.T) {
 	cases := []struct {
 		raw   string

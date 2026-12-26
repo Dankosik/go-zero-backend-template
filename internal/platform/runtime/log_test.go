@@ -133,6 +133,7 @@ func TestLoggerRedactsSecretsAndCorrelatesContext(t *testing.T) {
 			"session_id",
 			"csrf",
 			"csrf_token",
+			"payment€.C_s-R.fValue",
 			"signature",
 			"webhook_signature",
 		}
