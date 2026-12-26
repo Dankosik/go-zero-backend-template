@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -234,10 +233,8 @@ func validHTTPSURL(raw string) bool {
 		return false
 	}
 	if port := u.Port(); port != "" {
-		n, err := strconv.ParseUint(port, 10, 16)
-		if err != nil || n == 0 || port[0] == '0' {
-			return false
-		}
+		_, ok := endpoint.ParsePort(port)
+		return ok
 	}
 	return true
 }

@@ -352,17 +352,7 @@ func consistentDelegation(subject, delegated identity.Access, delegatedScopes []
 		delegated.ExpiresAt.After(subject.ExpiresAt) {
 		return false
 	}
-	for _, s := range delegatedScopes {
-		if !delegated.HasScope(s) {
-			return false
-		}
-	}
-	for s := range strings.SplitSeq(delegated.Scope, " ") {
-		if !slices.Contains(delegatedScopes, s) {
-			return false
-		}
-	}
-	return true
+	return delegated.HasExactScopes(delegatedScopes)
 }
 
 func classifyExchangeTransportError(parent, call context.Context) error {

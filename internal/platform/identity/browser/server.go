@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 	"uuid"
@@ -178,8 +177,8 @@ func validOrigin(raw string) bool {
 		return false
 	}
 	if port := u.Port(); port != "" {
-		n, err := strconv.ParseUint(port, 10, 16)
-		return err == nil && n > 0 && strconv.FormatUint(n, 10) == port
+		_, ok := endpoint.ParsePort(port)
+		return ok
 	}
 	return true
 }
