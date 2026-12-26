@@ -342,7 +342,7 @@ func updateSettledPayment(ctx context.Context, tx pgx.Tx, o Outcome, jobID *int6
 }
 
 func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, bool, error) {
-	r := paymentRow{paymentIdentity: paymentIdentity{id: id}}
+	r := paymentRow{id: id}
 	err := w.Pool.QueryRow(ctx, `SELECT tenant_id::text, reservation_id::text, order_id::text,
 		amount_minor, currency, COALESCE(payment_token, ''), status,
 		dispatch_count, last_error_code IS NOT DISTINCT FROM '`+paymentstate.ReviewCode+`'

@@ -19,6 +19,8 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
+const suiteTagList = "integration,keycloak,typescript"
+
 var (
 	bannedModules = []string{
 		"github.com/gogo/protobuf",
@@ -55,7 +57,7 @@ var (
 		"examples/rpc/rates/cmd/rates",
 	}
 	backgroundSuffixes = []string{"/cmd/worker", "/cmd/relay", "/cmd/subscriber", "-worker", "-jobs"}
-	suiteTags          = []string{"integration", "keycloak", "typescript"}
+	suiteTags          = strings.Split(suiteTagList, ",")
 	platformTags       = []string{"unix", "linux", "darwin"}
 )
 
@@ -104,7 +106,7 @@ func checkTarget(ctx context.Context, modulePrefix string, target []string) erro
 	if len(target) > 0 {
 		label = strings.Join(target, " ")
 	}
-	cmd := exec.CommandContext(ctx, "go", "list", "-tags="+strings.Join(suiteTags, ","), "-deps", "-test",
+	cmd := exec.CommandContext(ctx, "go", "list", "-tags="+suiteTagList, "-deps", "-test",
 		"-json=ImportPath,ForTest,Imports,Deps", "./internal/...", "./examples/...")
 	cmd.Env = append(os.Environ(), target...)
 	cmd.Stderr = os.Stderr
