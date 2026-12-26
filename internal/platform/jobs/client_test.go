@@ -152,6 +152,52 @@ func TestWorkerRejectsUnsupportedExtensionsAndNilWorkers(t *testing.T) {
 	})
 }
 
+func TestPeriodicRegistration(t *testing.T) {
+	pool := postgrestest.ClosedPool(t)
+	for _, tc := range []struct {
+		name      string
+		configure func(*jobs.Registry)
+		valid     bool
+	}{
+		{"consumer", func(r *jobs.Registry) {
+			jobs.RegisterPeriodic[args](r, "work", time.Minute)
+		}, true},
+		{"other_leader", func(r *jobs.Registry) {
+			jobs.RegisterPeriodic[otherArgs](r, "remote", time.Minute)
+			jobs.RegisterMaintenance[otherArgs](r)
+		}, true},
+		{"duplicate_schedule", func(r *jobs.Registry) {
+			jobs.RegisterPeriodic[args](r, "work", time.Minute)
+			jobs.RegisterPeriodic[args](r, "work", time.Hour)
+		}, false},
+		{"unknown_kind", func(r *jobs.Registry) {
+			jobs.RegisterPeriodic[otherArgs](r, "work", time.Minute)
+		}, false},
+		{"invalid_interval", func(r *jobs.Registry) {
+			jobs.RegisterPeriodic[args](r, "work", 0)
+		}, false},
+		{"wrong_queue", func(r *jobs.Registry) {
+			jobs.RegisterPeriodic[args](r, "remote", time.Minute)
+		}, false},
+		{"stub_on_polled_queue", func(r *jobs.Registry) {
+			jobs.RegisterMaintenance[otherArgs](r)
+			jobs.RegisterPeriodic[otherArgs](r, "work", time.Minute)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r jobs.Registry
+			jobs.Register(&r, "work", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
+			tc.configure(&r)
+			err := jobs.Run(t.Context(), pool, &r)
+			if tc.valid {
+				assertRegistryPassedToStartup(t, err)
+			} else if !errors.Is(err, jobs.ErrRegistry) {
+				t.Fatalf("Run = %v, want ErrRegistry", err)
+			}
+		})
+	}
+}
+
 func TestRegistryZeroValueValidationAndReuse(t *testing.T) {
 	pool := postgrestest.ClosedPool(t)
 

@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -37,9 +38,11 @@ func TestPeriodicMaintenanceAcrossPaymentLeaders(t *testing.T) {
 		GRANT SELECT, INSERT ON app.period_close TO payments_worker`)
 	check(t, err)
 
+	schedule := func(r *jobs.Registry) {
+		jobs.RegisterPeriodic[closePeriods](r, payenqueue.Queue, time.Second)
+	}
 	start := func(r *jobs.Registry, ready string) func() error {
 		t.Helper()
-		jobs.RegisterPeriodic[closePeriods](r, payenqueue.Queue, time.Second)
 		done, runErr, stop := startBackground(t, ctx, func(ctx context.Context) error {
 			return jobs.Run(ctx, pool, r)
 		})
@@ -52,6 +55,16 @@ func TestPeriodicMaintenanceAcrossPaymentLeaders(t *testing.T) {
 		return nil
 	}))
 	jobs.RegisterMaintenance[closePeriods](relay)
+	schedule(relay)
+	_, err = db.Exec(ctx, "REVOKE USAGE ON SEQUENCE app.river_job_id_seq FROM payments_worker")
+	check(t, err)
+	startup, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := jobs.Run(startup, pool, relay); !errors.Is(err, jobs.ErrAccess) {
+		t.Fatalf("periodic leader without insert privileges: %v, want ErrAccess", err)
+	}
+	_, err = db.Exec(ctx, "GRANT USAGE ON SEQUENCE app.river_job_id_seq TO payments_worker")
+	check(t, err)
 	stopRelay := start(relay, `SELECT EXISTS (SELECT FROM app.river_leader WHERE expires_at > now())
 		AND EXISTS (SELECT FROM app.river_job WHERE kind='test_close_periods_v1' AND queue='payments' AND attempt=0)`)
 	var first int64
@@ -66,6 +79,7 @@ func TestPeriodicMaintenanceAcrossPaymentLeaders(t *testing.T) {
 			SELECT date '2025-01-04' - n, $1 FROM generate_series(1, 3) n ON CONFLICT DO NOTHING`, job.ID)
 		return err
 	}))
+	schedule(worker)
 	stopWorker := start(worker, `SELECT EXISTS (SELECT FROM app.river_job j CROSS JOIN app.river_leader l
 		WHERE j.kind='test_close_periods_v1' AND j.state='completed' AND j.attempt=1 AND j.attempted_by[1] <> l.leader_id)`)
 	check(t, stopRelay())
@@ -74,6 +88,10 @@ func TestPeriodicMaintenanceAcrossPaymentLeaders(t *testing.T) {
 		WHERE j.kind='test_close_periods_v1' AND j.state='completed' AND j.created_at >= l.elected_at
 			AND j.attempted_by[1]=l.leader_id`)
 	check(t, stopWorker())
+	stopRestart := start(worker, `SELECT EXISTS (SELECT FROM app.river_job j CROSS JOIN app.river_leader l
+		WHERE j.kind='test_close_periods_v1' AND j.state='completed' AND j.created_at >= l.elected_at
+			AND j.attempted_by[1]=l.leader_id)`)
+	check(t, stopRestart())
 	var closed int
 	check(t, db.QueryRow(ctx, `SELECT count(*) FROM app.period_close WHERE job_id=$1`, first).Scan(&closed))
 	if closed != 3 {
