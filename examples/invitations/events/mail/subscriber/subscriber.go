@@ -30,6 +30,22 @@ var (
 	ErrAccess = inbox.ErrAccess
 )
 
+type deliveryIdentity struct {
+	sourceKind      string
+	sourceID        string
+	templateName    string
+	templateVersion int64
+}
+
+func deliveryIdentityFromSpec(spec mailenqueue.Spec) deliveryIdentity {
+	return deliveryIdentity{
+		sourceKind:      spec.SourceKind,
+		sourceID:        spec.SourceID,
+		templateName:    spec.TemplateName,
+		templateVersion: spec.TemplateVersion,
+	}
+}
+
 func NewApply() (inbox.Apply, error) {
 	inserter, err := enqueue.NewInserter()
 	if err != nil {
@@ -55,10 +71,7 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 	}
 	spec := intent.DeliverySpec(inv.InvitationID, inv.OccurredAt)
 	var (
-		gotKind      string
-		gotSourceID  string
-		gotTemplate  string
-		gotVersion   int64
+		got          deliveryIdentity
 		jobAccounted bool
 	)
 	err = tx.QueryRow(ctx, `SELECT d.source_kind, d.source_id::text, d.template_name, d.template_version,
@@ -69,7 +82,7 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 			)
 		FROM app.mail_deliveries d
 		WHERE d.delivery_key = $1`, spec.DeliveryKey, mailenqueue.Kind, mailenqueue.Queue).
-		Scan(&gotKind, &gotSourceID, &gotTemplate, &gotVersion, &jobAccounted)
+		Scan(&got.sourceKind, &got.sourceID, &got.templateName, &got.templateVersion, &jobAccounted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if found {
 			return false, inbox.ErrConflict
@@ -79,8 +92,7 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if gotKind != spec.SourceKind || gotSourceID != spec.SourceID ||
-		gotTemplate != spec.TemplateName || gotVersion != spec.TemplateVersion {
+	if got != deliveryIdentityFromSpec(spec) {
 		return false, inbox.ErrConflict
 	}
 	if !found {
@@ -104,23 +116,17 @@ func recordMail(ctx context.Context, tx pgx.Tx, inserter *river.Client[pgx.Tx], 
 	if created {
 		return nil
 	}
-	var (
-		gotKind     string
-		gotSourceID string
-		gotTemplate string
-		gotVersion  int64
-	)
+	var got deliveryIdentity
 	err = tx.QueryRow(ctx, `SELECT source_kind, source_id::text, template_name, template_version
 		FROM app.mail_deliveries WHERE delivery_key = $1`, spec.DeliveryKey).
-		Scan(&gotKind, &gotSourceID, &gotTemplate, &gotVersion)
+		Scan(&got.sourceKind, &got.sourceID, &got.templateName, &got.templateVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return inbox.ErrConflict
 	}
 	if err != nil {
 		return err
 	}
-	if gotKind != spec.SourceKind || gotSourceID != spec.SourceID ||
-		gotTemplate != spec.TemplateName || gotVersion != spec.TemplateVersion {
+	if got != deliveryIdentityFromSpec(spec) {
 		return inbox.ErrConflict
 	}
 	slog.InfoContext(ctx, "mail_delivery_duplicate")

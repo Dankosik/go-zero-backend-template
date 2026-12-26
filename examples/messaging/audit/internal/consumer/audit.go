@@ -34,26 +34,3 @@ func record(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id event.Identity,
 	}
 	return err
 }
-
-func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
-	id, payload, err := drafted.Decode(d.Message)
-	if err != nil {
-		return false, err
-	}
-	ok, err := inbox.Match(ctx, tx, d.LogicalConsumer, id)
-	if err != nil || !ok {
-		return false, err
-	}
-	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM app.audit_entry
-        WHERE logical_consumer=$1 AND event_id=$2 AND draft_id=$3 AND product_id=$4
-        AND quantity=$5 AND amount_minor=$6 AND currency=$7 AND offer_revision=$8)`,
-		d.LogicalConsumer, id.ID, payload.GetDraftId(), payload.GetProductId(),
-		payload.GetQuantity(), payload.GetAmountMinor(), payload.GetCurrency(), payload.GetOfferRevision()).Scan(&ok)
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		return false, inbox.ErrConflict
-	}
-	return true, nil
-}

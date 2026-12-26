@@ -1,7 +1,6 @@
 package contract
 
 import (
-	"errors"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -25,10 +24,6 @@ type InvitationCreated struct {
 	OccurredAt   time.Time
 }
 
-type BoundPublication interface {
-	BoundMessage(event.Binding) (event.Message, event.Identity, error)
-}
-
 func EncodeCreated(id, invitation string, at time.Time) (event.Message, error) {
 	if !strict.ValidUUID(invitation) {
 		return event.Message{}, event.ErrInvalid
@@ -44,21 +39,6 @@ func DecodeCreated(msg event.Message) (event.Identity, InvitationCreated, error)
 	id, err := Created.Parse(msg)
 	if err != nil {
 		return event.Identity{}, InvitationCreated{}, err
-	}
-	fact, err := decodePayload(id, msg.Data)
-	if err != nil {
-		return event.Identity{}, InvitationCreated{}, err
-	}
-	return id, fact, nil
-}
-
-func DecodePublication(pub BoundPublication) (event.Identity, InvitationCreated, error) {
-	if pub == nil {
-		return event.Identity{}, InvitationCreated{}, event.ErrInvalid
-	}
-	msg, id, err := pub.BoundMessage(Created)
-	if err != nil {
-		return event.Identity{}, InvitationCreated{}, errors.Join(event.ErrInvalid, err)
 	}
 	fact, err := decodePayload(id, msg.Data)
 	if err != nil {
