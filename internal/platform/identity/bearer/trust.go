@@ -3,11 +3,9 @@ package identity
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -17,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coreos/go-oidc/v3/oidc"
 	jose "github.com/go-jose/go-jose/v4"
 
 	"example.com/backend/internal/platform/endpoint"
@@ -50,8 +47,10 @@ var (
 //
 // CAFile names a regular file containing a PEM certificate bundle or is "system"
 // to use the host certificate pool.
-// When JWKSURL is set, OIDC discovery is skipped and only JWKSURL is populated in Endpoints
-// (so browser login/logout and token exchange require discovery via an empty JWKSURL).
+// When JWKSURL is set, Trust skips OIDC discovery and populates only JWKSURL in Endpoints.
+// Browser login requires the discovered authorization URL. The callback and token exchange
+// require the discovered token URL. Local logout works independently of discovery.
+// SSO logout uses the discovered end-session URL when present.
 // A zero ClockSkewMillis defaults to 30s; an empty AllowedAlgs enables all safe asymmetric
 // algorithms (RS256/384/512, PS256/384/512, ES256/384/512, EdDSA).
 type TrustSource struct {
@@ -109,17 +108,6 @@ func OpenTrust(src TrustSource) (*Trust, error) {
 		RefreshInterval: defaultTrustRefresh,
 		MaxAge:          defaultTrustMaxAge,
 	})
-}
-
-// Endpoints holds the HTTPS OIDC/OAuth2 endpoints. A successful Trust.Endpoints
-// call always provides JWKSURL. The other URLs depend on discovery mode and
-// issuer metadata. Callers must check that the URLs they need are present.
-type Endpoints struct {
-	AuthURL         string
-	TokenURL        string
-	JWKSURL         string
-	EndSessionURL   string
-	AuthResponseISS bool
 }
 
 // Config configures a Trust verifier directly with parsed TLS roots and operational bounds.
@@ -218,16 +206,7 @@ func NewTrust(cfg Config) (*Trust, error) {
 	}
 	cfg.AllowedAlgs = nil
 
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{RootCAs: cfg.Roots.Clone(), MinVersion: tls.VersionTLS13},
-		Proxy:           nil,
-		IdleConnTimeout: 90 * time.Second,
-	}
-	client := http.Client{
-		Transport:     transport,
-		Timeout:       cfg.Timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	transport, client := newTrustClient(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &Trust{
 		cfg:            cfg,
@@ -263,98 +242,6 @@ func validHTTPSURL(raw string) bool {
 	return true
 }
 
-type closedTransport struct{}
-
-func (closedTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, ErrUnavailable
-}
-
-type cancelBody struct {
-	io.ReadCloser
-	stop   func() bool
-	cancel context.CancelFunc
-}
-
-func (b *cancelBody) Close() error {
-	b.stop()
-	err := b.ReadCloser.Close()
-	b.cancel()
-	return err
-}
-
-type trustTransport struct {
-	ctx      context.Context //nolint:containedctx // Trust lifecycle context checked during RoundTrip
-	base     *http.Transport
-	maxBytes int64
-}
-
-func (t trustTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if t.ctx.Err() != nil {
-		return nil, ErrUnavailable
-	}
-	ctx, cancel := context.WithCancel(r.Context())
-	stop := context.AfterFunc(t.ctx, cancel) //nolint:contextcheck // cancel in-flight request when Trust.Close cancels lifecycle context
-	resp, err := t.base.RoundTrip(r.WithContext(ctx))
-	if err != nil {
-		stop()
-		cancel()
-		if t.ctx.Err() != nil {
-			t.base.CloseIdleConnections()
-			return nil, ErrUnavailable
-		}
-		return nil, err
-	}
-	body := io.ReadCloser(&cancelBody{ReadCloser: resp.Body, stop: stop, cancel: cancel})
-	if t.ctx.Err() != nil {
-		_ = body.Close()
-		t.base.CloseIdleConnections()
-		return nil, ErrUnavailable
-	}
-	if t.maxBytes > 0 {
-		if resp.ContentLength > t.maxBytes {
-			_, _ = io.Copy(io.Discard, io.LimitReader(body, 4<<10))
-			_ = body.Close()
-			return nil, ErrUnavailable
-		}
-		body = &boundedBody{rc: body, remaining: t.maxBytes}
-	}
-	resp.Body = body
-	return resp, nil
-}
-
-type boundedBody struct {
-	rc        io.ReadCloser
-	remaining int64
-}
-
-func (b *boundedBody) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if b.remaining <= 0 {
-		var extra [1]byte
-		n, err := b.rc.Read(extra[:])
-		if n > 0 {
-			return 0, ErrUnavailable
-		}
-		return 0, err
-	}
-	if int64(len(p)) > b.remaining {
-		p = p[:b.remaining]
-	}
-	n, err := b.rc.Read(p)
-	b.remaining -= int64(n)
-	return n, err
-}
-
-func (b *boundedBody) Close() error { return b.rc.Close() }
-
-func (t *Trust) boundedClient() *http.Client {
-	client := t.client
-	client.Transport = trustTransport{ctx: t.ctx, base: t.transport, maxBytes: t.cfg.MaxBytes}
-	return &client
-}
-
 // Issuer returns the configured canonical HTTPS issuer URL, or "" for a nil/zero Trust.
 func (t *Trust) Issuer() string {
 	if t == nil {
@@ -379,23 +266,6 @@ func (t *Trust) Now() time.Time {
 	return t.cfg.Now()
 }
 
-// Client returns a caller-owned HTTP client with redirects disabled and a wrapper
-// around Trust's private transport. The wrapper uses frozen TLS roots and cancels
-// requests when Trust closes. Pass timeout <= 0 to use per-request deadlines.
-// MaxBytes applies to discovery and JWKS only. Callers set their own response limits.
-func (t *Trust) Client(timeout time.Duration) *http.Client {
-	if t == nil || t.ctx == nil || t.ctx.Err() != nil {
-		return &http.Client{
-			Transport:     closedTransport{},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
-	}
-	client := t.client
-	client.Timeout = max(0, timeout)
-	client.Transport = trustTransport{ctx: t.ctx, base: t.transport}
-	return &client
-}
-
 // Close cancels in-flight discovery and JWKS requests, waits for active refreshes to stop,
 // and closes idle HTTP connections.
 func (t *Trust) Close() {
@@ -414,95 +284,6 @@ func (t *Trust) Close() {
 		<-discoverPending
 	}
 	t.client.CloseIdleConnections()
-}
-
-// Endpoints returns configured or discovered OIDC/OAuth2 endpoints. When
-// discovery is enabled, callers share the in-flight lookup. Canceling a caller's
-// wait leaves the lookup running. A success is cached and a later call can
-// retry a failure.
-func (t *Trust) Endpoints(ctx context.Context) (Endpoints, error) {
-	if t == nil || t.ctx == nil {
-		return Endpoints{}, ErrUnavailable
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.ctx.Err() != nil {
-		return Endpoints{}, ErrUnavailable
-	}
-	if t.endpoints != nil {
-		return *t.endpoints, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return Endpoints{}, err
-	}
-	if t.discoverPending == nil {
-		t.discoverPending = make(chan struct{})
-		go t.runDiscovery(context.WithoutCancel(ctx))
-	}
-	pending := t.discoverPending
-	t.mu.Unlock()
-	select {
-	case <-ctx.Done():
-	case <-pending:
-	}
-	t.mu.Lock()
-	if t.ctx.Err() != nil {
-		return Endpoints{}, ErrUnavailable
-	}
-	if err := ctx.Err(); err != nil {
-		return Endpoints{}, err
-	}
-	if t.endpoints != nil {
-		return *t.endpoints, nil
-	}
-	return Endpoints{}, t.discoverErr
-}
-
-func (t *Trust) runDiscovery(ctx context.Context) {
-	ep, err := t.fetchDiscovery(ctx)
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if err == nil {
-		t.endpoints = &ep
-		t.discoverErr = nil
-	} else {
-		t.discoverErr = ErrUnavailable
-	}
-	close(t.discoverPending)
-	t.discoverPending = nil
-}
-
-func (t *Trust) fetchDiscovery(ctx context.Context) (Endpoints, error) {
-	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, t.boundedClient()), t.cfg.Issuer)
-	if err != nil {
-		return Endpoints{}, ErrUnavailable
-	}
-	var meta struct {
-		JWKSURL         string `json:"jwks_uri"`
-		EndSessionURL   string `json:"end_session_endpoint"`
-		RevocationURL   string `json:"revocation_endpoint"`
-		AuthResponseISS bool   `json:"authorization_response_iss_parameter_supported"`
-	}
-	if err := provider.Claims(&meta); err != nil {
-		return Endpoints{}, ErrUnavailable
-	}
-	ep := provider.Endpoint()
-	endpoints := Endpoints{
-		AuthURL:         ep.AuthURL,
-		TokenURL:        ep.TokenURL,
-		JWKSURL:         meta.JWKSURL,
-		EndSessionURL:   meta.EndSessionURL,
-		AuthResponseISS: meta.AuthResponseISS,
-	}
-	if !validHTTPSURL(endpoints.JWKSURL) {
-		return Endpoints{}, ErrUnavailable
-	}
-	for _, optional := range []string{endpoints.AuthURL, endpoints.TokenURL, endpoints.EndSessionURL, meta.RevocationURL} {
-		if optional != "" && !validHTTPSURL(optional) {
-			return Endpoints{}, ErrUnavailable
-		}
-	}
-	return endpoints, nil
 }
 
 // Ready checks that Trust has usable JWKS keys within MaxAge. It can succeed

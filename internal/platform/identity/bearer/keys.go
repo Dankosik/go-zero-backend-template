@@ -157,20 +157,6 @@ func validPublicKey(key any, alg string) bool {
 	}
 }
 
-// VerifySignature validates JWS header invariants (unique JSON fields, allowed asymmetric alg,
-// non-empty kid, no embedded key headers) and verifies the signature against the warm JWKS cache.
-// It implements oidc.KeySet.
-func (t *Trust) VerifySignature(ctx context.Context, raw string) ([]byte, error) {
-	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
-		return nil, ErrUnavailable
-	}
-	jws, err := parseJWS(raw, t.allowedAlgs)
-	if err != nil {
-		return nil, err
-	}
-	return t.verifySignedPayload(ctx, jws)
-}
-
 func (t *Trust) verifySignedPayload(ctx context.Context, jws parsedJWS) ([]byte, error) {
 	snap := t.snapshot(ctx)
 	if len(snap.keys) == 0 {

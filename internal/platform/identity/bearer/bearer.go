@@ -25,7 +25,8 @@ const (
 type subjectKey struct{}
 
 // SubjectToken carries a verified Bearer access token and its raw compact JWS
-// for downstream RFC 8693 token exchange. Formatting, logging, and marshaling redact the token.
+// for downstream RFC 8693 token exchange. Formatting and structured logging
+// redact the token. Text serialization returns an error.
 type SubjectToken struct {
 	Access Access
 	raw    string
@@ -104,7 +105,7 @@ func Bearer(trust *Trust, profile Profile, scope string) (func(http.Handler) htt
 			w.Header().Set("Cache-Control", "no-store")
 			switch auth.status {
 			case http.StatusOK:
-				ctx = context.WithValue(ctx, subjectKey{}, SubjectToken{raw: auth.raw, Access: auth.caller})
+				ctx = context.WithValue(ctx, subjectKey{}, auth.subject)
 				req := r.WithContext(ctx)
 				defer func() {
 					if r.Pattern == "" && req.Pattern != "" {
@@ -153,8 +154,7 @@ func ParseBearer(values []string) (string, BearerStatus) {
 }
 
 type bearerAuth struct {
-	caller  Access
-	raw     string
+	subject SubjectToken
 	outcome string
 	status  int
 }
@@ -182,5 +182,9 @@ func authenticateBearer(r *http.Request, trust *Trust, profile Profile, scope st
 	case !caller.HasScope(scope):
 		return bearerAuth{outcome: "insufficient_scope", status: http.StatusForbidden}, true
 	}
-	return bearerAuth{caller: caller, raw: token, outcome: "accepted", status: http.StatusOK}, true
+	return bearerAuth{
+		subject: SubjectToken{Access: caller, raw: token},
+		outcome: "accepted",
+		status:  http.StatusOK,
+	}, true
 }

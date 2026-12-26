@@ -197,13 +197,16 @@ func TestKeyRotationReplacesWarmSnapshots(t *testing.T) {
 		dc := iss.Claims("at+jwt")
 		dc["aud"], dc["client_id"], dc["azp"] = "rpc", "portal", "portal"
 		delegated, delErr := trust.DelegatedAccess(ctx, k.Sign(t, "at+jwt", dc), dp)
-		_, sigErr := trust.VerifySignature(ctx, k.Sign(t, "JWT", iss.Claims("JWT")))
-		for name, err := range map[string]error{"access": accessErr, "delegated": delErr, "signature": sigErr} {
+		principal, idErr := trust.VerifyLoginID(ctx, k.Sign(t, "JWT", iss.Claims("JWT")), identity.IDBinding{
+			ClientID: "web", Nonce: "nonce",
+		})
+		for name, err := range map[string]error{"access": accessErr, "delegated": delErr, "login ID": idErr} {
 			if !errors.Is(err, want) {
 				t.Fatalf("%s %s = %v, want %v", name, k.Public.KeyID, err, want)
 			}
 		}
 		if want == nil && (access.Subject != delegated.Subject || access.SID != delegated.SID ||
+			access.Subject != principal.Subject || access.SID != principal.SID || access.Issuer != principal.Issuer ||
 			access.Issuer != iss.URL || !access.HasScope("read") || access.HasScope("rea")) {
 			t.Fatal("profiles disagree on verified identity or scope")
 		}
@@ -374,6 +377,65 @@ func TestJWKSRejectsRedirectAndOversizeBody(t *testing.T) {
 	iss.Clock.Add(60)
 	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("oversize body = %v", err)
+	}
+}
+
+func TestTrustBoundsDiscoveryAndJWKSResponses(t *testing.T) {
+	t.Parallel()
+	const limit = 1024
+	iss := bearertest.NewIssuer(t)
+	key := bearertest.NewRSAKey(t, "signing")
+	jwks, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{key.Public}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	discovery, err := json.Marshal(map[string]string{"issuer": iss.URL, "jwks_uri": iss.JWKSURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name       string
+		body       []byte
+		setHandler func(http.HandlerFunc)
+		check      func(*identity.Trust, context.Context) error
+	}{
+		{
+			name: "discovery", body: discovery, setHandler: iss.SetDiscoveryHandler,
+			check: func(trust *identity.Trust, ctx context.Context) error {
+				_, err := trust.Endpoints(ctx)
+				return err
+			},
+		},
+		{name: "jwks", body: jwks, setHandler: iss.SetCertsHandler, check: (*identity.Trust).Ready},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Cleanup(func() { tt.setHandler(nil) })
+			for _, edge := range []struct {
+				name  string
+				size  int
+				flush bool
+				want  error
+			}{
+				{name: "at_limit", size: limit, flush: true},
+				{name: "one_over_limit_streamed", size: limit + 1, flush: true, want: identity.ErrUnavailable},
+				{name: "one_over_limit_with_length", size: limit + 1, want: identity.ErrUnavailable},
+			} {
+				t.Run(edge.name, func(t *testing.T) {
+					body := string(tt.body) + strings.Repeat(" ", edge.size-len(tt.body))
+					tt.setHandler(func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						if edge.flush {
+							_ = http.NewResponseController(w).Flush()
+						}
+						_, _ = w.Write([]byte(body))
+					})
+					trust := iss.Trust(t, func(c *identity.Config) { c.MaxBytes = limit })
+					if err := tt.check(trust, t.Context()); !errors.Is(err, edge.want) {
+						t.Fatalf("trust check on %d bytes = %v, want %v", edge.size, err, edge.want)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -561,9 +623,6 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 			}
 			if err := tc.trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("Ready() = %v, want ErrUnavailable", err)
-			}
-			if _, err := tc.trust.VerifySignature(t.Context(), "a.b.c"); !errors.Is(err, identity.ErrUnavailable) {
-				t.Fatalf("VerifySignature() = %v, want ErrUnavailable", err)
 			}
 			if _, err := tc.trust.Access(t.Context(), "a.b.c", profile); !errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("Access() = %v, want ErrUnavailable", err)

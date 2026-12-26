@@ -3,7 +3,6 @@ package identity
 import (
 	"context"
 	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"strings"
 )
 
@@ -97,15 +96,11 @@ func (t *Trust) access(ctx context.Context, raw, clientID, audience string, dele
 }
 
 func parseScopes(claims map[string]jsontext.Value) (string, bool) {
-	raw, present := claims["scope"]
-	if !present {
+	if _, present := claims["scope"]; !present {
 		return "", true
 	}
-	if raw.Kind() != '"' {
-		return "", false
-	}
-	var scope string
-	if err := json.Unmarshal(raw, &scope); err != nil {
+	scope, ok := stringClaim(claims, "scope")
+	if !ok {
 		return "", false
 	}
 	for s := range strings.SplitSeq(scope, " ") {

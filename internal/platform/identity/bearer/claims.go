@@ -38,8 +38,8 @@ func exactAudience(claims map[string]jsontext.Value, want string) bool {
 	}
 	switch raw.Kind() {
 	case '"':
-		var s string
-		return json.Unmarshal(raw, &s) == nil && s == want
+		s, ok := stringClaim(claims, "aud")
+		return ok && s == want
 	case '[':
 		var list []string
 		return json.Unmarshal(raw, &list) == nil && len(list) == 1 && list[0] == want

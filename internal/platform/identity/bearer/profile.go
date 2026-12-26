@@ -2,6 +2,7 @@ package identity
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -77,4 +78,20 @@ func (a Access) HasScope(scope string) bool {
 		}
 	}
 	return false
+}
+
+// HasExactScopes reports whether a.Scope and want contain the same scopes.
+// Order and duplicates are ignored. Empty scope entries are rejected.
+func (a Access) HasExactScopes(want []string) bool {
+	for _, scope := range want {
+		if !a.HasScope(scope) {
+			return false
+		}
+	}
+	for scope := range strings.SplitSeq(a.Scope, " ") {
+		if !slices.Contains(want, scope) {
+			return false
+		}
+	}
+	return true
 }

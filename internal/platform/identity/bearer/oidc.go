@@ -27,8 +27,9 @@ type IDBinding struct {
 	AccessToken string
 }
 
-// verifiedPayloadKeySet is for one verifier call. It holds the payload from
-// signature verification of the same raw token passed immediately to Verify.
+// verifiedPayloadKeySet carries the verified payload for the same raw token
+// passed immediately to one go-oidc Verify call. Verification runs first to
+// preserve Trust errors, since go-oidc formats KeySet errors with %v.
 type verifiedPayloadKeySet []byte
 
 func (p verifiedPayloadKeySet) VerifySignature(context.Context, string) ([]byte, error) {
