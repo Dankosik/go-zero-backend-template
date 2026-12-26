@@ -93,24 +93,17 @@ func (p *Preview) Show(ctx context.Context, id int64, allowed func() bool) (Note
 	if err := ctx.Err(); err != nil {
 		return Note{}, err
 	}
-	res := p.waitForSharedLoad(ctx, key, id, disposition)
+	loaded, err := p.waitForSharedLoad(ctx, key, id, disposition)
 	if err := ctx.Err(); err != nil {
 		return Note{}, err
 	}
 	if !allowed() {
 		return Note{}, ErrPermission
 	}
-	if res.Err != nil {
-		return Note{}, res.Err
-	}
-	loaded, ok := res.Val.(Note)
-	if !ok {
-		return Note{}, ErrUnavailable
-	}
-	return loaded, nil
+	return loaded, err
 }
 
-func (p *Preview) waitForSharedLoad(ctx context.Context, key string, id int64, disposition cacheDisposition) singleflight.Result {
+func (p *Preview) waitForSharedLoad(ctx context.Context, key string, id int64, disposition cacheDisposition) (Note, error) {
 	p.inFlight.Add(1)
 	ch := p.group.DoChan(key, func() (any, error) {
 		sharedCtx := context.WithoutCancel(ctx)
@@ -137,10 +130,17 @@ func (p *Preview) waitForSharedLoad(ctx context.Context, key string, id int64, d
 			<-ch
 			p.inFlight.Done()
 		}()
-		return singleflight.Result{}
+		return Note{}, ctx.Err()
 	case res := <-ch:
 		p.inFlight.Done()
-		return res
+		if res.Err != nil {
+			return Note{}, res.Err
+		}
+		loaded, ok := res.Val.(Note)
+		if !ok {
+			return Note{}, ErrUnavailable
+		}
+		return loaded, nil
 	}
 }
 

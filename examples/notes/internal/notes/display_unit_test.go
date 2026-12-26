@@ -410,7 +410,12 @@ func TestPreviewSingleflightCoalescingAndCancellation(t *testing.T) {
 
 			waiterCtx, cancelWaiter := context.WithCancel(t.Context())
 			go func() {
-				_, err := view.Show(waiterCtx, 11, func() bool { return true })
+				_, err := view.Show(waiterCtx, 11, func() bool {
+					if waiterCtx.Err() != nil {
+						t.Error("canceled waiter rechecked permission")
+					}
+					return true
+				})
 				waiterDone <- err
 			}()
 			go func() {
