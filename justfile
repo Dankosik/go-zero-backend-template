@@ -18,6 +18,12 @@ tools:
 generate *surface:
     go run ./dev/generate generate {{ surface }}
 
+generate-typescript spec output:
+    bash dev/typescript/run.sh "$1" "$2"
+
+check-typescript:
+    bash dev/typescript/run.sh
+
 fmt:
     golangci-lint fmt ./... ./examples/notes/integration/testdata/notes ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe
     taplo fmt
@@ -53,7 +59,7 @@ lint-static: lint-docs
 lint-go:
     golangci-lint config verify
     @diff=$(golangci-lint fmt --diff ./... ./examples/notes/integration/testdata/notes ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe); if [[ -n "$diff" ]]; then printf 'Run just fmt to format\n%s\n' "$diff" >&2; exit 1; fi
-    golangci-lint run --allow-parallel-runners --timeout=6m --build-tags=integration,keycloak ./... ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe
+    golangci-lint run --allow-parallel-runners --timeout=6m --build-tags=integration,keycloak,typescript ./... ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe
 
 lint: lint-static lint-go
 
@@ -102,7 +108,7 @@ test-keycloak:
     go run ./dev/checknoskip -- go test -race -count=1 -tags=keycloak -timeout=5m ./tests/authentication/keycloak
 
 audit:
-    go tool -modfile=dev/tools/go.mod govulncheck -tags=integration,keycloak ./...
+    go tool -modfile=dev/tools/go.mod govulncheck -tags=integration,keycloak,typescript ./...
     go -C dev/tools list tool | xargs go -C dev/tools tool govulncheck
     osv-scanner scan source -r .
 
