@@ -20,6 +20,7 @@ import (
 	"example.com/backend/internal/platform/pgapi"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
 )
@@ -44,7 +45,10 @@ func LoadConfig(args []string) (Config, error) {
 		return Config{}, ErrConfig
 	}
 	var c Config
-	if local.Load(file, &c) != nil {
+	if err := local.Load(file, &c); err != nil {
+		if errors.Is(err, identity.ErrConfig) || errors.Is(err, telemetry.ErrConfig) {
+			return Config{}, errors.Join(ErrConfig, err)
+		}
 		return Config{}, ErrConfig
 	}
 	return c, nil
@@ -91,7 +95,7 @@ func Failure(err error) (phase, cause string) {
 	case errors.Is(err, identity.ErrUnavailable):
 		return "startup", web.ErrTrust.Error()
 	}
-	for _, known := range []error{ErrConfig, telemetry.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, identity.ErrConfig, web.ErrTrust, web.ErrListen} {
+	for _, known := range []error{telemetry.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, identity.ErrConfig, web.ErrTrust, web.ErrListen, ErrConfig} {
 		if errors.Is(err, known) {
 			return "startup", known.Error()
 		}
@@ -105,6 +109,9 @@ func (c Config) Validate() error {
 	}
 	if c.TimeoutMillis <= svc.WriteReserve.Milliseconds() {
 		return errors.New("TimeoutMillis must leave time for a write")
+	}
+	if !strict.ValidUUID(c.TeamID) {
+		return errors.New("TeamID must be a canonical UUID")
 	}
 	if err := c.Identity.TrustSource.Validate(); err != nil {
 		return err

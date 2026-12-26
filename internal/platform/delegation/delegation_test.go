@@ -151,10 +151,14 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 		})
 	}
 	const exchangerSecret = "portal-secret"
-	ex, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
+	exCfg := delegation.ExchangerConfig{
 		ClientID: "portal-api", ClientSecret: exchangerSecret, Timeout: time.Second, MaxBytes: 4096,
 		Targets: map[string]delegation.Target{"inv": {Audience: "invitations-rpc"}},
-	})
+	}
+	if strings.Contains(fmt.Sprintf("%v %+v %#v", exCfg, exCfg, exCfg), exchangerSecret) {
+		t.Fatal("ExchangerConfig leaked secret in formatting")
+	}
+	ex, err := delegation.NewExchanger(trust, exCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,10 +170,7 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 	local.NewLogger(&logBuf).Info("delegation_redaction",
 		slog.Any("ex", ex),
 		slog.Any("nil_ex", nilEx),
-		slog.Any("cfg", delegation.ExchangerConfig{
-			ClientID: "portal-api", ClientSecret: exchangerSecret, Timeout: time.Second, MaxBytes: 4096,
-			Targets: map[string]delegation.Target{"inv": {Audience: "invitations-rpc"}},
-		}),
+		slog.Any("cfg", exCfg),
 	)
 	if !strings.Contains(logBuf.String(), `"ex":"[redacted]"`) ||
 		!strings.Contains(logBuf.String(), `"nil_ex":"[redacted]"`) ||

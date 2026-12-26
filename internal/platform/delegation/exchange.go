@@ -51,6 +51,8 @@ type ExchangerConfig struct {
 	Targets      map[string]Target
 }
 
+func (ExchangerConfig) String() string       { return "[redacted]" }
+func (ExchangerConfig) GoString() string     { return "delegation.ExchangerConfig{[redacted]}" }
 func (ExchangerConfig) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 type Credentials struct {

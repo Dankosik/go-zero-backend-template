@@ -16,6 +16,7 @@ import (
 
 func validConfig() app.Config {
 	c := app.Config{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 2000, ShutdownWaitMillis: 5000}
+	c.TeamID = "10000000-0000-4000-8000-000000000001"
 	c.Identity.TrustSource = identity.TrustSource{
 		Issuer: "https://127.0.0.1:9443/realms/test",
 		CAFile: "/config/issuer.crt",
@@ -70,9 +71,16 @@ func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 		}
 	}
 	badID := c
+	badID.TeamID = "invalid"
+	if err := app.Run(ctx, badID, nil); !errors.Is(err, app.ErrConfig) {
+		t.Errorf("invalid team reached PostgreSQL setup: %v", err)
+	}
+	badID = c
 	badID.Identity.Issuer = "http://127.0.0.1:9443/realms/test"
 	if err := app.Run(ctx, badID, nil); !errors.Is(err, app.ErrConfig) || !errors.Is(err, identity.ErrConfig) {
 		t.Fatalf("invalid identity config was not rejected before opening PostgreSQL: %v", err)
+	} else if _, cause := app.Failure(err); cause != identity.ErrConfig.Error() {
+		t.Errorf("identity failure reported as %s", cause)
 	}
 	if err := app.Run(ctx, c, nil); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatalf("expected PostgreSQL configuration check after validating server settings, got %v", err)

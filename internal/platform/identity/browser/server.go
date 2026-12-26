@@ -49,6 +49,8 @@ type Config struct {
 	TokenTimeout time.Duration
 }
 
+func (Config) String() string       { return "[redacted]" }
+func (Config) GoString() string     { return "browser.Config{[redacted]}" }
 func (Config) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 type Server struct {
@@ -151,10 +153,6 @@ func validOrigin(raw string) bool {
 		raw != "https://"+u.Host || strings.ToLower(u.Host) != u.Host ||
 		strings.HasSuffix(raw, ":") || strings.ContainsAny(raw, "*%") || !endpoint.URLHost(u) {
 		return false
-	}
-	if port := u.Port(); port != "" {
-		_, ok := endpoint.ParsePort(port)
-		return ok
 	}
 	return true
 }

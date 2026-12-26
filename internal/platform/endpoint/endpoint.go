@@ -86,6 +86,9 @@ func URLHost(u *url.URL) bool {
 		return false
 	}
 	if port != "" {
+		if _, ok := ParsePort(port); !ok {
+			return false
+		}
 		wantHost += ":" + port
 	}
 	return u.Host == wantHost

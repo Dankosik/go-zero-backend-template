@@ -471,6 +471,21 @@ func TestBearerTelemetry(t *testing.T) {
 	}
 }
 
+func TestBearerExpiredRequest(t *testing.T) {
+	issuer := newBearerIssuer(t)
+	api := mountBearer(t, issuer.Trust(t), "a")
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	r := httptest.NewRequestWithContext(expired, http.MethodPost, "/items", strings.NewReader(bearerBody))
+	r.Header.Set("Authorization", issuer.signBearer(t, issuer.claims("a")))
+	w := httptest.NewRecorder()
+	api.server.Config.Handler.ServeHTTP(w, r)
+	checkBearerProblem(t, w.Result(), http.StatusGatewayTimeout, "timeout")
+	if api.calls.Load() != 0 {
+		t.Fatal("expired request reached operation")
+	}
+}
+
 func TestBearerDiscoveryUnavailableTelemetry(t *testing.T) {
 	const outcome = "source_unavailable"
 	const providerBody = "private-discovery-response"

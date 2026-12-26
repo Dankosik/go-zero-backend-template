@@ -138,6 +138,9 @@ func TestClosedByDefault(t *testing.T) {
 	}
 	wantBasic := base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(cfg.ClientID) + ":" + url.QueryEscape(cfg.ClientSecret)))
 	formatted := fmt.Sprintf("%v %+v %#v %v %+v %#v", auth, auth, auth, *auth, *auth, *auth)
+	if strings.Contains(fmt.Sprintf("%v %+v %#v", cfg, cfg, cfg), cfg.ClientSecret) {
+		t.Fatal("browser config leaked secret in formatting")
+	}
 	for _, sensitive := range []string{cfg.ClientSecret, wantBasic} {
 		if strings.Contains(formatted, sensitive) {
 			t.Fatalf("Server formatting exposed sensitive credential %q: %s", sensitive, formatted)

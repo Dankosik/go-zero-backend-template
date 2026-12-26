@@ -202,10 +202,6 @@ func validHTTPSURL(raw string) bool {
 	if u.Path != "" && path.Clean(u.Path) != u.Path {
 		return false
 	}
-	if port := u.Port(); port != "" {
-		_, ok := endpoint.ParsePort(port)
-		return ok
-	}
 	return true
 }
 
