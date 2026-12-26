@@ -15,7 +15,7 @@ import (
 	"example.com/backend/tests/fixtures/adoptiontest"
 )
 
-const productService = "examples/invitations"
+const productService = "services/invitations"
 
 func adoptInvitations(t *testing.T, profile string) *invitations {
 	t.Helper()
@@ -93,7 +93,7 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	t.Helper()
 	platform := invitationPlatform()
 	product := []string{"api", "cmd", "internal", "migrations"}
-	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/migrations.go", productService + "/verify.sql"}
+	files := []string{"migrations.go", "verify.sql"}
 	switch profile {
 	case "jobs":
 		product = append(product, "jobs")
@@ -101,18 +101,27 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	case "events":
 		product = append(product, "events/cmd/api", "events/cmd/migrate", "events/api", "events/contract", "events/producer", "events/migrations")
 		platform = append(platform, "event", "outbox/record", "jobs/enqueue", "jobs/migrate")
-		files = append(files, productService+"/events/buf.gen.yaml", productService+"/events/migrations.go", productService+"/events/verify.sql")
+		files = append(files, "events/buf.gen.yaml", "events/migrations.go", "events/verify.sql")
+	}
+	copyInvitationSources(t, l.root, l.checkout, platform, product, files)
+}
+
+func copyInvitationSources(t *testing.T, root, dst string, platform, product, files []string) {
+	t.Helper()
+	const source = "examples/invitations"
+	for _, file := range []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql"} {
+		write(t, filepath.Join(dst, file), read(t, filepath.Join(root, file)))
 	}
 	for _, file := range files {
-		write(t, l.checkout+"/"+file, read(t, l.root+"/"+file))
+		write(t, filepath.Join(dst, productService, file), read(t, filepath.Join(root, source, file)))
 	}
 	for _, dir := range platform {
-		check(t, os.CopyFS(l.checkout+"/internal/platform/"+dir, os.DirFS(l.root+"/internal/platform/"+dir)))
+		check(t, os.CopyFS(dst+"/internal/platform/"+dir, os.DirFS(root+"/internal/platform/"+dir)))
 	}
 	for _, dir := range product {
-		check(t, os.CopyFS(l.checkout+"/"+productService+"/"+dir, os.DirFS(l.root+"/"+productService+"/"+dir)))
+		check(t, os.CopyFS(filepath.Join(dst, productService, dir), os.DirFS(filepath.Join(root, source, dir))))
 	}
-	rewriteProduct(t, l.checkout)
+	rewriteProduct(t, dst, pathRewrite{old: source, new: productService})
 }
 
 func invitationBindings(t *testing.T, root, productDir, serviceRel string) {

@@ -9,7 +9,6 @@ import (
 	"encoding/pem"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -42,24 +41,9 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 		"rpc/api", "rpc/mailserver",
 	}
 	files := []string{
-		"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql",
-		productService + "/migrations.go",
-		productService + "/verify.sql",
-		productService + "/events/buf.gen.yaml",
-		productService + "/events/migrations.go",
-		productService + "/events/verify.sql",
-		productService + "/rpc/buf.gen.yaml",
+		"migrations.go", "verify.sql", "events/buf.gen.yaml", "events/migrations.go", "events/verify.sql", "rpc/buf.gen.yaml",
 	}
-	for _, file := range files {
-		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
-	}
-	for _, pkg := range platform {
-		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
-	}
-	for _, sub := range product {
-		check(t, os.CopyFS(filepath.Join(dir, productService, sub), os.DirFS(filepath.Join(root, productService, sub))))
-	}
-	rewriteProduct(t, dir)
+	copyInvitationSources(t, root, dir, platform, product, files)
 
 	service := filepath.Join(dir, productService)
 	invitationBindings(t, root, dir, productService)

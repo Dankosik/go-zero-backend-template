@@ -6,19 +6,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
-	"errors"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 	"uuid"
 
-	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 
-	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
@@ -172,23 +168,13 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode string) {
 	t.Helper()
 	ctx := t.Context()
-	admin := func(owner string) *pgx.Conn {
-		db, err := pgx.Connect(ctx, cluster.AdminDSN(owner))
-		check(t, err)
-		t.Cleanup(func() {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			_ = db.Close(cleanup)
-		})
-		return db
-	}
-	payments := admin("payments")
+	payments := adoptionAdmin(t, cluster, "payments")
 	diag := pgtest.DiagnosticReader(t, payments, "payments_saga.sql")
 	tenant, buyer := uuid.NewV7(), uuid.NewV7()
 	reservation, order := uuid.NewV7(), uuid.NewV7()
 	var inventory *pgx.Conn
 	if mode == "events" {
-		inventory = admin("inventory")
+		inventory = adoptionAdmin(t, cluster, "inventory")
 		_, err := inventory.Exec(ctx, "INSERT INTO app.stock_item (tenant_id, sku, available) VALUES ($1, 'last', 0)", tenant)
 		check(t, err)
 		_, err = inventory.Exec(ctx, `INSERT INTO app.stock_reservation
@@ -199,11 +185,7 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 
 	start := func(name, readyURL string, cfg map[string]any) *probe.Process {
 		t.Helper()
-		raw, err := json.Marshal(cfg)
-		check(t, err)
-		path := filepath.Join(t.TempDir(), name+".yaml")
-		check(t, os.WriteFile(path, raw, 0o600))
-		return startHostProc(t, hostProcConfig{dir: dir, env: []string{}, readyURL: readyURL}, filepath.Join(binDir, name), "-f", path)
+		return startAdopted(t, dir, binDir, name, hostProcConfig{readyURL: readyURL}, cfg)
 	}
 	addr := freeLoopbackAddr(t)
 	url := "http://" + addr
@@ -307,36 +289,13 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 		AND outbox_stream='PAYMENTS' AND outbox_sequence='1' FROM diagnostics.payments_saga WHERE payment_id=$1`, accepted.ID)
 	stopHostProc(t, relay, "payments-relay")
 
-	const stream, durable = "PAYMENTS", "INVENTORY_PAYMENT_OUTCOME"
-	provisioner, err := jetstream.Open(ctx, brk.Config(broker.Provisioner))
-	check(t, err)
-	defer provisioner.Conn.Close()
-	consumer, err := provisioner.JS.Consumer(ctx, stream, durable)
-	check(t, err)
-	for pass := range 2 {
-		if pass == 1 {
-			info, err := consumer.Info(ctx)
-			check(t, err)
-			check(t, provisioner.JS.DeleteConsumer(ctx, stream, durable))
-			consumer, err = provisioner.JS.CreateConsumer(ctx, stream, info.Config)
-			check(t, err)
-		}
-		sub := start("inventory-subscriber", "", map[string]any{
+	const durable = "INVENTORY_PAYMENT_OUTCOME"
+	consumeAndReplay(t, brk, "PAYMENTS", durable, func() *probe.Process {
+		return start("inventory-subscriber", "", map[string]any{
 			"Postgres": cluster.Config("inventory_worker"), "JetStream": brk.Config(broker.Subscriber),
 			"LogicalConsumer": "inventory.payment_outcome", "Durable": durable, "Generation": "g1",
 		})
-		_, err = backoff.Retry(ctx, func() (bool, error) {
-			info, err := consumer.Info(ctx)
-			if err != nil {
-				return false, backoff.Permanent(err)
-			}
-			if info.AckFloor.Stream != 1 || info.NumAckPending != 0 || info.NumPending != 0 {
-				return false, errors.New("waiting for Inventory to acknowledge the payment outcome")
-			}
-			return true, nil
-		}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(15*time.Second))
-		check(t, err)
-		stopHostProc(t, sub, "inventory-subscriber")
+	}, func() {
 		var confirmed bool
 		check(t, inventory.QueryRow(ctx, `SELECT count(*)=1 AND bool_and(d.outcome='confirmed'
 			AND d.reason='payment_settled' AND d.request_key=$3 AND d.evidence_ref=$4)
@@ -346,8 +305,8 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 			FROM app.stock_reservation_decision d WHERE tenant_id=$1 AND reservation_id=$2`,
 			tenant, reservation, eventID, "payment:"+accepted.ID+":"+eventID).Scan(&confirmed))
 		if !confirmed {
-			t.Fatalf("delivery %d: expected one confirmed reservation and one matching Inbox receipt", pass+1)
+			t.Fatal("expected one confirmed reservation and one matching Inbox receipt")
 		}
-	}
+	})
 	checkCalls(charge + "status " + accepted.ID + "\n")
 }
