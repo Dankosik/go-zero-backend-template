@@ -28,11 +28,24 @@ unleash() {
   return "$rc"
 }
 
+review_packages() {
+  local name=$1 dir
+  local -a targets=() packages=()
+  shift
+  for dir in "$@"; do
+    dir=${dir%/}
+    targets+=("./${dir#./}")
+    packages+=("./${dir#./}/...")
+  done
+  if [[ ! -s $reports/diff.json ]]; then
+    baseline "${packages[@]}"
+  fi
+  unleash "$name" "${targets[@]}"
+}
+
 case "$1" in
   package)
-    target="./${2#./}"
-    baseline "$target/..."
-    unleash package "$target"
+    review_packages "$@"
     ;;
   one)
     file=${2%%:*}
@@ -72,11 +85,9 @@ case "$1" in
     sed 's|/[^/]*$||;s|^|internal/platform/|' "$GOCOVERDIR/source" | sort -u >"$GOCOVERDIR/dirs"
     sort -u "$GOCOVERDIR/tests" | comm -23 - "$GOCOVERDIR/dirs" >"$GOCOVERDIR/test-only"
     targets=()
-    packages=()
     while IFS= read -r dir; do
       if [[ -d $dir ]]; then
         targets+=("./$dir")
-        packages+=("./$dir/...")
       fi
     done <"$GOCOVERDIR/test-only"
     if [[ ! -s $GOCOVERDIR/source && ${#targets[@]} == 0 ]]; then
@@ -90,11 +101,9 @@ case "$1" in
         ($expected | split("\n") - [""]) - [.diff.files[] | select(.walked) | .file_name] |
         if length == 0 then true else error("Changed files outside scan: \(.)") end
       ' "$reports/diff.json" >/dev/null
-    else
-      baseline "${packages[@]}"
     fi
     if ((${#targets[@]})); then
-      unleash test-only "${targets[@]}"
+      review_packages test-only "${targets[@]}"
     fi
     ;;
   *) exit 2 ;;
