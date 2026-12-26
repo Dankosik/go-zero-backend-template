@@ -18,11 +18,12 @@ import (
 type Candidate[T any] struct {
 	Value   T
 	Receipt idempotency.Receipt
-	Apply   func() error
+	Apply   func(context.Context, pgx.Tx, T) error
 }
 
 // Run looks up a receipt before starting a transaction. On a miss, prepare
-// must recheck mutable preconditions and defer all effects to Apply. Both
+// must recheck mutable preconditions and supply Apply to perform all writes.
+// Run passes the preparing context, transaction, and value to Apply. Both
 // fast and racing replays must authorize the saved object before comparing
 // intent. denied identifies the service's permission error for metrics.
 // Any error returns a zero value and empty outcome, including commit uncertainty.
@@ -68,7 +69,7 @@ func Run[T any](ctx context.Context, db postgres.Operation, scope idempotency.Sc
 			return result{value: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil
 		}
 		applyAttempted = true
-		if err := candidate.Apply(); err != nil {
+		if err := candidate.Apply(ctx, tx, candidate.Value); err != nil {
 			return result{}, false, err
 		}
 		return result{value: candidate.Value, outcome: idempotency.OutcomeCreated}, true, nil
@@ -88,11 +89,16 @@ func Run[T any](ctx context.Context, db postgres.Operation, scope idempotency.Sc
 	return got.value, got.outcome, nil
 }
 
+// IsOutcomeUnknown reports whether err leaves the write outcome unresolved.
+func IsOutcomeUnknown(err error) bool {
+	return errors.Is(err, postgres.ErrCommitUnknown) || errors.Is(err, idempotency.ErrUnresolved)
+}
+
 // ErrorOutcome classifies receipt and commit failures for service diagnostics.
 // Other failures have no receipt outcome.
 func ErrorOutcome(err, denied error) idempotency.Outcome {
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+	case IsOutcomeUnknown(err):
 		return idempotency.OutcomeUnknown
 	case errors.Is(err, idempotency.ErrMismatch):
 		return idempotency.OutcomeMismatch

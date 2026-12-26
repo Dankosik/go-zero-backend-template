@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/examples/payments/internal/api"
 	"example.com/backend/examples/payments/internal/paymentstate"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/idempotency/command"
@@ -25,15 +26,14 @@ import (
 )
 
 const (
-	OperationStartPayment = "payment.start"
-	defaultPayBySeconds   = int64(900)
-	maxPayBySeconds       = int64(86400)
-	acquireTimeout        = 50 * time.Millisecond
-	slowAcquireThreshold  = 10 * time.Millisecond
-	readTimeout           = 450 * time.Millisecond
-	writeTimeout          = 2 * time.Second
-	commitReserve         = 550 * time.Millisecond
-	WriteReserve          = commitReserve + correlation.CallerReserve
+	defaultPayBySeconds  = int64(900)
+	maxPayBySeconds      = int64(86400)
+	acquireTimeout       = 50 * time.Millisecond
+	slowAcquireThreshold = 10 * time.Millisecond
+	readTimeout          = 450 * time.Millisecond
+	writeTimeout         = 2 * time.Second
+	commitReserve        = 550 * time.Millisecond
+	WriteReserve         = commitReserve + correlation.CallerReserve
 )
 
 var (
@@ -55,6 +55,16 @@ func (a Actor) valid() bool {
 	return strict.ValidUUID(a.TenantID) && strict.ValidUUID(a.PrincipalID)
 }
 
+// StartPaymentScope defines the receipt and operation reference scope for key.
+func (a Actor) StartPaymentScope(key string) idempotency.Scope {
+	return idempotency.Scope{
+		TenantID:    a.TenantID,
+		PrincipalID: a.PrincipalID,
+		Operation:   "payment.start",
+		Key:         key,
+	}
+}
+
 type StartRequest struct {
 	ReservationID string `json:"reservation_id"`
 	OrderID       string `json:"order_id,omitzero"`
@@ -72,14 +82,14 @@ type AcceptedPayment struct {
 }
 
 type PaymentView struct {
-	PaymentID     string     `json:"payment_id"`
-	ReservationID string     `json:"reservation_id"`
-	OrderID       string     `json:"order_id,omitzero"`
-	AmountMinor   int64      `json:"amount_minor"`
-	Currency      string     `json:"currency"`
-	Status        string     `json:"status"`
-	CreatedAt     time.Time  `json:"created_at"`
-	FinalizedAt   *time.Time `json:"finalized_at,omitzero"`
+	PaymentID     string            `json:"payment_id"`
+	ReservationID string            `json:"reservation_id"`
+	OrderID       string            `json:"order_id,omitzero"`
+	AmountMinor   int64             `json:"amount_minor"`
+	Currency      string            `json:"currency"`
+	Status        api.PaymentStatus `json:"status"`
+	CreatedAt     time.Time         `json:"created_at"`
+	FinalizedAt   *time.Time        `json:"finalized_at,omitzero"`
 }
 
 type storedIntent struct {
@@ -124,7 +134,7 @@ func (s *Service) CheckAccess(ctx context.Context) error {
 	err := s.Pool.QueryRow(ctx, `SELECT NOT pg_is_in_recovery()
 		AND NOT current_setting('transaction_read_only')::boolean
 		AND has_table_privilege('app.request_receipt', 'INSERT')
-		AND `+payenqueue.AccessSQL).Scan(&ready)
+		AND `+payenqueue.InsertAccessSQL+readPaymentAccessSQL).Scan(&ready)
 	if err != nil || !ready {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -151,15 +161,10 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	if s == nil || s.Pool == nil || s.Inserter == nil {
 		return AcceptedPayment{}, "", ErrDependencyUnavailable
 	}
-	scope := idempotency.Scope{
-		TenantID:    actor.TenantID,
-		PrincipalID: actor.PrincipalID,
-		Operation:   OperationStartPayment,
-		Key:         key,
-	}
+	scope := actor.StartPaymentScope(key)
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	prepare := func(ctx context.Context, tx pgx.Tx) (command.Candidate[AcceptedPayment], error) {
+	prepare := func(context.Context, pgx.Tx) (command.Candidate[AcceptedPayment], error) {
 		// Old receipts without an order are replayable, but new payments require one.
 		if req.OrderID == "" {
 			return command.Candidate[AcceptedPayment]{}, ErrInvalid
@@ -170,13 +175,15 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 			OrderID:       req.OrderID,
 			Status:        "pending",
 		}
-		saved, err := marshalReceipt(req, accepted)
+		candidateReceipt, err := marshalReceipt(req, accepted)
 		if err != nil {
 			return command.Candidate[AcceptedPayment]{}, ErrInvalid
 		}
 		return command.Candidate[AcceptedPayment]{
-			Value: accepted, Receipt: saved,
-			Apply: func() error { return s.enqueue(ctx, tx, actor, accepted.PaymentID, req) },
+			Value: accepted, Receipt: candidateReceipt,
+			Apply: func(ctx context.Context, tx pgx.Tx, accepted AcceptedPayment) error {
+				return s.startPaymentTx(ctx, tx, actor, accepted.PaymentID, req)
+			},
 		}, nil
 	}
 	return command.Run(op, s.db(), scope, ErrForbidden, prepare,
@@ -185,7 +192,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		})
 }
 
-func (s *Service) enqueue(ctx context.Context, tx pgx.Tx, actor Actor, paymentID string, req StartRequest) error {
+func (s *Service) startPaymentTx(ctx context.Context, tx pgx.Tx, actor Actor, paymentID string, req StartRequest) error {
 	payBySec := cmp.Or(req.PayBySeconds, defaultPayBySeconds)
 	_, err := payenqueue.StartTx(ctx, tx, s.Inserter, payenqueue.Spec{
 		PaymentID:     paymentID,
@@ -208,6 +215,11 @@ func (s *Service) enqueue(ctx context.Context, tx pgx.Tx, actor Actor, paymentID
 	}
 }
 
+const readPaymentAccessSQL = `
+	AND (SELECT bool_and(has_column_privilege('app.payments', col, 'SELECT'))
+		FROM unnest(ARRAY['payment_id','tenant_id','principal_id','reservation_id','order_id',
+			'amount_minor','currency','pay_by','status','last_error_code','created_at','finalized_at']) AS col)`
+
 func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID string) (PaymentView, error) {
 	if !actor.valid() {
 		return PaymentView{}, ErrForbidden
@@ -223,16 +235,16 @@ func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID stri
 	return s.db().Read(ctx, "read", func(conn *pgx.Conn) (PaymentView, error) {
 		v := PaymentView{PaymentID: paymentID}
 		var dbStatus string
-		var review bool
+		var markedForReview bool
 		err := conn.QueryRow(ctx, `SELECT reservation_id::text, COALESCE(order_id::text, ''), amount_minor, currency, status,
 			last_error_code IS NOT DISTINCT FROM '`+paymentstate.ReviewCode+`', created_at, finalized_at
 		FROM app.payments
 		WHERE payment_id = $1 AND tenant_id = $2 AND principal_id = $3`,
 			paymentID, actor.TenantID, actor.PrincipalID).Scan(
 			&v.ReservationID, &v.OrderID, &v.AmountMinor, &v.Currency, &dbStatus,
-			&review, &v.CreatedAt, &v.FinalizedAt,
+			&markedForReview, &v.CreatedAt, &v.FinalizedAt,
 		)
-		v.Status = publicStatus(dbStatus, review)
+		v.Status = publicStatus(dbStatus, markedForReview)
 		return v, err
 	})
 }
@@ -298,16 +310,20 @@ func marshalReceipt(req StartRequest, accepted AcceptedPayment) (idempotency.Rec
 	}, nil
 }
 
-func publicStatus(dbStatus string, review bool) string {
+func publicStatus(dbStatus string, markedForReview bool) api.PaymentStatus {
 	switch dbStatus {
-	case "pending", "succeeded", "declined":
-		return dbStatus
+	case "pending":
+		return api.PaymentStatusPending
+	case "succeeded":
+		return api.PaymentStatusSucceeded
+	case "declined":
+		return api.PaymentStatusDeclined
 	case "uncertain", "processing":
-		if !review {
-			return "processing"
+		if !markedForReview {
+			return api.PaymentStatusProcessing
 		}
 	}
-	return "under_review"
+	return api.PaymentStatusUnderReview
 }
 
 func validateStartRequest(req StartRequest) error {

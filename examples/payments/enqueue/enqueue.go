@@ -19,13 +19,10 @@ const (
 	Kind  = "payment_settle_v1"
 	Queue = "payments"
 
-	AccessSQL = enqueue.InsertAccess + `
+	InsertAccessSQL = enqueue.InsertAccess + `
 	AND (SELECT bool_and(has_column_privilege('app.payments', col, 'INSERT'))
 		FROM unnest(ARRAY['payment_id','tenant_id','principal_id','reservation_id','order_id',
-			'amount_minor','currency','payment_token','pay_by']) AS col)
-	AND (SELECT bool_and(has_column_privilege('app.payments', col, 'SELECT'))
-		FROM unnest(ARRAY['payment_id','tenant_id','principal_id','reservation_id','order_id',
-			'amount_minor','currency','pay_by','status','last_error_code','created_at','finalized_at']) AS col)`
+			'amount_minor','currency','payment_token','pay_by']) AS col)`
 )
 
 var (
@@ -73,6 +70,9 @@ func (s Spec) Validate() error {
 	return nil
 }
 
+// StartTx inserts a payment and its settlement job in tx. It generates an ID
+// when spec.PaymentID is empty and returns the payment ID on success.
+// Propagate any error to the transaction owner for rollback.
 func StartTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec Spec) (string, error) {
 	if tx == nil || client == nil {
 		return "", ErrInvalid
