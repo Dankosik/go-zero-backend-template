@@ -15,7 +15,7 @@ func ParseUUID(raw string) (uuid.UUID, bool) {
 		return uuid.Nil(), false
 	}
 	id, err := uuid.Parse(raw)
-	if err != nil || id == uuid.Nil() || id.String() != raw {
+	if err != nil || id == uuid.Nil() || strings.ContainsAny(raw, "ABCDEF") {
 		return uuid.Nil(), false
 	}
 	return id, true

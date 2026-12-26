@@ -7,21 +7,33 @@ import (
 	"time"
 )
 
-func decodeBoundClaims(payload []byte, issuer, audience string) (map[string]jsontext.Value, bool) {
-	var claims map[string]jsontext.Value
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return nil, false
-	}
-	iss, ok := stringClaim(claims, "iss")
-	if !ok || iss != issuer || !exactAudience(claims, audience) {
-		return nil, false
-	}
-	return claims, true
+type tokenClaims struct {
+	Issuer          string         `json:"iss"`
+	Audience        jsontext.Value `json:"aud"`
+	Expires         jsontext.Value `json:"exp"`
+	Issued          jsontext.Value `json:"iat"`
+	NotBefore       jsontext.Value `json:"nbf"`
+	Subject         jsontext.Value `json:"sub"`
+	TokenID         jsontext.Value `json:"jti"`
+	ClientID        jsontext.Value `json:"client_id"`
+	SessionID       jsontext.Value `json:"sid"`
+	AuthorizedParty jsontext.Value `json:"azp"`
+	Scope           jsontext.Value `json:"scope"`
+	Nonce           jsontext.Value `json:"nonce"`
+	AccessHash      jsontext.Value `json:"at_hash"`
+	Events          jsontext.Value `json:"events"`
 }
 
-func stringClaim(claims map[string]jsontext.Value, key string) (string, bool) {
-	raw, present := claims[key]
-	if !present || raw.Kind() != '"' {
+func decodeBoundClaims(payload []byte, issuer, audience string) (*tokenClaims, bool) {
+	var claims tokenClaims
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.Issuer != issuer || !exactAudience(claims.Audience, audience) {
+		return nil, false
+	}
+	return &claims, true
+}
+
+func stringClaim(raw jsontext.Value) (string, bool) {
+	if raw.Kind() != '"' {
 		return "", false
 	}
 	var s string
@@ -31,14 +43,10 @@ func stringClaim(claims map[string]jsontext.Value, key string) (string, bool) {
 	return s, true
 }
 
-func exactAudience(claims map[string]jsontext.Value, want string) bool {
-	raw, present := claims["aud"]
-	if !present {
-		return false
-	}
+func exactAudience(raw jsontext.Value, want string) bool {
 	switch raw.Kind() {
 	case '"':
-		s, ok := stringClaim(claims, "aud")
+		s, ok := stringClaim(raw)
 		return ok && s == want
 	case '[':
 		var list []string
@@ -48,9 +56,8 @@ func exactAudience(claims map[string]jsontext.Value, want string) bool {
 	}
 }
 
-func timeClaim(claims map[string]jsontext.Value, key string) (time.Time, bool) {
-	raw, present := claims[key]
-	if !present || raw.Kind() != '0' {
+func timeClaim(raw jsontext.Value) (time.Time, bool) {
+	if raw.Kind() != '0' {
 		return time.Time{}, false
 	}
 	var n float64
@@ -69,17 +76,17 @@ const (
 	claimTimesValid
 )
 
-func evaluateClaimTimes(claims map[string]jsontext.Value, now time.Time, skew time.Duration) (time.Time, claimTimesStatus) {
-	exp, ok := timeClaim(claims, "exp")
+func evaluateClaimTimes(claims *tokenClaims, now time.Time, skew time.Duration) (time.Time, claimTimesStatus) {
+	exp, ok := timeClaim(claims.Expires)
 	if !ok {
 		return time.Time{}, claimTimesInvalid
 	}
-	iat, ok := timeClaim(claims, "iat")
+	iat, ok := timeClaim(claims.Issued)
 	if !ok || iat.Unix() <= 0 || now.Add(skew).Before(iat) {
 		return time.Time{}, claimTimesInvalid
 	}
-	if _, present := claims["nbf"]; present {
-		nbf, ok := timeClaim(claims, "nbf")
+	if claims.NotBefore != nil {
+		nbf, ok := timeClaim(claims.NotBefore)
 		if !ok || now.Add(skew).Before(nbf) {
 			return time.Time{}, claimTimesInvalid
 		}
