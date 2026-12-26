@@ -1,0 +1,167 @@
+//go:build integration
+
+package integration_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/riverqueue/river"
+
+	"example.com/backend/examples/payments"
+	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/examples/payments/events/jobregistry"
+	"example.com/backend/examples/payments/events/outcome"
+	payworker "example.com/backend/examples/payments/worker"
+	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/postgres/migrate"
+	"example.com/backend/tests/fixtures/pgtest"
+)
+
+func TestPaymentsReconciliation(t *testing.T) {
+	ctx := t.Context()
+	c := pgtest.Start(t)
+	c.Prepare(t, "payments", "app,worker")
+	opts := payments.MigrationOptions()
+	opts.Config = c.Config("payments_migrator")
+	_, err := migrate.Run(ctx, opts)
+	check(t, err)
+	db := connectAdmin(t, ctx, c.AdminDSN("payments"))
+	reader := pgtest.DiagnosticReader(t, db, "payments_saga.sql")
+	pool := openWorkerPool(t, "payments", c.Config("payments_worker"))
+	client, err := enqueue.NewInserter()
+	check(t, err)
+	sink, err := outcome.NewOnSettledTx()
+	check(t, err)
+
+	// Restore three uncertain payments without River history. Lock the oldest,
+	// leave the next for automatic inquiry, and race a normal retry on the third.
+	locked, overdue, active := uuid.NewV7().String(), uuid.NewV7().String(), uuid.NewV7().String()
+	for _, id := range []string{locked, overdue, active} {
+		_, err = db.Exec(ctx, `INSERT INTO app.payments
+			(payment_id, tenant_id, principal_id, reservation_id, order_id, amount_minor, currency,
+				payment_token, status, dispatch_count, uncertain_since, pay_by)
+			VALUES ($1, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 100,
+				'USD', 'tok_secret', 'uncertain', 1, now() - interval '1 hour',
+				CASE WHEN $1 = $2::uuid THEN now() + interval '1 hour' ELSE now() - interval '5 minutes' END)`, id, active)
+		check(t, err)
+	}
+	lock, err := connectAdmin(t, ctx, c.AdminDSN("payments")).Begin(ctx)
+	check(t, err)
+	defer func() { _ = postgres.Rollback(ctx, lock) }()
+	_, err = lock.Exec(ctx, "SELECT FROM app.payments WHERE payment_id=$1 FOR UPDATE", locked)
+	check(t, err)
+
+	enqueueJob := func(args river.JobArgs) int64 {
+		t.Helper()
+		var id int64
+		check(t, postgres.Transact(ctx, pool, func(tx pgx.Tx) error {
+			var opts *river.InsertOpts
+			if _, ordinary := args.(payenqueue.Args); ordinary {
+				opts = &river.InsertOpts{Queue: payenqueue.Queue}
+			}
+			inserted, err := client.InsertTx(ctx, tx, args, opts)
+			if err == nil {
+				id = inserted.Job.ID
+			}
+			return err
+		}))
+		return id
+	}
+	stale, release := make(chan struct{}), make(chan struct{})
+	gw := newStubGateway()
+	gw.chargeFn = func(payworker.ChargeRequest) (payworker.ChargeResult, error) {
+		t.Error("attempted a second charge")
+		return payworker.ChargeResult{}, errors.New("unexpected charge")
+	}
+	gw.statusFn = func(id string) (payworker.ChargeResult, bool, error) {
+		_, calls := gw.counts(id)
+		if id == active && calls == 1 {
+			close(stale)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return payworker.ChargeResult{}, false, nil
+		}
+		res := payworker.ChargeResult{
+			ProviderName: "stub", ProviderChargeID: "ref_" + id,
+			Status: payworker.StatusDeclined, DeclineCode: "declined",
+		}
+		if id == overdue {
+			switch calls {
+			case 1:
+				return res, true, errors.New("secret outage details")
+			case 2:
+				return res, false, nil
+			case 3:
+				res.Status = payworker.StatusProcessing
+			case 4:
+				res.ProviderChargeID = ""
+			}
+		}
+		return res, true, nil
+	}
+	done, runErr, stop := startBackground(t, ctx, func(ctx context.Context) error {
+		return jobs.Run(ctx, pool, jobregistry.PaymentWorker(2, &payworker.Worker{
+			Pool: pool, Gateway: gw, OnSettledTx: sink,
+		}))
+	})
+	await := func(query string, args ...any) {
+		t.Helper()
+		awaitSQLOrDone(t, ctx, db, done, runErr, 10*time.Second, 25*time.Millisecond, query, args...)
+	}
+	await(`SELECT EXISTS (SELECT FROM app.river_job WHERE kind='payment_reconcile_v1' AND state='cancelled')`)
+	assertReview := func(count int) {
+		t.Helper()
+		var held bool
+		check(t, reader.QueryRow(ctx, `SELECT needs_review AND status='uncertain' AND inquiry_count=$2
+			AND overdue_for >= interval '5 minutes' AND fact_event_id IS NULL AND outbox_job_id IS NULL
+			AND strpos(to_jsonb(p)::text, 'secret') = 0 FROM diagnostics.payments_saga p WHERE payment_id=$1`,
+			overdue, count).Scan(&held))
+		if !held {
+			t.Fatalf("missing redacted review after inquiry %d", count)
+		}
+	}
+	assertReview(1)
+	waitJob := func(id int64, state string) {
+		t.Helper()
+		await(`SELECT state::text=$2 FROM app.river_job WHERE id=$1`, id, state)
+	}
+	waitJob(enqueueJob(payworker.ReconcileArgs{}), "completed")
+	assertReview(1)
+	check(t, lock.Rollback(ctx))
+	for count := 2; count <= 4; count++ {
+		waitJob(enqueueJob(payworker.ReconcileArgs{PaymentID: overdue}), "cancelled")
+		assertReview(count)
+	}
+	waitJob(enqueueJob(payworker.ReconcileArgs{PaymentID: overdue}), "completed")
+	waitJob(enqueueJob(payworker.ReconcileArgs{PaymentID: overdue}), "completed")
+
+	retry := enqueueJob(payenqueue.Args{PaymentID: active})
+	select {
+	case <-stale:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ordinary retry did not inquire")
+	}
+	waitJob(enqueueJob(payworker.ReconcileArgs{PaymentID: active}), "completed")
+	close(release)
+	waitJob(retry, "completed")
+	check(t, stop())
+	for _, id := range []string{overdue, active} {
+		var settled bool
+		check(t, reader.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(status='declined'
+			AND fact_outcome='declined' AND fact_evidence_source='provider_inquiry'
+			AND fact_event_id=outcome_event_id AND outbox_job_id IS NOT NULL AND dispatch_count=1
+			AND NOT needs_review AND overdue_for IS NULL) FROM diagnostics.payments_saga WHERE payment_id=$1`, id).Scan(&settled))
+		if !settled {
+			t.Fatalf("expected one confirmed decline and publication for %s", id)
+		}
+	}
+}

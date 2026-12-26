@@ -1,0 +1,68 @@
+package payworker
+
+import (
+	"cmp"
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/riverqueue/river"
+
+	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/internal/platform/runtime/strict"
+)
+
+// ReconcileArgs requests a status inquiry on the payments queue. An operator
+// can repeat it with the original PaymentID after provider recovery. The zero
+// value scans for one overdue payment without a live settlement job.
+type ReconcileArgs struct {
+	PaymentID string `json:"payment_id,omitempty"`
+}
+
+func (ReconcileArgs) Kind() string { return "payment_reconcile_v1" }
+
+// InsertOpts routes operator inquiries to the same worker as the scan.
+func (ReconcileArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: payenqueue.Queue}
+}
+
+func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) error {
+	id := job.Args.PaymentID
+	if id != "" && !strict.ValidUUID(id) {
+		return river.JobCancel(ErrRejected)
+	}
+	// Hand off to Payments review before I/O. Even a crash leaves a visible
+	// obligation, without automatically polling the same payment forever.
+	var row paymentRow
+	err := w.Pool.QueryRow(ctx, `UPDATE app.payments
+		SET last_error_code = 'payment_review', inquiry_count = inquiry_count + 1
+		WHERE status IN ('uncertain', 'processing') AND payment_id = COALESCE($1::uuid, (
+			SELECT p.payment_id FROM app.payments p
+			WHERE p.status IN ('uncertain', 'processing') AND p.pay_by <= now()
+				AND p.last_error_code IS DISTINCT FROM 'payment_review'
+				AND NOT EXISTS (SELECT FROM app.river_job j WHERE j.id = p.river_job_id
+					AND j.state NOT IN ('discarded', 'cancelled', 'completed'))
+			ORDER BY p.created_at, p.payment_id LIMIT 1 FOR UPDATE SKIP LOCKED
+		))
+		RETURNING payment_id::text, tenant_id::text, reservation_id::text, order_id::text`,
+		nullableText(id)).Scan(&row.id, &row.tenantID, &row.reservationID, &row.orderID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.CallTimeout, defaultCallTimeout))
+	res, found, err := w.Gateway.Status(callCtx, row.id)
+	cancel()
+	if err != nil || !found {
+		return river.JobCancel(ErrUnconfirmed)
+	}
+	if res.Status == StatusProcessing {
+		return river.JobCancel(ErrProcessing)
+	}
+	if !validTerminal(res) {
+		return river.JobCancel(ErrInvalidReply)
+	}
+	return w.settleTx(ctx, nil, row, res, EvidenceProviderInquiry)
+}

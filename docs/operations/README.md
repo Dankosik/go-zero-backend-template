@@ -44,3 +44,11 @@ Inspect authoritative state before authorizing any repair—never mutate queue r
 * **Outbox and broker delivery:** Verify retained publication jobs, retained broker stream history (using standard NATS stream inspection tooling), and subscriber inbox receipts independently. Republishing uses original immutable bytes and event identity only after confirming absence within surviving history.
 * **Subscriber quarantine and redrive:** Inspect open quarantine rows through read-only diagnostic views and check broker streams and consumer advisories when investigating exhausted or missed final deliveries. Fix root causes before replaying quarantined records transactionally through the affected subscriber's inbox redrive path so business effects, deduplication receipts, and quarantine closure commit atomically.
 * **Independent store rollback:** Whenever any database, broker stream, or durable consumer may have rolled back or diverged in time, stop writers and follow [Independent restore](restore.md).
+
+### Overdue payments
+
+Payments owns manual review. Use the read-only saga view to count uncertain or processing payments past their payment deadline and find the oldest delay. An overdue payment without a live settlement job gets one automatic status inquiry, even if queue history is missing. A scan takes one unlocked payment at a time. Size the scan cadence against the product backlog and provider limits.
+
+The worker marks the payment for review before contacting the provider. If the inquiry is interrupted or inconclusive, keep the reservation held. After provider recovery, an authorized Payments operator can enqueue a reconciliation job through River with the original payment ID. This job only requests status. Verify the terminal fact, any required publication and the dependent reservation decision separately. Escalate missing or conflicting evidence to the provider.
+
+The schedule starts on leader acquisition. For the first upgrade, drain all older payment workers and relays, install compatible binaries for every leader role, then start the settlement worker and relay. Once new jobs or review markers exist, keep compatible readers and repair forward without deleting obligations.
