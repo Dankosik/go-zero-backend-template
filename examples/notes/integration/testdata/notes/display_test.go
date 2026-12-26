@@ -303,7 +303,7 @@ func (e *previewEnv) lateSet(t *testing.T, ctx context.Context) {
 	view.Invalidate(ctx, edit.ID, replay)
 	e.trace.show(t, ctx, view, 140, e.before, nil, "get")
 	staleWrite := Edit{ID: 140, Actor: 7, Expected: 1, Op: [16]byte{141}, Title: "from-stale"}
-	if got, err := editor.Rename(ctx, staleWrite); !errors.Is(err, ErrConflict) || got != (EditResult{}) {
+	if got, err := editor.Rename(ctx, staleWrite); !errors.Is(err, ErrVersionConflict) || got != (EditResult{}) {
 		t.Fatal("stale cached revision authorized a protected rename")
 	}
 	var intact bool

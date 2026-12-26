@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -58,7 +59,7 @@ func TestEdits(t *testing.T) {
 	awaitReady(t, api)
 	awaitReady(t, replica)
 	observer := session(t, "postgres")
-	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,10,'ten'),(1,11,'eleven'),(1,12,'twelve'),(1,13,'thirteen'),(2,10,'private')")
+	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,10,'ten'),(1,11,'eleven'),(1,12,'twelve'),(1,13,'thirteen'),(2,10,'private'),(2,14,'foreign')")
 	input := change(10, 1, 1, "accepted")
 	for _, got := range raceEdits(t, 10, input, input) {
 		got.expect(t, 200, `{"revision":2}`)
@@ -67,27 +68,50 @@ func TestEdits(t *testing.T) {
     FROM app.note WHERE space_id=1 AND id=10`)
 	assertSQL(t, observer, "SELECT revision=1 AND title='private' FROM app.note WHERE space_id=2 AND id=10")
 	for _, mismatch := range []string{change(10, 1, 1, "different"), change(10, 2, 1, "accepted"), change(11, 1, 1, "accepted")} {
-		request(ctx, api, rename, mismatch).expect(t, 409, "conflict")
+		request(ctx, api, rename, mismatch).expect(t, 422, "idempotency_payload_mismatch")
 	}
 	request(ctx, replica, rename, change(10, 2, 2, "later")).expect(t, 200, `{"revision":3}`)
 	request(ctx, api, rename, input).expect(t, 200, `{"revision":2}`)
 	assertSQL(t, observer, `SELECT title='later' AND revision=3 AND (SELECT count(*)=2 FROM app.edit WHERE note_id=10)
     FROM app.note WHERE space_id=1 AND id=10`)
-	for _, trial := range []struct{ id, key int }{{11, 4}, {12, 3}} {
-		results := raceEdits(t, trial.id, change(trial.id, 1, 3+10*trial.id, "one"), change(trial.id, 1, trial.key+10*trial.id, "two"))
-		winner := "one"
-		if results[0].status == 409 {
-			winner = "two"
-			results[0], results[1] = results[1], results[0]
+	for _, trial := range []struct {
+		id, keyA, keyB, status int
+		before, code           string
+	}{
+		{11, 113, 114, 409, "eleven", "version_conflict"},
+		{12, 123, 123, 422, "twelve", "idempotency_payload_mismatch"},
+	} {
+		endpoints := [2]string{api, replica}
+		for _, addr := range endpoints {
+			request(ctx, addr, "/v1/notes/get", item(trial.id)).expect(t, 200, fmt.Sprintf(`{"title":%q,"revision":1}`, trial.before))
 		}
-		results[0].expect(t, 200, `{"revision":2}`)
-		results[1].expect(t, 409, "conflict")
+		titles := [2]string{"one", "two"}
+		edits := [2]string{change(trial.id, 1, trial.keyA, titles[0]), change(trial.id, 1, trial.keyB, titles[1])}
+		results := raceEdits(t, trial.id, edits[0], edits[1])
+		winner, loser := 0, 1
+		if results[1].status == 200 {
+			winner, loser = 1, 0
+		}
+		results[winner].expect(t, 200, `{"revision":2}`)
+		results[loser].expect(t, trial.status, trial.code)
 		assertSQL(t, observer, `SELECT title=$2 AND revision=2 AND (SELECT count(*)=1 AND bool_and(title=$2) FROM app.edit WHERE note_id=$1)
-    FROM app.note WHERE space_id=1 AND id=$1`, trial.id, winner)
+    FROM app.note WHERE space_id=1 AND id=$1`, trial.id, titles[winner])
+		if trial.code == "version_conflict" {
+			request(ctx, endpoints[loser], "/v1/notes/get", item(trial.id)).expect(t, 200, fmt.Sprintf(`{"title":%q,"revision":2}`, titles[winner]))
+			request(ctx, endpoints[loser], rename, change(trial.id, 2, 115, "reviewed")).expect(t, 200, `{"revision":3}`)
+			request(ctx, endpoints[winner], rename, edits[winner]).expect(t, 200, `{"revision":2}`)
+			assertSQL(t, observer, `SELECT title='reviewed' AND revision=3 AND (SELECT count(*)=2 FROM app.edit WHERE note_id=$1)
+    FROM app.note WHERE space_id=1 AND id=$1`, trial.id)
+		}
 	}
-	request(ctx, replica, rename, change(13, 2, 13, "wrong")).expect(t, 409, "conflict")
+	request(ctx, replica, rename, change(13, 2, 13, "wrong")).expect(t, 409, "version_conflict")
 	assertSQL(t, observer, "SELECT NOT EXISTS(SELECT FROM app.edit WHERE note_id=13)")
 	request(ctx, api, rename, change(13, 1, 13, "correct")).expect(t, 200, `{"revision":2}`)
+	for _, id := range []int{14, 16} {
+		request(ctx, api, "/v1/notes/get", item(id)).expect(t, 404, "not_found")
+		request(ctx, api, rename, change(id, 1, id, "private")).expect(t, 409, "version_conflict")
+	}
+	assertSQL(t, observer, "SELECT revision=1 AND title='foreign' AND NOT EXISTS(SELECT FROM app.edit WHERE note_id IN (14,16)) FROM app.note WHERE space_id=2 AND id=14")
 }
 
 func TestInput(t *testing.T) {
@@ -110,10 +134,34 @@ func TestInput(t *testing.T) {
 }
 
 func TestDenied(t *testing.T) {
+	// Revoke access after both callers enter SQL to recover a lost response.
+	observer := session(t, "postgres")
+	blocker := session(t, "postgres")
+	execSQL(t, blocker, "BEGIN; LOCK TABLE app.edit IN SHARE MODE")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		execCleanupSQL(t, blocker, "ROLLBACK")
+		wg.Wait()
+	}()
+	done := make(chan reply, 2)
+	for _, title := range []string{"persisted", "changed"} {
+		wg.Go(func() { done <- request(ctx, api, rename, change(30, 1, 30, title)) })
+	}
+	held(t, observer, "notes_app", 2)
+	if err := os.WriteFile("/grant", []byte("deny"), 0o600); err != nil {
+		t.Fatal("cannot revoke fixture permission")
+	}
+	execSQL(t, blocker, "ROLLBACK")
+	for range 2 {
+		(<-done).expect(t, 403, "forbidden")
+	}
 	for _, route := range []string{"/v1/notes/get", rename} {
 		request(t.Context(), api, route, "{").expect(t, 403, "forbidden")
 	}
 	request(t.Context(), api, rename, change(10, 1, 1, "accepted")).expect(t, 403, "forbidden")
+	request(t.Context(), api, rename, change(10, 1, 1, "different")).expect(t, 403, "forbidden")
 	request(t.Context(), api, "/v1/notes/get", `{"id":10}`).expect(t, 403, "forbidden")
 }
 
