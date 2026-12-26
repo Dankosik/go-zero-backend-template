@@ -31,3 +31,4 @@ Before writing or editing Go or Go tests, all agents and subagents must read and
 * Keep documentation strictly high-level and durable: record decisions, boundaries, invariants, and trade-offs. Do not link to code files, mirror implementation details, or list versions, symbols, or test inventories that live in code and manifests.
 * Keep `main` read-only during development. Isolate each writer, follow the [branch workflow](docs/development/contributing.md#branches-and-parallel-agents), and publish or merge only when authorized.
 * Use the smallest test exposing a failure, honor all automated repository gates, and before claiming readiness state what the next service reuses, still implements, and why.
+* When reviewing test strength, follow [Mutation review](docs/development/contributing.md#mutation-review). Reproduce survivors at the owning boundary before changing tests. Never optimize for a mutation percentage.
