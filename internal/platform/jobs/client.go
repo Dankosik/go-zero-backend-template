@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -70,7 +71,7 @@ type Registry struct {
 	add      []func(*river.Workers) error
 	periodic []*river.PeriodicJob
 	queues   map[string]river.QueueConfig
-	kinds    []string
+	kinds    map[string]string // kind or alias to queue, empty for maintenance only
 	checks   []func() error
 	invalid  bool
 	softStop time.Duration
@@ -78,7 +79,7 @@ type Registry struct {
 }
 
 // RegisterPeriodic schedules a zero-value T on leader acquisition and every
-// interval thereafter. Use one schedule per kind on every eligible leader.
+// interval thereafter (minimum one second). Use one schedule per kind on every eligible leader.
 // Register the worker on consumers and RegisterMaintenance on other roles.
 // Scans coalesce while outstanding and must tolerate missed or repeated runs.
 func RegisterPeriodic[T river.JobArgs](r *Registry, queue string, every time.Duration) {
@@ -86,6 +87,15 @@ func RegisterPeriodic[T river.JobArgs](r *Registry, queue string, every time.Dur
 		return
 	}
 	var args T
+	r.checks = append(r.checks, func() error {
+		localQueue, known := r.kinds[args.Kind()]
+		_, polled := r.queues[queue]
+		if !known || queue == "" || every < time.Second ||
+			(localQueue == "" && polled) || (localQueue != "" && localQueue != queue) {
+			return ErrRegistry
+		}
+		return nil
+	})
 	job := river.NewPeriodicJob(river.PeriodicInterval(every), func() (river.JobArgs, *river.InsertOpts) {
 		return args, &river.InsertOpts{
 			Queue: queue,
@@ -125,7 +135,7 @@ func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, w rive
 		r.invalid = true
 		return
 	}
-	registerKind(r, w)
+	registerKind(r, queue, w)
 	if isNilValue(w) {
 		r.invalid = true
 	} else if v, ok := w.(interface{ ValidateWorker() error }); ok {
@@ -141,16 +151,21 @@ func RegisterMaintenance[T river.JobArgs](r *Registry) {
 	if r == nil {
 		return
 	}
-	registerKind(r, river.WorkFunc(func(context.Context, *river.Job[T]) error {
+	registerKind(r, "", river.WorkFunc(func(context.Context, *river.Job[T]) error {
 		return ErrRegistry
 	}))
 }
 
-func registerKind[T river.JobArgs](r *Registry, w river.Worker[T]) {
+func registerKind[T river.JobArgs](r *Registry, queue string, w river.Worker[T]) {
 	var args T
-	r.kinds = append(r.kinds, args.Kind())
+	if r.kinds == nil {
+		r.kinds = make(map[string]string)
+	}
+	r.kinds[args.Kind()] = queue
 	if aliases, ok := any(args).(river.JobArgsWithKindAliases); ok {
-		r.kinds = append(r.kinds, aliases.KindAliases()...)
+		for _, alias := range aliases.KindAliases() {
+			r.kinds[alias] = queue
+		}
 	}
 	if _, ok := any(args).(river.JobArgsWithHooks); ok {
 		r.invalid = true
@@ -201,8 +216,8 @@ func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// Run validates r, verifies no retained job kinds are unregistered, starts a River
-// client on pool, and waits for cancellation and bounded drain.
+// Run validates r, checks retained kinds and periodic insert privileges, starts
+// a River client on pool, and waits for cancellation and bounded drain.
 func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -221,10 +236,11 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if err != nil {
 		return err
 	}
-	var unknown bool
+	var unknown, allowed bool
 	if err := pool.QueryRow(ctx, `SELECT EXISTS (
 		SELECT FROM app.river_job WHERE kind <> ALL($1::text[])
-	)`, r.kinds).Scan(&unknown); err != nil {
+	), NOT $2::boolean OR (`+enqueue.InsertAccess+`)`,
+		slices.Collect(maps.Keys(r.kinds)), len(r.periodic) > 0).Scan(&unknown, &allowed); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -232,6 +248,9 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	}
 	if unknown {
 		return ErrUnknownKind
+	}
+	if !allowed {
+		return ErrAccess
 	}
 	if err := ctx.Err(); err != nil {
 		return err
