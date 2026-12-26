@@ -1,4 +1,4 @@
-# Security and deployment boundaries
+# Security and deployment boundaries for nilshift
 
 [Operations](docs/operations/README.md) · [Backend handoff](docs/operations/release.md)
 
@@ -25,4 +25,4 @@ Review workflow, build-input, tool-pin, and scanner-configuration changes indepe
 
 ## Reporting
 
-Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/Dankosik/go-zero-backend-template/security/advisories/new) with the affected revision, impact, and a minimal synthetic reproduction. Keep security reports out of public issues and pull requests, and never include live credentials or customer data.
+Report vulnerabilities in nilshift privately through [GitHub Security Advisories](https://github.com/Dankosik/nilshift/security/advisories/new) with the affected revision, impact, and a minimal synthetic reproduction. Keep security reports out of public issues and pull requests, and never include live credentials or customer data.

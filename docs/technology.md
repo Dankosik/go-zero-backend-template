@@ -29,7 +29,7 @@ Prefer self-hostable open source, Go stdlib primitives, and open protocols; mana
 
 ## Licensing posture
 
-The template itself is MIT-licensed, but adopting products inherit the licenses of every Go module, database, broker, and observability tool they ship or operate:
+nilshift uses the [MIT license](../LICENSE). Products must also account for the licenses of every Go module, database, broker, and observability tool they ship or operate.
 
 * **MPL-2.0 (River OSS):** Distributing binaries linked with covered modules requires preserving notices and providing access to covered source and modifications.
 * **AGPLv3 / source-available options (e.g. Grafana, Loki, Tempo, Redis):** Operators must evaluate self-hosted deployment and compliance obligations before adopting them; Apache-2.0 or BSD alternatives exist where AGPL is restricted.
