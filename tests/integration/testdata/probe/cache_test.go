@@ -184,6 +184,13 @@ func reads(t *testing.T, c *pgx.Conn) int {
 
 func item(id int) string           { return fmt.Sprintf(`{"id":%d}`, id) }
 func representation(id int) string { return fmt.Sprintf(`{"title":"item-%d","revision":1}`, id) }
+func TestCacheReplicasReady(t *testing.T) {
+	for _, endpoint := range []string{api, replica} {
+		awaitReady(t, endpoint)
+		request(t.Context(), endpoint, "/v1/notes/get", item(5)).expect(t, 200, representation(5))
+	}
+}
+
 func TestDisplay(t *testing.T) {
 	ctx := t.Context()
 	awaitReady(t, api)

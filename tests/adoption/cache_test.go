@@ -80,6 +80,7 @@ func TestCache(t *testing.T) {
 		)
 	})
 	a, b := l.serve(t), l.another(t, "8083", false)
+	l.probe(t, "TestCacheReplicasReady")
 	beforeA, beforeB := instance(t, a), instance(t, b)
 	t.Run("display", func(t *testing.T) { l.probe(t, "TestDisplay") })
 	t.Run("revoked", func(t *testing.T) { l.probe(t, "TestRevoked", withAccessGrant()) })
@@ -111,7 +112,8 @@ func TestCache(t *testing.T) {
 	}) {
 		return
 	}
-	logs := stop(t, a) + "\n" + stop(t, b)
+	checkCacheLogs(t, stop(t, a))
+	checkCacheLogs(t, stop(t, b))
 	if !t.Run("rotation", func(t *testing.T) { l.rotate(t, cache) }) {
 		return
 	}
@@ -146,13 +148,22 @@ func TestCache(t *testing.T) {
 	})
 	stop(t, cache)
 	check(t, probe.StopPostgres(l.pg))
+}
+
+func checkCacheLogs(t *testing.T, logs string) {
+	t.Helper()
+	var sawRequest bool
 	for line := range strings.Lines(logs) {
 		var event struct {
+			Message string `json:"msg"`
 			Outcome string `json:"outcome"`
 			Phase   string `json:"phase"`
 			Panic   bool   `json:"panic"`
 		}
 		if json.Unmarshal([]byte(line), &event) == nil {
+			if event.Message == "http request" {
+				sawRequest = true
+			}
 			if event.Panic {
 				t.Error("unexpected application panic during cache operation")
 			}
@@ -160,6 +171,9 @@ func TestCache(t *testing.T) {
 				t.Errorf("unexpected write outcome: %s %s", event.Phase, event.Outcome)
 			}
 		}
+	}
+	if !sawRequest {
+		t.Error("missing HTTP request events in cache service output")
 	}
 }
 

@@ -52,10 +52,20 @@ func check(t *testing.T, err error) {
 
 func AwaitSQL(t *testing.T, db *pgx.Conn, timeout, interval time.Duration, query string, args ...any) {
 	t.Helper()
+	AwaitSQLWhileRunning(t, db, nil, timeout, interval, query, args...)
+}
+
+func AwaitSQLWhileRunning(t *testing.T, db *pgx.Conn, proc *probe.Process, timeout, interval time.Duration, query string, args ...any) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	pending := errors.New("condition is still false")
 	_, err := backoff.Retry(ctx, func() (bool, error) {
+		if proc != nil {
+			if code, exited := proc.ExitCode(); exited {
+				return false, backoff.Permanent(fmt.Errorf("process %d exited early with code %d", proc.PID(), code))
+			}
+		}
 		var ok bool
 		if err := db.QueryRow(ctx, query, args...).Scan(&ok); err != nil {
 			return false, backoff.Permanent(err)

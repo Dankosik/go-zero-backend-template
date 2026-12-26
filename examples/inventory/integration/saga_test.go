@@ -107,6 +107,8 @@ func (g *sagaGateway) Charge(_ context.Context, req payworker.ChargeRequest) (pa
 	}
 	g.settled[req.PaymentID] = res
 	committed := act.committed
+	act.committed = nil
+	g.actions[req.PaymentID] = act
 	drop := act.dropAfterCommit
 	g.mu.Unlock()
 
@@ -1482,25 +1484,27 @@ func (e *sagaEnv) testSubscriberStartupConnectionCleanup(t *testing.T) {
 			Generation:      "g1",
 		}
 	}
-	natsConnections := func(t *testing.T, ctx context.Context) (int, int64) {
-		t.Helper()
+	natsConnections := func(ctx context.Context) (int, int64, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.brk.MonitorURL+"/varz", http.NoBody)
 		if err != nil {
-			t.Fatal(err)
+			return 0, 0, backoff.Permanent(err)
 		}
 		resp, err := (&http.Client{Timeout: time.Second}).Do(req)
 		if err != nil {
-			t.Fatal(err)
+			return 0, 0, err
 		}
 		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			return 0, 0, errors.New("NATS monitor returned " + resp.Status)
+		}
 		var stats struct {
 			Active int   `json:"connections"`
 			Total  int64 `json:"total_connections"`
 		}
 		if err := json.UnmarshalRead(resp.Body, &stats); err != nil {
-			t.Fatal(err)
+			return 0, 0, err
 		}
-		return stats.Active, stats.Total
+		return stats.Active, stats.Total, nil
 	}
 	waitNATSIdle := func(t *testing.T, ctx context.Context) int64 {
 		t.Helper()
@@ -1509,7 +1513,10 @@ func (e *sagaEnv) testSubscriberStartupConnectionCleanup(t *testing.T) {
 		pending := errors.New("nats connections still open")
 		var lastOpen int
 		total, err := backoff.Retry(waitCtx, func() (int64, error) {
-			open, total := natsConnections(t, waitCtx)
+			open, total, err := natsConnections(waitCtx)
+			if err != nil {
+				return 0, err
+			}
 			lastOpen = open
 			if open == 0 {
 				return total, nil
@@ -1521,25 +1528,25 @@ func (e *sagaEnv) testSubscriberStartupConnectionCleanup(t *testing.T) {
 		}
 		return total
 	}
-	pgObserver := func(t *testing.T, ctx context.Context) (func(context.Context) (int, int64), int64) {
+	pgObserver := func(t *testing.T, ctx context.Context) (func(context.Context) (int, int64, error), int64) {
 		t.Helper()
 		var existingPIDs []int32
 		if err := e.invAdmin.QueryRow(ctx, `SELECT COALESCE(array_agg(pid), ARRAY[]::int[])
 			FROM pg_stat_activity WHERE datname = 'inventory' AND usename = 'inventory_worker'`).Scan(&existingPIDs); err != nil {
 			t.Fatal(err)
 		}
-		read := func(readCtx context.Context) (int, int64) {
+		read := func(readCtx context.Context) (int, int64, error) {
 			var active int
 			var total int64
 			err := e.invAdmin.QueryRow(readCtx, `SELECT
 				(SELECT count(*) FROM pg_stat_activity WHERE datname = 'inventory' AND usename = 'inventory_worker' AND NOT (pid = ANY($1))),
 				sessions FROM pg_stat_database WHERE datname = 'inventory'`, existingPIDs).Scan(&active, &total)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return active, total
+			return active, total, err
 		}
-		_, before := read(ctx)
+		_, before, err := read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
 		return read, before
 	}
 
@@ -1552,7 +1559,9 @@ func (e *sagaEnv) testSubscriberStartupConnectionCleanup(t *testing.T) {
 		t.Cleanup(func() {
 			cleanCtx, stop := cleanupContext(t)
 			defer stop()
-			_, _ = e.invAdmin.Exec(cleanCtx, "GRANT UPDATE (available) ON app.stock_item TO inventory_worker")
+			if _, err := e.invAdmin.Exec(cleanCtx, "GRANT UPDATE (available) ON app.stock_item TO inventory_worker"); err != nil {
+				t.Errorf("restore test database: %v", err)
+			}
 		})
 		pgSessions, pgBefore := pgObserver(t, subCtx)
 		natsBefore := waitNATSIdle(t, subCtx)
@@ -1566,8 +1575,15 @@ func (e *sagaEnv) testSubscriberStartupConnectionCleanup(t *testing.T) {
 		var pgOpen, natsOpen int
 		var pgTotal, natsTotal int64
 		if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
-			pgOpen, pgTotal = pgSessions(waitCtx)
-			natsOpen, natsTotal = natsConnections(t, waitCtx)
+			var err error
+			pgOpen, pgTotal, err = pgSessions(waitCtx)
+			if err != nil {
+				return struct{}{}, err
+			}
+			natsOpen, natsTotal, err = natsConnections(waitCtx)
+			if err != nil {
+				return struct{}{}, err
+			}
 			if pgOpen == 0 && natsOpen == 0 && pgTotal > pgBefore && natsTotal == natsBefore {
 				return struct{}{}, nil
 			}
@@ -1595,8 +1611,15 @@ func (e *sagaEnv) testSubscriberStartupConnectionCleanup(t *testing.T) {
 		var pgOpen, natsOpen int
 		var pgTotal, natsTotal int64
 		if _, err := backoff.Retry(waitCtx, func() (struct{}, error) {
-			pgOpen, pgTotal = pgSessions(waitCtx)
-			natsOpen, natsTotal = natsConnections(t, waitCtx)
+			var err error
+			pgOpen, pgTotal, err = pgSessions(waitCtx)
+			if err != nil {
+				return struct{}{}, err
+			}
+			natsOpen, natsTotal, err = natsConnections(waitCtx)
+			if err != nil {
+				return struct{}{}, err
+			}
 			if pgOpen == 0 && natsOpen == 0 && pgTotal > pgBefore && natsTotal > natsBefore {
 				return struct{}{}, nil
 			}

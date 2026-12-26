@@ -82,7 +82,7 @@ func startMigrationProc(t *testing.T, cmd *exec.Cmd) *probe.Process {
 func TestRiverMigration(t *testing.T) {
 	c := pgtest.Start(t)
 	c.Prepare(t, "orders", "app,worker")
-	run := func() *exec.Cmd { return c.Migration(t, fixture+"/orders", "orders") }
+	run := func(t *testing.T) *exec.Cmd { return c.Migration(t, fixture+"/orders", "orders") }
 	admin := connect(t, c.AdminDSN("orders"))
 	sql(t, admin, observeDDL)
 	for _, step := range []struct {
@@ -99,11 +99,11 @@ func TestRiverMigration(t *testing.T) {
 		if !t.Run(step.label, func(t *testing.T) {
 			sql(t, admin, "INSERT INTO public.barrier VALUES ('"+step.needle+"')")
 			defer sqlCleanup(t, admin, "DELETE FROM public.barrier")
-			proc := startMigrationProc(t, run())
+			proc := startMigrationProc(t, run(t))
 			pid := waitFor(t, admin, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE usename='orders_migrator' AND wait_event='PgSleep'`)
 			assert(t, admin, fmt.Sprintf("SELECT count(*)=1 AND bool_and(pid=%d) FROM pg_locks WHERE locktype='advisory' AND granted AND objid=4097083626", pid))
 			if step.version == 4 {
-				other := startMigrationProc(t, run())
+				other := startMigrationProc(t, run(t))
 				waitFor(t, admin, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE usename='orders_migrator' AND query LIKE '%pg_try_advisory_lock%' AND state='idle'`)
 				assert(t, admin, "SELECT count(*)=1 FROM pg_locks WHERE locktype='advisory' AND granted AND objid=4097083626")
 				check(t, other.Kill())
@@ -132,22 +132,22 @@ func TestRiverMigration(t *testing.T) {
 			return
 		}
 	}
-	migration(t, run(), "applied=3")
-	migration(t, run(), "applied=0")
+	migration(t, run(t), "applied=3")
+	migration(t, run(t), "applied=0")
 	assert(t, admin, "SELECT count(*)=8 AND bool_and(line='main') FROM app.river_migration")
 	assert(t, admin, "SELECT array_agg(version ORDER BY version)=ARRAY[1,2,3]::bigint[] FROM migrations.applied_checksums")
 	sql(t, admin, "REVOKE SELECT ON app.request_receipt FROM orders_app")
-	migration(t, run(), "migration_postconditions")
+	migration(t, run(t), "migration_postconditions")
 	sql(t, admin, "GRANT SELECT ON app.request_receipt TO orders_app")
-	migration(t, run(), "applied=0")
+	migration(t, run(t), "applied=0")
 
 	sql(t, admin, "DELETE FROM app.river_migration WHERE version=4")
-	out, err := run().CombinedOutput()
+	out, err := run(t).CombinedOutput()
 	if err == nil {
 		t.Fatalf("expected failure when River migration version 4 is missing, got %q", out)
 	}
 	sql(t, admin, "INSERT INTO app.river_migration(line,version) VALUES('main',4)")
-	migration(t, run(), "applied=0")
+	migration(t, run(t), "applied=0")
 
 	t.Run("populated", populated)
 }

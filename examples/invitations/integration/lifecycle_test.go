@@ -422,7 +422,9 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 		execRestore := func(sql string) {
 			cleanCtx, cancel := cleanupCtx(t)
 			defer cancel()
-			_, _ = db.Admin.Exec(cleanCtx, sql)
+			if _, err := db.Admin.Exec(cleanCtx, sql); err != nil {
+				t.Errorf("restore test database: %v", err)
+			}
 		}
 		execSQL("GRANT CREATE ON SCHEMA app TO invitations_app")
 		defer execRestore("REVOKE CREATE ON SCHEMA app FROM invitations_app")

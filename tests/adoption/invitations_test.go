@@ -5,6 +5,7 @@ package adoption_test
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -160,7 +161,9 @@ func (i *invitations) output(t *testing.T, id string) string {
 		probe.Marker, "@example.test", "/config/", "postgres.test", "PRIVATE KEY",
 		"30000000-0000-4000-8000-0000000000", string(read(t, i.scratch+"/probe/token")),
 	}
-	if token2, err := os.ReadFile(i.scratch + "/probe/token2"); err == nil && len(token2) > 0 {
+	if token2, err := os.ReadFile(i.scratch + "/probe/token2"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	} else if len(token2) > 0 {
 		markers = append(markers, string(token2))
 	}
 	for _, marker := range markers {

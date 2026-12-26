@@ -282,7 +282,9 @@ func TestBooking(t *testing.T) {
 		t.Cleanup(func() {
 			cleanCtx, cancel := cleanupContext(t)
 			defer cancel()
-			_, _ = e.pool.Exec(cleanCtx, "ALTER TABLE IF EXISTS reservations_offline RENAME TO reservations")
+			if _, err := e.pool.Exec(cleanCtx, "ALTER TABLE IF EXISTS reservations_offline RENAME TO reservations"); err != nil {
+				t.Errorf("restore test database: %v", err)
+			}
 		})
 		expect(t, e.site, get(t, "/readyz", nil), http.StatusServiceUnavailable)
 		expect(t, e.api, get(t, "/readyz", nil), http.StatusServiceUnavailable)
@@ -311,7 +313,9 @@ func TestBooking(t *testing.T) {
 		t.Cleanup(func() {
 			cleanCtx, cancel := cleanupContext(t)
 			defer cancel()
-			_, _ = e.pool.Exec(cleanCtx, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+			if _, err := e.pool.Exec(cleanCtx, "DROP OWNED BY "+role+"; DROP ROLE "+role); err != nil {
+				t.Errorf("restore test database: %v", err)
+			}
 		})
 		roleCfg := e.pool.Config().Copy()
 		roleCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {

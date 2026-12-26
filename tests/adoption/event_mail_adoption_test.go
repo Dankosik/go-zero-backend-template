@@ -156,7 +156,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	relay := startAdopted(t, dir, binDir, "invitations-relay", hostProcConfig{}, map[string]any{
 		"Postgres": cluster.Config("invitations_worker"), "JetStream": brk.Config(broker.Publisher),
 	})
-	pgtest.AwaitSQL(t, invitations, 20*time.Second, 50*time.Millisecond, `SELECT state='completed'
+	pgtest.AwaitSQLWhileRunning(t, invitations, relay, 20*time.Second, 50*time.Millisecond, `SELECT state='completed'
 		AND metadata->'publication'->>'stream'='INVITATIONS' AND metadata->'publication'->>'sequence'='1'
 		FROM app.river_job WHERE args->>'event_id'=$1`, eventID)
 	stopHostProc(t, relay, "invitations-relay")

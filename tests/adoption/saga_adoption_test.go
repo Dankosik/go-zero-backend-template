@@ -183,9 +183,14 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 		check(t, err)
 	}
 
+	const token = "tok_saga"
+	forbidden := []string{token, string(read(t, cluster.Config("payments_app").PasswordFile)), string(read(t, cluster.Config("payments_worker").PasswordFile))}
+	if mode == "events" {
+		forbidden = append(forbidden, string(read(t, cluster.Config("inventory_worker").PasswordFile)))
+	}
 	start := func(name, readyURL string, cfg map[string]any) *probe.Process {
 		t.Helper()
-		return startAdopted(t, dir, binDir, name, hostProcConfig{readyURL: readyURL}, cfg)
+		return startAdopted(t, dir, binDir, name, hostProcConfig{readyURL: readyURL, forbidden: forbidden}, cfg)
 	}
 	addr := freeLoopbackAddr(t)
 	url := "http://" + addr
@@ -195,7 +200,7 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 	})
 	body, err := json.Marshal(map[string]any{
 		"reservation_id": reservation.String(), "order_id": order.String(),
-		"amount_minor": 1500, "currency": "USD", "payment_token": "tok_saga",
+		"amount_minor": 1500, "currency": "USD", "payment_token": token,
 	})
 	check(t, err)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/payments", bytes.NewReader(body))
@@ -211,7 +216,7 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 		ID string `json:"payment_id"`
 	}
 	check(t, json.Unmarshal(resp.Body, &accepted))
-	stopHostProc(t, api, "payments-api")
+	stopHostProc(t, api, "payments-api", forbidden...)
 
 	workerCfg := map[string]any{"Postgres": cluster.Config("payments_worker")}
 	checkCalls := func(want string) {
@@ -226,8 +231,10 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 		p := start(name, "", workerCfg)
 		wait, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if err := p.WaitContext(wait); err == nil || wait.Err() != nil || !strings.Contains(p.Stderr(), "job_access_check_failed") {
-			t.Fatalf("%s: expected mode refusal, got %v: %s", name, err, p.Output())
+		err := p.WaitContext(wait)
+		assertLogsRedacted(t, p.Output(), forbidden...)
+		if err == nil || wait.Err() != nil || !strings.Contains(p.Stderr(), "job_access_check_failed") {
+			t.Fatalf("%s: expected mode refusal, got %v", name, err)
 		}
 		var untouched bool
 		check(t, diag.QueryRow(ctx, `SELECT status='pending' AND dispatch_count=0 AND inquiry_count=0
@@ -241,11 +248,11 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 		refuse("payments-worker")
 		refuse("payments-relay")
 		local := start("payments-local-worker", "", workerCfg)
-		pgtest.AwaitSQL(t, diag, 20*time.Second, 50*time.Millisecond,
+		pgtest.AwaitSQLWhileRunning(t, diag, local, 20*time.Second, 50*time.Millisecond,
 			`SELECT status='succeeded' AND payment_job_state='completed' AND dispatch_count=1
 				AND fact_event_id=outcome_event_id AND fact_outcome='succeeded' AND outbox_job_id IS NULL
 				FROM diagnostics.payments_saga WHERE payment_id=$1`, accepted.ID)
-		stopHostProc(t, local, "payments-local-worker")
+		stopHostProc(t, local, "payments-local-worker", forbidden...)
 		checkCalls(charge)
 		return
 	}
@@ -254,11 +261,11 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 		UPDATE app.river_job SET max_attempts=1 WHERE kind='payment_settle_v1'`)
 	check(t, err)
 	worker := start("payments-worker", "", workerCfg)
-	pgtest.AwaitSQL(t, diag, 20*time.Second, 50*time.Millisecond, `SELECT status='uncertain'
+	pgtest.AwaitSQLWhileRunning(t, diag, worker, 20*time.Second, 50*time.Millisecond, `SELECT status='uncertain'
 		AND dispatch_count=1 AND inquiry_count=0 AND payment_job_state='discarded'
 		AND outcome_event_id IS NULL AND fact_event_id IS NULL AND outbox_job_id IS NULL
 		FROM diagnostics.payments_saga WHERE payment_id=$1`, accepted.ID)
-	stopHostProc(t, worker, "payments-worker")
+	stopHostProc(t, worker, "payments-worker", forbidden...)
 	checkCalls(charge)
 	_, err = payments.Exec(ctx, `ALTER TABLE app.river_job DROP CONSTRAINT block_outbox`)
 	check(t, err)
@@ -266,9 +273,9 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 	check(t, payments.QueryRow(ctx, `UPDATE app.payments SET pay_by=now()-interval '1 minute'
 		WHERE payment_id=$1 RETURNING clock_timestamp()`, accepted.ID).Scan(&restart))
 	worker = start("payments-worker", "", workerCfg)
-	pgtest.AwaitSQL(t, payments, 20*time.Second, 50*time.Millisecond, `SELECT EXISTS (
+	pgtest.AwaitSQLWhileRunning(t, payments, worker, 20*time.Second, 50*time.Millisecond, `SELECT EXISTS (
 		SELECT FROM app.river_job WHERE kind='payment_reconcile_v1' AND state='completed' AND finalized_at >= $1)`, restart)
-	pgtest.AwaitSQL(t, diag, 20*time.Second, 50*time.Millisecond, `SELECT status='succeeded'
+	pgtest.AwaitSQLWhileRunning(t, diag, worker, 20*time.Second, 50*time.Millisecond, `SELECT status='succeeded'
 		AND dispatch_count=1 AND inquiry_count=1 AND fact_evidence_source='provider_inquiry'
 		FROM diagnostics.payments_saga WHERE payment_id=$1`, accepted.ID)
 	var eventID string
@@ -279,15 +286,15 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 	if !publish {
 		t.Fatal("payment succeeded without its matching fact and publication job")
 	}
-	stopHostProc(t, worker, "payments-worker")
+	stopHostProc(t, worker, "payments-worker", forbidden...)
 
 	brk := broker.StartPayments(t)
 	relay := start("payments-relay", "", map[string]any{
 		"Postgres": cluster.Config("payments_worker"), "JetStream": brk.Config(broker.Publisher),
 	})
-	pgtest.AwaitSQL(t, diag, 20*time.Second, 50*time.Millisecond, `SELECT outbox_job_state='completed'
+	pgtest.AwaitSQLWhileRunning(t, diag, relay, 20*time.Second, 50*time.Millisecond, `SELECT outbox_job_state='completed'
 		AND outbox_stream='PAYMENTS' AND outbox_sequence='1' FROM diagnostics.payments_saga WHERE payment_id=$1`, accepted.ID)
-	stopHostProc(t, relay, "payments-relay")
+	stopHostProc(t, relay, "payments-relay", forbidden...)
 
 	const durable = "INVENTORY_PAYMENT_OUTCOME"
 	consumeAndReplay(t, brk, "PAYMENTS", durable, func() *probe.Process {
@@ -307,6 +314,6 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir, mode 
 		if !confirmed {
 			t.Fatal("expected one confirmed reservation and one matching Inbox receipt")
 		}
-	})
+	}, forbidden...)
 	checkCalls(charge + "status " + accepted.ID + "\n")
 }

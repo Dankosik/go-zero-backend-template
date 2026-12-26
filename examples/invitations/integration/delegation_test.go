@@ -378,23 +378,8 @@ func (s *delegationSuite) execRestore(t *testing.T, sql string, args ...any) {
 	t.Helper()
 	cleanCtx, cancel := cleanupCtx(t)
 	defer cancel()
-	_, _ = s.site.Admin.Exec(cleanCtx, sql, args...)
-}
-
-func checkDelegationProblem(t *testing.T, statusCode int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
-	t.Helper()
-	var p struct {
-		Status int    `json:"status"`
-		Code   string `json:"code"`
-	}
-	if statusCode != wantStatus || json.Unmarshal(body, &p) != nil || p.Status != wantStatus || p.Code != wantCode ||
-		h.Get("Cache-Control") != "no-store" || h.Get("Content-Type") != "application/problem+json" || h.Get("Location") != "" {
-		t.Fatalf("got HTTP %d %s (loc=%q), want %d %s", statusCode, string(body), h.Get("Location"), wantStatus, wantCode)
-	}
-	for _, secret := range hidden {
-		if secret != "" && (strings.Contains(string(body), secret) || strings.Contains(h.Get("Location"), secret)) {
-			t.Fatalf("response exposed %q", secret)
-		}
+	if _, err := s.site.Admin.Exec(cleanCtx, sql, args...); err != nil {
+		t.Errorf("restore test database: %v", err)
 	}
 }
 
@@ -454,7 +439,7 @@ func (s *delegationSuite) testDirectAndDelegatedWrite(t *testing.T) {
 	s.site.exec(t, "ALTER TABLE app.invitations ADD CONSTRAINT private_failure CHECK (false) NOT VALID")
 	send(t, direct.Server, request(), http.StatusInternalServerError, "internal")
 	st, h, body := s.portalPost(t, s.portal1Addr, s.userToken, opKey, payload)
-	checkDelegationProblem(t, st, h, body, http.StatusInternalServerError, "internal", "private_failure", email, strings.Trim(opKey, `"`))
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusInternalServerError, "internal", "private_failure", email, strings.Trim(opKey, `"`))
 	s.site.count(t, before)
 
 	s.site.exec(t, "ALTER TABLE app.invitations DROP CONSTRAINT private_failure")
@@ -571,7 +556,7 @@ func (s *delegationSuite) testS03aAllowedDelegatedCreateAndReadLocation(t *testi
 	s.site.exec(t, "UPDATE app.team_members SET can_invite=false")
 	defer s.execRestore(t, "UPDATE app.team_members SET can_invite=true")
 	st, h, body = s.portalPost(t, s.portal1Addr, s.userToken, `"`+uuid.New().String()+`"`, payload)
-	checkDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", firstID, email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", firstID, email)
 	st, h, body = s.portalGet(t, s.portal1Addr, s.userToken, location)
 	if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
 		t.Fatalf("GET after revoking can_invite only returned HTTP %d: %s", st, string(body))
@@ -581,13 +566,13 @@ func (s *delegationSuite) testS03aAllowedDelegatedCreateAndReadLocation(t *testi
 	s.site.exec(t, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", firstID)
 	defer s.execRestore(t, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", firstID)
 	st, h, body = s.portalGet(t, s.portal1Addr, s.userToken, location)
-	checkDelegationProblem(t, st, h, body, http.StatusNotFound, "not_found", firstID, email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusNotFound, "not_found", firstID, email)
 	s.site.exec(t, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", firstID)
 
 	s.site.exec(t, "UPDATE app.team_members SET active=false")
 	defer s.execRestore(t, "UPDATE app.team_members SET active=true")
 	st, h, body = s.portalGet(t, s.portal1Addr, s.userToken, location)
-	checkDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", firstID, email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", firstID, email)
 	portalDeleg := s.site.issuer.SignAccess(t, map[string]any{
 		"sub": "admin", "sid": "sess-1", "aud": "invitations-rpc",
 		"client_id": "portal-api", "azp": "portal-api", "scope": "invitations.get invitations.create",
@@ -602,9 +587,9 @@ func (s *delegationSuite) testS03aAllowedDelegatedCreateAndReadLocation(t *testi
 	}
 	beforeExchanges := s.site.issuer.TokenExchanges()
 	st, h, body = s.portalPost(t, s.portal1Addr, s.userToken, "bad", "{")
-	checkDelegationProblem(t, st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
 	st, h, body = s.portalGet(t, s.portal1Addr, s.userToken, collection+"/invalid-id")
-	checkDelegationProblem(t, st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
 	if s.site.issuer.TokenExchanges() != beforeExchanges {
 		t.Fatal("portal syntax checks unexpectedly contacted token exchange")
 	}
@@ -668,7 +653,7 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 	check(t, s.site.Admin.QueryRow(t.Context(), `SELECT response->>'id' FROM app.request_receipt
 		WHERE tenant_id=$1 AND principal_id=$2 AND idempotency_key=$3`,
 		s.site.team, s.site.account, strings.Trim(k2, `"`)).Scan(&committedID))
-	checkDelegationProblem(t, res.status, res.header, res.body, http.StatusInternalServerError, "outcome_unknown", committedID, email)
+	probe.CheckDelegationProblem(t, res.status, res.header, res.body, http.StatusInternalServerError, "outcome_unknown", committedID, email)
 
 	inv1Logs := s.stopChild(t, gatedInv)
 	portal1Logs := s.stopChild(t, gatedPortal)
@@ -678,7 +663,7 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 	requireInvitationOutcomes(t, inv1Logs, ref, "unknown")
 	for _, private := range []string{portalExchangeSecret, s03dToken, s.site.account, s.site.team, committedID, email, strings.Trim(k2, `"`)} {
 		if strings.Contains(inv1Logs, private) || strings.Contains(portal1Logs, private) {
-			t.Fatalf("logs exposed private marker %q", private)
+			t.Fatal("logs exposed a private value")
 		}
 	}
 
@@ -688,7 +673,7 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 	defer s.execRestore(t, "UPDATE app.team_members SET active=true")
 	for _, reqBody := range []string{payload, changed} {
 		st, h, body := s.portalPost(t, portal2Addr, s03dToken, k2, reqBody)
-		checkDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
+		probe.CheckDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
 	}
 	s.site.exec(t, "UPDATE app.team_members SET active=true")
 
@@ -696,12 +681,12 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 	defer s.execRestore(t, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", committedID)
 	for _, reqBody := range []string{payload, changed} {
 		st, h, body := s.portalPost(t, portal2Addr, s03dToken, k2, reqBody)
-		checkDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
+		probe.CheckDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
 	}
 
 	s.site.issuer.RevokeSession("sess-s03d-1")
 	st, h, body := s.portalPost(t, portal2Addr, s03dToken, k2, payload)
-	checkDelegationProblem(t, st, h, body, http.StatusUnauthorized, "unauthorized", committedID, email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusUnauthorized, "unauthorized", committedID, email)
 	if h.Get("WWW-Authenticate") != "Bearer" {
 		t.Fatalf("missing Bearer challenge on revoked session: %q", h.Get("WWW-Authenticate"))
 	}
@@ -712,10 +697,10 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 	defer s.execRestore(t, "GRANT SELECT ON app.request_receipt TO invitations_app")
 	for _, opKey := range []string{`"` + uuid.New().String() + `"`, k2} {
 		st, h, body = s.portalPost(t, portal2Addr, renewedToken, opKey, `{"email":"alex@outside.test"}`)
-		checkDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
+		probe.CheckDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
 	}
 	st, h, body = s.portalPost(t, portal2Addr, renewedToken, k2, payload)
-	checkDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
 	s.site.exec(t, "GRANT SELECT ON app.request_receipt TO invitations_app")
 	st, h, body = s.portalPost(t, portal2Addr, renewedToken, k2, payload)
 	var recovered api.Created
@@ -728,13 +713,13 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 		t.Fatalf("replica GET Location HTTP %d %s", st, string(body))
 	}
 	st, h, body = s.portalPost(t, portal2Addr, renewedToken, k2, changed)
-	checkDelegationProblem(t, st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", committedID, email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", committedID, email)
 	s.site.count(t, before+1)
 
 	s.site.exec(t, "REVOKE SELECT (active) ON app.team_members FROM invitations_app")
 	defer s.execRestore(t, "GRANT SELECT (active) ON app.team_members TO invitations_app")
 	st, h, body = s.portalPost(t, portal2Addr, renewedToken, k2, payload)
-	checkDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
 	if rpcclient.Ready(t.Context(), s.dialRPC(t, rpc2Addr, "probe.test")) {
 		t.Fatal("invitations RPC reported ready without team_members SELECT")
 	}
@@ -746,7 +731,7 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 	s.site.issuer.Down(true)
 	defer s.site.issuer.Down(false)
 	st, h, body = s.portalPost(t, portal2Addr, renewedToken, k2, payload)
-	checkDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
 	s.site.issuer.Down(false)
 
 	inv2Logs := s.stopChild(t, inv2)
@@ -754,7 +739,7 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 	requireInvitationOutcomes(t, inv2Logs, ref, "denied", "denied", "denied", "unavailable", "replayed", "mismatch")
 	for _, private := range []string{portalExchangeSecret, renewedToken, s.site.account, s.site.team, committedID, email, "second@example.test", strings.Trim(k2, `"`)} {
 		if strings.Contains(inv2Logs, private) || strings.Contains(portal2Logs, private) {
-			t.Fatalf("replica logs exposed private marker %q", private)
+			t.Fatal("replica logs exposed a private value")
 		}
 	}
 	if !strings.Contains(inv2Logs, `"msg":"rpc"`) || !strings.Contains(inv2Logs, `"code":"PermissionDenied"`) || !strings.Contains(inv2Logs, `"code":"FailedPrecondition"`) || !strings.Contains(inv2Logs, `"code":"Unavailable"`) {
@@ -794,7 +779,7 @@ func (s *delegationSuite) testS03fOverloadConfirmedUncommitted(t *testing.T) {
 		WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`)
 
 	st, h, body := s.portalPost(t, portalBusyAddr, busyToken, `"`+uuid.New().String()+`"`, payload)
-	checkDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", email)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", email)
 
 	check(t, tx.Commit(t.Context()))
 	firstWG.Wait()
@@ -828,7 +813,7 @@ func (s *delegationSuite) testS03gDrainRefusesWriteAndReplicaAcceptsSameKey(t *t
 	check(t, draining.Signal(syscall.SIGTERM))
 	s.waitPortal(t, nil, addr, http.StatusServiceUnavailable)
 	st, h, body := s.portalPost(t, addr, token, opKey, reqBody)
-	checkDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", id)
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", id)
 	if err := draining.Wait(); err != nil {
 		t.Fatalf("draining child exited with error: %v\n%s", err, draining.Output())
 	}
