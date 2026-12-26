@@ -7,7 +7,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 )
@@ -15,6 +14,9 @@ import (
 var errQuery = errors.New("invitation query failed")
 
 func mapError(ctx context.Context, err error) postgres.Result {
+	if errors.Is(err, idempotency.ErrUnresolved) {
+		return postgres.Result{Outcome: "outcome_unknown", Cause: "unresolved", Err: idempotency.ErrUnresolved}
+	}
 	kind, outcome, cause := postgres.TechnicalOutcome(ctx, err)
 	switch kind {
 	case postgres.Canceled:
@@ -39,8 +41,6 @@ func mapError(ctx context.Context, err error) postgres.Result {
 	default:
 	}
 	switch {
-	case errors.Is(err, idempotency.ErrUnresolved):
-		return postgres.Result{Outcome: "outcome_unknown", Cause: "unresolved", Err: idempotency.ErrUnresolved}
 	case errors.Is(err, idempotency.ErrMismatch):
 		return postgres.Result{Outcome: "mismatch", Cause: "mismatch", Err: idempotency.ErrMismatch}
 	case errors.Is(err, ErrReplayDenied):
@@ -64,23 +64,5 @@ func RecordSourceError(ctx context.Context, err error) {
 		identity.RecordAuthSourceError(ctx, identity.AuthSourceTimeout)
 	case errors.Is(err, ErrSourceUnavailable):
 		identity.RecordAuthSourceError(ctx, identity.AuthSourceUnavailable)
-	}
-}
-
-func OperationOutcome(err error) string {
-	if outcome := command.ErrorOutcome(err, ErrForbidden); outcome != "" {
-		return string(outcome)
-	}
-	switch {
-	case errors.Is(err, idempotency.ErrInProgress):
-		return string(idempotency.OutcomeInProgress)
-	case errors.Is(err, ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
-		return "timeout"
-	case errors.Is(err, ErrDependencyUnavailable):
-		return "unavailable"
-	case errors.Is(err, context.Canceled):
-		return "canceled"
-	default:
-		return "failed"
 	}
 }

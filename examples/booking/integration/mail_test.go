@@ -38,8 +38,8 @@ import (
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/jobs"
-	"example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
+	"example.com/backend/internal/platform/mail/migrate"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/peer"
@@ -182,14 +182,9 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 	t.Helper()
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "booking", "app,worker")
-	applied, err := migrate.Run(t.Context(), migrate.Options{
-		Owner:  "booking",
-		Roles:  []string{"app", "worker"},
-		River:  jobsmigrate.Apply,
-		Base:   bookingschema.Migrations(),
-		Extra:  []migrate.Input{{FS: bookingjobs.MigrationsFS, VerifySQL: bookingjobs.VerifySQL}},
-		Config: cluster.Config("booking_migrator"),
-	})
+	opts := mailmigrate.AppProducer("booking", bookingschema.Migrations(), bookingjobs.Migrations())
+	opts.Config = cluster.Config("booking_migrator")
+	applied, err := migrate.Run(t.Context(), opts)
 	check(t, err)
 	if applied != 4 {
 		t.Fatalf("applied %d booking migrations, want 4", applied)

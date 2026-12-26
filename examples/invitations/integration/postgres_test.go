@@ -934,17 +934,20 @@ func (s *invitationsDBSuite) testAfterConnectTargetAndClosedPool(t *testing.T) {
 	check(t, err)
 	defer targetPool.Close()
 
-	_, _, targetErr := (svc.Invitations{DB: targetPool}).Create(ctx, member, uuid.New().String(), "target-fail@example.test")
-	if !errors.Is(targetErr, svc.ErrDependencyUnavailable) || svc.OperationOutcome(targetErr) != "unavailable" {
-		t.Fatalf("AfterConnect ErrTarget returned (%v, outcome=%q), want ErrDependencyUnavailable/unavailable", targetErr, svc.OperationOutcome(targetErr))
+	key := uuid.New().String()
+	_, _, targetErr := (svc.Invitations{DB: targetPool}).Create(ctx, member, key, "target-fail@example.test")
+	if !errors.Is(targetErr, svc.ErrDependencyUnavailable) {
+		t.Fatalf("AfterConnect ErrTarget returned %v, want ErrDependencyUnavailable", targetErr)
 	}
+	requireInvitationOutcomes(t, s.logs.String(), member.CreateInvitationScope(key).Ref(), "unavailable")
 
 	closedPool := s.newSingleSlot(t, s.site.Cluster.Config("invitations_app"), nil)
 	closedPool.Close()
-	_, _, closedErr := (svc.Invitations{DB: closedPool}).Create(ctx, member, uuid.New().String(), "closed-pool@example.test")
-	if !errors.Is(closedErr, svc.ErrDependencyUnavailable) || svc.OperationOutcome(closedErr) != "unavailable" {
-		t.Fatalf("closed pool Create returned (%v, outcome=%q), want ErrDependencyUnavailable/unavailable", closedErr, svc.OperationOutcome(closedErr))
+	_, _, closedErr := (svc.Invitations{DB: closedPool}).Create(ctx, member, key, "closed-pool@example.test")
+	if !errors.Is(closedErr, svc.ErrDependencyUnavailable) {
+		t.Fatalf("closed pool Create returned %v, want ErrDependencyUnavailable", closedErr)
 	}
+	requireInvitationOutcomes(t, s.logs.String(), member.CreateInvitationScope(key).Ref(), "unavailable", "unavailable")
 }
 
 func (s *invitationsDBSuite) testAcquireDiagnosticPanicReleasesSlot(t *testing.T) {

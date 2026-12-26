@@ -4,7 +4,7 @@
 
 Use this guide and the nilshift platform packages to build a backend with a coding agent. Start with one user action and decide who can perform it, what must commit together, and what the caller can do after a lost reply. The examples verify these guarantees across the platform.
 
-**Start at Layer 2, drop to Layer 1 only when needed:** Use the platform's thin assembly chassis (process runners, idempotency orchestrators, outbox/inbox runners, migrator entrypoints) as the default path for standard APIs and workers so startup, shutdown, auth, telemetry, and retry safety cannot drift. Drop directly to independent Layer 1 bricks only when a service or endpoint genuinely diverges (for example, a stateless HTTP service without a database, domain-keyed uniqueness instead of separate receipts, or a custom transport flow).
+**Start at Layer 2.** Use the platform's process runners and workflow helpers for standard APIs, workers and migrators. Use individual Layer 1 bricks when the product needs different semantics, such as a reservation whose business key already enforces uniqueness or a transport with its own shutdown protocol.
 
 ## 1. Start from one shared platform copy per product
 
@@ -35,12 +35,18 @@ Exercise the selected binaries on a fresh database before release. For event del
 ## 3. Assemble each executable in four steps
 
 1. **Define wire contracts first:** Write OpenAPI schemas for external HTTP routes (for both frontend client generation and server bindings) and Protobuf schemas for inter-service RPCs and versioned events ([ADR 004](decisions/004-contracts.md)). Generate wire bindings with standard tooling and never hand-edit generated output.
-2. **Define storage and privileges:** Write service-local SQL schemas, expand-first migrations, and least-privilege role grants (`app`, `worker`, `migrate`) ([ADR 011](decisions/011-postgres.md)).
-3. **Wire the process entrypoint.** Validate strict exact-case YAML configuration, initialize redacted logging and derive a signal-cancellation context ([ADR 012](decisions/012-runtime.md)).
-   * A stateless local HTTP process can serve its multiplexer directly through the HTTP server brick without database or identity credentials.
-   * For a PostgreSQL API, let the shared runner manage the application pool, telemetry and HTTP lifecycle. During startup, check application access, mount routes and configure authentication and readiness. Hand back the trust cleanup function even if mounting fails.
+2. **Define storage and privileges.** For durable state, supply service-owned schemas, expand-first migrations and least-privilege grants ([ADR 011](decisions/011-postgres.md)). When the application queues mail, use the local mail migration profile to install River and verify both roles. The worker can complete deliveries. A subscriber that creates deliveries needs a different profile.
+3. **Choose a process runner.** The runner owns strict configuration loading, redacted diagnostics and signal handling ([ADR 012](decisions/012-runtime.md)).
+   * For loopback HTTP, supply the service name, default configuration path and route registration. Handlers receive the configured limits. No database or identity provider is required.
+   * For a Bearer API backed by PostgreSQL, supply the service settings and base scope, validate product settings and mount routes using the application pool. Supply a startup schema check and a storage access check that runs at startup and on every readiness probe. The runner owns identity trust. Register any additional access checks and cleanup actions during assembly.
    * For custom lifecycles, unwind partial startup in reverse order. After a successful drain, release clients and trust, flush telemetry and close storage pools last under a deadline. If handlers outlive the drain budget, exit with a failure while their dependencies remain available.
 4. **Keep business handlers strictly about business logic:** Inside each handler, check resource permissions, decode the body strictly after authentication, run atomic database transactions (never holding transactions open across remote calls), and map domain outcomes to uniform RFC 9457 problems or explicit unknown-outcome responses. Do not scatter manual telemetry, audit, or shutdown hooks through handlers—those belong to automatic middleware and platform bricks. Size explicit admission limits, worker concurrency, and connection pools from each service's bottleneck resource (database connection budget, external provider rate limits, per-operation peak memory, or CPU budget) rather than host CPU counts, and never put secrets or personal data into goroutine labels or panic payloads.
+
+### Recover a write by key
+
+Scope each key to the tenant, caller and operation. Check shared domain rules before receipt lookup. On a miss, recheck mutable permissions in the transaction and prepare the response and receipt without writing business data. The runner elects a single writer. Only that writer applies the change and queues any required work in the same transaction.
+
+On replay, validate the saved response and check current access to the original object before comparing intent. The product decides which fields change the meaning of the request. If the commit or saved result is uncertain, reconcile under the original key ([ADR 004](decisions/004-contracts.md)).
 
 ### Optional TypeScript client
 

@@ -77,9 +77,16 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	return i
 }
 
+func invitationPlatform() []string {
+	return []string{
+		"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "telemetry", "web",
+		"bearerapi", "proc", "pgapi", "postgres", "idempotency", "identity/bearer",
+	}
+}
+
 func (l *lab) copyInvitations(t *testing.T, profile string) {
 	t.Helper()
-	platform := []string{"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "telemetry", "web", "pgapi", "postgres", "idempotency", "identity/bearer"}
+	platform := invitationPlatform()
 	product := []string{"api", "cmd", "internal", "migrations"}
 	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/migrations.go", productService + "/verify.sql"}
 	switch profile {

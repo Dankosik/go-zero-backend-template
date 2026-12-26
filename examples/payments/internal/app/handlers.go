@@ -2,14 +2,12 @@ package app
 
 import (
 	"errors"
-	"log/slog"
 	"net/http"
 
 	"example.com/backend/examples/payments/internal/api"
 	"example.com/backend/examples/payments/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/idempotency/pgproblem"
-	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
@@ -28,8 +26,6 @@ func (s *demoServer) StartPayment(w http.ResponseWriter, r *http.Request, _ api.
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
-	opRef := s.actor.StartPaymentScope(key).Ref()
-	ctx := correlation.WithOperationRef(r.Context(), opRef)
 	var req api.StartPaymentRequest
 	if !web.Decode(w, r, s.limit, &req) {
 		return
@@ -38,7 +34,7 @@ func (s *demoServer) StartPayment(w http.ResponseWriter, r *http.Request, _ api.
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
-	accepted, outcome, err := s.service.StartPayment(ctx, s.actor, key, svc.StartRequest{
+	accepted, _, err := s.service.StartPayment(r.Context(), s.actor, key, svc.StartRequest{
 		ReservationID: req.ReservationID, OrderID: req.OrderID,
 		AmountMinor: req.AmountMinor, Currency: req.Currency,
 		PaymentToken: *req.PaymentToken, PayBySeconds: req.PayBySeconds,
@@ -47,7 +43,6 @@ func (s *demoServer) StartPayment(w http.ResponseWriter, r *http.Request, _ api.
 		writeError(w, r, err)
 		return
 	}
-	slog.InfoContext(ctx, "payment start", slog.String("op_outcome", string(outcome)))
 	w.Header().Set("Retry-After", pollDelaySeconds)
 	web.JSON(w, http.StatusAccepted, accepted, "/v1/payments/"+accepted.PaymentID)
 }

@@ -27,11 +27,15 @@ type Invitations struct {
 	DeliveryAccessSQL string
 }
 
+func (inv Invitations) observer() postgres.Observer {
+	return postgres.Observer{Pool: inv.DB, Message: "invitations postgres"}
+}
+
 func (inv Invitations) db() postgres.Operation {
+	observer := inv.observer()
+	observer.MapError = mapError
 	return postgres.Operation{
-		Pool:                 inv.DB,
-		Message:              "invitations postgres",
-		MapError:             mapError,
+		Observer:             observer,
 		AcquireTimeout:       acquireTimeout,
 		SlowAcquireThreshold: slowAcquireThreshold,
 		CommitReserve:        commitReserve,
@@ -39,9 +43,15 @@ func (inv Invitations) db() postgres.Operation {
 }
 
 func (inv Invitations) CheckStartup(ctx context.Context) error {
+	if err := inv.CheckSchema(ctx); err != nil {
+		return err
+	}
+	return inv.checkAccess(ctx)
+}
+
+func (inv Invitations) CheckSchema(ctx context.Context) error {
 	start := time.Now()
-	var compatible bool
-	err := inv.DB.QueryRow(ctx, `SELECT count(*) = 22 FROM pg_catalog.pg_attribute
+	err := inv.checkTargetQuery(ctx, `SELECT count(*) = 22 FROM pg_catalog.pg_attribute
 		WHERE attnotnull AND NOT attisdropped AND CASE attrelid
 		WHEN 'app.invitations'::regclass THEN
 			(attname IN ('id', 'team_id', 'created_by') AND atttypid = 'uuid'::regtype)
@@ -58,14 +68,8 @@ func (inv Invitations) CheckStartup(ctx context.Context) error {
 		WHEN 'app.team_members'::regclass THEN
 			(attname IN ('team_id', 'account_id') AND atttypid = 'uuid'::regtype)
 			OR (attname IN ('active', 'can_invite', 'can_read_invitations') AND atttypid = 'boolean'::regtype)
-		END`).Scan(&compatible)
-	if err == nil && !compatible {
-		err = postgres.ErrTarget
-	}
-	if err := inv.db().Observe(ctx, "schema", start, err); err != nil {
-		return err
-	}
-	return inv.checkAccess(ctx)
+		END`)
+	return inv.observer().Observe(ctx, "schema", start, err)
 }
 
 func (inv Invitations) Ready(ctx context.Context) bool {
@@ -73,18 +77,24 @@ func (inv Invitations) Ready(ctx context.Context) bool {
 }
 
 func (inv Invitations) checkAccess(ctx context.Context) error {
+	if err := inv.CheckStoreAccess(ctx); err != nil {
+		return err
+	}
+	if inv.DeliveryAccessSQL != "" {
+		return inv.CheckDeliveryAccess(ctx)
+	}
+	return nil
+}
+
+func (inv Invitations) CheckStoreAccess(ctx context.Context) error {
 	start := time.Now()
-	var ready bool
-	err := inv.DB.QueryRow(ctx, `SELECT NOT pg_is_in_recovery()
+	err := inv.checkTargetQuery(ctx, `SELECT NOT pg_is_in_recovery()
 		AND NOT current_setting('transaction_read_only')::boolean
 		AND has_column_privilege('app.invitations', 'id', 'INSERT')
 		AND has_column_privilege('app.invitations', 'team_id', 'INSERT')
 		AND has_column_privilege('app.invitations', 'created_by', 'INSERT')
 		AND has_column_privilege('app.invitations', 'email', 'INSERT')
-		AND has_table_privilege('app.request_receipt', 'INSERT')`).Scan(&ready)
-	if err == nil && !ready {
-		err = postgres.ErrTarget
-	}
+		AND has_table_privilege('app.request_receipt', 'INSERT')`)
 	if err == nil {
 		err = CheckMembership(ctx, inv.DB)
 	}
@@ -94,11 +104,22 @@ func (inv Invitations) checkAccess(ctx context.Context) error {
 	if err == nil {
 		err = idempotency.CheckReplay(ctx, inv.DB)
 	}
-	if err == nil && inv.DeliveryAccessSQL != "" {
-		err = inv.DB.QueryRow(ctx, inv.DeliveryAccessSQL).Scan(&ready)
-		if err == nil && !ready {
-			err = postgres.ErrTarget
-		}
+	return inv.observer().Observe(ctx, "ready", start, err)
+}
+
+func (inv Invitations) CheckDeliveryAccess(ctx context.Context) error {
+	start := time.Now()
+	err := inv.checkTargetQuery(ctx, inv.DeliveryAccessSQL)
+	return inv.observer().Observe(ctx, "delivery", start, err)
+}
+
+func (inv Invitations) checkTargetQuery(ctx context.Context, query string) error {
+	var ok bool
+	if err := inv.DB.QueryRow(ctx, query).Scan(&ok); err != nil {
+		return err
 	}
-	return inv.db().Observe(ctx, "ready", start, err)
+	if !ok {
+		return postgres.ErrTarget
+	}
+	return nil
 }

@@ -363,8 +363,12 @@ func TestCreateInput(t *testing.T) {
 	r.Header.Set("Content-Encoding", "identity")
 	send(t, s, r, http.StatusUnsupportedMediaType, "unsupported_media_type")
 
-	send(t, s, post(t, s, `{"email":"alex@outside.test"}`), http.StatusForbidden, "forbidden")
 	st.expect(t, 0, 0)
+	st.createFn = func(_ context.Context, _ svc.Actor, _, _ string) (api.Created, idempotency.Outcome, error) {
+		return api.Created{}, "", svc.ErrForbidden
+	}
+	send(t, s, post(t, s, `{"email":"alex@outside.test"}`), http.StatusForbidden, "forbidden")
+	st.expect(t, 1, 0)
 }
 
 func TestInvitationBodyLimit(t *testing.T) {

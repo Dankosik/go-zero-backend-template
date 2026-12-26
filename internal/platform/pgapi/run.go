@@ -14,6 +14,8 @@ import (
 	"example.com/backend/internal/platform/web"
 )
 
+var ErrCleanupTimeout = errors.New("cleanup_timeout")
+
 type Options struct {
 	Owner          string
 	ServiceName    string
@@ -22,7 +24,7 @@ type Options struct {
 	Telemetry      *telemetry.Config
 }
 
-func Run(ctx context.Context, opts Options, mount func(context.Context, *pgxpool.Pool) (server *web.Server, closeTrust func(), err error)) (err error) {
+func Run(ctx context.Context, opts Options, mount func(context.Context, *pgxpool.Pool) (server *web.Server, release func(), err error)) (err error) {
 	startup, cancel := context.WithTimeout(ctx, opts.StartupTimeout)
 	defer cancel()
 	pool, err := postgres.NewPool(startup, opts.Owner, opts.Postgres)
@@ -31,36 +33,17 @@ func Run(ctx context.Context, opts Options, mount func(context.Context, *pgxpool
 	}
 
 	var (
-		tel                     *telemetry.Runtime
-		stopMetrics, closeTrust func()
+		tel                  *telemetry.Runtime
+		stopMetrics, release func()
 	)
 	defer func() {
 		if errors.Is(err, web.ErrDrainTimeout) {
 			fmt.Fprintln(os.Stderr, opts.Owner, "phase=drain_timeout")
 			return
 		}
-		if closeTrust != nil {
-			closeTrust()
-			fmt.Fprintln(os.Stderr, opts.Owner, "phase=trust_closed")
+		if cleanupErr := cleanup(ctx, opts.Owner, pool, tel, stopMetrics, release); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
 		}
-		if tel != nil {
-			shutdownErr := tel.Shutdown(web.CleanupTimeout / 2) //nolint:contextcheck // detached flush after signal cancellation
-			stopMetrics()
-			if shutdownErr != nil {
-				fmt.Fprintln(os.Stderr, opts.Owner, "phase=telemetry_stopped outcome=failed")
-			} else {
-				fmt.Fprintln(os.Stderr, opts.Owner, "phase=telemetry_stopped")
-			}
-		}
-		closeCtx, done := context.WithTimeout(context.WithoutCancel(ctx), web.CleanupTimeout/2)
-		defer done()
-		if postgres.ClosePool(closeCtx, pool) != nil {
-			fmt.Fprintln(os.Stderr, opts.Owner, "phase=postgres_close_timeout")
-			err = errors.Join(err, errors.New("postgres_close_timeout"))
-		} else {
-			fmt.Fprintln(os.Stderr, opts.Owner, "phase=postgres_closed")
-		}
-		fmt.Fprintln(os.Stderr, opts.Owner, "phase=logger_closing")
 	}()
 
 	var cfg telemetry.Config
@@ -72,11 +55,11 @@ func Run(ctx context.Context, opts Options, mount func(context.Context, *pgxpool
 		return err
 	}
 	stopMetrics = postgres.ObservePool(pool, "app")
-	server, closeTrust, err := mount(startup, pool)
-	if err != nil {
+	server, release, err := mount(startup, pool)
+	if err := startup.Err(); err != nil {
 		return err
 	}
-	if err := startup.Err(); err != nil {
+	if err != nil {
 		return err
 	}
 	cancel()
@@ -93,5 +76,46 @@ func Run(ctx context.Context, opts Options, mount func(context.Context, *pgxpool
 	if err == nil {
 		fmt.Fprintf(os.Stderr, "%s phase=users_done acquired=%d\n", opts.Owner, pool.Stat().AcquiredConns())
 	}
+	return err
+}
+
+func cleanup(ctx context.Context, owner string, pool *pgxpool.Pool, tel *telemetry.Runtime, stopMetrics, release func()) error {
+	closeCtx, done := context.WithTimeout(context.WithoutCancel(ctx), web.CleanupTimeout)
+	defer done()
+	if release != nil {
+		closed := make(chan struct{})
+		go func() {
+			release()
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-closeCtx.Done():
+			return ErrCleanupTimeout
+		}
+		fmt.Fprintln(os.Stderr, owner, "phase=trust_closed")
+	}
+	if tel != nil {
+		deadline, _ := closeCtx.Deadline()
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return ErrCleanupTimeout
+		}
+		shutdownErr := tel.Shutdown(min(web.CleanupTimeout/2, remaining)) //nolint:contextcheck // detached flush after signal cancellation
+		stopMetrics()
+		if shutdownErr != nil {
+			fmt.Fprintln(os.Stderr, owner, "phase=telemetry_stopped outcome=failed")
+		} else {
+			fmt.Fprintln(os.Stderr, owner, "phase=telemetry_stopped")
+		}
+	}
+	var err error
+	if postgres.ClosePool(closeCtx, pool) != nil {
+		fmt.Fprintln(os.Stderr, owner, "phase=postgres_close_timeout")
+		err = ErrCleanupTimeout
+	} else {
+		fmt.Fprintln(os.Stderr, owner, "phase=postgres_closed")
+	}
+	fmt.Fprintln(os.Stderr, owner, "phase=logger_closing")
 	return err
 }
