@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/jackc/pgerrcode"
@@ -93,12 +92,16 @@ func (db Operation) Write[T any](op context.Context,
 			return value, nil
 		}
 	}
-	return write(op, work, conn, connectionTimeouts(conn), db.Observer, save)
+	return write(op, work, conn, connectionWriteOptions(conn), db.Observer, save)
 }
 
-func connectionTimeouts(conn *pgxpool.Conn) writeTimeouts {
-	wt, _ := conn.Conn().PgConn().CustomData()[writeTimeoutsKey].(writeTimeouts)
-	return wt
+var defaultWriteOptions = writeOptions(defaultWriteLockTimeoutMs, defaultWriteStatementMs)
+
+func connectionWriteOptions(conn *pgxpool.Conn) pgx.TxOptions {
+	if opts, ok := conn.Conn().PgConn().CustomData()[writeOptionsKey].(pgx.TxOptions); ok {
+		return opts
+	}
+	return defaultWriteOptions
 }
 
 func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Duration,
@@ -110,11 +113,11 @@ func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Dur
 	}
 	work, stop := WorkContext(op, commitReserve)
 	defer stop()
-	return write(op, work, conn, connectionTimeouts(conn), obs, save)
+	return write(op, work, conn, connectionWriteOptions(conn), obs, save)
 }
 
 func write[T any](op, work context.Context, conn writeConn,
-	wt writeTimeouts,
+	opts pgx.TxOptions,
 	obs Observer,
 	save func(context.Context, pgx.Tx) (T, bool, error),
 ) (result T, err error) {
@@ -129,7 +132,8 @@ func write[T any](op, work context.Context, conn writeConn,
 		}
 		var cleanup error
 		var rollbackElapsed time.Duration
-		if tx != nil {
+		rollback := tx != nil && !committed
+		if rollback {
 			rollbackStart := time.Now()
 			cleanup = Rollback(op, tx)
 			rollbackElapsed = time.Since(rollbackStart)
@@ -140,23 +144,15 @@ func write[T any](op, work context.Context, conn writeConn,
 				err = mapped
 			}
 		}
-		if tx != nil && !errors.Is(cleanup, pgx.ErrTxClosed) {
+		if rollback && !errors.Is(cleanup, pgx.ErrTxClosed) {
 			_ = obs.report(context.WithoutCancel(op), "rollback", rollbackElapsed, cleanup)
 		}
 	}()
-	tx, err = conn.BeginTx(work, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err = conn.BeginTx(work, opts)
 	if err != nil {
 		return result, err
 	}
 	phase, start = "write", time.Now()
-	if wt == (writeTimeouts{}) {
-		wt = writeTimeouts{lockMillis: defaultWriteLockTimeoutMs, statementMillis: defaultWriteStatementMs}
-	}
-	setLocal := fmt.Sprintf("SET LOCAL lock_timeout='%s'; SET LOCAL statement_timeout='%s'",
-		formatPGMillis(wt.lockMillis), formatPGMillis(wt.statementMillis))
-	if _, err = tx.Exec(work, setLocal); err != nil {
-		return result, err
-	}
 	value, shouldCommit, err := save(work, tx)
 	if err != nil {
 		return result, err
