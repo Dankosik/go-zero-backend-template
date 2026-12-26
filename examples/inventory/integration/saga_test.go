@@ -773,6 +773,11 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 	committed := make(chan struct{})
 	e.gw.queue(p1, sagaChargeAction{dropAfterCommit: true, committed: committed, providerName: provName})
 	e.startPayment(t, ctx, e.buyer, r1, p1, 2500, token, time.Now().UTC().Add(5*time.Minute))
+	// Exhaust the ordinary job on the lost reply, before the payment is overdue.
+	if _, err := e.payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts = 1
+		WHERE kind = 'payment_settle_v1' AND args->>'payment_id' = $1`, p1); err != nil {
+		t.Fatal(err)
+	}
 
 	beforeDelivered := e.consumerDelivered(t, ctx)
 	stopW1 := e.startPaymentsWorker(t, ctx)
@@ -781,7 +786,7 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("gateway charge did not commit")
 	}
-	e.waitCond(t, e.payAdmin, `SELECT p.status = 'uncertain' AND j.attempt = 1 AND j.state IN ('retryable', 'available')
+	e.waitCond(t, e.payAdmin, `SELECT p.status = 'uncertain' AND j.attempt = 1 AND j.state = 'discarded'
 		FROM app.payments p JOIN app.river_job j ON j.queue = 'payments' AND j.args->>'payment_id' = p.payment_id::text
 		WHERE p.payment_id = $1`, p1)
 	stopW1()
@@ -800,10 +805,15 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 		FROM diagnostics.payments_saga p WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3`,
 		e.tenant, r1.ID, orderID, p1, token)
 
-	if _, err := e.payAdmin.Exec(ctx, `UPDATE app.river_job SET state = 'available', scheduled_at = now()
-		WHERE queue = 'payments' AND args->>'payment_id' = $1`, p1); err != nil {
+	// Deadline passes during downtime. Recovery cannot depend on a retained job.
+	if _, err := e.payAdmin.Exec(ctx, `WITH expired AS (
+		UPDATE app.payments SET pay_by = now() - interval '1 minute'
+		WHERE payment_id = $1 RETURNING river_job_id
+	) DELETE FROM app.river_job WHERE id IN (SELECT river_job_id FROM expired)`, p1); err != nil {
 		t.Fatal(err)
 	}
+	assertSignal(t, e.payRO, `SELECT count(*) = 1 AND max(overdue_for) >= interval '1 minute'
+		FROM diagnostics.payments_saga WHERE payment_job_id IS NULL AND overdue_for IS NOT NULL`)
 	stopW2 := e.startPaymentsWorker(t, ctx)
 	relay := startSagaProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
 	sub := startSagaProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
