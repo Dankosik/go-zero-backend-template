@@ -71,7 +71,7 @@ func OpenTrust(src TrustSource) (*Trust, error) {
 	}
 	roots, err := tlsroots.Load(src.CAFile)
 	if err != nil {
-		if src.CAFile == "system" {
+		if src.CAFile == tlsroots.System {
 			return nil, fmt.Errorf("load identity system trust store: %w", ErrConfig)
 		}
 		return nil, fmt.Errorf("load identity CA file: %s: %w", err.Error(), ErrConfig)
@@ -196,7 +196,7 @@ func NewTrust(cfg Config) (*Trust, error) {
 func validHTTPSURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.String() != raw ||
-		strings.HasSuffix(u.Host, ":") || strings.ContainsAny(raw, "?#%*;") || !endpoint.URLHost(u) {
+		strings.HasSuffix(u.Host, ":") || strings.ContainsAny(raw, "?#%*;") || !endpoint.ValidURLHost(u) {
 		return false
 	}
 	if u.Path != "" && path.Clean(u.Path) != u.Path {

@@ -53,7 +53,7 @@ func (c Config) Validate() error {
 }
 
 func (c Config) loadRoots() (*x509.CertPool, error) {
-	if _, _, err := endpoint.Target(c.Endpoint); err != nil || c.CAFile == "system" {
+	if _, _, err := endpoint.Target(c.Endpoint); err != nil || c.CAFile == tlsroots.System {
 		return nil, ErrConfig
 	}
 	if math.IsNaN(c.SampleRatio) || c.SampleRatio <= 0 || c.SampleRatio > 1 {

@@ -39,50 +39,53 @@ type Config struct {
 
 var (
 	ErrConfig = errors.New("redis_config")
-	roleName  = regexp.MustCompile("^[a-z][a-z0-9_-]{0,62}$")
+	userName  = regexp.MustCompile("^[a-z][a-z0-9_-]{0,62}$")
 )
 
-func timeoutOrDefault(ms int64, fallback time.Duration) (time.Duration, bool) {
+func timeoutOrDefault(field string, ms int64, fallback time.Duration) (time.Duration, error) {
 	if ms == 0 {
-		return fallback, true
+		return fallback, nil
 	}
 	if ms < 0 || ms > maxTimeoutMillis {
-		return 0, false
+		return 0, fmt.Errorf("%s (milliseconds): %w", field, ErrConfig)
 	}
-	return time.Duration(ms) * time.Millisecond, true
+	return time.Duration(ms) * time.Millisecond, nil
 }
 
 func NewClient(cfg Config) (*goredis.Client, error) {
-	if !roleName.MatchString(cfg.User) || cfg.MaxConns < 1 || cfg.MaxConns > math.MaxInt32 {
-		return nil, ErrConfig
+	if !userName.MatchString(cfg.User) {
+		return nil, fmt.Errorf("%w: User must match %s", ErrConfig, userName)
 	}
-	poolTimeout, ok := timeoutOrDefault(cfg.PoolTimeoutMillis, defaultPoolTimeout)
-	if !ok {
-		return nil, fmt.Errorf("PoolTimeoutMillis (milliseconds): %w", ErrConfig)
+	if cfg.MaxConns < 1 || cfg.MaxConns > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: MaxConns must be between 1 and %d", ErrConfig, math.MaxInt32)
 	}
-	dialTimeout, ok := timeoutOrDefault(cfg.DialTimeoutMillis, defaultDialTimeout)
-	if !ok {
-		return nil, fmt.Errorf("DialTimeoutMillis (milliseconds): %w", ErrConfig)
+	poolTimeout, err := timeoutOrDefault("PoolTimeoutMillis", cfg.PoolTimeoutMillis, defaultPoolTimeout)
+	if err != nil {
+		return nil, err
 	}
-	readTimeout, ok := timeoutOrDefault(cfg.ReadTimeoutMillis, defaultReadTimeout)
-	if !ok {
-		return nil, fmt.Errorf("ReadTimeoutMillis (milliseconds): %w", ErrConfig)
+	dialTimeout, err := timeoutOrDefault("DialTimeoutMillis", cfg.DialTimeoutMillis, defaultDialTimeout)
+	if err != nil {
+		return nil, err
 	}
-	writeTimeout, ok := timeoutOrDefault(cfg.WriteTimeoutMillis, defaultWriteTimeout)
-	if !ok {
-		return nil, fmt.Errorf("WriteTimeoutMillis (milliseconds): %w", ErrConfig)
+	readTimeout, err := timeoutOrDefault("ReadTimeoutMillis", cfg.ReadTimeoutMillis, defaultReadTimeout)
+	if err != nil {
+		return nil, err
+	}
+	writeTimeout, err := timeoutOrDefault("WriteTimeoutMillis", cfg.WriteTimeoutMillis, defaultWriteTimeout)
+	if err != nil {
+		return nil, err
 	}
 	host, _, err := endpoint.Target(cfg.Address)
 	if err != nil {
-		return nil, ErrConfig
+		return nil, fmt.Errorf("%w: Address: %s", ErrConfig, err.Error())
 	}
 	roots, err := tlsroots.Load(cfg.CAFile)
 	if err != nil {
-		return nil, ErrConfig
+		return nil, fmt.Errorf("%w: CAFile: %s", ErrConfig, err.Error())
 	}
 	password, err := secretfile.Read(cfg.PasswordFile)
 	if err != nil {
-		return nil, ErrConfig
+		return nil, fmt.Errorf("%w: PasswordFile: %s", ErrConfig, err.Error())
 	}
 
 	logging.Disable()

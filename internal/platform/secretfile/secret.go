@@ -2,6 +2,7 @@ package secretfile
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"example.com/backend/internal/platform/regfile"
@@ -20,6 +21,9 @@ func Read(path string) (string, error) {
 	if err != nil {
 		if errors.Is(err, regfile.ErrNotRegular) {
 			return "", ErrNotRegular
+		}
+		if errors.Is(err, regfile.ErrTooLarge) {
+			return "", fmt.Errorf("%w: exceeds %d bytes", ErrRead, maxSecretBytes)
 		}
 		return "", ErrRead
 	}

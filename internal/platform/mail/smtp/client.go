@@ -84,7 +84,7 @@ func New(cfg Config) (*Client, error) {
 	if !ok {
 		return nil, ErrConfig
 	}
-	roots, err := tlsroots.Load(cmp.Or(cfg.CAFile, "system"))
+	roots, err := tlsroots.Load(cmp.Or(cfg.CAFile, tlsroots.System))
 	if err != nil {
 		return nil, ErrConfig
 	}

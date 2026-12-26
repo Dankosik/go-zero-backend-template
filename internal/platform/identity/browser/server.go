@@ -151,7 +151,7 @@ func validOrigin(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		raw != "https://"+u.Host || strings.ToLower(u.Host) != u.Host ||
-		strings.HasSuffix(raw, ":") || strings.ContainsAny(raw, "*%") || !endpoint.URLHost(u) {
+		strings.HasSuffix(raw, ":") || strings.ContainsAny(raw, "*%") || !endpoint.ValidURLHost(u) {
 		return false
 	}
 	return true

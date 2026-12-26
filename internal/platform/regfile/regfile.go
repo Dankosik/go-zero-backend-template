@@ -13,6 +13,20 @@ var (
 	ErrRead       = errors.New("file cannot be read")
 )
 
+func regularSize(info os.FileInfo, maxBytes int64) (int64, error) {
+	if !info.Mode().IsRegular() {
+		return 0, ErrNotRegular
+	}
+	size := info.Size()
+	if size < 0 {
+		return 0, ErrRead
+	}
+	if size > maxBytes {
+		return 0, ErrTooLarge
+	}
+	return size, nil
+}
+
 func Read(path string, maxBytes int64) ([]byte, error) {
 	if path == "" || maxBytes <= 0 {
 		return nil, ErrRead
@@ -21,14 +35,8 @@ func Read(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, ErrRead
 	}
-	if !info.Mode().IsRegular() {
-		return nil, ErrNotRegular
-	}
-	if info.Size() < 0 {
-		return nil, ErrRead
-	}
-	if info.Size() > maxBytes {
-		return nil, ErrTooLarge
+	if _, err := regularSize(info, maxBytes); err != nil {
+		return nil, err
 	}
 	f, err := os.Open(path) //nolint:gosec // G304: operator-configured regular file path
 	if err != nil {
@@ -39,15 +47,9 @@ func Read(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, ErrRead
 	}
-	if !info.Mode().IsRegular() {
-		return nil, ErrNotRegular
-	}
-	size := info.Size()
-	if size < 0 {
-		return nil, ErrRead
-	}
-	if size > maxBytes {
-		return nil, ErrTooLarge
+	size, err := regularSize(info, maxBytes)
+	if err != nil {
+		return nil, err
 	}
 	limit := size
 	if limit < math.MaxInt64 {

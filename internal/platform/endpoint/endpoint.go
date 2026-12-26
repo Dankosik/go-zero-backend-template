@@ -15,16 +15,19 @@ var (
 	errTarget = errors.New("require a DNS name or non-wildcard IP and nonzero port")
 )
 
+func allowedIP(ip netip.Addr) bool {
+	return ip.Zone() == "" && !ip.Is4In6() && !ip.IsMulticast()
+}
+
 func Listener(address string) (netip.AddrPort, error) {
 	ap, err := netip.ParseAddrPort(address)
-	if err != nil || ap.Port() == 0 || ap.String() != address || ap.Addr().Zone() != "" ||
-		ap.Addr().Is4In6() || ap.Addr().IsMulticast() {
+	if err != nil || ap.Port() == 0 || ap.String() != address || !allowedIP(ap.Addr()) {
 		return netip.AddrPort{}, errors.New("require an explicit IP and nonzero port")
 	}
 	return ap, nil
 }
 
-func ParsePort(raw string) (uint16, bool) {
+func parsePort(raw string) (uint16, bool) {
 	n, err := strconv.ParseUint(raw, 10, 16)
 	if err != nil || n == 0 || raw[0] == '0' {
 		return 0, false
@@ -37,8 +40,8 @@ func Target(address string) (string, uint16, error) {
 		return ap.Addr().String(), ap.Port(), nil
 	}
 	host, rawPort, _ := strings.Cut(address, ":")
-	port, ok := ParsePort(rawPort)
-	if !ok || !DNSName(host) {
+	port, ok := parsePort(rawPort)
+	if !ok || !ValidDNSName(host) {
 		return "", 0, errTarget
 	}
 	return host, port, nil
@@ -55,7 +58,7 @@ func SameTarget(listen netip.AddrPort, host string, port uint16) bool {
 	return host == "localhost" && (addr.IsUnspecified() || addr.IsLoopback())
 }
 
-func DNSName(host string) bool {
+func ValidDNSName(host string) bool {
 	if len(host) > 253 {
 		return false
 	}
@@ -68,7 +71,7 @@ func DNSName(host string) bool {
 	return !numeric.MatchString(labels[len(labels)-1])
 }
 
-func URLHost(u *url.URL) bool {
+func ValidURLHost(u *url.URL) bool {
 	if u == nil {
 		return false
 	}
@@ -76,17 +79,17 @@ func URLHost(u *url.URL) bool {
 	port := u.Port()
 	wantHost := host
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if ip.String() != host || ip.Zone() != "" || ip.IsUnspecified() || ip.Is4In6() || ip.IsMulticast() {
+		if ip.String() != host || ip.IsUnspecified() || !allowedIP(ip) {
 			return false
 		}
 		if ip.Is6() {
 			wantHost = "[" + host + "]"
 		}
-	} else if !DNSName(host) {
+	} else if !ValidDNSName(host) {
 		return false
 	}
 	if port != "" {
-		if _, ok := ParsePort(port); !ok {
+		if _, ok := parsePort(port); !ok {
 			return false
 		}
 		wantHost += ":" + port

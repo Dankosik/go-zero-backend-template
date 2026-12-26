@@ -66,7 +66,7 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 	seenClients := make(map[string]struct{})
 	needsTrust := false
 	for peerDNS, policy := range cfg.Peers {
-		if !endpoint.DNSName(peerDNS) {
+		if !endpoint.ValidDNSName(peerDNS) {
 			return nil, fmt.Errorf("delegation peer %q must be an explicit DNS name: %w", peerDNS, identity.ErrConfig)
 		}
 		if len(policy.Methods) == 0 {

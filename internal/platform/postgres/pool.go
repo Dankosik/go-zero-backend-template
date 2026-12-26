@@ -293,7 +293,7 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 			return nil, ErrConfig
 		}
 	}
-	if cfg.CAFile == "system" {
+	if cfg.CAFile == tlsroots.System {
 		return nil, ErrConfig
 	}
 	roots, err := tlsroots.LoadFile(cfg.CAFile)

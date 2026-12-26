@@ -60,6 +60,17 @@ func TestReadAcceptsSingleLineSecretsAndPreservesSpaces(t *testing.T) {
 	}
 }
 
+func TestReadReportsSecretSizeLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "oversized-secret")
+	if err := os.WriteFile(path, make([]byte, (1<<20)+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := secretfile.Read(path)
+	if got != "" || !errors.Is(err, secretfile.ErrRead) || !strings.Contains(err.Error(), "exceeds 1048576 bytes") || strings.Contains(err.Error(), path) {
+		t.Fatalf("expected a redacted size limit and no secret, got %d bytes and %v", len(got), err)
+	}
+}
+
 func TestReadRejectsInvalidFilesAndContentsWithoutDisclosure(t *testing.T) {
 	const canary = "SecretCanaryValue441"
 	dir := t.TempDir()

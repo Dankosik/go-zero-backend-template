@@ -251,7 +251,7 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 	base, _ := testConfig(t)
 	dir := t.TempDir()
 	const canary = "redisConfigSecretCanary91"
-	requireRefusal := func(t *testing.T, cfg redis.Config) string {
+	requireRefusal := func(t *testing.T, cfg redis.Config, field, reason string) string {
 		t.Helper()
 		client, err := redis.NewClient(cfg)
 		if client != nil {
@@ -263,27 +263,30 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 		if strings.Contains(err.Error(), canary) {
 			t.Fatalf("error disclosed sensitive input: %q", err.Error())
 		}
+		if !strings.Contains(err.Error(), field) || !strings.Contains(err.Error(), reason) {
+			t.Errorf("error %q must identify %s and include %q", err, field, reason)
+		}
 		return err.Error()
 	}
-	for _, user := range []string{"", "2service", "-role", "_role", "Upper", "bad role", "role\n", "a" + strings.Repeat("x", 63)} {
+	for _, user := range []string{"", "2service", "-role", "_role", "Upper", "bad role", "role\n", "a" + strings.Repeat("x", 63), canary} {
 		cfg := base
 		cfg.User = user
-		requireRefusal(t, cfg)
+		requireRefusal(t, cfg, "User", "must match")
 	}
-	for _, addr := range []string{"", "redis://127.0.0.1:6379"} {
+	for _, addr := range []string{"", "redis://127.0.0.1:6379", canary + "@host:6379"} {
 		cfg := base
 		cfg.Address = addr
-		requireRefusal(t, cfg)
+		requireRefusal(t, cfg, "Address", "port")
 	}
 	for _, limit := range []int{-1, 0} {
 		cfg := base
 		cfg.MaxConns = limit
-		requireRefusal(t, cfg)
+		requireRefusal(t, cfg, "MaxConns", "2147483647")
 	}
 	if math.MaxInt > math.MaxInt32 {
 		cfg := base
 		cfg.MaxConns = math.MaxInt
-		requireRefusal(t, cfg)
+		requireRefusal(t, cfg, "MaxConns", "2147483647")
 	}
 	const overflowMillis = math.MaxInt64/int64(time.Millisecond) + 1
 	for _, bad := range []int64{-1, overflowMillis} {
@@ -302,21 +305,31 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 		} {
 			cfg := base
 			tc.mutate(&cfg)
-			got := requireRefusal(t, cfg)
+			got := requireRefusal(t, cfg, tc.field, "milliseconds")
 			want := tc.field + " (milliseconds): redis_config"
 			if got != want {
 				t.Errorf("NewClient error = %q, want %q", got, want)
 			}
 		}
 	}
-	for _, caPath := range []string{"", filepath.Join(dir, "missing-"+canary), testFile(t, "ca.pem", "invalid "+canary)} {
+	missing := filepath.Join(dir, "missing-"+canary)
+	for _, tc := range []struct{ path, reason string }{
+		{"", "PEM"},
+		{missing, "cannot be read"},
+		{testFile(t, "ca.pem", "invalid "+canary), "PEM"},
+	} {
 		cfg := base
-		cfg.CAFile = caPath
-		requireRefusal(t, cfg)
+		cfg.CAFile = tc.path
+		requireRefusal(t, cfg, "CAFile", tc.reason)
 	}
-	for _, passPath := range []string{"", filepath.Join(dir, "missing-"+canary), testFile(t, "empty-"+canary, "")} {
+	for _, tc := range []struct{ path, reason string }{
+		{"", "cannot be read"},
+		{missing, "cannot be read"},
+		{testFile(t, "empty-"+canary, ""), "non-blank"},
+		{testFile(t, "password", canary+"\nsecond"), "one non-blank line"},
+	} {
 		cfg := base
-		cfg.PasswordFile = passPath
-		requireRefusal(t, cfg)
+		cfg.PasswordFile = tc.path
+		requireRefusal(t, cfg, "PasswordFile", tc.reason)
 	}
 }
