@@ -5,14 +5,39 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"strconv"
 	"testing"
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/runtime/correlation"
 )
+
+func BenchmarkTraceMetadata(b *testing.B) {
+	parent := correlation.ParseTraceparent("00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01")
+	ctx := trace.ContextWithSpanContext(correlation.WithOperationRef(b.Context(), "0123456789abcdef"), parent)
+	insert := func(context.Context) ([]*rivertype.JobInsertResult, error) { return nil, nil }
+	for _, size := range []int{1, 32} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			batch := make([]*rivertype.JobInsertParams, size)
+			for i := range batch {
+				batch[i] = new(rivertype.JobInsertParams)
+			}
+			empty := []byte("{}")
+			for b.Loop() {
+				for _, job := range batch {
+					job.Metadata = empty
+				}
+				if _, err := injectTraceMetadata(ctx, batch, insert); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 	tp := sdktrace.NewTracerProvider()
@@ -27,9 +52,10 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 
 	existing := &rivertype.JobInsertParams{Metadata: []byte(`{"traceparent":"keep","custom":1,"sequence":9007199254740993,"nested":{"count":9007199254740993,"u64":18446744073709551615,"tag":"preserve"}}`)}
 	empty := &rivertype.JobInsertParams{}
+	riverDefault := &rivertype.JobInsertParams{Metadata: []byte(`{}`)}
 	mw := river.JobInsertMiddlewareFunc(injectTraceMetadata)
 	called := false
-	_, err := mw.InsertMany(ctx, []*rivertype.JobInsertParams{existing, empty}, func(context.Context) ([]*rivertype.JobInsertResult, error) {
+	_, err := mw.InsertMany(ctx, []*rivertype.JobInsertParams{empty, existing, riverDefault}, func(context.Context) ([]*rivertype.JobInsertResult, error) {
 		called = true
 		return nil, nil
 	})
@@ -44,6 +70,10 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 		t.Fatalf("empty metadata = %v, want traceparent %q and op_ref", gotEmpty, wantTP)
 	}
 	wantDeterministic := []byte(`{"op_ref":"0123456789abcdef","traceparent":"` + wantTP + `"}`)
+	empty.Metadata[0] = ' '
+	if !bytes.Equal(riverDefault.Metadata, wantDeterministic) {
+		t.Fatalf("another job's metadata changed: %s", riverDefault.Metadata)
+	}
 	for range 16 {
 		p := &rivertype.JobInsertParams{}
 		if _, err := mw.InsertMany(ctx, []*rivertype.JobInsertParams{p}, func(context.Context) ([]*rivertype.JobInsertResult, error) {
