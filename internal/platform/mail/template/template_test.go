@@ -57,6 +57,9 @@ func TestTemplateRenderingAndSafety(t *testing.T) {
 	if _, err := set.Render("invite", 1, map[string]string{"Room": "Bad\r\nBcc: evil@example.test", "ID": "abc"}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("CRLF subject returned %v, want ErrInvalid", err)
 	}
+	if _, err := set.Render("invite", 2, map[string]string{"Room": "hall\x1bB"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("control in subject returned %v, want ErrInvalid", err)
+	}
 	if _, err := set.Render("invite", 2, map[string]string{"Room": strings.Repeat("a", MaxBodyBytes)}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("oversized body returned %v, want ErrInvalid", err)
 	}

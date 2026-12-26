@@ -38,11 +38,10 @@ func ResolveSendTimeoutMillis(ms int64) (time.Duration, bool) {
 	if ms == 0 {
 		return DefaultSendTimeout, true
 	}
-	d := time.Duration(ms) * time.Millisecond
-	if d < MinSendTimeout || d > MaxSendTimeout {
+	if ms < MinSendTimeout.Milliseconds() || ms > MaxSendTimeout.Milliseconds() {
 		return 0, false
 	}
-	return d, true
+	return time.Duration(ms) * time.Millisecond, true
 }
 
 const (

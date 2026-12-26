@@ -30,6 +30,8 @@ func TestSpecValidation(t *testing.T) {
 		{name: "delivery_key_too_long", mutate: func(s *Spec) { s.DeliveryKey = strings.Repeat("a", 257) }},
 		{name: "delivery_key_control_char", mutate: func(s *Spec) { s.DeliveryKey = "bad\nkey" }},
 		{name: "empty_source_kind", mutate: func(s *Spec) { s.SourceKind = "" }},
+		{name: "blank_source_kind", mutate: func(s *Spec) { s.SourceKind = " " }},
+		{name: "padded_delivery_key", mutate: func(s *Spec) { s.DeliveryKey += " " }},
 		{name: "nil_source_id", mutate: func(s *Spec) { s.SourceID = "00000000-0000-0000-0000-000000000000" }},
 		{name: "uppercase_source_id", mutate: func(s *Spec) { s.SourceID = strings.ToUpper(valid.SourceID) }},
 		{name: "invalid_template_name", mutate: func(s *Spec) { s.TemplateName = "Bad Name" }},

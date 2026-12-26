@@ -368,6 +368,15 @@ func (s *dispatchSuite) testPrepareCallbackErrors(t *testing.T) {
 	s.assertSQL(t, `SELECT status='pending' AND attempt_count=0 AND last_error_code IS NULL
 		FROM app.mail_deliveries WHERE delivery_id=$1`, deliveryID)
 
+	local.PrepareTx = func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
+		return mailworker.Prepared{}, nil
+	}
+	job.Args.RetryAt = time.Now().Add(time.Hour)
+	if err := local.Work(ctx, job); err == nil || !local.NextRetry(job).IsZero() {
+		t.Fatalf("empty preparation returned %v with retry at %v", err, local.NextRetry(job))
+	}
+	s.assertSQL(t, "SELECT status='pending' AND attempt_count=0 FROM app.mail_deliveries WHERE delivery_id=$1", deliveryID)
+
 	remote := &mailworker.Worker{
 		Pool:   s.pool,
 		Sender: s.client,
