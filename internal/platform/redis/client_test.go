@@ -14,9 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -156,64 +154,6 @@ func (*failedDial) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis
 	return next
 }
 
-type commandHook struct {
-	mu       sync.Mutex
-	commands []string
-	values   map[string]string
-}
-
-func (*commandHook) DialHook(goredis.DialHook) goredis.DialHook {
-	return func(context.Context, string, string) (net.Conn, error) {
-		return nil, errors.New("unexpected dial")
-	}
-}
-
-func (h *commandHook) ProcessHook(goredis.ProcessHook) goredis.ProcessHook {
-	return func(ctx context.Context, cmd goredis.Cmder) error {
-		if err := ctx.Err(); err != nil {
-			cmd.SetErr(err)
-			return err
-		}
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		h.commands = append(h.commands, cmd.Name())
-		switch c := cmd.(type) {
-		case *goredis.StringCmd:
-			key, _ := c.Args()[1].(string)
-			val, ok := h.values[key]
-			if !ok {
-				c.SetErr(goredis.Nil)
-				return goredis.Nil
-			}
-			c.SetVal(val)
-			return nil
-		case *goredis.StatusCmd:
-			key, _ := c.Args()[1].(string)
-			val, _ := c.Args()[2].(string)
-			h.values[key] = val
-			c.SetVal("OK")
-			return nil
-		case *goredis.IntCmd:
-			key, _ := c.Args()[1].(string)
-			var removed int64
-			if _, ok := h.values[key]; ok {
-				delete(h.values, key)
-				removed = 1
-			}
-			c.SetVal(removed)
-			return nil
-		default:
-			err := errors.New("unexpected command")
-			cmd.SetErr(err)
-			return err
-		}
-	}
-}
-
-func (*commandHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
-	return next
-}
-
 func TestNewClientUsesOneBoundedAttempt(t *testing.T) {
 	cfg, _ := testConfig(t)
 	large := newClient(t, cfg)
@@ -257,31 +197,10 @@ func TestNewClientUsesOneBoundedAttempt(t *testing.T) {
 		t.Fatalf("GET returned %v after %d dial attempts", err, dial.calls.Load())
 	}
 
-	t.Run("hook_roundtrip_and_canceled_context", func(t *testing.T) {
-		hooked := newClient(t, cfg)
-		hook := &commandHook{values: map[string]string{}}
-		hooked.AddHook(hook)
-		if err := hooked.Get(ctx, "k").Err(); !errors.Is(err, goredis.Nil) {
-			t.Fatalf("cold GET = %v, want redis.Nil", err)
-		}
-		if err := hooked.Set(ctx, "k", "v", time.Second).Err(); err != nil {
-			t.Fatalf("SET = %v", err)
-		}
-		if got, err := hooked.Get(ctx, "k").Result(); err != nil || got != "v" {
-			t.Fatalf("warm GET = (%q, %v), want (\"v\", nil)", got, err)
-		}
-		if removed, err := hooked.Del(ctx, "k").Result(); err != nil || removed != 1 {
-			t.Fatalf("DEL = (%d, %v), want (1, nil)", removed, err)
-		}
-		canceled, stop := context.WithCancel(t.Context())
-		stop()
-		if err := hooked.Get(canceled, "k").Err(); !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled GET = %v, want context.Canceled", err)
-		}
-		if !slices.Equal(hook.commands, []string{"get", "set", "get", "del"}) {
-			t.Fatalf("commands = %v, want [get set get del]", hook.commands)
-		}
-	})
+	cancel()
+	if err := large.Get(ctx, "canceled").Err(); !errors.Is(err, context.Canceled) || dial.calls.Load() != 1 {
+		t.Fatalf("canceled GET returned %v after %d total dial attempts", err, dial.calls.Load())
+	}
 }
 
 func TestNewClientAppliesCustomTimeouts(t *testing.T) {

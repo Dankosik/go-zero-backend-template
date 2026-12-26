@@ -1,14 +1,13 @@
-package config_test
+package main
 
 import (
 	"testing"
 
-	"example.com/backend/examples/rpc/rates/internal/config"
 	"example.com/backend/internal/platform/runtime"
 )
 
 func TestLoadsCheckedInConfig(t *testing.T) {
-	var c config.Config
+	var c local.Config
 	if err := local.Load("../../etc/rates.yaml", &c); err != nil {
 		t.Fatalf("load rates.yaml: %v", err)
 	}

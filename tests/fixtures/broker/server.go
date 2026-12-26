@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -108,13 +109,6 @@ func StartInvitations(t testing.TB) *Server {
 			t.Fatal(err)
 		}
 		updated := names.Replace(string(data))
-		if file == "advisories.json" {
-			updated = strings.Replace(updated,
-				`"$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.INVITATIONS.AUDIT_INVITATION_CREATED"`,
-				`"$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.INVITATIONS.AUDIT_INVITATION_CREATED", "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.INVITATIONS.MAIL_INVITATION_CREATED"`,
-				1,
-			)
-		}
 		if err := os.WriteFile(path, []byte(updated), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -123,7 +117,8 @@ func StartInvitations(t testing.TB) *Server {
 	c := s.openProvisioner(t)
 	defer c.Conn.Close()
 	s.createStream(t, c, "orders.json")
-	s.createStream(t, c, "advisories.json")
+	const maxDeliveries = "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.INVITATIONS."
+	s.createStream(t, c, "advisories.json", maxDeliveries+"AUDIT_INVITATION_CREATED", maxDeliveries+"MAIL_INVITATION_CREATED")
 	s.createConsumer(t, c, "INVITATIONS", "audit.json")
 	s.createConsumer(t, c, "INVITATIONS", "mail.json")
 	return s
@@ -221,7 +216,7 @@ var nanoDuration = json.WithUnmarshalers(json.UnmarshalFromFunc(func(dec *jsonte
 	return nil
 }))
 
-func (s *Server) createStream(t testing.TB, c *jetstream.Client, file string) {
+func (s *Server) createStream(t testing.TB, c *jetstream.Client, file string, subjects ...string) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(s.dir, file))
 	if err != nil {
@@ -231,8 +226,15 @@ func (s *Server) createStream(t testing.TB, c *jetstream.Client, file string) {
 	if err := json.Unmarshal(data, &cfg, nanoDuration); err != nil {
 		t.Fatalf("parse stream config %s: %v", file, err)
 	}
-	if _, err := c.JS.CreateStream(t.Context(), cfg); err != nil {
+	if len(subjects) > 0 {
+		cfg.Subjects = subjects
+	}
+	stream, err := c.JS.CreateStream(t.Context(), cfg)
+	if err != nil {
 		t.Fatalf("create stream %s: %v", file, err)
+	}
+	if len(subjects) > 0 && !slices.Equal(stream.CachedInfo().Config.Subjects, subjects) {
+		t.Fatalf("stream %s has unexpected subjects %v", file, stream.CachedInfo().Config.Subjects)
 	}
 }
 
