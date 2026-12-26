@@ -50,15 +50,26 @@ func (m Membership) Allows(action Action) bool {
 	return m.Active && action.permittedBy(m.CanInvite, m.CanRead)
 }
 
-func (a Action) permittedBy(create, read bool) bool {
+func (a Action) RequiredScopes() []string {
 	switch a {
 	case CreateInvitation:
-		return create && read
+		return []string{string(GetInvitation), string(CreateInvitation)}
 	case GetInvitation:
-		return read
+		return []string{string(GetInvitation)}
 	default:
-		return false
+		return nil
 	}
+}
+
+func (a Action) permittedBy(create, read bool) bool {
+	granted := map[Action]bool{CreateInvitation: create, GetInvitation: read}
+	required := a.RequiredScopes()
+	for _, scope := range required {
+		if !granted[Action(scope)] {
+			return false
+		}
+	}
+	return len(required) > 0
 }
 
 type InvitationAccess struct {

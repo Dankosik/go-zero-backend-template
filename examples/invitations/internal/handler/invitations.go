@@ -25,46 +25,35 @@ type server struct {
 	limit int64
 }
 
-type authorizedMux struct {
-	*http.ServeMux
-	s *svc.ServiceContext
-}
-
 func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
 	srv := &server{svc: s, limit: min(s.MaxBytes, maxInvitationBytes)}
-	api.HandlerWithOptions(srv, api.StdHTTPServerOptions{
-		BaseRouter: authorizedMux{ServeMux: mux, s: s},
+	routes := api.ServerInterfaceWrapper{
+		Handler: srv,
 		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			web.Problem(w, http.StatusBadRequest)
 		},
-	})
+	}
+	routes.Register(web.MustProtect(mux, map[string]web.RoutePolicy{
+		"createInvitation": srv.policy(svc.CreateInvitation),
+		"getInvitation":    srv.policy(svc.GetInvitation),
+	}))
 }
 
-func (m authorizedMux) HandleFunc(pattern string, next func(http.ResponseWriter, *http.Request)) {
-	var action svc.Action
-	switch pattern {
-	case http.MethodPost + " /v1/invitations":
-		action = svc.CreateInvitation
-	case http.MethodGet + " /v1/invitations/{id}":
-		action = svc.GetInvitation
-	default:
-		m.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			web.Problem(w, http.StatusInternalServerError)
-		}))
-		return
-	}
-	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		actor, err := m.s.Authorize(r.Context(), action)
-		if err != nil {
-			problem(r.Context(), w, err)
-			return
+func (s *server) policy(action svc.Action) web.RoutePolicy {
+	return web.RoutePolicy{Scopes: action.RequiredScopes(), Protect: func(next http.Handler) http.Handler {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			actor, err := s.svc.Authorize(r.Context(), action)
+			if err != nil {
+				problem(r.Context(), w, err)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorCtxKey{}, actor)))
+		})
+		if s.svc.Auth != nil {
+			return s.svc.Auth(h)
 		}
-		next(w, r.WithContext(context.WithValue(r.Context(), actorCtxKey{}, actor)))
-	})
-	if m.s.Auth != nil {
-		h = m.s.Auth(h)
-	}
-	m.Handle(pattern, h)
+		return h
+	}}
 }
 
 func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.CreateInvitationParams) {

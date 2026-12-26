@@ -23,56 +23,43 @@ type server struct {
 	svc *svc.ServiceContext
 }
 
-type authorizedMux struct {
-	*http.ServeMux
-	s *svc.ServiceContext
-}
-
 func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
-	api.HandlerWithOptions(&server{svc: s}, api.StdHTTPServerOptions{
-		BaseRouter: authorizedMux{ServeMux: mux, s: s},
+	srv := &server{svc: s}
+	routes := api.ServerInterfaceWrapper{
+		Handler: srv,
 		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			web.Problem(w, http.StatusBadRequest)
 		},
-	})
+	}
+	read := srv.staffPolicy("booking.read")
+	routes.Register(web.MustProtect(mux, map[string]web.RoutePolicy{
+		"countReservations": read,
+		"getReservation":    read,
+		"createReservation": srv.staffPolicy("booking.read", "booking.write"),
+	}))
 }
 
-func (m authorizedMux) HandleFunc(pattern string, next func(http.ResponseWriter, *http.Request)) {
-	m.Handle(pattern, m.authorize(pattern, http.HandlerFunc(next)))
-}
-
-func (m authorizedMux) authorize(pattern string, next http.Handler) http.Handler {
-	switch pattern {
-	case http.MethodPost + " /v1/reservations":
+func (s *server) staffPolicy(scopes ...string) web.RoutePolicy {
+	return web.RoutePolicy{Scopes: scopes, Protect: func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			caller, ok := identity.Caller(r.Context())
 			if !ok {
 				web.Problem(w, http.StatusInternalServerError)
 				return
 			}
-			if !caller.HasScope("booking.read") || !caller.HasScope("booking.write") {
-				web.Problem(w, http.StatusForbidden)
-				return
+			for _, scope := range scopes {
+				if !caller.HasScope(scope) {
+					web.Problem(w, http.StatusForbidden)
+					return
+				}
 			}
-			member, ok := employee(w, r, m.s)
+			member, ok := employee(w, r, s.svc)
 			if !ok {
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), staffKey{}, member)))
 		})
-	case http.MethodGet + " /v1/reservations/{id}", http.MethodGet + " /v1/reservations/count":
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			member, ok := employee(w, r, m.s)
-			if !ok {
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), staffKey{}, member)))
-		})
-	default:
-		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			web.Problem(w, http.StatusInternalServerError)
-		})
-	}
+	}}
 }
 
 func requireStaff(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
