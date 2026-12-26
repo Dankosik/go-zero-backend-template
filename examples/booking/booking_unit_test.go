@@ -18,8 +18,10 @@ import (
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/internal/handler"
 	"example.com/backend/examples/booking/internal/svc"
+	"example.com/backend/internal/platform/bearerapi"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/bearer/bearertest"
+	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/web"
@@ -171,8 +173,6 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 }
 
 func TestNewProtectedAPIFailsClosedOnInvalidInputs(t *testing.T) {
-	trust := bearertest.NewTrustServer(t, http.NotFound)
-
 	cfg, err := pgxpool.ParseConfig("postgres://127.0.0.1:1/test?sslmode=disable")
 	if err != nil {
 		t.Fatal(err)
@@ -187,37 +187,30 @@ func TestNewProtectedAPIFailsClosedOnInvalidInputs(t *testing.T) {
 	}
 	defer pool.Close()
 
-	srvCfg := local.Server{
-		ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: 4096, MaxConcurrent: 4,
+	mount := func(db *pgxpool.Pool, delivery *booking.Delivery) error {
+		resources, err := proc.Assemble(func(extra *proc.Scope) error {
+			_, err := booking.Mount(delivery)(http.NewServeMux(), db, bearerapi.Config{MaxBytes: 4096}, extra)
+			return err
+		})
+		resources.Close()
+		return err
 	}
-	profile := identity.Profile{ClientID: "booking-web", Audience: "booking-api"}
-
-	if _, err := booking.NewProtectedAPI(t.Context(), booking.ProtectedAPIConfig{
-		Server: srvCfg, Profile: profile, Scope: "booking.read", Trust: trust,
-	}); err == nil {
-		t.Fatal("accepted nil pool")
+	if err := mount(pool, nil); err != nil {
+		t.Fatal(err)
 	}
-	for _, delivery := range []*booking.Delivery{
-		{AccessSQL: "SELECT true"},
-		{Enqueue: func(context.Context, pgx.Tx, string) error { return nil }},
-	} {
-		if _, err := booking.NewProtectedAPI(t.Context(), booking.ProtectedAPIConfig{
-			Server: srvCfg, Profile: profile, Scope: "booking.read", Trust: trust, Pool: pool, Delivery: delivery,
-		}); err == nil {
-			t.Fatal("accepted incomplete delivery")
+	if err := mount(nil, nil); !errors.Is(err, proc.ErrRegistration) {
+		t.Fatalf("nil pool returned %v", err)
+	}
+	if err := mount(pool, &booking.Delivery{}); !errors.Is(err, proc.ErrRegistration) {
+		t.Fatalf("missing producer returned %v", err)
+	}
+	for _, failure := range []error{nil, errors.New("producer unavailable")} {
+		err := mount(pool, &booking.Delivery{Attach: func(*proc.Scope, *pgxpool.Pool) (svc.EnqueueTx, error) {
+			return nil, failure
+		}})
+		if err == nil || failure != nil && !errors.Is(err, failure) {
+			t.Fatalf("invalid producer returned %v", err)
 		}
-	}
-	badSrv := srvCfg
-	badSrv.ShutdownWaitMillis = 4000
-	if _, err := booking.NewProtectedAPI(t.Context(), booking.ProtectedAPIConfig{
-		Server: badSrv, Profile: profile, Scope: "booking.read", Trust: trust, Pool: pool,
-	}); err == nil {
-		t.Fatal("accepted invalid HTTPS server config")
-	}
-	if _, err := booking.NewProtectedAPI(t.Context(), booking.ProtectedAPIConfig{
-		Server: srvCfg, Profile: profile, Scope: "booking.read", Pool: pool,
-	}); err == nil {
-		t.Fatal("accepted nil trust")
 	}
 }
 

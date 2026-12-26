@@ -106,10 +106,13 @@ type reserveResult struct {
 	outcome idempotency.Outcome
 }
 
-func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room string, afterReserve func(context.Context, pgx.Tx, string) error) (string, error) {
+const insertReservationSQL = `INSERT INTO reservations (customer_id, office, request_key, room)
+	VALUES ($1, $2, $3, $4) ON CONFLICT (office, room) DO NOTHING RETURNING reservation_id`
+
+func (s Reservations) Reserve(parent context.Context, member Staff, key, room string) (string, error) {
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	res, err := bookingDB(pool).Write(op, nil, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
+	res, err := bookingDB(s.Pool).Write(op, nil, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
 		var rooms []string
 		err := tx.QueryRow(ctx, `SELECT rooms FROM office_staff
 			WHERE customer_id = $1 AND office = $2 FOR UPDATE`, member.ID, member.Office).Scan(&rooms)
@@ -137,8 +140,7 @@ func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return reserveResult{}, false, err
 		}
-		err = tx.QueryRow(ctx, `INSERT INTO reservations (customer_id, office, request_key, room)
-			VALUES ($1, $2, $3, $4) ON CONFLICT (office, room) DO NOTHING RETURNING reservation_id`,
+		err = tx.QueryRow(ctx, insertReservationSQL,
 			member.ID, member.Office, key, room).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return reserveResult{}, false, ErrOccupied
@@ -146,8 +148,8 @@ func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room
 		if err != nil {
 			return reserveResult{}, false, err
 		}
-		if afterReserve != nil {
-			if err := afterReserve(ctx, tx, id); err != nil {
+		if s.enqueue != nil {
+			if err := s.enqueue(ctx, tx, id); err != nil {
 				return reserveResult{}, false, err
 			}
 		}

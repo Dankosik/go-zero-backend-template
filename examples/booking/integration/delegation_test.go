@@ -130,7 +130,7 @@ func serveBookingRPCChild(t *testing.T) {
 	trust := loadBookingTrust(t, os.Getenv("TEST_BKG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
 	defer trust.Close()
 
-	server, err := bookingrpc.NewServer(ctx, bookingrpc.ServerConfig{
+	server, closeResources, err := bookingrpc.NewServer(ctx, bookingrpc.ServerConfig{
 		Server: local.Server{
 			ListenOn: os.Getenv("TEST_BKG_LISTEN"), TimeoutMillis: 2500,
 			MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
@@ -158,6 +158,7 @@ func serveBookingRPCChild(t *testing.T) {
 		},
 	}, trust, pool)
 	check(t, err)
+	defer closeResources()
 	defer server.Stop()
 	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -492,6 +493,10 @@ func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
 		_, _ = e.owner.Exec(cleanCtx, "GRANT INSERT ON reservations TO "+e.role)
 	})
 
+	probe := e.dialRPC(t, "probe.test")
+	if rpcclient.Ready(ctx, probe) {
+		t.Fatal("booking RPC reported ready without reservation INSERT")
+	}
 	st, h, body = e.post(t, e.empToken, requestKey, "R1")
 	var replayed struct {
 		ID string `json:"id"`
@@ -503,6 +508,9 @@ func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
 	checkDelegatedProblem(t, st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", e.resID, "R1")
 	_, err = e.owner.Exec(ctx, "GRANT INSERT ON reservations TO "+e.role)
 	check(t, err)
+	if !rpcclient.Ready(ctx, probe) {
+		t.Fatal("booking RPC did not recover after restoring reservation INSERT")
+	}
 }
 
 func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/strict"
 )
@@ -34,58 +35,56 @@ type ServerConfig struct {
 
 type Handler struct {
 	bookingv1.UnimplementedBookingServiceServer
-	pool         *pgxpool.Pool
-	afterReserve func(context.Context, pgx.Tx, string) error
+	reservations svc.Reservations
 }
 
-func NewHandler(pool *pgxpool.Pool, delivery *Delivery) (*Handler, error) {
-	if pool == nil {
-		return nil, errors.New("booking RPC requires a database pool")
-	}
-	if err := delivery.Validate(); err != nil {
-		return nil, err
-	}
-	h := &Handler{pool: pool}
-	if delivery != nil {
-		h.afterReserve = delivery.Enqueue
-	}
-	return h, nil
-}
-
-func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool) (*peer.Server, error) {
+func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool) (*peer.Server, func(), error) {
 	if err := cfg.Server.Validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := svc.ValidateWriteTimeout(cfg.Server.TimeoutMillis); err != nil {
-		return nil, err
-	}
-	handler, err := NewHandler(pool, cfg.Delivery)
-	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	guard, err := delegation.NewServer(trust, delegation.ServerConfig{
 		Audience: cfg.Audience,
 		Peers:    cfg.Peers,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var accessSQL string
-	if cfg.Delivery != nil {
-		accessSQL = cfg.Delivery.AccessSQL
+	handler := new(Handler)
+	resources, err := proc.Assemble(func(extra *proc.Scope) error {
+		reservations, err := svc.NewReservations(extra, pool, cfg.Delivery)
+		if err != nil {
+			return err
+		}
+		handler.reservations = reservations
+		if err := reservations.CheckSchema(ctx); err != nil {
+			return err
+		}
+		return extra.Require(reservations.CheckAccess)
+	})
+	if err == nil {
+		err = resources.CheckAccess(ctx)
 	}
-	if err := svc.CheckReservationAccess(ctx, pool, accessSQL); err != nil {
-		return nil, err
+	if err != nil {
+		resources.Close()
+		return nil, nil, err
 	}
-	return peer.NewTLSServer(cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
+	server, err := peer.NewTLSServer(cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
 		bookingv1.RegisterBookingServiceServer(g, handler)
 	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
-		return (trust == nil || trust.Ready(ctx) == nil) && svc.CheckReservationAccess(ctx, pool, accessSQL) == nil
+		return (trust == nil || trust.Ready(ctx) == nil) && resources.CheckAccess(ctx) == nil
 	}))
+	if err != nil {
+		resources.Close()
+		return nil, nil, err
+	}
+	return server, resources.Close, nil
 }
 
 func (h *Handler) authorizeStaff(ctx context.Context, required []string) (svc.Staff, error) {
-	if h == nil || h.pool == nil {
+	if h == nil || h.reservations.Pool == nil {
 		peer.MarkUncommitted(ctx)
 		return svc.Staff{}, status.Error(codes.Unavailable, "unavailable")
 	}
@@ -100,14 +99,14 @@ func (h *Handler) authorizeStaff(ctx context.Context, required []string) (svc.St
 	if !d.Access.HasAllScopes(required) {
 		return deny()
 	}
-	customerID, err := svc.CustomerID(ctx, h.pool, d.Access.Issuer, d.Access.Subject)
+	customerID, err := svc.CustomerID(ctx, h.reservations.Pool, d.Access.Issuer, d.Access.Subject)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return deny()
 	}
 	if err != nil {
 		return svc.Staff{}, rpcError(ctx, err)
 	}
-	member, err := svc.OfficeStaff(ctx, h.pool, customerID)
+	member, err := svc.OfficeStaff(ctx, h.reservations.Pool, customerID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return deny()
 	}
@@ -127,7 +126,7 @@ func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateRe
 	if !strict.ValidUUID(key) || room == "" {
 		return nil, status.Error(codes.InvalidArgument, "invalid_request")
 	}
-	id, err := svc.Reserve(ctx, h.pool, member, key, room, h.afterReserve)
+	id, err := h.reservations.Reserve(ctx, member, key, room)
 	if err != nil {
 		return nil, rpcError(ctx, err)
 	}
@@ -144,7 +143,7 @@ func (h *Handler) GetReservation(ctx context.Context, req *bookingv1.GetReservat
 	if !ok {
 		return nil, status.Error(codes.InvalidArgument, "invalid_request")
 	}
-	room, err := svc.GetReservation(ctx, h.pool, member, id)
+	room, err := svc.GetReservation(ctx, h.reservations.Pool, member, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, status.Error(codes.NotFound, "not_found")
 	}

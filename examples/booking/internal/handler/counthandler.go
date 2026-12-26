@@ -14,7 +14,7 @@ func CountHandler(s *svc.ServiceContext) http.HandlerFunc {
 }
 
 func (s *server) CountReservations(w http.ResponseWriter, r *http.Request) {
-	member, ok := requireStaff(w, r, s.svc)
+	member, ok := s.readStaff(w, r)
 	if !ok || !web.NoBody(w, r) {
 		return
 	}
@@ -24,7 +24,7 @@ func (s *server) CountReservations(w http.ResponseWriter, r *http.Request) {
 	}
 	count, err := svc.CountReservations(r.Context(), s.svc.Pool, member)
 	if err != nil {
-		problem(w, r, err)
+		problem(r.Context(), w, err)
 		return
 	}
 	web.JSON(w, http.StatusOK, api.ReservationCount{Count: count}, "")
