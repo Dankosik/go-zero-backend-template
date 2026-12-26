@@ -9,6 +9,7 @@ import (
 	"github.com/riverqueue/river"
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/examples/payments/internal/paymentstate"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
@@ -33,19 +34,7 @@ func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) e
 	}
 	// Hand off to Payments review before I/O. Even a crash leaves a visible
 	// obligation, without automatically polling the same payment forever.
-	var row paymentRow
-	err := w.Pool.QueryRow(ctx, `UPDATE app.payments
-		SET last_error_code = 'payment_review', inquiry_count = inquiry_count + 1
-		WHERE status IN ('uncertain', 'processing') AND payment_id = COALESCE($1::uuid, (
-			SELECT p.payment_id FROM app.payments p
-			WHERE p.status IN ('uncertain', 'processing') AND p.pay_by <= now()
-				AND p.last_error_code IS DISTINCT FROM 'payment_review'
-				AND NOT EXISTS (SELECT FROM app.river_job j WHERE j.id = p.river_job_id
-					AND j.state NOT IN ('discarded', 'cancelled', 'completed'))
-			ORDER BY p.created_at, p.payment_id LIMIT 1 FOR UPDATE SKIP LOCKED
-		))
-		RETURNING payment_id::text, tenant_id::text, reservation_id::text, order_id::text`,
-		nullableText(id)).Scan(&row.id, &row.tenantID, &row.reservationID, &row.orderID)
+	payment, err := w.claimForReview(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -53,7 +42,7 @@ func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) e
 		return err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.CallTimeout, defaultCallTimeout))
-	res, found, err := w.Gateway.Status(callCtx, row.id)
+	res, found, err := w.Gateway.Status(callCtx, payment.id)
 	cancel()
 	if err != nil || !found {
 		return river.JobCancel(ErrUnconfirmed)
@@ -64,5 +53,22 @@ func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) e
 	if !validTerminal(res) {
 		return river.JobCancel(ErrInvalidReply)
 	}
-	return w.settleTx(ctx, nil, row, res, EvidenceProviderInquiry)
+	return w.settleTx(ctx, nil, payment, res, EvidenceProviderInquiry, nil)
+}
+
+func (w *Worker) claimForReview(ctx context.Context, id string) (paymentIdentity, error) {
+	var payment paymentIdentity
+	err := w.Pool.QueryRow(ctx, `UPDATE app.payments
+		SET last_error_code = '`+paymentstate.ReviewCode+`', inquiry_count = inquiry_count + 1
+		WHERE status IN ('uncertain', 'processing') AND payment_id = COALESCE($1::uuid, (
+			SELECT p.payment_id FROM app.payments p
+			WHERE p.status IN ('uncertain', 'processing') AND p.pay_by <= now()
+				AND p.last_error_code IS DISTINCT FROM '`+paymentstate.ReviewCode+`'
+				AND NOT EXISTS (SELECT FROM app.river_job j WHERE j.id = p.river_job_id
+					AND j.state NOT IN ('discarded', 'cancelled', 'completed'))
+			ORDER BY p.created_at, p.payment_id LIMIT 1 FOR UPDATE SKIP LOCKED
+		))
+		RETURNING payment_id::text, tenant_id::text, reservation_id::text, order_id::text`,
+		nullableText(id)).Scan(&payment.id, &payment.tenantID, &payment.reservationID, &payment.orderID)
+	return payment, err
 }

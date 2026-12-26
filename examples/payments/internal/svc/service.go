@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/examples/payments/internal/paymentstate"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/jobs/enqueue"
@@ -224,7 +225,7 @@ func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID stri
 		var dbStatus string
 		var review bool
 		err := conn.QueryRow(ctx, `SELECT reservation_id::text, COALESCE(order_id::text, ''), amount_minor, currency, status,
-			last_error_code IS NOT DISTINCT FROM 'payment_review', created_at, finalized_at
+			last_error_code IS NOT DISTINCT FROM '`+paymentstate.ReviewCode+`', created_at, finalized_at
 		FROM app.payments
 		WHERE payment_id = $1 AND tenant_id = $2 AND principal_id = $3`,
 			paymentID, actor.TenantID, actor.PrincipalID).Scan(
