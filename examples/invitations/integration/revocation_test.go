@@ -53,7 +53,8 @@ func TestMembershipRevocation(t *testing.T) {
 				VALUES ($1,$2,true,true,true)`, member.TenantID, member.PrincipalID); err != nil {
 				t.Fatal(err)
 			}
-			m, err := svc.ReadMembership(ctx, db.App, member)
+			inv := svc.Invitations{DB: db.App}
+			m, err := inv.ReadMembership(ctx, member)
 			if err != nil || !m.Allows(svc.CreateInvitation) {
 				t.Fatalf("early admission got %+v, %v", m, err)
 			}
@@ -65,7 +66,6 @@ func TestMembershipRevocation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			inv := svc.Invitations{DB: db.App}
 			writing := make(chan struct{})
 			revokerPID := revoker.Conn().PgConn().PID()
 			if tc.writerFirst {
@@ -127,7 +127,7 @@ func TestMembershipRevocation(t *testing.T) {
 			if invitations != tc.wantRows || receipts != tc.wantRows {
 				t.Fatalf("invitations=%d receipts=%d, want %d each", invitations, receipts, tc.wantRows)
 			}
-			m, err = svc.ReadMembership(ctx, db.App, member)
+			m, err = inv.ReadMembership(ctx, member)
 			if err != nil || m.Allows(svc.CreateInvitation) != tc.canInvite || m.Allows(svc.GetInvitation) != tc.canRead {
 				t.Fatalf("next admission got %+v, %v", m, err)
 			}

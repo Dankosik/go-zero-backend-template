@@ -36,22 +36,20 @@ func NewServiceContext(maxBytes int64, teamID string, inv Invitations) (*Service
 				return Actor{}, ErrMissingCaller
 			}
 			caller := Caller{
-				Kind: User, TeamID: teamID,
-				CreateScope: access.HasScope(string(CreateInvitation)),
-				ReadScope:   access.HasScope(string(GetInvitation)),
+				Kind: User, TeamID: teamID, Access: access,
 			}
-			return inv.AuthorizeCaller(ctx, access, caller, action)
+			return inv.AuthorizeCaller(ctx, caller, action)
 		},
 		Create: inv.Create,
 		Get:    inv.Get,
 	}, nil
 }
 
-func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Access, caller Caller, action Action) (Actor, error) {
-	if !action.permittedBy(permissions{read: caller.ReadScope, create: caller.CreateScope}) {
+func (inv Invitations) AuthorizeCaller(ctx context.Context, caller Caller, action Action) (Actor, error) {
+	if !action.permittedBy(caller.permissions()) {
 		return Actor{}, ErrForbidden
 	}
-	accountID, err := inv.resolveAccount(ctx, access)
+	accountID, err := inv.resolveAccount(ctx, caller.Access)
 	if err != nil {
 		return Actor{}, err
 	}
@@ -60,7 +58,7 @@ func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Acce
 	if err != nil {
 		return Actor{}, err
 	}
-	member, err := ReadMembership(ctx, inv.DB, actor)
+	member, err := inv.ReadMembership(ctx, actor)
 	if err != nil {
 		return Actor{}, err
 	}

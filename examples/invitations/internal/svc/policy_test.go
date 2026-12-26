@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/internal/platform/identity/bearer"
 )
 
 const (
@@ -17,10 +18,10 @@ const (
 func TestInvitationCaller(t *testing.T) {
 	user := svc.Caller{
 		Kind: svc.User, AccountID: policyAccount, TeamID: policyTeam,
-		CreateScope: true, ReadScope: true,
+		Access: identity.Access{Scope: "invitations.create invitations.get"},
 	}
 	reader := user
-	reader.CreateScope = false
+	reader.Access.Scope = "invitations.get"
 	delegated := user
 	delegated.Kind = svc.Delegated
 	delegated.Peer = "portal"
@@ -59,8 +60,9 @@ func TestInvitationCaller(t *testing.T) {
 		{"zero team", user, svc.CreateInvitation, func(c *svc.Caller) { c.TeamID = "00000000-0000-0000-0000-000000000000" }},
 		{"team alias", user, svc.CreateInvitation, func(c *svc.Caller) { c.TeamID = "B2000000-0000-4000-8000-000000000001" }},
 		{"missing create scope", reader, svc.CreateInvitation, nil},
-		{"cannot read result", user, svc.CreateInvitation, func(c *svc.Caller) { c.ReadScope = false }},
-		{"missing get scope", user, svc.GetInvitation, func(c *svc.Caller) { c.ReadScope = false }},
+		{"cannot read result", user, svc.CreateInvitation, func(c *svc.Caller) { c.Access.Scope = "invitations.create" }},
+		{"missing get scope", user, svc.GetInvitation, func(c *svc.Caller) { c.Access.Scope = "invitations.create" }},
+		{"scope prefix", user, svc.GetInvitation, func(c *svc.Caller) { c.Access.Scope = "invitations.get_all" }},
 		{"direct with peer", user, svc.CreateInvitation, func(c *svc.Caller) { c.Peer = "portal" }},
 		{"direct with peer grant", user, svc.CreateInvitation, func(c *svc.Caller) { c.PeerAction = svc.CreateInvitation }},
 		{"delegated without user", delegated, svc.CreateInvitation, func(c *svc.Caller) { c.AccountID = "" }},

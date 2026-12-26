@@ -1,6 +1,16 @@
 package svc
 
-import "example.com/backend/internal/platform/runtime/strict"
+import (
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/runtime/strict"
+)
+
+type Action string
+
+const (
+	CreateInvitation Action = "invitations.create"
+	GetInvitation    Action = "invitations.get"
+)
 
 type CallerKind string
 
@@ -11,11 +21,18 @@ const (
 )
 
 type Caller struct {
-	Kind                   CallerKind
-	AccountID, TeamID      string
-	CreateScope, ReadScope bool
-	Peer                   string
-	PeerAction             Action
+	Kind              CallerKind
+	AccountID, TeamID string
+	Access            identity.Access
+	Peer              string
+	PeerAction        Action
+}
+
+func (c Caller) permissions() permissions {
+	return permissions{
+		read:   c.Access.HasScope(string(GetInvitation)),
+		create: c.Access.HasScope(string(CreateInvitation)),
+	}
 }
 
 func (c Caller) Candidate(action Action) (Actor, error) {
@@ -32,7 +49,7 @@ func (c Caller) Candidate(action Action) (Actor, error) {
 		return Actor{}, ErrForbidden
 	}
 	actor := Actor{TenantID: c.TeamID, PrincipalID: c.AccountID}
-	if !actor.valid() || !action.permittedBy(permissions{read: c.ReadScope, create: c.CreateScope}) {
+	if !actor.valid() || !action.permittedBy(c.permissions()) {
 		return Actor{}, ErrForbidden
 	}
 	return actor, nil

@@ -10,6 +10,8 @@ import (
 
 const Stream = "INVITATIONS"
 
+const createdRevision = 1
+
 var Created = event.Binding{
 	Subject: "invitations.created.v1",
 	Source:  "urn:example:invitations",
@@ -22,24 +24,24 @@ type InvitationCreated struct {
 	OccurredAt   time.Time
 }
 
-func EncodeCreated(id, invitation string, at time.Time) (event.Message, error) {
-	if !strict.ValidUUID(invitation) {
+func EncodeCreated(eventID, invitationID string, at time.Time) (event.Message, error) {
+	if !strict.ValidUUID(invitationID) {
 		return event.Message{}, event.ErrInvalid
 	}
-	return Created.EncodeProto(id, invitation, 1, at, &v1.InvitationCreated{InvitationId: invitation})
+	return Created.EncodeProto(eventID, invitationID, createdRevision, at, &v1.InvitationCreated{InvitationId: invitationID})
 }
 
 func DecodeCreated(msg event.Message) (event.Identity, InvitationCreated, error) {
-	id, data, err := Created.DecodeProto[v1.InvitationCreated](msg)
+	identity, payload, err := Created.DecodeProto[v1.InvitationCreated](msg)
 	if err != nil {
 		return event.Identity{}, InvitationCreated{}, err
 	}
-	if id.Revision != 1 || !strict.ValidUUID(id.Entity) || data.GetInvitationId() != id.Entity {
+	if identity.Revision != createdRevision || !strict.ValidUUID(identity.Entity) || payload.GetInvitationId() != identity.Entity {
 		return event.Identity{}, InvitationCreated{}, event.ErrInvalid
 	}
-	occurredAt, err := id.OccurredAt()
+	occurredAt, err := identity.OccurredAt()
 	if err != nil {
 		return event.Identity{}, InvitationCreated{}, event.ErrInvalid
 	}
-	return id, InvitationCreated{InvitationID: data.GetInvitationId(), OccurredAt: occurredAt}, nil
+	return identity, InvitationCreated{InvitationID: payload.GetInvitationId(), OccurredAt: occurredAt}, nil
 }
