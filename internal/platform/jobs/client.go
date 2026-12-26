@@ -68,19 +68,20 @@ const (
 
 // Registry collects River workers, queues, and maintenance-only job kinds before Run.
 type Registry struct {
-	add      []func(*river.Workers) error
-	periodic []*river.PeriodicJob
-	queues   map[string]river.QueueConfig
-	kinds    map[string]string // kind or alias to queue, empty for maintenance only
-	checks   []func() error
-	invalid  bool
-	softStop time.Duration
-	drain    time.Duration
+	add         []func(*river.Workers) error
+	periodic    []*river.PeriodicJob
+	queues      map[string]river.QueueConfig
+	queueByKind map[string]string // kind or alias to queue, empty for maintenance only
+	checks      []func() error
+	invalid     bool
+	softStop    time.Duration
+	drain       time.Duration
 }
 
 // RegisterPeriodic schedules a zero-value T on leader acquisition and every
 // interval thereafter (minimum one second). Use one schedule per kind on every eligible leader.
-// Register the worker on consumers and RegisterMaintenance on other roles.
+// Consumers must register the same kind on the same queue. Other roles must use
+// RegisterMaintenance for that kind and leave the scheduled queue unpolled.
 // Scans coalesce while outstanding and must tolerate missed or repeated runs.
 func RegisterPeriodic[T river.JobArgs](r *Registry, queue string, every time.Duration) {
 	if r == nil {
@@ -88,13 +89,15 @@ func RegisterPeriodic[T river.JobArgs](r *Registry, queue string, every time.Dur
 	}
 	var args T
 	r.checks = append(r.checks, func() error {
-		localQueue, known := r.kinds[args.Kind()]
-		_, polled := r.queues[queue]
-		if !known || queue == "" || every < time.Second ||
-			(localQueue == "" && polled) || (localQueue != "" && localQueue != queue) {
+		localQueue, known := r.queueByKind[args.Kind()]
+		if !known || queue == "" || every < time.Second {
 			return ErrRegistry
 		}
-		return nil
+		_, polled := r.queues[queue]
+		if localQueue == queue || (localQueue == "" && !polled) {
+			return nil
+		}
+		return ErrRegistry
 	})
 	job := river.NewPeriodicJob(river.PeriodicInterval(every), func() (river.JobArgs, *river.InsertOpts) {
 		return args, &river.InsertOpts{
@@ -158,13 +161,13 @@ func RegisterMaintenance[T river.JobArgs](r *Registry) {
 
 func registerKind[T river.JobArgs](r *Registry, queue string, w river.Worker[T]) {
 	var args T
-	if r.kinds == nil {
-		r.kinds = make(map[string]string)
+	if r.queueByKind == nil {
+		r.queueByKind = make(map[string]string)
 	}
-	r.kinds[args.Kind()] = queue
+	r.queueByKind[args.Kind()] = queue
 	if aliases, ok := any(args).(river.JobArgsWithKindAliases); ok {
 		for _, alias := range aliases.KindAliases() {
-			r.kinds[alias] = queue
+			r.queueByKind[alias] = queue
 		}
 	}
 	if _, ok := any(args).(river.JobArgsWithHooks); ok {
@@ -236,21 +239,8 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if err != nil {
 		return err
 	}
-	var unknown, allowed bool
-	if err := pool.QueryRow(ctx, `SELECT EXISTS (
-		SELECT FROM app.river_job WHERE kind <> ALL($1::text[])
-	), NOT $2::boolean OR (`+enqueue.InsertAccess+`)`,
-		slices.Collect(maps.Keys(r.kinds)), len(r.periodic) > 0).Scan(&unknown, &allowed); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return errStartup
-	}
-	if unknown {
-		return ErrUnknownKind
-	}
-	if !allowed {
-		return ErrAccess
+	if err := r.checkDatabase(ctx, pool); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -279,6 +269,26 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	case <-timer.C:
 		return ErrDrainTimeout
 	}
+}
+
+func (r *Registry) checkDatabase(ctx context.Context, pool *pgxpool.Pool) error {
+	var unknown, allowed bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT FROM app.river_job WHERE kind <> ALL($1::text[])
+	), NOT $2::boolean OR (`+enqueue.InsertAccess+`)`,
+		slices.Collect(maps.Keys(r.queueByKind)), len(r.periodic) > 0).Scan(&unknown, &allowed); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return errStartup
+	}
+	if unknown {
+		return ErrUnknownKind
+	}
+	if !allowed {
+		return ErrAccess
+	}
+	return nil
 }
 
 func (r *Registry) newClient(pool *pgxpool.Pool, softStop time.Duration) (*river.Client[pgx.Tx], error) {
