@@ -50,6 +50,9 @@ func TestBookingAdoption(t *testing.T) {
 	copyBookingBase(t, root, dir)
 	bookingMove := pathRewrite{old: "example.com/backend/examples/booking", new: "example.org/acme/" + bookingProductApp}
 	rewriteProduct(t, dir, bookingMove)
+	serviceDir := filepath.Join(dir, bookingProductApp)
+	regenerateOpenAPI(t, root, serviceDir)
+	assertNoTemplateReferences(t, dir)
 
 	run(t, dir, "go", "mod", "tidy")
 	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "github.com/resend/resend-go/v4", "github.com/wneessen/go-mail")
@@ -83,8 +86,8 @@ func TestBookingAdoption(t *testing.T) {
 	cluster.Prepare(t, "booking", "app")
 	migCfg := cluster.Config("booking_migrator")
 	appCfg := cluster.Config("booking_app")
-	serviceDir := filepath.Join(dir, bookingProductApp)
 
+	assertMigrationPlan(t, serviceDir, baseMigrate, []string{"app"}, false)
 	runAdoptedMigrate(t, baseMigrate, serviceDir, migCfg, "applied=2")
 	runAdoptedMigrate(t, baseMigrate, serviceDir, migCfg, "applied=0")
 
@@ -99,10 +102,10 @@ func TestBookingAdoption(t *testing.T) {
 	}()
 
 	provider := identitytest.New(t, "booking-web", "booking-api", "booking.read booking.write")
-	_, err = admin.Exec(baseCtx, `WITH person AS (
-		INSERT INTO app.customers (issuer, subject) VALUES ($1, 'employee') RETURNING account_id
+	_, err = admin.Exec(baseCtx, `WITH staff AS (
+		INSERT INTO app.customers (issuer, subject) VALUES ($1, 'employee'), ($1, 'colleague') RETURNING account_id
 	) INSERT INTO app.office_staff (customer_id, office, rooms, manages)
-		SELECT account_id, 'west', ARRAY['R1','R2'], '{}'::text[] FROM person`, provider.Issuer)
+		SELECT account_id, 'west', ARRAY['R1','R2'], '{}'::text[] FROM staff`, provider.Issuer)
 	check(t, err)
 
 	tlsDir := t.TempDir()
@@ -141,8 +144,12 @@ func TestBookingAdoption(t *testing.T) {
 		forbidden: baseForbidden,
 	}, baseAPI, "-f", apiCfgFile)
 	keyR1 := uuid.New().String()
-	idR1 := createBookingHTTPS(t, baseCtx, client, "https://"+apiAddr, token, keyR1, "R1")
-	if replayR1 := createBookingHTTPS(t, baseCtx, client, "https://"+apiAddr, token, keyR1, "R1"); replayR1 != idR1 {
+	reserveR1 := func() string {
+		req := bookingRequest(t, baseCtx, "https://"+apiAddr, token, keyR1, "R1")
+		return createdBookingID(t, probe.SendWith(client, req, 4096))
+	}
+	idR1 := reserveR1()
+	if replayR1 := reserveR1(); replayR1 != idR1 {
 		t.Fatalf("base booking replay returned %q, want %q", replayR1, idR1)
 	}
 	stopHostProc(t, baseProc, "base-api", probe.Marker, token, keyR1, idR1)
@@ -160,6 +167,7 @@ func TestBookingAdoption(t *testing.T) {
 	write(t, workerMain, bytes.ReplaceAll(read(t, workerMain),
 		[]byte("examples/booking/jobs/cmd/worker/worker.yaml"),
 		[]byte(bookingProductApp+"/jobs/cmd/worker/worker.yaml")))
+	assertNoTemplateReferences(t, dir)
 	run(t, dir, "go", "get",
 		"github.com/riverqueue/river@"+riverVer,
 		"github.com/riverqueue/river/riverdriver/riverpgxv5@"+riverDriverVer,
@@ -186,7 +194,8 @@ func TestBookingAdoption(t *testing.T) {
 		{
 			name:       "booking-api-jobs",
 			pkg:        "./" + bookingProductApp + "/jobs/cmd/api",
-			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
+			reqMods:    []string{"github.com/riverqueue/river"},
+			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "github.com/resend/resend-go/v4", "github.com/wneessen/go-mail"},
 			forbidPkgs: []string{
 				"example.org/acme/internal/platform/mail/resend",
 				"example.org/acme/internal/platform/mail/smtp",
@@ -198,12 +207,13 @@ func TestBookingAdoption(t *testing.T) {
 			name:       "booking-migrate-jobs",
 			pkg:        "./" + bookingProductApp + "/jobs/cmd/migrate",
 			reqMods:    []string{"github.com/pressly/goose/v3", "github.com/riverqueue/river"},
-			forbidMods: []string{"github.com/nats-io/"},
+			forbidMods: []string{"github.com/nats-io/", "github.com/resend/resend-go/v4", "github.com/wneessen/go-mail", "golang.org/x/oauth2"},
 		},
 		{
 			name:       "booking-worker",
 			pkg:        "./" + bookingProductApp + "/jobs/cmd/worker",
-			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "github.com/zeromicro/go-zero"},
+			reqMods:    []string{"github.com/riverqueue/river", "github.com/resend/resend-go/v4"},
+			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "github.com/zeromicro/go-zero", "github.com/wneessen/go-mail"},
 			forbidPkgs: []string{"example.org/acme/internal/platform/web"},
 		},
 	})
@@ -223,25 +233,51 @@ func TestBookingAdoption(t *testing.T) {
 		ALTER ROLE booking_worker IN DATABASE booking SET search_path = app, pg_temp;`, workerPass))
 	check(t, err)
 
+	assertMigrationPlan(t, serviceDir, jobsMigrate, []string{"app", "worker"}, true)
 	runAdoptedMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=2")
 	runAdoptedMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=0")
 
 	_, err = admin.Exec(jobsCtx, `INSERT INTO app.booking_contacts (customer_id, email)
-		SELECT customer_id, 'employee@example.test' FROM app.office_staff`)
+		SELECT account_id, subject || '@example.test' FROM app.customers`)
 	check(t, err)
 
-	keyR2 := uuid.New().String()
-	jobsForbidden := []string{probe.Marker, token, keyR2, "employee@example.test"}
+	otherToken := provider.SignAccess(t, map[string]any{"sub": "colleague", "scope": "booking.read booking.write"})
+	keyR2, otherKey := uuid.New().String(), uuid.New().String()
+	jobsForbidden := []string{probe.Marker, token, otherToken, keyR2, otherKey, "employee@example.test", "colleague@example.test"}
 	jobsProc := startHostProc(t, hostProcConfig{
 		env:       cleanPGEnv(os.Environ()),
 		readyURL:  "https://" + apiAddr,
 		client:    client,
 		forbidden: jobsForbidden,
 	}, jobsAPI, "-f", apiCfgFile)
-	idR2 := createBookingHTTPS(t, jobsCtx, client, "https://"+apiAddr, token, keyR2, "R2")
+	first, second := contendForRoom(t, admin, client,
+		bookingRequest(t, jobsCtx, "https://"+apiAddr, token, keyR2, "R2"),
+		bookingRequest(t, jobsCtx, "https://"+apiAddr, otherToken, otherKey, "R2"))
+	recipient := "employee@example.test"
+	if second.Status == http.StatusCreated {
+		first, second = second, first
+		recipient = "colleague@example.test"
+	}
+	idR2 := createdBookingID(t, first)
+	check(t, second.Err)
+	var problem struct {
+		Code string `json:"code"`
+	}
+	check(t, json.Unmarshal(second.Body, &problem))
+	if second.Status != http.StatusConflict || problem.Code != "conflict" {
+		t.Fatalf("losing reservation returned %d %s, want 409 conflict", second.Status, second.Body)
+	}
 	jobsLogs := stopHostProc(t, jobsProc, "jobs-api", append(jobsForbidden, idR2)...)
 	assertShutdownPhases(t, jobsLogs, "booking", standardShutdownPhases...)
 	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = 'booking_app'")
+	var single bool
+	check(t, admin.QueryRow(jobsCtx, `SELECT
+		(SELECT count(*) FROM app.reservations WHERE office='west' AND room='R2')=1
+		AND (SELECT count(*) FROM app.mail_deliveries)=1
+		AND (SELECT count(*) FROM app.river_job)=1`).Scan(&single))
+	if !single {
+		t.Fatal("expected one reservation for R2, one delivery and one job")
+	}
 
 	workerCtx, workerCancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer workerCancel()
@@ -265,7 +301,7 @@ func TestBookingAdoption(t *testing.T) {
 	check(t, err)
 	write(t, workerCfgFile, workerCfg)
 
-	workerForbidden := []string{probe.Marker, workerPass, mailSrv.apiKey, "employee@example.test"}
+	workerForbidden := []string{probe.Marker, workerPass, mailSrv.apiKey, "employee@example.test", "colleague@example.test"}
 	workerProc := startHostProc(t, hostProcConfig{
 		env:       cleanPGEnv(os.Environ()),
 		forbidden: workerForbidden,
@@ -303,7 +339,7 @@ func TestBookingAdoption(t *testing.T) {
 	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = 'booking_worker'")
 
 	stored, found, count := mailSrv.byKey(deliveryID)
-	if !found || count != 1 || len(stored.To) != 1 || stored.To[0] != "employee@example.test" ||
+	if !found || count != 1 || len(stored.To) != 1 || stored.To[0] != recipient ||
 		stored.Subject != "Booking confirmed: west / R2" || !strings.Contains(stored.Text, idR2) {
 		t.Fatalf("unexpected delivered booking email: found=%v count=%d stored=%+v", found, count, stored)
 	}
@@ -397,7 +433,7 @@ func copyBookingBase(t *testing.T, root, dir string) {
 	for _, file := range []string{"booking.go", "booking_unit_test.go"} {
 		write(t, filepath.Join(dst, file), read(t, filepath.Join(src, file)))
 	}
-	for _, sub := range []string{"api", "cmd", "schema", "internal/api", "internal/app", "internal/handler", "internal/svc"} {
+	for _, sub := range []string{"api", "cmd", "schema", "internal/app", "internal/handler", "internal/svc"} {
 		check(t, os.CopyFS(filepath.Join(dst, sub), os.DirFS(filepath.Join(src, sub))))
 	}
 }
@@ -490,27 +526,49 @@ func writeBookingAPIConfig(t *testing.T, path, listenOn, certDir, issuerCA, issu
 	write(t, path, raw)
 }
 
-func createBookingHTTPS(t *testing.T, ctx context.Context, client *http.Client, baseURL, token, key, room string) string {
+func bookingRequest(t *testing.T, ctx context.Context, baseURL, token, key, room string) *http.Request {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/reservations", strings.NewReader(fmt.Sprintf(`{"room":%q}`, room)))
 	check(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Idempotency-Key", `"`+key+`"`)
-	resp, err := client.Do(req)
+	return req
+}
+
+func contendForRoom(t *testing.T, admin *pgx.Conn, client *http.Client, a, b *http.Request) (probe.HTTPResult, probe.HTTPResult) {
+	t.Helper()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := admin.Begin(ctx)
 	check(t, err)
-	raw, err := io.ReadAll(resp.Body)
+	defer func() { _ = postgres.Rollback(ctx, tx) }()
+	_, err = tx.Exec(ctx, "LOCK TABLE app.reservations IN SHARE MODE")
 	check(t, err)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST /v1/reservations (%s) = %d body=%s, want 201", room, resp.StatusCode, raw)
+	var first, second probe.HTTPResult
+	wg.Go(func() { first = probe.SendWith(client, a, 4096) })
+	wg.Go(func() { second = probe.SendWith(client, b, 4096) })
+	pgtest.AwaitSQL(t, admin, time.Second, 5*time.Millisecond, `SELECT count(*)=2 FROM pg_locks
+		WHERE relation='app.reservations'::regclass AND mode='RowExclusiveLock' AND NOT granted`)
+	check(t, tx.Commit(ctx))
+	wg.Wait()
+	return first, second
+}
+
+func createdBookingID(t *testing.T, resp probe.HTTPResult) string {
+	t.Helper()
+	check(t, resp.Err)
+	if resp.Status != http.StatusCreated {
+		t.Fatalf("POST /v1/reservations = %d body=%s, want 201", resp.Status, resp.Body)
 	}
 	var out struct {
 		ID string `json:"id"`
 	}
-	check(t, json.Unmarshal(raw, &out))
+	check(t, json.Unmarshal(resp.Body, &out))
 	if out.ID == "" || resp.Header.Get("Location") != "/v1/reservations/"+out.ID {
-		t.Fatalf("unexpected created response body=%s location=%q", raw, resp.Header.Get("Location"))
+		t.Fatalf("unexpected created response body=%s location=%q", resp.Body, resp.Header.Get("Location"))
 	}
 	return out.ID
 }

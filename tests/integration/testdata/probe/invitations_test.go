@@ -95,7 +95,7 @@ func (c *invitationsClient) request(ctx context.Context, path, key, email string
 
 func (c *invitationsClient) send(ctx context.Context, path, key, body string) reply {
 	method := http.MethodGet
-	if body != "" {
+	if body != "" || key != "" {
 		method = http.MethodPost
 	}
 	base := cmp.Or(c.base, "https://127.0.0.1:8443")
@@ -122,7 +122,8 @@ func (c *invitationsClient) send(ctx context.Context, path, key, body string) re
 	if res.Status == 401 && res.Header.Get("WWW-Authenticate") != "Bearer" {
 		return reply{err: errors.New("missing Bearer challenge")}
 	}
-	if res.Status == 201 {
+	switch res.Status {
+	case http.StatusCreated:
 		var created struct {
 			ID string `json:"id"`
 		}
@@ -134,8 +135,15 @@ func (c *invitationsClient) send(ctx context.Context, path, key, body string) re
 		if err != nil || id == uuid.Nil() || id.String() != created.ID || created.ID == key {
 			return reply{err: errors.New("invalid invitation ID")}
 		}
-	} else if res.Header.Get("Location") != "" {
-		return reply{err: errors.New("unexpected Location")}
+	case http.StatusAccepted:
+		resource, ok := strings.CutSuffix(path, "/resends")
+		if !ok || res.Header.Get("Location") != resource || res.Header.Get("Cache-Control") != "no-store" {
+			return reply{err: errors.New("invalid resend response")}
+		}
+	default:
+		if res.Header.Get("Location") != "" {
+			return reply{err: errors.New("unexpected Location")}
+		}
 	}
 	return reply{status: res.Status, body: strings.TrimSpace(string(res.Body)), header: res.Header}
 }

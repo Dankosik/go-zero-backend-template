@@ -3,12 +3,12 @@
 package probe_test
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -40,6 +40,38 @@ func TestInvitationEnqueueFailure(t *testing.T) {
 	}
 }
 
+func TestInvitationResend(t *testing.T) {
+	c := invitationClient(t)
+	ctx := t.Context()
+	db := invitationAdmin(t)
+	id := mustCreatedID(t, c.request(ctx, invitationsPath, lostKey, invitationEmail))
+	path := invitationsPath + "/" + id + "/resends"
+	execSQL(t, db, "REVOKE INSERT (args) ON app.river_job FROM invitations_app")
+	c.request(ctx, path, invitationKey, "").expect(t, 503, "dependency_unavailable")
+	assertSQL(t, db, `SELECT NOT EXISTS(TABLE app.invitation_resends)
+		AND (SELECT count(*) FROM app.request_receipt)=1
+		AND (SELECT count(*) FROM app.river_job)=1
+		AND (SELECT count(*) FROM app.mail_deliveries)=1`)
+	execSQL(t, db, "GRANT INSERT (args) ON app.river_job TO invitations_app")
+	accepted := c.request(ctx, path, invitationKey, "")
+	var requestID string
+	if err := db.QueryRow(ctx, `SELECT response->>'request_id' FROM app.request_receipt
+		WHERE operation='invitations.resend' AND idempotency_key=$1 AND http_status=202`, invitationKey).Scan(&requestID); err != nil {
+		t.Fatalf("missing resend acceptance after HTTP %d", accepted.status)
+	}
+	want := fmt.Sprintf(`{"invitation_id":%q,"request_id":%q}`, id, requestID)
+	accepted.expect(t, 202, want)
+	execSQL(t, db, "UPDATE app.team_members SET can_invite=false")
+	c.request(ctx, path, invitationKey, "").expect(t, 403, "forbidden")
+	execSQL(t, db, "UPDATE app.team_members SET can_invite=true")
+	c.request(ctx, path, invitationKey, "").expect(t, 202, want)
+	assertSQL(t, db, `SELECT (SELECT count(*) FROM app.invitations)=1
+		AND (SELECT count(*) FROM app.request_receipt)=2
+		AND (SELECT count(*) FROM app.river_job)=2
+		AND count(*)=2 AND bool_and(source_id=$1 AND delivery_key IN ($2,$3))
+		FROM app.mail_deliveries`, id, "invitation:"+id, "invitation:resend:"+requestID)
+}
+
 func TestInvitationMailProvider(t *testing.T) {
 	keyBytes, err := os.ReadFile("/mail/api_key")
 	if err != nil {
@@ -51,10 +83,6 @@ func TestInvitationMailProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	var (
-		mu   sync.Mutex
-		keys = map[string]string{}
-	)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/emails" {
 			http.NotFound(w, r)
@@ -65,19 +93,15 @@ func TestInvitationMailProvider(t *testing.T) {
 			return
 		}
 		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-		if key == "" {
+		var message struct {
+			To []string `json:"to"`
+		}
+		if key == "" || json.UnmarshalRead(r.Body, &message) != nil || len(message.To) != 1 || message.To[0] != invitationEmail {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		mu.Lock()
-		id, ok := keys[key]
-		if !ok {
-			id = fmt.Sprintf("adopt-msg-%d", len(keys)+1)
-			keys[key] = id
-		}
-		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
+		_, _ = fmt.Fprintf(w, `{"id":%q}`, "adopt-"+key)
 	})
 	t.Log("mail ready")
 	t.Fatal(http.ServeTLS(listener, handler, "/mail/server.crt", "/mail/server.key"))

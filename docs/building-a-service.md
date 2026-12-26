@@ -12,6 +12,8 @@ Copy the full platform library, parameterized container build, and deployment/ob
 
 Each executable inside the product repository imports only the platform packages it actually needs. Because Go links only imported packages into each binary, a narrow service (such as a worker writing parsed files to PostgreSQL) carries zero bytes, runtime dependencies, migration requirements, or credentials from unused bricks like HTTP, gRPC, caching, or messaging. Unused platform packages can remain on the shelf for future services or be deleted cleanly when the product does not need them.
 
+When moving a service, update its default configuration paths as well as Go imports, OpenAPI import mappings and Protobuf package and output settings. Remove derived bindings and regenerate them from the product's contracts. A second clean generation should produce identical files. Verify the module outside the original workspace without local replacements. Check each executable's dependencies and start it with only the credentials for its role.
+
 ## 2. Select capabilities by topology
 
 Start with what must survive a successful commit. A file importer that finishes its work in one PostgreSQL transaction needs a pool and a separate migrator. It can run without an HTTP listener, queue, broker or identity provider.
@@ -38,9 +40,9 @@ Exercise the selected binaries on a fresh database before release. For event del
 2. **Define storage and privileges.** For durable state, supply service-owned schemas, expand-first migrations and least-privilege grants ([ADR 011](decisions/011-postgres.md)). When the application queues mail, use the local mail migration profile to install River and verify both roles. The worker can complete deliveries. A subscriber that creates deliveries needs a different profile.
 3. **Choose a process runner.** The runner owns strict configuration loading, redacted diagnostics and signal handling ([ADR 012](decisions/012-runtime.md)).
    * For loopback HTTP, supply the service name, default configuration path and route registration. Handlers receive the configured limits. No database or identity provider is required.
-   * For a Bearer API backed by PostgreSQL, supply the service settings and base scope, validate product settings and mount routes using the application pool. Supply a startup schema check and a storage access check that runs at startup and on every readiness probe. The runner owns identity trust. Register any additional access checks and cleanup actions during assembly.
+   * For a Bearer API backed by PostgreSQL, supply the service settings and base scope, validate product settings and mount routes using the application pool. Supply a startup schema check and a storage access check that runs at startup and on every readiness probe. The runner owns identity trust. As you acquire each extra resource, register its cleanup immediately, then its access check. This lets the runner unwind even a partially built service.
    * For custom lifecycles, unwind partial startup in reverse order. After a successful drain, release clients and trust, flush telemetry and close storage pools last under a deadline. If handlers outlive the drain budget, exit with a failure while their dependencies remain available.
-4. **Connect each operation to its policy.** For a protected JSON command, register the generated route with the action's required scopes and authorization check. The policy admits the caller before parameter binding. The typed adapter uses that policy's caller, normalizes the bound operation key and strictly decodes the body within the route and server limits. Supply the product operation, the error mapping and the success writer. Only one path writes a response. For a bodyless operation, use the policy directly, validate the bound parameters and reject any body.
+4. **Connect each operation to its policy.** For a protected JSON command, register the generated route with the action's required scopes and authorization check. The policy admits the caller before parameter binding. The typed adapter uses that policy's caller, normalizes the bound operation key and strictly decodes the body within the route and server limits. Supply the product operation, the error mapping and the success writer. Only one path writes a response.
 
 Size admission limits, worker concurrency and connection pools against the service's bottleneck resource. Keep telemetry and shutdown hooks at the process boundary. Keep secrets and personal data out of diagnostics.
 
@@ -51,6 +53,17 @@ Scope each key to the tenant, caller and operation. Check shared domain rules be
 Choose the obligation when assembling the executable. A local mail producer registers its delivery and queue access checks for startup and readiness. Supply the product's delivery identity, template and deadline. A new command must create a new delivery and job or roll back. For an independent subscriber, the producer records a publication job instead. The subscriber verifies duplicate events against its inbox before acknowledging them. Keep provider and broker calls outside the transaction and their credentials with the processes that use them.
 
 On replay, validate the saved response and check current access to the original object before comparing intent. The product decides which fields change the meaning of the request. If the commit or saved result is uncertain, reconcile under the original key ([ADR 004](decisions/004-contracts.md)).
+
+### Distinguish replay, repair and a new request
+
+| Caller intent | Product decision | Durable effect |
+| --- | --- | --- |
+| Recover an invitation after a lost reply | Check access to the saved invitation and compare the original recipient | Return the creation receipt and leave delivery alone |
+| Ask for another invitation email | Expose a separate bodyless operation only in the local mail contract. Check the original creator's current permissions and sending limit | Store a new receipt and queue a distinct delivery for the same invitation. Replaying this request consumes no additional slot |
+| Repair a failed send | Reconcile provider evidence and check the remaining delivery window | Keep the original delivery identity and provider key |
+| Repeat a reservation through a different transport | Resolve the same customer and office, recheck room access and compare the room under the original key | The reservation itself records the decision. Only the winning insert queues a confirmation |
+
+Use the direct HTTP path for a bodyless request. Keep generated routing and the same authorization policy, validate the bound key and resource identifier, reject unexpected input and map the operation result once. Publish the extension only to clients of an executable that mounts it.
 
 ### Optional TypeScript client
 
