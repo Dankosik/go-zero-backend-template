@@ -120,7 +120,8 @@ func (f TLS) credentials(peers []string, usage x509.ExtKeyUsage) (credentials.Tr
 	}
 	leaf := pair.Leaf
 	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) || !slices.ContainsFunc(leaf.DNSNames, endpoint.DNSName) ||
-		len(leaf.ExtKeyUsage) > 0 && !slices.Contains(leaf.ExtKeyUsage, usage) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
+		(len(leaf.ExtKeyUsage) > 0 || len(leaf.UnknownExtKeyUsage) > 0) &&
+			!slices.Contains(leaf.ExtKeyUsage, usage) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
 		return nil, errors.New("unusable RPC identity")
 	}
 	cfg := &tls.Config{

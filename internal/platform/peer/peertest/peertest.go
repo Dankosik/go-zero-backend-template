@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -25,6 +26,7 @@ type CertSpec struct {
 	SANs       []string
 	IPs        []net.IP
 	EKU        []x509.ExtKeyUsage
+	UnknownEKU []asn1.ObjectIdentifier
 	KeyUsage   x509.KeyUsage
 	IsCA       bool
 }
@@ -83,6 +85,7 @@ func WritePKIToDir(dir string, now time.Time, specs ...CertSpec) error {
 			DNSNames:              spec.SANs,
 			IPAddresses:           spec.IPs,
 			ExtKeyUsage:           spec.EKU,
+			UnknownExtKeyUsage:    spec.UnknownEKU,
 			KeyUsage:              ku,
 			IsCA:                  spec.IsCA,
 			BasicConstraintsValid: spec.IsCA,
