@@ -324,7 +324,7 @@ func TestChecksBeforeBody(t *testing.T) {
 			t.Fatal("kept the HTTP/1.1 connection open with an unread body")
 		}
 	}
-	for _, keys := range [][]string{nil, {key, key}, {`"00000000-0000-0000-0000-000000000000"`}, {strings.Trim(key, `"`)}, {`"not-a-uuid"`}} {
+	for _, keys := range [][]string{nil, {key, key}, {key + ", " + key}, {`"00000000-0000-0000-0000-000000000000"`}, {strings.Trim(key, `"`)}, {`"not-a-uuid"`}} {
 		r := post(t, s, payload)
 		r.Header["Idempotency-Key"] = keys
 		if !send(t, s, r, http.StatusBadRequest, "invalid_request").closed {
@@ -345,7 +345,7 @@ func TestChecksBeforeBody(t *testing.T) {
 func TestCreateInput(t *testing.T) {
 	s, st := startServer(t)
 	for _, body := range []string{
-		`{`, `{}`, `{"email":""}`, `{"email":null}`, `{"email":42}`, `{"email":"invalid"}`,
+		`{`, `[]`, `{}`, `{"email":""}`, `{"email":null}`, `{"email":42}`, `{"email":"invalid"}`,
 		`{"email":"Alex <alex@example.test>"}`, `{"email":"alex@example.test,pat@example.test"}`,
 		`{"email":"<alex@example.test>"}`, `{"email":" alex@example.test "}`,
 		`{"email":"alex@example.test","email":"pat@example.test"}`,
@@ -442,10 +442,11 @@ func TestOperationErrors(t *testing.T) {
 		{errors.Join(svc.ErrDependencyTimeout, context.DeadlineExceeded), http.StatusGatewayTimeout, "timeout"},
 		{context.DeadlineExceeded, http.StatusGatewayTimeout, "timeout"},
 		{context.Canceled, http.StatusInternalServerError, "internal"},
+		{web.StatusError(http.StatusBadRequest), http.StatusBadRequest, "invalid_request"},
 		{errors.New("app.invitations scan failed"), http.StatusInternalServerError, "internal"},
 		{postgres.ErrCommitAborted, http.StatusServiceUnavailable, "dependency_unavailable"},
 		{errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), http.StatusGatewayTimeout, "timeout"},
-		{errors.Join(postgres.ErrCommitUnknown, context.DeadlineExceeded, svc.ErrDependencyTimeout), http.StatusInternalServerError, "outcome_unknown"},
+		{errors.Join(postgres.ErrCommitUnknown, context.DeadlineExceeded, svc.ErrDependencyTimeout, web.StatusError(http.StatusBadRequest)), http.StatusInternalServerError, "outcome_unknown"},
 		{idempotency.ErrUnresolved, http.StatusInternalServerError, "outcome_unknown"},
 		{idempotency.ErrInProgress, http.StatusConflict, "idempotency_in_progress"},
 		{idempotency.ErrMismatch, http.StatusUnprocessableEntity, "idempotency_payload_mismatch"},

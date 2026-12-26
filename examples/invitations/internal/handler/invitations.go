@@ -8,7 +8,7 @@ import (
 
 	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/httpcommand"
 	"example.com/backend/internal/platform/idempotency/pgproblem"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
@@ -16,76 +16,58 @@ import (
 
 const maxInvitationBytes = 4096
 
-type actorCtxKey struct{}
-
 type server struct {
-	svc   *svc.ServiceContext
-	limit int64
+	svc           *svc.ServiceContext
+	writes, reads *httpcommand.Policy[svc.Actor]
 }
 
 func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
-	srv := &server{svc: s, limit: min(s.MaxBytes, maxInvitationBytes)}
+	srv := &server{
+		svc:    s,
+		writes: policy(s, svc.CreateInvitation),
+		reads:  policy(s, svc.GetInvitation),
+	}
 	routes := api.ServerInterfaceWrapper{
-		Handler: srv,
-		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			web.Problem(w, http.StatusBadRequest)
-		},
+		Handler:          srv,
+		ErrorHandlerFunc: web.BindingError,
 	}
 	routes.Register(web.MustProtect(mux, map[string]web.RoutePolicy{
-		api.OperationCreateInvitation: srv.policy(svc.CreateInvitation),
-		api.OperationGetInvitation:    srv.policy(svc.GetInvitation),
+		api.OperationCreateInvitation: srv.writes.Route(),
+		api.OperationGetInvitation:    srv.reads.Route(),
 	}))
 }
 
-func (s *server) policy(action svc.Action) web.RoutePolicy {
-	return web.RoutePolicy{Scopes: action.RequiredScopes(), Protect: func(next http.Handler) http.Handler {
-		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			actor, err := s.svc.Authorize(r.Context(), action)
-			if err != nil {
-				problem(r.Context(), w, err)
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorCtxKey{}, actor)))
-		})
-		if s.svc.Auth != nil {
-			return s.svc.Auth(h)
-		}
-		return h
-	}}
+func policy(s *svc.ServiceContext, action svc.Action) *httpcommand.Policy[svc.Actor] {
+	return &httpcommand.Policy[svc.Actor]{
+		Scopes:       action.RequiredScopes(),
+		Authenticate: s.Auth,
+		Authorize: func(ctx context.Context) (svc.Actor, error) {
+			return s.Authorize(ctx, action)
+		},
+		Problem:  problem,
+		MaxBytes: min(s.MaxBytes, maxInvitationBytes),
+	}
 }
 
-func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.CreateInvitationParams) {
-	actor, ok := r.Context().Value(actorCtxKey{}).(svc.Actor)
-	if !ok {
-		web.Problem(w, http.StatusInternalServerError)
-		return
-	}
-	key, err := idempotency.Key(r.Header)
-	if err != nil {
-		web.Problem(w, http.StatusBadRequest)
-		return
-	}
-	var req api.CreateInvitationRequest
-	if !web.Decode(w, r, s.limit, &req) {
-		return
-	}
-	if req.Email == nil || !strict.ValidBareEmail(*req.Email) {
-		web.Problem(w, http.StatusBadRequest)
-		return
-	}
+func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, p api.CreateInvitationParams) {
+	s.writes.JSON(w, r, p.IdempotencyKey, s.createInvitation, writeCreated)
+}
 
-	created, _, err := s.svc.Create(r.Context(), actor, key, *req.Email)
-	if err != nil {
-		problem(r.Context(), w, err)
-		return
+func (s *server) createInvitation(ctx context.Context, actor svc.Actor, key string, req api.CreateInvitationJSONRequestBody) (api.Created, error) {
+	if req.Email == nil || !strict.ValidBareEmail(*req.Email) {
+		return api.Created{}, web.StatusError(http.StatusBadRequest)
 	}
+	created, _, err := s.svc.Create(ctx, actor, key, *req.Email)
+	return created, err
+}
+
+func writeCreated(w http.ResponseWriter, created api.Created) {
 	web.JSON(w, http.StatusCreated, created, "/v1/invitations/"+created.ID)
 }
 
 func (s *server) GetInvitation(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
-	actor, ok := r.Context().Value(actorCtxKey{}).(svc.Actor)
+	actor, ok := s.reads.Actor(w, r)
 	if !ok {
-		web.Problem(w, http.StatusInternalServerError)
 		return
 	}
 	if !web.NoBody(w, r) {
@@ -125,6 +107,6 @@ func problem(ctx context.Context, w http.ResponseWriter, err error) {
 	case errors.Is(err, svc.ErrDependencyTimeout):
 		web.Problem(w, http.StatusGatewayTimeout)
 	default:
-		web.Problem(w, http.StatusInternalServerError)
+		web.Error(w, err)
 	}
 }

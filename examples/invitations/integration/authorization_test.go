@@ -633,7 +633,14 @@ func TestInvitationScope(t *testing.T) {
 	team, account := uuid.New().String(), uuid.New().String()
 	a := site.mount(t, site.App, site.team)
 	b := site.mount(t, site.App, team)
-	original := create(t, a.Server, site.post(t, a, payload))
+	const scopeKey = `"30000000-0000-4000-8000-0000000000cd"`
+	attempt := func(api *replica, subject, value string) string {
+		t.Helper()
+		r := site.signed(t, post(t, api.Server, payload), subject)
+		r.Header.Set("Idempotency-Key", value)
+		return create(t, api.Server, r)
+	}
+	original := attempt(a, "admin", scopeKey)
 	send(t, b.Server, site.post(t, b, "{"), 403, "forbidden")
 	if b.reads.Load() != 0 || b.attempts.Load() != 0 {
 		t.Fatal("switched teams without membership")
@@ -647,10 +654,9 @@ func TestInvitationScope(t *testing.T) {
 		subject string
 	}{{a, "peer"}, {b, "admin"}} {
 		s := viewer.api.Server
-		signed := func(r *http.Request) *http.Request { return site.signed(t, r, viewer.subject) }
-		send(t, s, signed(request(t, s, "GET", collection+"/"+original, "")), 404, "not_found").hides(t, original)
-		id := create(t, s, signed(post(t, s, payload)))
-		if seen[id] || create(t, s, signed(post(t, s, payload))) != id {
+		send(t, s, site.signed(t, request(t, s, "GET", collection+"/"+original, ""), viewer.subject), 404, "not_found").hides(t, original)
+		id := attempt(viewer.api, viewer.subject, scopeKey)
+		if seen[id] || attempt(viewer.api, viewer.subject, strings.ToUpper(scopeKey)) != id {
 			t.Fatal("receipt crossed a scope or changed on replay")
 		}
 		seen[id] = true
