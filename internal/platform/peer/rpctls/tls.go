@@ -12,6 +12,7 @@ import (
 
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/regfile"
+	"example.com/backend/internal/platform/tlsroots"
 )
 
 const maxTLSFileBytes int64 = 4 << 20
@@ -49,7 +50,7 @@ func NormalizePeers(names []string) ([]string, error) {
 		return nil, errors.New("RPC requires at least one explicit peer DNS name")
 	}
 	for _, name := range names {
-		if !endpoint.DNSName(name) {
+		if !endpoint.ValidDNSName(name) {
 			return nil, errors.New("RPC requires an explicit peer DNS name")
 		}
 	}
@@ -79,7 +80,7 @@ func MatchPeer(state tls.ConnectionState, allowed []string) (string, bool) {
 }
 
 func (f TLS) ClientCredentials(serverName string) (credentials.TransportCredentials, error) {
-	if !endpoint.DNSName(serverName) {
+	if !endpoint.ValidDNSName(serverName) {
 		return nil, errors.New("RPC requires an explicit peer DNS name")
 	}
 	return f.credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
@@ -94,7 +95,7 @@ func (f TLS) ServerCredentials(allowedPeers []string) (credentials.TransportCred
 }
 
 func (f TLS) credentials(peers []string, usage x509.ExtKeyUsage) (credentials.TransportCredentials, error) {
-	if f.CAFile == "system" {
+	if f.CAFile == tlsroots.System {
 		return nil, errors.New("RPC requires an explicit CA file")
 	}
 	ca, err := regfile.Read(f.CAFile, maxTLSFileBytes)
@@ -119,7 +120,7 @@ func (f TLS) credentials(peers []string, usage x509.ExtKeyUsage) (credentials.Tr
 		return nil, errors.New("invalid RPC key pair")
 	}
 	leaf := pair.Leaf
-	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) || !slices.ContainsFunc(leaf.DNSNames, endpoint.DNSName) ||
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) || !slices.ContainsFunc(leaf.DNSNames, endpoint.ValidDNSName) ||
 		(len(leaf.ExtKeyUsage) > 0 || len(leaf.UnknownExtKeyUsage) > 0) &&
 			!slices.Contains(leaf.ExtKeyUsage, usage) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
 		return nil, errors.New("unusable RPC identity")

@@ -115,6 +115,17 @@ func TestLoadFileTreatsSystemAsAFileName(t *testing.T) {
 	}
 }
 
+func TestLoadFileReportsBundleSizeLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "oversized-ca.pem")
+	if err := os.WriteFile(path, make([]byte, (4<<20)+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := tlsroots.LoadFile(path)
+	if pool != nil || !errors.Is(err, tlsroots.ErrRead) || !strings.Contains(err.Error(), "exceeds 4194304 bytes") || strings.Contains(err.Error(), path) {
+		t.Fatalf("expected a redacted size limit and no pool, got %v and %v", pool, err)
+	}
+}
+
 func TestLoadFileRejectsInvalidFilesWithoutDisclosure(t *testing.T) {
 	const canary = "tlsrootsCanaryValue991"
 	dir := t.TempDir()

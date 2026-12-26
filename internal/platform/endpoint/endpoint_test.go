@@ -7,28 +7,6 @@ import (
 	"testing"
 )
 
-func TestParsePort(t *testing.T) {
-	for _, tc := range []struct {
-		raw  string
-		want uint16
-	}{
-		{"1", 1},
-		{"443", 443},
-		{"65535", 65535},
-		{"", 0},
-		{"0", 0},
-		{"0443", 0},
-		{"+443", 0},
-		{" 443", 0},
-		{"65536", 0},
-	} {
-		port, ok := ParsePort(tc.raw)
-		if port != tc.want || ok != (tc.want != 0) {
-			t.Errorf("ParsePort(%q) = (%d, %t), want (%d, %t)", tc.raw, port, ok, tc.want, tc.want != 0)
-		}
-	}
-}
-
 func TestTarget(t *testing.T) {
 	for _, tc := range []struct {
 		address, host string
@@ -36,6 +14,9 @@ func TestTarget(t *testing.T) {
 	}{
 		{"127.0.0.1:1", "127.0.0.1", 1},
 		{"[2001:db8::1]:65535", "2001:db8::1", 65535},
+		{"db:1", "db", 1},
+		{"db:443", "db", 443},
+		{"db:65535", "db", 65535},
 		{"postgres:5432", "postgres", 5432},
 		{"peer-2.internal:8443", "peer-2.internal", 8443},
 	} {
@@ -45,7 +26,7 @@ func TestTarget(t *testing.T) {
 		}
 	}
 	for _, address := range []string{
-		"", ":8080", "db", "db:0", "db:65536", "db:08080", "db:http", "db: 80",
+		"", ":8080", "db", "db:", "db:0", "db:65536", "db:08080", "db:http", "db: 80", "db:+443",
 		"0.0.0.0:80", "[::]:80", "[::ffff:0.0.0.0]:80", "[::1%lo0]:80", "::1:80",
 		"127.0.0.1:080", "127.1:80", "127.00.0.1:80", "300.0.0.1:80", "0:80",
 		"db:80?sslmode=disable", "https://db:80", "user@db:80", "db,other:80",
@@ -107,9 +88,9 @@ func TestSameTarget(t *testing.T) {
 	}
 }
 
-func TestURLHost(t *testing.T) {
-	if URLHost(nil) {
-		t.Error("URLHost(nil) = true, want false")
+func TestValidURLHost(t *testing.T) {
+	if ValidURLHost(nil) {
+		t.Error("ValidURLHost(nil) = true, want false")
 	}
 	for _, raw := range []string{
 		"https://127.0.0.1/path",
@@ -124,8 +105,8 @@ func TestURLHost(t *testing.T) {
 		if err != nil {
 			t.Fatalf("url.Parse(%q): %v", raw, err)
 		}
-		if !URLHost(u) {
-			t.Errorf("URLHost(%q) = false, want true", raw)
+		if !ValidURLHost(u) {
+			t.Errorf("ValidURLHost(%q) = false, want true", raw)
 		}
 	}
 	for _, u := range []*url.URL{
@@ -151,8 +132,8 @@ func TestURLHost(t *testing.T) {
 		{Scheme: "https", Host: "example.test."},
 		{Scheme: "https", Host: "Example.test"},
 	} {
-		if URLHost(u) {
-			t.Errorf("URLHost(%q) = true, want false", u.Host)
+		if ValidURLHost(u) {
+			t.Errorf("ValidURLHost(%q) = true, want false", u.Host)
 		}
 	}
 }
