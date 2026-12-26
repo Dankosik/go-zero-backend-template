@@ -91,12 +91,15 @@ func encodeCancelReceipt(intent CancelIntent, resp CancelResponse) (idempotency.
 	}, nil
 }
 
-func (s Store) cancelDB() postgres.Observer {
-	return postgres.Observer{
-		Pool:      s.Pool,
-		Message:   "orders cancel postgres",
-		MapError:  mapCancelError,
-		MapCommit: mapCancelCommit,
+func (s Store) cancelDB() postgres.Operation {
+	return postgres.Operation{
+		Pool:                 s.Pool,
+		Message:              "orders cancel postgres",
+		MapError:             mapCancelError,
+		MapCommit:            mapCancelCommit,
+		AcquireTimeout:       cancelAcquireTimeout,
+		SlowAcquireThreshold: cancelSlowAcquireThreshold,
+		CommitReserve:        cancelCommitReserve,
 	}
 }
 
@@ -130,34 +133,18 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	}
 	op, cancel := correlation.OperationContext(parent, cancelWriteTimeout)
 	defer cancel()
-	work, stop := postgres.WorkContext(op, cancelCommitReserve)
-	defer stop()
-
-	db := s.cancelDB()
-	conn, err := db.Acquire(work, cancelAcquireTimeout, cancelSlowAcquireThreshold)
-	if err != nil {
-		return CancelResponse{}, "", err
-	}
-	defer conn.Release()
-
-	lookupStart := time.Now()
-	saved, lookupErr := idempotency.Lookup(work, conn, scope)
-	if lookupErr == nil {
-		resp, replayErr := replayCancel(work, conn, req, saved)
-		conn.Release()
-		if replayErr := db.Observe(work, "replay", lookupStart, replayErr); replayErr != nil {
-			recordCancelOutcome(parent, replayErr)
-			return CancelResponse{}, "", replayErr
+	lookup := func(ctx context.Context, conn *pgx.Conn) (cancelWriteOutcome, bool, error) {
+		saved, err := idempotency.Lookup(ctx, conn, scope)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return cancelWriteOutcome{}, false, nil
 		}
-		idempotency.RecordOutcome(parent, CancelOperation, idempotency.OutcomeReplayed)
-		return resp, idempotency.OutcomeReplayed, nil
+		if err != nil {
+			return cancelWriteOutcome{}, false, err
+		}
+		resp, err := replayCancel(ctx, conn, req, saved)
+		return cancelWriteOutcome{resp: resp, outcome: idempotency.OutcomeReplayed}, true, err
 	}
-	if !errors.Is(lookupErr, pgx.ErrNoRows) {
-		conn.Release()
-		return CancelResponse{}, "", db.Observe(work, "replay", lookupStart, lookupErr)
-	}
-
-	got, err := postgres.Write(op, conn, cancelCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (cancelWriteOutcome, bool, error) {
+	got, err := s.cancelDB().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (cancelWriteOutcome, bool, error) {
 		return cancelTx(ctx, tx, scope, req, candResp, candReceipt)
 	})
 	if err != nil {

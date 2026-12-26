@@ -3,7 +3,6 @@ package svc
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -46,20 +45,15 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (api.
 	}
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
-	db := inv.db()
-	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
+	rec, err := inv.db().Read(ctx, "read", func(conn *pgx.Conn) (invitationRecord, error) {
+		rec, err := invitation(ctx, conn, actor, id)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return invitationRecord{}, sourceError(ctx, err)
+		}
+		return rec, err
+	})
 	if err != nil {
 		return api.Invitation{}, err
-	}
-	defer conn.Release()
-	start := time.Now()
-	rec, err := invitation(ctx, conn, actor, id)
-	conn.Release()
-	if err = db.Observe(ctx, "read", start, err); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return api.Invitation{}, ErrNotFound
-		}
-		return api.Invitation{}, sourceError(ctx, err)
 	}
 	if !rec.member.CanReadInvitation(actor, rec.target) {
 		return api.Invitation{}, ErrForbidden
@@ -73,23 +67,14 @@ func (inv Invitations) MailSource(parent context.Context, id string) (MailSource
 	}
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
-	db := inv.db()
-	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return MailSource{}, err
-	}
-	defer conn.Release()
-	start := time.Now()
-	var src MailSource
-	err = conn.QueryRow(ctx, mailSourceSQL, id).Scan(&src.ID, &src.Email, &src.AccessRevoked)
-	conn.Release()
-	if err = db.Observe(ctx, "read", start, err); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return MailSource{}, ErrNotFound
+	return inv.db().Read(ctx, "read", func(conn *pgx.Conn) (MailSource, error) {
+		var src MailSource
+		err := conn.QueryRow(ctx, mailSourceSQL, id).Scan(&src.ID, &src.Email, &src.AccessRevoked)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return MailSource{}, sourceError(ctx, err)
 		}
-		return MailSource{}, sourceError(ctx, err)
-	}
-	return src, nil
+		return src, err
+	})
 }
 
 type invitationRecord struct {

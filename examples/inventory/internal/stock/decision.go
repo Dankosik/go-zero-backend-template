@@ -49,25 +49,10 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 	parent = withOperationRef(parent, actor, action, req.Key)
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	work, stop := postgres.WorkContext(op, commitReserve)
-	defer stop()
-
-	db := s.db()
-	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return Decision{}, err
+	lookup := func(ctx context.Context, conn *pgx.Conn) (Decision, bool, error) {
+		return readDecision(ctx, conn, actor, outcome, req, s.Authorize)
 	}
-	defer conn.Release()
-
-	start := time.Now()
-	saved, found, err := readDecision(work, conn, actor, outcome, req, s.Authorize)
-	if err != nil || found {
-		if err := db.ReleaseAndObserveReplay(work, conn, start, err); err != nil {
-			return Decision{}, err
-		}
-		return saved, nil
-	}
-	return postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
+	return s.db().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
 		dec, changed, err := decideTx(ctx, tx, actor, outcome, req, s.Authorize)
 		if err != nil {
 			return Decision{}, false, err

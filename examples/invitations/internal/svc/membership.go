@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -97,19 +96,15 @@ func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Memb
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
 	obs := (Invitations{DB: db}).db()
-	conn, err := obs.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
+	m, err := obs.Read(ctx, "membership", func(conn *pgx.Conn) (Membership, error) {
+		var member Membership
+		err := conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID).Scan(&member.Active, &member.CanInvite, &member.CanRead)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Membership{}, ErrForbidden
+		}
+		return member, err
+	})
 	if err != nil {
-		return Membership{}, sourceError(ctx, err)
-	}
-	defer conn.Release()
-	start := time.Now()
-	var m Membership
-	err = conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID).Scan(&m.Active, &m.CanInvite, &m.CanRead)
-	conn.Release()
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = ErrForbidden
-	}
-	if err = obs.Observe(ctx, "membership", start, err); err != nil {
 		if errors.Is(err, ErrForbidden) {
 			return Membership{}, ErrForbidden
 		}
