@@ -14,29 +14,39 @@ Each executable inside the product repository imports only the platform packages
 
 ## 2. Select capabilities by topology
 
-Both single-service and multi-service products are first-class from day one:
+Start with what must survive a successful commit. A file importer that finishes its work in one PostgreSQL transaction needs a pool and a separate migrator. It can run without an HTTP listener, queue, broker or identity provider.
 
 | Product need | Platform bricks and tools to wire |
 | --- | --- |
 | External HTTP API | OpenAPI contract + standard HTTP server bindings, hardened HTTP server brick, strict JSON decode and RFC 9457 problem responses, structured logging, optional OTLP telemetry |
-| Relational state and safe retries | PostgreSQL pool and error classification, out-of-band SQL migrations, request idempotency receipts |
-| Single-service background work | Transactional durable jobs enqueued on the same PostgreSQL transaction as business state |
+| Recover a result after a lost reply | Business uniqueness or a stored receipt in the same transaction. Define which requests are equivalent and check current read access on replay |
+| Finish work later in the same service | Enqueue a River job alongside the business change and run a worker with its own database role. Decide what to do if retries run out |
 | Multi-service synchronous calls | Protobuf contracts, mTLS unary gRPC server and deadline-budgeted peer client, explicit user token exchange where acting on a user's behalf |
-| Multi-service durable events | Transactional outbox relay, JetStream broker streams, transactional inbox consumer with deduplication |
+| Notify another service reliably | Store the event identity, destination and encoded bytes in the transactional outbox. Give a separate relay the JetStream publishing credentials |
+| React independently to a fact | Use a durable JetStream consumer. Commit the inbox receipt, local decision and any required follow-up together before acknowledging. Add River only for queued follow-up work |
 | End-user sign-in | OIDC/OAuth2 Bearer verification for APIs and browser OIDC sessions for web apps, wired through the server's fail-closed auth boundary |
 | Optional display cache | Valkey direct client for small, public, delay-tolerant reads outside authorization and write correctness |
 | Common external SaaS (email, payments) | Thin provider adapters over official SDKs or standard protocols with explicit delivery and reconciliation rules |
+
+**Choose one settlement mode per Payments database.** Standalone Payments records the outcome locally. When Inventory depends on the outcome, every settlement worker must also enqueue publication in the settlement transaction. Either worker can claim the first payment on a fresh database. Mixing the two can leave a paid reservation on hold even with a healthy relay.
+
+Exercise the selected binaries on a fresh database before release. For event delivery, follow a successful payment through to a confirmed reservation and replay the retained event. The reservation must stay confirmed with a single inbox receipt. During upgrades, deploy readers for every retained job kind to all potential River leaders before enabling new writers. Once publication jobs exist, keep compatible workers through rollback ([ADR 005](decisions/005-delivery-profile.md)).
 
 ## 3. Assemble each executable in four steps
 
 1. **Define wire contracts first:** Write OpenAPI schemas for external HTTP routes (for both frontend client generation and server bindings) and Protobuf schemas for inter-service RPCs and versioned events ([ADR 004](decisions/004-contracts.md)). Generate wire bindings with standard tooling and never hand-edit generated output.
 2. **Define storage and privileges:** Write service-local SQL schemas, expand-first migrations, and least-privilege role grants (`app`, `worker`, `migrate`) ([ADR 011](decisions/011-postgres.md)).
-3. **Wire the process entrypoint in shutdown order:** Load and validate strict exact-case YAML configuration, initialize redacted structured logging, derive a cooperative signal-cancellation context, and open resources so LIFO `defer` cleanup naturally enforces ordered shutdown ([ADR 012](decisions/012-runtime.md)):
-   * Open storage pools first (closed last).
-   * Start telemetry next (flushed after traffic drains and before pools close).
-   * Open outbound peer clients and auth trust sources next (released immediately after serving stops).
-   * Mount generated routes on a standard HTTP multiplexer (or register gRPC services on a standard gRPC server), pass them into the hardened server brick with fail-closed auth and readiness checks, and block on cooperative serving until cancellation.
+3. **Wire the process entrypoint.** Validate strict exact-case YAML configuration, initialize redacted logging and derive a signal-cancellation context ([ADR 012](decisions/012-runtime.md)).
+   * A stateless local HTTP process can serve its multiplexer directly through the HTTP server brick without database or identity credentials.
+   * For a PostgreSQL API, let the shared runner manage the application pool, telemetry and HTTP lifecycle. During startup, check application access, mount routes and configure authentication and readiness. Hand back the trust cleanup function even if mounting fails.
+   * For custom lifecycles, unwind partial startup in reverse order. After a successful drain, release clients and trust, flush telemetry and close storage pools last under a deadline. If handlers outlive the drain budget, exit with a failure while their dependencies remain available.
 4. **Keep business handlers strictly about business logic:** Inside each handler, check resource permissions, decode the body strictly after authentication, run atomic database transactions (never holding transactions open across remote calls), and map domain outcomes to uniform RFC 9457 problems or explicit unknown-outcome responses. Do not scatter manual telemetry, audit, or shutdown hooks through handlers—those belong to automatic middleware and platform bricks. Size explicit admission limits, worker concurrency, and connection pools from each service's bottleneck resource (database connection budget, external provider rate limits, per-operation peak memory, or CPU budget) rather than host CPU counts, and never put secrets or personal data into goroutine labels or panic payloads.
+
+### Optional TypeScript client
+
+With Node and npm available, run `just generate-typescript <openapi.yaml> <client.d.ts>` for your service and use the generated paths with `openapi-fetch`. Regenerate when the service contract changes. The generator and compiler install in a temporary directory. Go builds and ordinary Go checks remain independent of Node. Run `just check-typescript` with local Docker to verify the examples against their HTTP services.
+
+The examples keep requests in memory through a lost reply. A product owns authentication, recovery across restarts, the receipt window and the waiting budget. Preserve the original caller, key and intent securely. Keep credentials and payment tokens out of logs and persisted client state. If the original request cannot be recovered safely, retain the operation reference for reconciliation. Treat generated types as compile-time checks. Reject monetary values outside JavaScript’s safe integer range or use an exact representation end to end.
 
 ## 4. Morning handoff checklist
 

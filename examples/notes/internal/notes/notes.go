@@ -27,12 +27,14 @@ type Notes struct {
 	SpaceID int64
 }
 
-func (n Notes) db() postgres.Observer {
-	return postgres.Observer{
-		Pool:      n.DB,
-		Message:   "notes postgres",
-		MapError:  mapNoteError,
-		MapCommit: mapNoteCommit,
+func (n Notes) db() postgres.Operation {
+	return postgres.Operation{
+		Pool:           n.DB,
+		Message:        "notes postgres",
+		MapError:       mapNoteError,
+		MapCommit:      mapNoteCommit,
+		AcquireTimeout: acquireTimeout,
+		CommitReserve:  renameCommitReserve,
 	}
 }
 
@@ -73,34 +75,19 @@ func (n Notes) Get(parent context.Context, id int64) (Note, error) {
 	}
 	ctx, cancel := correlation.OperationContext(parent, readBudget)
 	defer cancel()
-	db := n.db()
-	conn, err := db.Acquire(ctx, acquireTimeout, 0)
-	if err != nil {
-		return Note{}, err
-	}
-	defer conn.Release()
-	start := time.Now()
-	if err := ctx.Err(); err != nil {
-		conn.Release()
-		_ = db.Observe(ctx, "before_get", start, err)
-		return Note{}, err
-	}
-
-	var note Note
-	err = note.scan(conn.QueryRow(ctx, `SELECT `+projection+` FROM app.note
-		WHERE space_id = $1 AND id = $2`, n.SpaceID, id))
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	conn.Release()
-	err = db.Observe(ctx, "get", start, err)
+	note, err := n.db().Read(ctx, "get", func(conn *pgx.Conn) (Note, error) {
+		var note Note
+		err := note.scan(conn.QueryRow(ctx, `SELECT `+projection+` FROM app.note
+			WHERE space_id = $1 AND id = $2`, n.SpaceID, id))
+		if ctx.Err() != nil {
+			return Note{}, ctx.Err()
+		}
+		return note, err
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Note{}, ErrNotFound
 	}
-	if err != nil {
-		return Note{}, err
-	}
-	return note, nil
+	return note, err
 }
 
 func mapNoteError(ctx context.Context, err error) postgres.Result {
@@ -123,7 +110,7 @@ func outcome(err error, kind postgres.Kind) string {
 		return "not_found"
 	case kind == postgres.Target:
 		return "target_rejected"
-	case errors.Is(err, ErrConflict):
+	case errors.Is(err, ErrVersionConflict), errors.Is(err, ErrPayloadMismatch):
 		return "conflict"
 	case errors.Is(err, ErrUnavailable):
 		return "unavailable"

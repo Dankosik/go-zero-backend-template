@@ -9,7 +9,9 @@ Use the smallest delivery mechanism that enforces the required business promise.
 | Need | Mechanism | Required infrastructure |
 | --- | --- | --- |
 | Harmless periodic poll where missed ticks do not matter | In-process post-completion timer loop | Process only |
+| Repeatable maintenance over current state | River periodic scan or an external scheduler | Existing store |
 | Durable local background task or delayed deadline | Transactional job queue (River) in the owning service's database | PostgreSQL |
+| Mandatory work for every elapsed period | Durable completion record per business key and period, with catch-up scans | PostgreSQL |
 | Required cross-service event after a write | Transactional outbox job committed with state, published by a separate relay | API: PostgreSQL; relay: PostgreSQL + JetStream |
 | Independent cross-service reaction | Durable pull subscription + transactional inbox ledger | JetStream + subscriber PostgreSQL |
 | Mandatory downstream follow-up from a consumer | Enqueue next job or outbox obligation inside the inbox effect transaction | Add River (+ relay if publishing) in the subscriber |
@@ -28,6 +30,12 @@ flowchart LR
         Sub --> CDB[(Subscriber PostgreSQL: inbox + effects + quarantine)]
     end
 ```
+
+## Scheduling and downtime
+
+* **Repeatable maintenance.** River keeps the schedule in the leader's memory. Share one schedule across all eligible leaders in a schema, including relays. Each needs permission to enqueue, while only the assigned worker polls the target queue. Leadership changes trigger a fresh scan. Outstanding scans coalesce and missed ticks can disappear. For example, expired browser sessions can be pruned in batches, leaving locked rows for the next pass. A service without River can invoke the same cleanup from an external scheduler under a bounded deadline.
+* **One deadline.** Commit a delayed job with the business change. On execution check the current status, revision and deadline. Extending a draft schedules a successor in the same transaction so the old job can safely finish without expiring the draft.
+* **Every period.** The product defines the calendar and the first period owed. On each scan find due periods without a completion record, including those missed during downtime. Commit each effect or durable follow-up with a unique record for that business key and period. Bound the batch and continue on subsequent scans.
 
 ## Distinct identities
 
@@ -65,13 +73,30 @@ Independent event delivery provides **no global ordering** and **no automatic pe
 
 * **Retain complete originals:** Commit permanently invalid, unsupported, or conflicting deliveries to durable quarantine (keyed by logical consumer, stream generation, and sequence, preserving raw headers and bytes) **before** sending a terminal broker acknowledgement.
 * **Advisories and broker counters are insufficient:** When a consumer exhausts finite delivery attempts and crashes before committing, a one-time broker max-delivery advisory can be lost, leaving pending counts at zero while the event was never applied. Operators inspect retained JetStream stream history (with standard NATS tooling) alongside read-only inbox and quarantine views to verify delivery gaps before taking recovery action.
-* **Transactional redrive:** Never auto-replay malformed or conflicting records and never republish publicly into shared streams (which wakes unrelated consumers or hits broker deduplication). After fixing the root cause, replay a quarantined case inside a single database transaction that locks the open quarantine row, validates it has not already been closed, applies the affected subscriber's normal effect and inbox deduplication write, and marks the quarantine row resolved atomically.
+* **Transactional redrive.** Never auto-replay malformed or conflicting records or republish them into shared streams. After fixing the cause, lock the open case and validate its original contents in one transaction. A matching inbox receipt lets the subscriber close the case without repeating the effect. Otherwise commit the normal effect, receipt, required follow-up and resolution together. A conflict leaves the case open for review.
 
 ## Capacity, retention, and lifecycle
 
 * **Backlog catch-up requires spare throughput:** If new obligations arrive at rate `λ` and distinct useful completions run at rate `μ`, backlog drains only when `μ > λ`. Size database connection pools across all overlapping replicas, workers, surge capacity, and migrations; reject new obligations under saturation while keeping idempotent replay and recovery paths available.
-* **Retention is end-to-end additive:** Sequential delays add together—producer outage plus broker backlog plus quarantine investigation plus manual replay. Keep inbox receipts longer than every delayed, redriven, or restored duplicate, and keep broker stream retention longer than processing grace plus operator investigation and replay margin.
 * **Ordered shutdown and safe retirement:** On termination, withdraw readiness, stop admitting work and pulling deliveries through a single synchronization point, join in-flight work within budget (escalating to cooperative cancellation if exceeded), drain broker connections, flush telemetry, and close database pools last. Before retiring a worker or consumer permanently, fence writers first and verify zero unresolved jobs or open quarantine cases across active retention windows.
+
+### When can evidence expire?
+
+For each operation, work out the latest time each piece of evidence can be needed. Start at the original acceptance and **add delays along each possible path**, then take the latest deadline across alternatives. For example, a relay can wait in a queue through an outage, retry publication, then face broker backlog, quarantine investigation and a manual redrive. A backup containing the pending job can reintroduce it on the last permitted restore date. Include restore time and the remaining delivery path from that point. An unbounded redrive or restore policy gives no safe age for automatic deletion.
+
+| Evidence | Before cleanup |
+| --- | --- |
+| Request receipt | Cover the last permitted client retry, including offline clients and in-flight requests. Preserve the saved result and intent comparison through recovery. Recheck current permissions on replay. |
+| Jobs and outbox | Keep unresolved work, including cancelled or exhausted attempts awaiting a decision. River prunes completed jobs. If recovery needs original publication bytes or proof beyond that point, preserve them separately before pruning. |
+| Broker history | Allow for the slowest required subscriber, missed final deliveries, investigation and capture for repair. Check both age and capacity limits. |
+| Inbox and quarantine | Keep the consumer's event identity and content comparison through the last possible duplicate, including lost ACKs, redrives and restores. Keep original quarantine data until resolution and any required investigation finish. |
+| Provider intent and outcome | Keep the original reference, request parameters needed for comparison and decision through reconciliation. The provider's duplicate protection may expire sooner. After an uncertain attempt, retry only within the guaranteed window with the same key and parameters. Otherwise reconcile. A restore cannot restart that window. |
+
+**Late requests.** Invitations uses the receipt as its only link from the caller's key to the invitation. Without it, an identical authorized retry can create another invitation and mail job. Do not age out receipts unless a durable uniqueness rule still prevents duplicate effects or the product explicitly accepts that requests beyond a published window may execute as new. To reject expired keys, keep a scoped marker or enforce a verifiable expiry. When the window has elapsed or is unknown, clients should stop retrying and reconcile the original operation.
+
+**Personal data.** Include receipt contents, quarantined bytes and backups in the product's access and erasure policy. If personal data must expire sooner, minimize what is stored and preserve only permitted evidence. Shorten the replay promise if the necessary evidence cannot be retained.
+
+**Reader lifetime.** Keep decoders for saved intents, replies, jobs and events until the last supported recovery path closes. An empty live queue says nothing about older formats in quarantine or backups.
 
 ## Non-promises
 

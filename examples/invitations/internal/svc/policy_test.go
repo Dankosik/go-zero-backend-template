@@ -2,9 +2,11 @@ package svc_test
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/internal/platform/identity/bearer"
 )
 
 const (
@@ -15,11 +17,11 @@ const (
 
 func TestInvitationCaller(t *testing.T) {
 	user := svc.Caller{
-		Kind: svc.User, AccountID: policyAccount, TeamID: policyTeam,
-		CreateScope: true, ReadScope: true,
+		Kind: svc.User, TeamID: policyTeam,
+		Access: identity.Access{Scope: "invitations.create invitations.get"},
 	}
 	reader := user
-	reader.CreateScope = false
+	reader.Access.Scope = "invitations.get"
 	delegated := user
 	delegated.Kind = svc.Delegated
 	delegated.Peer = "portal"
@@ -36,7 +38,7 @@ func TestInvitationCaller(t *testing.T) {
 		{"delegated", delegated, svc.CreateInvitation},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := tt.caller.Candidate(tt.action)
+			got, err := tt.caller.Candidate(tt.action, policyAccount)
 			if err != nil || got != want {
 				t.Fatalf("candidate = %+v, %v, want %+v", got, err, want)
 			}
@@ -51,18 +53,15 @@ func TestInvitationCaller(t *testing.T) {
 		{"missing caller", svc.Caller{}, svc.CreateInvitation, nil},
 		{"unknown kind", user, svc.CreateInvitation, func(c *svc.Caller) { c.Kind = "other" }},
 		{"unknown action", user, "invitations.delete", nil},
-		{"missing account", user, svc.CreateInvitation, func(c *svc.Caller) { c.AccountID = "" }},
-		{"zero account", user, svc.CreateInvitation, func(c *svc.Caller) { c.AccountID = "00000000-0000-0000-0000-000000000000" }},
-		{"account alias", user, svc.CreateInvitation, func(c *svc.Caller) { c.AccountID = "A1000000-0000-4000-8000-000000000002" }},
 		{"missing team", user, svc.CreateInvitation, func(c *svc.Caller) { c.TeamID = "" }},
 		{"zero team", user, svc.CreateInvitation, func(c *svc.Caller) { c.TeamID = "00000000-0000-0000-0000-000000000000" }},
 		{"team alias", user, svc.CreateInvitation, func(c *svc.Caller) { c.TeamID = "B2000000-0000-4000-8000-000000000001" }},
 		{"missing create scope", reader, svc.CreateInvitation, nil},
-		{"cannot read result", user, svc.CreateInvitation, func(c *svc.Caller) { c.ReadScope = false }},
-		{"missing get scope", user, svc.GetInvitation, func(c *svc.Caller) { c.ReadScope = false }},
+		{"cannot read result", user, svc.CreateInvitation, func(c *svc.Caller) { c.Access.Scope = "invitations.create" }},
+		{"missing get scope", user, svc.GetInvitation, func(c *svc.Caller) { c.Access.Scope = "invitations.create" }},
+		{"scope prefix", user, svc.GetInvitation, func(c *svc.Caller) { c.Access.Scope = "invitations.get_all" }},
 		{"direct with peer", user, svc.CreateInvitation, func(c *svc.Caller) { c.Peer = "portal" }},
 		{"direct with peer grant", user, svc.CreateInvitation, func(c *svc.Caller) { c.PeerAction = svc.CreateInvitation }},
-		{"delegated without user", delegated, svc.CreateInvitation, func(c *svc.Caller) { c.AccountID = "" }},
 		{"unapproved peer", delegated, svc.CreateInvitation, func(c *svc.Caller) { c.PeerAction = "" }},
 		{"peer allowed another action", delegated, svc.GetInvitation, nil},
 		{"no peer binding", delegated, svc.CreateInvitation, func(c *svc.Caller) { c.Peer = "" }},
@@ -73,9 +72,46 @@ func TestInvitationCaller(t *testing.T) {
 			if tt.change != nil {
 				tt.change(&tt.caller)
 			}
-			got, err := tt.caller.Candidate(tt.action)
+			got, err := tt.caller.Candidate(tt.action, policyAccount)
 			if !errors.Is(err, svc.ErrForbidden) || got != (svc.Actor{}) {
 				t.Fatalf("candidate = %+v, %v, want no actor and forbidden", got, err)
+			}
+		})
+	}
+	for _, tt := range []struct {
+		name      string
+		caller    svc.Caller
+		accountID string
+	}{
+		{"missing account", user, ""},
+		{"zero account", user, "00000000-0000-0000-0000-000000000000"},
+		{"account alias", user, "A1000000-0000-4000-8000-000000000002"},
+		{"delegated without user", delegated, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.caller.Candidate(svc.CreateInvitation, tt.accountID)
+			if !errors.Is(err, svc.ErrForbidden) || got != (svc.Actor{}) {
+				t.Fatalf("candidate = %+v, %v, want no actor and forbidden", got, err)
+			}
+		})
+	}
+}
+
+func TestInvitationRequiredScopes(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		action svc.Action
+		want   []string
+	}{
+		{"read", svc.GetInvitation, []string{"invitations.get"}},
+		{"create", svc.CreateInvitation, []string{"invitations.get", "invitations.create"}},
+		{"unknown", "invitations.delete", nil},
+		{"zero", "", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.action.RequiredScopes()
+			if !slices.Equal(got, tt.want) || (got == nil) != (tt.want == nil) {
+				t.Errorf("scopes = %#v, want %#v", got, tt.want)
 			}
 		})
 	}

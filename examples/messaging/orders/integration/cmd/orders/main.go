@@ -72,6 +72,9 @@ func run(file string) (err error) {
 		return errors.Join(err, service.Close())
 	}
 	defer func() {
+		if errors.Is(err, web.ErrDrainTimeout) {
+			return
+		}
 		err = errors.Join(err, service.Close())
 		slog.Info("orders shutdown", slog.String("phase", "logger_closing"))
 	}()

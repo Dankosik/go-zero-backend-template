@@ -17,9 +17,10 @@ var verifySQL string
 // and events commands.
 func MigrationOptions() migrate.Options {
 	return migrate.Options{
-		Owner: "payments",
-		Roles: []string{"app", "worker"},
-		Base:  migrate.Input{FS: migrationFiles, VerifySQL: verifySQL},
-		River: jobsmigrate.Apply,
+		Owner:           "payments",
+		Roles:           []string{"app", "worker"},
+		Base:            migrate.Input{FS: migrationFiles, VerifySQL: verifySQL},
+		River:           jobsmigrate.Apply,
+		SchemaVerifySQL: []string{jobsmigrate.VerifyWorkerWithAppEnqueueSQL, migrate.VerifyReceiptSQL},
 	}
 }

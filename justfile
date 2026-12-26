@@ -18,6 +18,12 @@ tools:
 generate *surface:
     go run ./dev/generate generate {{ surface }}
 
+generate-typescript spec output:
+    bash dev/typescript/run.sh "$1" "$2"
+
+check-typescript:
+    bash dev/typescript/run.sh
+
 fmt:
     golangci-lint fmt ./... ./examples/notes/integration/testdata/notes ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe
     taplo fmt
@@ -53,7 +59,7 @@ lint-static: lint-docs
 lint-go:
     golangci-lint config verify
     @diff=$(golangci-lint fmt --diff ./... ./examples/notes/integration/testdata/notes ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe); if [[ -n "$diff" ]]; then printf 'Run just fmt to format\n%s\n' "$diff" >&2; exit 1; fi
-    golangci-lint run --allow-parallel-runners --timeout=6m --build-tags=integration,keycloak ./... ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe
+    golangci-lint run --allow-parallel-runners --timeout=6m --build-tags=integration,keycloak,typescript ./... ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe
 
 lint: lint-static lint-go
 
@@ -63,17 +69,22 @@ boundaries:
 check-migrations:
     #!/usr/bin/env bash
     set -euo pipefail
-    in_tx=()
-    no_tx=()
-    while IFS= read -r f; do
-        if rg -q -- '-- \+goose NO TRANSACTION' "$f"; then
-            no_tx+=("$f")
-        else
-            in_tx+=("$f")
-        fi
-    done < <(rg --files -g '*.sql' examples tests/fixtures internal/platform | rg '(^internal/platform/|/migrations/|/0[0-9]{4}_)' | sort)
-    if (( ${#in_tx[@]} > 0 )); then squawk check --include=require-table-schema "${in_tx[@]}"; fi
-    if (( ${#no_tx[@]} > 0 )); then squawk check --include=require-table-schema --no-assume-in-transaction "${no_tx[@]}"; fi
+    find examples tests/fixtures internal/platform -name '.*' -prune -o -type f -name '*.sql' -print0 | {
+        in_tx=()
+        no_tx=()
+        while IFS= read -r -d '' f; do
+            [[ $f =~ (^internal/platform/|/migrations/|/0[0-9]{4}_) ]] || continue
+            if grep -F -- '-- +goose NO TRANSACTION' "$f" >/dev/null; then
+                no_tx+=("$f")
+            elif [[ $? == 1 ]]; then
+                in_tx+=("$f")
+            else
+                exit 1
+            fi
+        done
+        if (( ${#in_tx[@]} > 0 )); then squawk check --include=require-table-schema "${in_tx[@]}"; fi
+        if (( ${#no_tx[@]} > 0 )); then squawk check --include=require-table-schema --no-assume-in-transaction "${no_tx[@]}"; fi
+    }
 
 check-gen: boundaries check-migrations
     go run ./dev/generate check
@@ -97,7 +108,7 @@ test-keycloak:
     go run ./dev/checknoskip -- go test -race -count=1 -tags=keycloak -timeout=5m ./tests/authentication/keycloak
 
 audit:
-    go tool -modfile=dev/tools/go.mod govulncheck -tags=integration,keycloak ./...
+    go tool -modfile=dev/tools/go.mod govulncheck -tags=integration,keycloak,typescript ./...
     go -C dev/tools list tool | xargs go -C dev/tools tool govulncheck
     osv-scanner scan source -r .
 

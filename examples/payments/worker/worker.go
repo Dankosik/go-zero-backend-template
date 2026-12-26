@@ -6,21 +6,21 @@ import (
 	"context"
 	"errors"
 	"time"
-	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/examples/payments/internal/paymentstate"
 	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
-	nonFinalPaymentSQL = "status NOT IN ('succeeded', 'declined')"
+	nonFinalPaymentSQL  = "status NOT IN ('" + string(paymentstate.StatusSucceeded) + "', '" + string(paymentstate.StatusDeclined) + "')"
+	automaticPaymentSQL = nonFinalPaymentSQL + " AND last_error_code IS DISTINCT FROM '" + paymentstate.ReviewCode + "'"
 
 	EvidenceProviderDirect   = "provider_direct"
 	EvidenceProviderInquiry  = "provider_inquiry"
@@ -30,7 +30,6 @@ const (
 
 	defaultCallTimeout = 5 * time.Second
 	maxCallTimeout     = 7 * time.Second
-	persistTimeout     = 1500 * time.Millisecond
 )
 
 type reasonError string
@@ -61,8 +60,9 @@ type Outcome struct {
 }
 
 // OnSettledTx persists facts and optional outbox events in the supplied transaction.
-// Worker calls it after updating one payment row and before completing the River job.
-// Returning an error rolls back settlement. The hook may run again on retry.
+// Worker calls it only after updating a payment row. The same transaction
+// completes a settlement job when present. River completes reconciliation jobs
+// separately. Returning an error rolls back settlement, and the hook may run again on retry.
 type OnSettledTx func(ctx context.Context, tx pgx.Tx, o Outcome) error
 
 // CheckAccess verifies pool holds worker privileges on app.payments.
@@ -145,10 +145,21 @@ func (w *Worker) ValidateWorker() error {
 	return nil
 }
 
+type paymentIdentity struct {
+	id, tenantID, reservationID, orderID string
+}
+
+type dispatchSnapshot struct {
+	status        paymentstate.Status
+	dispatchCount int64
+}
+
 type paymentRow struct {
-	id, tenantID, reservationID, orderID, currency, token, status string
-	amountMinor                                                   int64
-	expired                                                       bool
+	paymentIdentity
+	dispatchSnapshot
+	currency, token string
+	amountMinor     int64
+	markedForReview bool
 }
 
 // Work executes one settlement attempt using inquiry-before-retry on uncertain/processing rows.
@@ -159,28 +170,25 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 	if !strict.ValidUUID(job.Args.PaymentID) {
 		return river.JobCancel(ErrRejected)
 	}
-	row, found, err := w.loadRow(ctx, job.Args.PaymentID)
+	row, err := w.loadRow(ctx, job.Args.PaymentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return river.JobCancel(ErrRejected)
+	}
 	if err != nil {
 		return err
 	}
-	if !found {
-		return river.JobCancel(ErrRejected)
-	}
-	if row.status == string(StatusSucceeded) || row.status == string(StatusDeclined) {
+	if row.status == paymentstate.StatusSucceeded || row.status == paymentstate.StatusDeclined || row.markedForReview {
 		return nil
 	}
-	callTimeout := cmp.Or(w.CallTimeout, defaultCallTimeout)
 
 	// Inquiry-before-retry: once a charge may have reached the gateway, inquire before retrying Charge.
-	if row.status == "uncertain" || row.status == string(StatusProcessing) {
-		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
-		res, exists, inqErr := w.Gateway.Status(callCtx, row.id)
-		cancel()
-		if inqErr != nil {
+	if row.status == paymentstate.StatusUncertain || row.status == paymentstate.StatusProcessing {
+		res, exists, inqErr := w.inquire(ctx, row.id)
+		if inqErr != nil || (!exists && row.status == paymentstate.StatusProcessing) {
 			return w.recordUnconfirmed(ctx, row.id, job.ID, inquiryAttempt)
 		}
 		if exists {
-			return w.applyResult(ctx, job, row, res, inquiryAttempt)
+			return w.applyResult(ctx, job, row.paymentIdentity, res, inquiryAttempt)
 		}
 		// Confirmed absent at gateway: record inquiry and fall through to pre-send / Charge.
 		if err := w.recordAttempt(ctx, row.id, job.ID, inquiryAttempt, ""); err != nil {
@@ -188,18 +196,22 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 		}
 	}
 
-	if row.expired {
-		return w.settlePreSendDecline(ctx, job, row, "expired_before_dispatch")
-	}
-	if row.token == "" {
-		return w.settlePreSendDecline(ctx, job, row, "payment_token_missing")
-	}
-
 	// Durability barrier: mark uncertain BEFORE Charge so crashes or lost replies trigger Status inquiry on retry.
-	if err := w.markDispatching(ctx, row.id, job.ID); err != nil {
+	decision, err := w.claimDispatch(ctx, row, job.ID)
+	if err != nil {
 		return err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	switch decision {
+	case dispatchExpired:
+		return w.settlePreSendDecline(ctx, job, row, "expired_before_dispatch")
+	case dispatchMissingToken:
+		return w.settlePreSendDecline(ctx, job, row, "payment_token_missing")
+	case dispatchClaimed:
+		// Only the winning claim permits Charge.
+	default:
+		return nil
+	}
+	callCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.CallTimeout, defaultCallTimeout))
 	res, chargeErr := w.Gateway.Charge(callCtx, ChargeRequest{
 		PaymentID:     row.id,
 		ReservationID: row.reservationID,
@@ -211,118 +223,119 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 	if chargeErr != nil {
 		return w.recordUnconfirmed(ctx, row.id, job.ID, dispatchAttempt)
 	}
-	return w.applyResult(ctx, job, row, res, dispatchAttempt)
+	return w.applyResult(ctx, job, row.paymentIdentity, res, dispatchAttempt)
+}
+
+func (w *Worker) inquire(ctx context.Context, paymentID string) (ChargeResult, bool, error) {
+	callCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.CallTimeout, defaultCallTimeout))
+	defer cancel()
+	return w.Gateway.Status(callCtx, paymentID)
 }
 
 func (w *Worker) settlePreSendDecline(ctx context.Context, job *river.Job[payenqueue.Args], row paymentRow, code string) error {
-	return w.settleTx(ctx, job, row, ChargeResult{Status: StatusDeclined, DeclineCode: code}, EvidencePreSendRejected)
+	return w.settleTx(ctx, row.paymentIdentity, ChargeResult{Status: StatusDeclined, DeclineCode: code},
+		EvidencePreSendRejected, settlementWrite{jobToComplete: job, preSendSnapshot: &row.dispatchSnapshot})
 }
 
-func (w *Worker) applyResult(ctx context.Context, job *river.Job[payenqueue.Args], row paymentRow, res ChargeResult, kind attemptKind) error {
-	if !ValidProviderProof(res.ProviderName, res.ProviderChargeID) {
-		return ErrInvalidReply
-	}
-	switch res.Status {
-	case StatusSucceeded, StatusDeclined:
-		if res.Status == StatusDeclined && !strict.CleanBounded(res.DeclineCode, MaxDeclineCodeBytes) {
+func (w *Worker) applyResult(ctx context.Context, job *river.Job[payenqueue.Args], payment paymentIdentity, res ChargeResult, kind attemptKind) error {
+	if res.Status == StatusProcessing {
+		if !ValidProviderProof(res.ProviderName, res.ProviderChargeID) {
 			return ErrInvalidReply
 		}
-		evidence := EvidenceProviderDirect
-		if kind == inquiryAttempt {
-			if err := w.recordAttempt(ctx, row.id, job.ID, kind, ""); err != nil {
-				return err
-			}
-			evidence = EvidenceProviderInquiry
-		}
-		return w.settleTx(ctx, job, row, res, evidence)
-	case StatusProcessing:
-		if err := w.markProcessing(ctx, row.id, job.ID, res, kind); err != nil {
+		if err := w.markProcessing(ctx, payment.id, job.ID, res, kind); err != nil {
 			return err
 		}
 		return ErrProcessing
-	default:
+	}
+	if !validTerminal(res) {
 		return ErrInvalidReply
 	}
-}
-
-func (w *Worker) settleTx(ctx context.Context, job *river.Job[payenqueue.Args], row paymentRow, res ChargeResult, evidence string) error {
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
-	defer cancel()
-	decidedAt := time.Now().UTC()
-	o := Outcome{
-		EventID:          uuid.NewV7().String(),
-		TenantID:         row.tenantID,
-		PaymentID:        row.id,
-		ReservationID:    row.reservationID,
-		OrderID:          row.orderID,
-		Status:           res.Status,
-		ProviderName:     res.ProviderName,
-		ProviderChargeID: res.ProviderChargeID,
-		DeclineCode:      res.DeclineCode,
-		EvidenceSource:   evidence,
-		DecidedAt:        decidedAt,
-	}
-	return postgres.Transact(persistCtx, w.Pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(persistCtx, `UPDATE app.payments
-			SET status = @status, payment_token = NULL, provider_name = @provider_name,
-				provider_charge_id = @provider_charge_id, decline_code = @decline_code,
-				evidence_source = @evidence_source, outcome_event_id = @outcome_event_id,
-				last_error_code = NULL, river_job_id = @river_job_id, finalized_at = @finalized_at
-			WHERE payment_id = @payment_id AND `+nonFinalPaymentSQL, pgx.StrictNamedArgs{
-			"status":             string(o.Status),
-			"provider_name":      nullableText(o.ProviderName),
-			"provider_charge_id": nullableText(o.ProviderChargeID),
-			"decline_code":       nullableText(o.DeclineCode),
-			"evidence_source":    o.EvidenceSource,
-			"outcome_event_id":   o.EventID,
-			"river_job_id":       job.ID,
-			"finalized_at":       o.DecidedAt,
-			"payment_id":         o.PaymentID,
-		})
-		if err != nil {
+	evidence := EvidenceProviderDirect
+	if kind == inquiryAttempt {
+		if err := w.recordAttempt(ctx, payment.id, job.ID, kind, ""); err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 1 {
-			if err := w.OnSettledTx(persistCtx, tx, o); err != nil {
-				return err
-			}
-		}
-		_, err = river.JobCompleteTx[*riverpgxv5.Driver](persistCtx, tx, job)
-		return err
-	})
+		evidence = EvidenceProviderInquiry
+	}
+	return w.settleTx(ctx, payment, res, evidence, settlementWrite{jobToComplete: job})
 }
 
-func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, bool, error) {
+func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, error) {
 	r := paymentRow{id: id}
+	var dbStatus string
 	err := w.Pool.QueryRow(ctx, `SELECT tenant_id::text, reservation_id::text, order_id::text,
-		amount_minor, currency, COALESCE(payment_token, ''), status, (now() > pay_by)
+		amount_minor, currency, COALESCE(payment_token, ''), status,
+		dispatch_count, last_error_code IS NOT DISTINCT FROM '`+paymentstate.ReviewCode+`'
 		FROM app.payments WHERE payment_id = $1`, id).Scan(
 		&r.tenantID, &r.reservationID, &r.orderID, &r.amountMinor,
-		&r.currency, &r.token, &r.status, &r.expired,
+		&r.currency, &r.token, &dbStatus, &r.dispatchCount, &r.markedForReview,
 	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return paymentRow{}, false, nil
+	if err != nil {
+		return paymentRow{}, err
 	}
-	return r, err == nil, err
+	r.status = paymentstate.Status(dbStatus)
+	return r, nil
 }
 
-func (w *Worker) markDispatching(ctx context.Context, id string, jobID int64) error {
-	return postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE app.payments
-			SET status = 'uncertain', dispatch_count = dispatch_count + 1,
-				uncertain_since = COALESCE(uncertain_since, now()), river_job_id = $2
-			WHERE payment_id = $1 AND `+nonFinalPaymentSQL, id, jobID)
+type dispatchDecision uint8
+
+const (
+	dispatchSkipped dispatchDecision = iota
+	dispatchExpired
+	dispatchMissingToken
+	dispatchClaimed
+)
+
+func (w *Worker) claimDispatch(ctx context.Context, row paymentRow, jobID int64) (dispatchDecision, error) {
+	decision := dispatchSkipped
+	err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
+		var err error
+		decision, err = claimDispatchTx(ctx, tx, row, jobID)
 		return err
 	})
+	return decision, err
+}
+
+func claimDispatchTx(ctx context.Context, tx pgx.Tx, row paymentRow, jobID int64) (dispatchDecision, error) {
+	// Acquire the row before consulting the wall clock. Both provider inquiry
+	// and lock waits can cross pay_by. A stale claim cannot decline or charge.
+	tag, err := tx.Exec(ctx, `SELECT FROM app.payments
+			WHERE payment_id = $1 AND status = $2 AND dispatch_count = $3 AND `+automaticPaymentSQL+`
+			FOR UPDATE`, row.id, string(row.status), row.dispatchCount)
+	if err != nil || tag.RowsAffected() == 0 {
+		return dispatchSkipped, err
+	}
+	if row.token == "" {
+		var expired bool
+		err := tx.QueryRow(ctx, "SELECT pay_by <= clock_timestamp() FROM app.payments WHERE payment_id = $1", row.id).Scan(&expired)
+		if err != nil {
+			return dispatchSkipped, err
+		}
+		if expired {
+			return dispatchExpired, nil
+		}
+		return dispatchMissingToken, nil
+	}
+	tag, err = tx.Exec(ctx, `UPDATE app.payments
+			SET status = '`+string(paymentstate.StatusUncertain)+`', dispatch_count = dispatch_count + 1,
+				uncertain_since = COALESCE(uncertain_since, clock_timestamp()), river_job_id = $2
+			WHERE payment_id = $1 AND pay_by > clock_timestamp()`, row.id, jobID)
+	if err != nil {
+		return dispatchSkipped, err
+	}
+	if tag.RowsAffected() == 1 {
+		return dispatchClaimed, nil
+	}
+	return dispatchExpired, nil
 }
 
 func (w *Worker) markProcessing(ctx context.Context, id string, jobID int64, res ChargeResult, kind attemptKind) error {
 	return postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE app.payments
-			SET status = 'processing', inquiry_count = inquiry_count + $5,
+			SET status = '`+string(paymentstate.StatusProcessing)+`', inquiry_count = inquiry_count + $5,
 				provider_name = $2, provider_charge_id = $3,
 				last_error_code = $6, river_job_id = $4
-			WHERE payment_id = $1 AND `+nonFinalPaymentSQL,
+			WHERE payment_id = $1 AND `+automaticPaymentSQL,
 			id, res.ProviderName, res.ProviderChargeID, jobID, kind.inquiryIncrement(), string(ErrProcessing))
 		return err
 	})
@@ -355,7 +368,7 @@ func (w *Worker) recordAttempt(ctx context.Context, id string, jobID int64, kind
 		_, err := tx.Exec(ctx, `UPDATE app.payments
 			SET inquiry_count = inquiry_count + $3,
 				last_error_code = COALESCE(NULLIF($4, ''), last_error_code), river_job_id = $2
-			WHERE payment_id = $1 AND `+nonFinalPaymentSQL,
+			WHERE payment_id = $1 AND `+automaticPaymentSQL,
 			id, jobID, kind.inquiryIncrement(), string(reason))
 		return err
 	})

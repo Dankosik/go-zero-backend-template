@@ -17,6 +17,7 @@ func TestCancelOperationOutcome(t *testing.T) {
 		want string
 	}{
 		{"unknown", repository.ErrUnknown, string(idempotency.OutcomeUnknown)},
+		{"unknown_before_mismatch", errors.Join(repository.ErrUnknown, idempotency.ErrMismatch), string(idempotency.OutcomeUnknown)},
 		{"commit_unknown_with_deadline", errors.Join(repository.ErrUnknown, postgres.ErrCommitUnknown, context.DeadlineExceeded), string(idempotency.OutcomeUnknown)},
 		{"unresolved", idempotency.ErrUnresolved, string(idempotency.OutcomeUnknown)},
 		{"mismatch", idempotency.ErrMismatch, string(idempotency.OutcomeMismatch)},

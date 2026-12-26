@@ -13,6 +13,7 @@ import (
 	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
@@ -77,14 +78,13 @@ func (h *Handler) authorize(ctx context.Context, action svc.Action) (svc.Actor, 
 		return svc.Actor{}, status.Error(codes.Internal, "internal")
 	}
 	caller := svc.Caller{
-		Kind:        svc.Delegated,
-		TeamID:      h.teamID,
-		CreateScope: d.Access.HasScope(string(svc.CreateInvitation)),
-		ReadScope:   d.Access.HasScope(string(svc.GetInvitation)),
-		Peer:        d.Peer,
-		PeerAction:  action,
+		Kind:       svc.Delegated,
+		TeamID:     h.teamID,
+		Access:     d.Access,
+		Peer:       d.Peer,
+		PeerAction: action,
 	}
-	actor, err := h.inv.AuthorizeCaller(ctx, d.Access, caller, action)
+	actor, err := h.inv.AuthorizeCaller(ctx, caller, action)
 	if err != nil {
 		return svc.Actor{}, rpcError(ctx, err)
 	}
@@ -101,10 +101,7 @@ func (h *Handler) CreateInvitation(ctx context.Context, req *invitationsv1.Creat
 	if !strict.ValidUUID(key) || !strict.ValidBareEmail(email) {
 		return nil, status.Error(codes.InvalidArgument, "invalid_request")
 	}
-	opRef := idempotency.Scope{
-		TenantID: actor.TenantID, PrincipalID: actor.PrincipalID,
-		Operation: string(svc.CreateInvitation), Key: key,
-	}.Ref()
+	opRef := actor.CreateInvitationScope(key).Ref()
 	ctx = correlation.WithOperationRef(ctx, opRef)
 	if !svc.CanInviteEmail(email) {
 		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(idempotency.OutcomeDenied)))
@@ -141,7 +138,7 @@ func (h *Handler) GetInvitation(ctx context.Context, req *invitationsv1.GetInvit
 func rpcError(ctx context.Context, err error) error {
 	aborted := errors.Is(err, postgres.ErrCommitAborted)
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+	case command.IsOutcomeUnknown(err):
 		return status.Error(codes.Internal, "outcome_unknown")
 	case errors.Is(err, idempotency.ErrMismatch):
 		return status.Error(codes.FailedPrecondition, "idempotency_payload_mismatch")
@@ -150,16 +147,20 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, svc.ErrNotFound):
 		return status.Error(codes.NotFound, "not_found")
 	case errors.Is(err, context.Canceled) && (ctx.Err() != nil || !aborted):
+		if ctx.Err() == nil {
+			peer.MarkUncommitted(ctx)
+		}
 		return status.Error(codes.Canceled, "canceled")
-	case errors.Is(err, svc.ErrDependencyTimeout), aborted && errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, svc.ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
 		svc.RecordSourceError(ctx, err)
 		peer.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
-	case errors.Is(err, svc.ErrDependencyUnavailable), aborted:
+	case errors.Is(err, svc.ErrDependencyUnavailable), errors.Is(err, postgres.ErrTarget), aborted:
 		svc.RecordSourceError(ctx, err)
 		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	default:
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Internal, "internal")
 	}
 }

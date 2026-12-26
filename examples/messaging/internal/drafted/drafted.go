@@ -13,24 +13,21 @@ import (
 const (
 	Destination = "ORDERS"
 	Subject     = "orders.drafted.v1"
+	Schema      = "urn:example:orders:drafted:v1"
 )
 
 var binding = event.Binding{
 	Subject: Subject,
 	Source:  "urn:example:orders",
 	Type:    "example.orders.drafted.v1",
-	Schema:  "urn:example:orders:drafted:v1",
+	Schema:  Schema,
 }
 
 func Encode(id string, at time.Time, payload *v1.OrderDrafted) (event.Message, error) {
 	if err := Validate(payload); err != nil {
 		return event.Message{}, err
 	}
-	data, err := proto.Marshal(payload)
-	if err != nil {
-		return event.Message{}, event.ErrInvalid
-	}
-	return binding.Encode(id, payload.GetDraftId(), 1, at, data)
+	return binding.EncodeProto(id, payload.GetDraftId(), 1, at, payload)
 }
 
 func Decode(m event.Message) (event.Identity, *v1.OrderDrafted, error) {
@@ -63,10 +60,18 @@ func DecodePublication(pub BoundPublication) (*v1.OrderDrafted, error) {
 func decodePayload(id event.Identity, data []byte) (*v1.OrderDrafted, error) {
 	payload := new(v1.OrderDrafted)
 	if id.Revision != 1 || id.CausationID != "" || proto.Unmarshal(data, payload) != nil ||
-		id.Entity != payload.GetDraftId() || Validate(payload) != nil {
+		ValidateSnapshot(id.Entity, payload) != nil {
 		return nil, event.ErrInvalid
 	}
 	return payload, nil
+}
+
+// ValidateSnapshot validates the draft snapshot and its event entity.
+func ValidateSnapshot(entity string, p *v1.OrderDrafted) error {
+	if entity != p.GetDraftId() {
+		return event.ErrInvalid
+	}
+	return Validate(p)
 }
 
 func Validate(p *v1.OrderDrafted) error {

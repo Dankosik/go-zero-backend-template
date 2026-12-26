@@ -121,7 +121,7 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 			_, _ = db.Exec(cleanCtx, "ALTER TABLE app.river_job DROP CONSTRAINT IF EXISTS block_publication")
 		})
 	})
-	request(ctx, other, key, draftBody).expect(t, 503, "unavailable")
+	request(ctx, other, key, draftBody).expect(t, 500, "internal")
 	assertSQL(t, db, `SELECT NOT EXISTS(TABLE app.order_draft) AND NOT EXISTS(TABLE app.draft_request) AND NOT EXISTS(TABLE app.river_job)`)
 	dropConstraintOnce.Do(func() {
 		execSQL(t, db, "ALTER TABLE app.river_job DROP CONSTRAINT block_publication")

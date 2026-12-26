@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/events/jobregistry"
 	"example.com/backend/examples/payments/events/outcome"
+	"example.com/backend/examples/payments/internal/api"
 	"example.com/backend/examples/payments/internal/app"
 	"example.com/backend/examples/payments/internal/svc"
 	payworker "example.com/backend/examples/payments/worker"
@@ -103,6 +105,26 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	baseURL := "http://" + addr
 	waitReady(t, baseURL)
 
+	t.Run("rollback_removes_payment_and_job", func(t *testing.T) {
+		ctx := t.Context()
+		tx, err := appPool.Begin(ctx)
+		check(t, err)
+		defer func() { _ = postgres.Rollback(ctx, tx) }()
+		id, err := payenqueue.StartTx(ctx, tx, service.Inserter, payenqueue.Spec{
+			TenantID: actor.TenantID, PrincipalID: actor.PrincipalID,
+			ReservationID: uuid.NewV7().String(), OrderID: uuid.NewV7().String(),
+			AmountMinor: 2500, Currency: "USD", PayBy: time.Now().Add(time.Hour),
+		})
+		check(t, err)
+		check(t, tx.Rollback(ctx))
+		var absent bool
+		check(t, admin.QueryRow(ctx, `SELECT NOT EXISTS (SELECT FROM app.payments WHERE payment_id=$1)
+			AND NOT EXISTS (SELECT FROM app.river_job WHERE args->>'payment_id'=$1::uuid::text)`, id).Scan(&absent))
+		if !absent {
+			t.Fatal("rolled-back payment or job persisted")
+		}
+	})
+
 	// 1. API idempotency replay, payload mismatch, and duplicate reservation conflict.
 	resID := uuid.NewV7().String()
 	orderID := uuid.NewV7().String()
@@ -114,17 +136,75 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		"currency":       "USD",
 		"payment_token":  "tok_lost_reply_succeeded",
 	}
-	st, body, _ := postPayment(t, baseURL, idemKey, payload)
+	_, err = admin.Exec(ctx, "ALTER TABLE app.payments ADD CONSTRAINT private_failure CHECK (false) NOT VALID")
+	check(t, err)
+	failed, problemBody, location := postPayment(t, baseURL, idemKey, payload)
+	var problem struct {
+		Code string `json:"code"`
+	}
+	check(t, json.Unmarshal(problemBody, &problem))
+	if failed != http.StatusInternalServerError || problem.Code != "internal" || location != "" || bytes.Contains(problemBody, []byte("private_failure")) {
+		t.Fatalf("unexpected payment failure HTTP %d %s location %q", failed, problemBody, location)
+	}
+	_, err = admin.Exec(ctx, "ALTER TABLE app.payments DROP CONSTRAINT private_failure")
+	check(t, err)
+	// Deliver the first request, then drop the connection before sending any bytes.
+	lost := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		srv.ServeHTTP(httptest.NewRecorder(), r)
+		panic(http.ErrAbortHandler)
+	}))
+	defer lost.Close()
+	raw, err := json.Marshal(payload)
+	check(t, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, lost.URL+"/v1/payments", bytes.NewReader(raw))
+	check(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", `"`+idemKey+`"`)
+	if resp, err := lost.Client().Do(req); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected a lost acceptance")
+	}
+	var originalID string
+	check(t, admin.QueryRow(ctx, "SELECT payment_id::text FROM app.payments WHERE reservation_id=$1", resID).Scan(&originalID))
+	st, body, location := postPayment(t, baseURL, idemKey, payload)
 	if st != http.StatusAccepted {
 		t.Fatalf("POST /v1/payments = %d %s, want 202", st, body)
 	}
-	var accepted svc.AcceptedPayment
-	check(t, json.Unmarshal(body, &accepted))
-
-	stReplay, bodyReplay, _ := postPayment(t, baseURL, idemKey, payload)
-	if stReplay != http.StatusAccepted || !bytes.Equal(bodyReplay, body) {
-		t.Fatalf("idempotent replay = %d %s, want 202 %s", stReplay, bodyReplay, body)
+	var accepted api.AcceptedPayment
+	check(t, json.Unmarshal(body, &accepted, json.RejectUnknownMembers(true)))
+	if accepted.PaymentID != originalID || !accepted.Status.Valid() || accepted.Status != "pending" || location != "/v1/payments/"+originalID ||
+		accepted.ReservationID != resID || accepted.OrderID == nil || *accepted.OrderID != orderID {
+		t.Fatalf("recovered acceptance = %+v Location=%q", accepted, location)
 	}
+	assertPayment(t, baseURL+location, "pending", "1")
+	reader := pgtest.DiagnosticReader(t, admin, "payments_saga.sql")
+	var jobID int64
+	var state string
+	check(t, admin.QueryRow(ctx, `SELECT id, state::text FROM app.river_job
+		WHERE queue='payments' AND kind='payment_settle_v1' AND args->>'payment_id'=$1`,
+		accepted.PaymentID).Scan(&jobID, &state))
+	t.Run("queued_before_worker_startup", func(t *testing.T) {
+		ctx := t.Context()
+		_, err := admin.Exec(ctx, `INSERT INTO app.river_job (kind,queue,args,max_attempts,metadata) VALUES
+			('payment_settle_v1','other',jsonb_build_object('payment_id',$1::text),1,'{"decoy":true}'),
+			('other','payments',jsonb_build_object('payment_id',$1::text),1,'{"decoy":true}'),
+			('payment_settle_v1','payments',jsonb_build_object('payment_id',$2::text,'order_id',$1::text),1,'{"decoy":true}')`,
+			accepted.PaymentID, orderID)
+		check(t, err)
+		var visible bool
+		check(t, reader.QueryRow(ctx, `SELECT count(*)=1 AND bool_and(status='pending' AND payment_job_id=$2
+			AND payment_job_state=$3 AND payment_job_attempt=0
+			AND strpos(to_jsonb(p)::text, $4)=0
+			AND NOT (to_jsonb(p) ?| ARRAY['payment_token','args','metadata','errors'])) IS TRUE
+			FROM diagnostics.payments_saga p WHERE payment_id=$1`,
+			accepted.PaymentID, jobID, state, payload["payment_token"]).Scan(&visible))
+		_, err = admin.Exec(ctx, `DELETE FROM app.river_job WHERE metadata @> '{"decoy":true}'`)
+		check(t, err)
+		if !visible {
+			t.Fatal("expected redacted pending payment with its queued job before worker startup")
+		}
+	})
+
 	mismatch := map[string]any{
 		"reservation_id": resID,
 		"order_id":       orderID,
@@ -191,8 +271,11 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 		return jobs.Run(runCtx, workerPool, r)
 	})
 
-	awaitSQLOrDone(t, ctx, admin, done, runErr, 20*time.Second, 25*time.Millisecond,
-		`SELECT status='uncertain' AND dispatch_count=1 AND uncertain_since IS NOT NULL FROM app.payments WHERE payment_id=$1`, accepted.PaymentID)
+	awaitSQLOrDone(t, ctx, reader, done, runErr, 20*time.Second, 25*time.Millisecond,
+		`SELECT status='uncertain' AND dispatch_count=1 AND uncertain_since IS NOT NULL
+			AND payment_job_id=$2 AND payment_job_attempt=1 AND payment_job_state IN ('retryable','available')
+		 FROM diagnostics.payments_saga WHERE payment_id=$1`, accepted.PaymentID, jobID)
+	assertPayment(t, baseURL+location, "processing", "1")
 	_, err = admin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE queue='payments' AND args->>'payment_id'=$1`, accepted.PaymentID)
 	check(t, err)
 
@@ -202,7 +285,15 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 			AND EXISTS (SELECT 1 FROM app.payment_facts f WHERE f.payment_id=app.payments.payment_id AND f.outcome='succeeded')
 			AND EXISTS (SELECT 1 FROM app.river_job j WHERE j.queue='publish' AND j.kind='publish_event_v1' AND j.args->>'event_id'=app.payments.outcome_event_id::text)
 		 FROM app.payments WHERE payment_id=$1`, accepted.PaymentID)
+	awaitSQLOrDone(t, ctx, reader, done, runErr, 20*time.Second, 25*time.Millisecond,
+		`SELECT status='succeeded' AND payment_job_id=$2 AND payment_job_attempt=2 AND payment_job_state='completed'
+		 FROM diagnostics.payments_saga WHERE payment_id=$1`, accepted.PaymentID, jobID)
 	charges, statuses := gw.counts(accepted.PaymentID)
+	stReplay, bodyReplay, replayLocation := postPayment(t, baseURL, idemKey, payload)
+	if stReplay != http.StatusAccepted || !bytes.Equal(bodyReplay, body) || location != replayLocation {
+		t.Fatalf("late replay = %d %s Location=%q", stReplay, bodyReplay, replayLocation)
+	}
+	assertPayment(t, baseURL+replayLocation, "succeeded", "")
 	if charges != 1 || statuses != 1 {
 		t.Fatalf("lost-reply payment called Charge=%d Status=%d, want 1/1 (no double charge)", charges, statuses)
 	}
@@ -276,7 +367,75 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	}
 
 	check(t, stopWorker())
+	t.Run("dispatch_deadline", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			value any
+			want  time.Duration
+		}{
+			{"omitted", nil, 15 * time.Minute},
+			{"null", nil, 15 * time.Minute},
+			{"zero", 0, 15 * time.Minute},
+			{"explicit", 120, 2 * time.Minute},
+		} {
+			reservation := uuid.NewV7().String()
+			request := map[string]any{
+				"reservation_id": reservation, "order_id": uuid.NewV7().String(),
+				"amount_minor": 2500, "currency": "USD", "payment_token": "tok_deadline",
+			}
+			if tc.name != "omitted" {
+				request["pay_by_seconds"] = tc.value
+			}
+			before := time.Now().Truncate(time.Microsecond)
+			status, _, _ := postPayment(t, baseURL, uuid.NewV7().String(), request)
+			after := time.Now()
+			if status != http.StatusAccepted {
+				t.Fatalf("%s dispatch deadline returned %d", tc.name, status)
+			}
+			var deadline time.Time
+			check(t, admin.QueryRow(t.Context(), "SELECT pay_by FROM app.payments WHERE reservation_id=$1", reservation).Scan(&deadline))
+			if deadline.Before(before.Add(tc.want)) || deadline.After(after.Add(tc.want)) {
+				t.Fatalf("%s dispatch deadline %v outside [%v, %v]", tc.name, deadline, before.Add(tc.want), after.Add(tc.want))
+			}
+		}
+	})
+	for _, owner := range []svc.Actor{
+		{TenantID: actor.TenantID, PrincipalID: uuid.New().String()},
+		{TenantID: uuid.New().String(), PrincipalID: actor.PrincipalID},
+	} {
+		_, err = admin.Exec(ctx, "UPDATE app.payments SET tenant_id=$2, principal_id=$3 WHERE payment_id=$1",
+			originalID, owner.TenantID, owner.PrincipalID)
+		check(t, err)
+		if status, _ := getPayment(t, baseURL, originalID); status != http.StatusNotFound {
+			t.Fatalf("read after ownership change = %d, want 404", status)
+		}
+		status, raw, loc := postPayment(t, baseURL, idemKey, mismatch)
+		var denied api.Problem
+		check(t, json.Unmarshal(raw, &denied, json.RejectUnknownMembers(true)))
+		if status != http.StatusForbidden || denied.Code != "forbidden" || loc != "" || bytes.Contains(raw, []byte(originalID)) {
+			t.Fatalf("unauthorized replay exposed result or mismatch: %d %s", status, raw)
+		}
+	}
+	_, err = admin.Exec(ctx, "UPDATE app.payments SET tenant_id=$2, principal_id=$3 WHERE payment_id=$1",
+		originalID, actor.TenantID, actor.PrincipalID)
+	check(t, err)
 	check(t, stopAPI())
+
+	t.Run("pruned_job_is_not_replaced_by_reenqueue", func(t *testing.T) {
+		ctx := t.Context()
+		_, err := admin.Exec(ctx, `WITH pruned AS (
+			DELETE FROM app.river_job WHERE id=$1 RETURNING kind, queue, args, max_attempts
+		) INSERT INTO app.river_job (kind, queue, args, max_attempts)
+			SELECT kind, queue, args, max_attempts FROM pruned`, jobID)
+		check(t, err)
+		var missing bool
+		check(t, reader.QueryRow(ctx, `SELECT status='succeeded' AND fact_outcome='succeeded'
+			AND payment_job_id IS NULL AND payment_job_state IS NULL AND payment_job_attempt IS NULL
+			FROM diagnostics.payments_saga WHERE payment_id=$1`, accepted.PaymentID).Scan(&missing))
+		if !missing {
+			t.Fatal("pruning must preserve the outcome without attributing another job to it")
+		}
+	})
 }
 
 func check(t testing.TB, err error) {
@@ -424,7 +583,33 @@ func postPayment(t testing.TB, baseURL, idemKey string, payload map[string]any) 
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(resp.Body)
 	check(t, err)
+	if resp.StatusCode == http.StatusAccepted && resp.Header.Get("Retry-After") != "1" {
+		t.Fatal("missing initial poll delay")
+	}
 	return resp.StatusCode, body, resp.Header.Get("Location")
+}
+
+func assertPayment(t testing.TB, url, status, delay string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
+	check(t, err)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	check(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	var view api.Payment
+	body, err := io.ReadAll(resp.Body)
+	check(t, err)
+	if bytes.Contains(body, []byte("private_provider_canary")) || bytes.Contains(body, []byte("payment_review")) {
+		t.Fatal("payment exposed private settlement details")
+	}
+	check(t, json.Unmarshal(body, &view, json.RejectUnknownMembers(true)))
+	final := status == "succeeded" || status == "declined"
+	if resp.StatusCode != http.StatusOK || !view.Status.Valid() || string(view.Status) != status || resp.Header.Get("Retry-After") != delay ||
+		view.PaymentID == "" || req.URL.Path != "/v1/payments/"+view.PaymentID ||
+		view.CreatedAt.IsZero() || view.AmountMinor <= 0 || view.OrderID == "" || view.ReservationID == "" || view.Currency == "" ||
+		(view.FinalizedAt != nil) != final || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("payment = %d %+v headers=%v, want %s delay=%q", resp.StatusCode, view, resp.Header, status, delay)
+	}
 }
 
 func getPayment(t testing.TB, baseURL, paymentID string) (int, svc.PaymentView) {

@@ -7,7 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
-	"reflect"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -65,95 +65,6 @@ const (
 	drainTimeout                     = 3 * time.Second
 )
 
-// Registry collects River workers, queues, and maintenance-only job kinds before Run.
-type Registry struct {
-	add      []func(*river.Workers) error
-	queues   map[string]river.QueueConfig
-	kinds    []string
-	checks   []func() error
-	invalid  bool
-	softStop time.Duration
-	drain    time.Duration
-}
-
-// NewRegistry returns an empty job Registry.
-func NewRegistry() *Registry {
-	return &Registry{queues: make(map[string]river.QueueConfig)}
-}
-
-// SetStopBudget overrides the default soft-stop and drain timeouts for Run.
-func (r *Registry) SetStopBudget(softStop, drain time.Duration) {
-	if r == nil {
-		return
-	}
-	r.softStop = softStop
-	r.drain = drain
-}
-
-// Register adds w for job kind T to the shared worker set and configures
-// polling of queue with a concurrency limit of maxWorkers for that queue.
-func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, w river.Worker[T]) {
-	if r == nil {
-		return
-	}
-	if r.queues == nil {
-		r.queues = make(map[string]river.QueueConfig)
-	}
-	if old, ok := r.queues[queue]; ok && old.MaxWorkers != maxWorkers {
-		r.invalid = true
-		return
-	}
-	registerKind(r, w)
-	if isNilValue(w) {
-		r.invalid = true
-	} else if v, ok := w.(interface{ ValidateWorker() error }); ok {
-		r.checks = append(r.checks, v.ValidateWorker)
-	}
-	r.queues[queue] = river.QueueConfig{MaxWorkers: maxWorkers}
-}
-
-// RegisterMaintenance adds a stub for job kind T to the shared worker set for
-// startup recognition and leader maintenance. The stub returns ErrRegistry if
-// invoked, and this registration adds no queue to poll.
-func RegisterMaintenance[T river.JobArgs](r *Registry) {
-	if r == nil {
-		return
-	}
-	registerKind(r, river.WorkFunc(func(context.Context, *river.Job[T]) error {
-		return ErrRegistry
-	}))
-}
-
-func registerKind[T river.JobArgs](r *Registry, w river.Worker[T]) {
-	var args T
-	r.kinds = append(r.kinds, args.Kind())
-	if aliases, ok := any(args).(river.JobArgsWithKindAliases); ok {
-		r.kinds = append(r.kinds, aliases.KindAliases()...)
-	}
-	if _, ok := any(args).(river.JobArgsWithHooks); ok {
-		r.invalid = true
-	}
-	if _, ok := any(args).(river.JobArgsWithPlugins); ok {
-		r.invalid = true
-	}
-	r.add = append(r.add, func(workers *river.Workers) error {
-		return river.AddWorkerSafely(workers, w)
-	})
-}
-
-func isNilValue(val any) bool {
-	if val == nil {
-		return true
-	}
-	v := reflect.ValueOf(val)
-	switch v.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return v.IsNil()
-	default:
-		return false
-	}
-}
-
 // CheckWorkerAccess verifies that pool holds all privileges required by a River worker.
 func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	var allowed bool
@@ -179,8 +90,8 @@ func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// Run validates r, verifies no retained job kinds are unregistered, starts a River
-// client on pool, and waits for cancellation and bounded drain.
+// Run validates r, checks retained kinds and periodic insert privileges, starts
+// a River client on pool, and waits for cancellation and bounded drain.
 func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -199,17 +110,8 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if err != nil {
 		return err
 	}
-	var unknown bool
-	if err := pool.QueryRow(ctx, `SELECT EXISTS (
-		SELECT FROM app.river_job WHERE kind <> ALL($1::text[])
-	)`, r.kinds).Scan(&unknown); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return errStartup
-	}
-	if unknown {
-		return ErrUnknownKind
+	if err := r.checkDatabase(ctx, pool); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -238,6 +140,26 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	case <-timer.C:
 		return ErrDrainTimeout
 	}
+}
+
+func (r *Registry) checkDatabase(ctx context.Context, pool *pgxpool.Pool) error {
+	var unknown, allowed bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT FROM app.river_job WHERE kind <> ALL($1::text[])
+	), NOT $2::boolean OR (`+enqueue.InsertAccess+`)`,
+		slices.Collect(maps.Keys(r.queueByKind)), len(r.periodic) > 0).Scan(&unknown, &allowed); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return errStartup
+	}
+	if unknown {
+		return ErrUnknownKind
+	}
+	if !allowed {
+		return ErrAccess
+	}
+	return nil
 }
 
 func (r *Registry) newClient(pool *pgxpool.Pool, softStop time.Duration) (*river.Client[pgx.Tx], error) {
@@ -269,6 +191,9 @@ func (r *Registry) newClient(pool *pgxpool.Pool, softStop time.Duration) (*river
 		Plugins:                     []rivertype.Plugin{enqueue.TracePlugin(), attemptMiddleware()},
 	})
 	if err != nil {
+		return nil, ErrRegistry
+	}
+	if _, err := client.PeriodicJobs().AddManySafely(r.periodic); err != nil {
 		return nil, ErrRegistry
 	}
 	return client, nil

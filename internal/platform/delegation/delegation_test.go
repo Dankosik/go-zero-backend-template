@@ -535,6 +535,8 @@ func TestWriteRPCProblems(t *testing.T) {
 		{"deadline_uncommitted", liveCreds, uncommitted, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), 504, "timeout"},
 		{"deadline_unknown", liveCreds, nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), 500, "outcome_unknown"},
 		{"canceled_live", liveCreds, nil, status.Error(codes.Canceled, "Canceled"), 500, "outcome_unknown"},
+		{"canceled_uncommitted", liveCreds, uncommitted, status.Error(codes.Canceled, "Canceled"), 500, "internal"},
+		{"internal_uncommitted", liveCreds, uncommitted, status.Error(codes.Internal, "Internal"), 500, "internal"},
 		{"internal", liveCreds, nil, status.Error(codes.Internal, "Internal"), 500, "outcome_unknown"},
 	} {
 		t.Run("write/"+tc.name, func(t *testing.T) {

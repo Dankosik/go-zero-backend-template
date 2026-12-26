@@ -215,7 +215,7 @@ func TestBookingAdoption(t *testing.T) {
 		ALTER ROLE booking_worker IN DATABASE booking SET search_path = app, pg_temp;`, workerPass))
 	check(t, err)
 
-	runAdoptedMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=1")
+	runAdoptedMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=2")
 	runAdoptedMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=0")
 
 	_, err = admin.Exec(jobsCtx, `INSERT INTO app.booking_contacts (customer_id, email)
@@ -381,7 +381,7 @@ func copyBookingBase(t *testing.T, root, dir string) {
 	for _, file := range []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql"} {
 		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
 	}
-	for _, pkg := range []string{"endpoint", "idempotency", "regfile", "runtime", "secretfile", "strictyaml", "tlsroots", "postgres", "telemetry", "web", "identity/bearer"} {
+	for _, pkg := range []string{"endpoint", "idempotency", "regfile", "runtime", "secretfile", "tlsroots", "pgapi", "postgres", "telemetry", "web", "identity/bearer"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	dst := filepath.Join(dir, bookingProductApp)

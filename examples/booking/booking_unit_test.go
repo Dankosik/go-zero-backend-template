@@ -25,7 +25,16 @@ import (
 	"example.com/backend/internal/platform/web"
 )
 
+func callerContext(t *testing.T, scope string) context.Context {
+	t.Helper()
+	issuer := bearertest.NewIssuer(t)
+	claims := issuer.Claims("at+jwt")
+	claims["scope"] = scope
+	return bearertest.AuthenticatedContext(t, issuer.Trust(t), identity.Profile{ClientID: "web", Audience: "api"}, scope, issuer.Sign(t, claims))
+}
+
 func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
+	reader := callerContext(t, "booking.read")
 	mountCount := func(s *svc.ServiceContext) *http.ServeMux {
 		mux := http.NewServeMux()
 		handler.Mount(mux, s)
@@ -39,13 +48,14 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 	}{
 		{"unauthorized", identity.ErrInvalid, http.StatusUnauthorized, "unauthorized"},
 		{"forbidden", pgx.ErrNoRows, http.StatusForbidden, "forbidden"},
+		{"unclassified", errors.New("db down"), http.StatusInternalServerError, "internal"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := mountCount(&svc.ServiceContext{
 				Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil(), tc.err },
 			})
 			w := httptest.NewRecorder()
-			mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/count", http.NoBody))
+			mux.ServeHTTP(w, httptest.NewRequestWithContext(reader, http.MethodGet, "/v1/reservations/count", http.NoBody))
 			var problem struct {
 				Status int    `json:"status"`
 				Code   string `json:"code"`
@@ -58,7 +68,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 		})
 	}
 	t.Run("canceled", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
+		ctx, cancel := context.WithCancel(reader)
 		cancel()
 		mux := mountCount(&svc.ServiceContext{
 			Customer: func(ctx context.Context) (uuid.UUID, error) { return uuid.Nil(), ctx.Err() },
@@ -70,7 +80,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 		}
 	})
 	t.Run("canceled-driver-error", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
+		ctx, cancel := context.WithCancel(reader)
 		cancel()
 		mux := mountCount(&svc.ServiceContext{
 			Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil(), pgconn.ErrConnClosed },
@@ -87,7 +97,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer pool.Close()
-		ctx, cancel := context.WithCancel(t.Context())
+		ctx, cancel := context.WithCancel(reader)
 		defer cancel()
 		mux := mountCount(&svc.ServiceContext{
 			Pool: pool,
@@ -105,7 +115,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 	t.Run("customer-unavailable", func(t *testing.T) {
 		mux := http.NewServeMux()
 		handler.Mount(mux, &svc.ServiceContext{
-			Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil(), errors.New("db down") },
+			Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil(), pgconn.ErrConnClosed },
 		})
 		server, err := web.New(
 			local.Server{ListenOn: "127.0.0.1:8080", MaxConcurrent: 1, TimeoutMillis: 1000, ShutdownWaitMillis: 5000, MaxBytes: 4096},
@@ -116,7 +126,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 			t.Fatal(err)
 		}
 		w := httptest.NewRecorder()
-		server.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/count", strings.NewReader("{}")))
+		server.ServeHTTP(w, httptest.NewRequestWithContext(reader, http.MethodGet, "/v1/reservations/count", strings.NewReader("{}")))
 		var problem struct {
 			Status int    `json:"status"`
 			Code   string `json:"code"`
@@ -146,7 +156,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 			Customer: func(context.Context) (uuid.UUID, error) { return uuid.New(), nil },
 		})
 		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/count", http.NoBody))
+		mux.ServeHTTP(w, httptest.NewRequestWithContext(reader, http.MethodGet, "/v1/reservations/count", http.NoBody))
 		var problem struct {
 			Status int    `json:"status"`
 			Code   string `json:"code"`
@@ -278,9 +288,19 @@ func TestCreateReservationHandlerFailsClosedWithoutCaller(t *testing.T) {
 			wNoKey.Code, customerCalls, spanAttr("http.route"))
 	}
 
+	writer := callerContext(t, "booking.write")
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		wDenied := httptest.NewRecorder()
+		server.ServeHTTP(wDenied, httptest.NewRequestWithContext(writer, method, "/v1/reservations/count", http.NoBody))
+		if wDenied.Code != http.StatusForbidden || customerCalls != 0 {
+			t.Fatalf("%s without booking.read got status=%d customerCalls=%d, want 403 before customer lookup", method, wDenied.Code, customerCalls)
+		}
+	}
+
+	reader := callerContext(t, "booking.read")
 	recorder.Reset()
 	wCount := httptest.NewRecorder()
-	server.ServeHTTP(wCount, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/count", http.NoBody))
+	server.ServeHTTP(wCount, httptest.NewRequestWithContext(reader, http.MethodGet, "/v1/reservations/count", http.NoBody))
 	if wCount.Code != http.StatusForbidden || customerCalls != 1 ||
 		spanAttr("http.route") != "/v1/reservations/count" {
 		t.Fatalf("count without customer got status=%d customerCalls=%d route=%q, want 403",
@@ -289,7 +309,7 @@ func TestCreateReservationHandlerFailsClosedWithoutCaller(t *testing.T) {
 
 	recorder.Reset()
 	wBadID := httptest.NewRecorder()
-	server.ServeHTTP(wBadID, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/not-a-uuid", http.NoBody))
+	server.ServeHTTP(wBadID, httptest.NewRequestWithContext(reader, http.MethodGet, "/v1/reservations/not-a-uuid", http.NoBody))
 	if wBadID.Code != http.StatusForbidden || customerCalls != 2 ||
 		spanAttr("http.route") != "/v1/reservations/{id}" {
 		t.Fatalf("get without customer got status=%d customerCalls=%d route=%q, want 403 before path binding",

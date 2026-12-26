@@ -7,11 +7,14 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/jackc/pgx/v5"
-
 	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/runtime/strict"
+)
+
+const (
+	comparisonV1 = 1
+	responseV1   = 1
 )
 
 func receipt(created api.Created, email string) (idempotency.Receipt, error) {
@@ -24,28 +27,14 @@ func receipt(created api.Created, email string) (idempotency.Receipt, error) {
 		return idempotency.Receipt{}, err
 	}
 	return idempotency.Receipt{
-		ComparisonVersion: 1, Intent: intent, ResponseVersion: 1, HTTPStatus: http.StatusCreated, Response: response,
+		ComparisonVersion: comparisonV1, Intent: intent,
+		ResponseVersion: responseV1, HTTPStatus: http.StatusCreated, Response: response,
 	}, nil
-}
-
-func (Invitations) lookup(ctx context.Context, db idempotency.RowQuerier, actor Actor, scope idempotency.Scope, email string) (api.Created, bool, error) {
-	saved, err := idempotency.Lookup(ctx, db, scope)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return api.Created{}, false, nil
-	}
-	if err != nil {
-		return api.Created{}, false, err
-	}
-	result, err := replay(ctx, db, actor, saved, email)
-	if err != nil {
-		return api.Created{}, false, err
-	}
-	return result, true, nil
 }
 
 func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, email string) (api.Created, error) {
 	var created api.Created
-	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusCreated ||
+	if saved.ResponseVersion != responseV1 || saved.HTTPStatus != http.StatusCreated ||
 		json.Unmarshal(saved.Response, &created, json.RejectUnknownMembers(true)) != nil || !strict.ValidUUID(created.ID) {
 		return api.Created{}, idempotency.ErrUnresolved
 	}
@@ -54,7 +43,7 @@ func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved i
 	}
 	_, err := saved.Match(func(version int, intent jsontext.Value) (bool, error) {
 		var original string
-		if version != 1 || json.Unmarshal(intent, &original) != nil || original == "" {
+		if version != comparisonV1 || json.Unmarshal(intent, &original) != nil || original == "" {
 			return false, idempotency.ErrUnresolved
 		}
 		return original == email, nil

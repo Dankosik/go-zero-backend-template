@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -295,6 +296,7 @@ func createInvitationWithMail(t *testing.T, enqueueCtx context.Context, appPool 
 
 type sentMail struct {
 	ID      string
+	request string
 	To      []string          `json:"to"`
 	Subject string            `json:"subject"`
 	Text    string            `json:"text"`
@@ -379,7 +381,8 @@ func (s *resendStub) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	key := r.Header.Get("Idempotency-Key")
 	var msg sentMail
-	if err := json.UnmarshalRead(r.Body, &msg); err != nil || key == "" {
+	payload, err := io.ReadAll(r.Body)
+	if err != nil || json.Unmarshal(payload, &msg) != nil || key == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -401,8 +404,16 @@ func (s *resendStub) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stored, exists := s.accepted[key]
+	if exists && stored.request != string(payload) {
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"name":"invalid_idempotent_request","message":"payload changed"}`))
+		return
+	}
 	if !exists {
 		msg.ID = "re_" + uuid.NewV7().String()
+		msg.request = string(payload)
 		s.accepted[key] = msg
 		stored = msg
 	}

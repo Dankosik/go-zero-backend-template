@@ -244,12 +244,17 @@ func TestProjectionContinuation(t *testing.T) {
 	if repaired, err := store.Repair(ctx, logical); err != nil || !repaired {
 		t.Fatalf("conflicting successor: %v, %v", repaired, err)
 	}
+	check(t, apply(first, 8))
+	if err := apply(message(t, entity, 1, 3), 9); !errors.Is(err, inbox.ErrConflict) {
+		t.Fatalf("different event for an older revision: %v", err)
+	}
 	inspect(t, cluster, `SELECT (SELECT revision=2 AND quantity=5 FROM app.projection)
+		AND (SELECT stream_sequence=1 FROM app.inbox WHERE event_id=$2)
 		AND NOT EXISTS (SELECT FROM app.pending_event)
 		AND (SELECT count(*) FROM app.inbox)=2
 		AND (SELECT count(*) FROM app.river_job)=2
 		AND (SELECT stream_sequence=4 AND original_payload=$1 AND failure_code='conflict'
-		     FROM app.inbox_quarantine)`, third.Data)
+		     FROM app.inbox_quarantine)`, third.Data, event.ExtractID(first))
 }
 
 func TestProjectionAuthorizeRejectsUnauthorized(t *testing.T) {

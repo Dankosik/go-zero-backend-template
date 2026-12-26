@@ -11,6 +11,7 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/redis"
 	local "example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 )
 
 type Config struct {
@@ -57,13 +58,13 @@ func newServiceContext(parent context.Context, c Config, spaceID, actor int64, a
 		}
 		s.Notes.DB = pool
 		if err := s.Notes.Check(ctx); err != nil {
-			return nil, errors.Join(err, s.Close())
+			return nil, errors.Join(err, s.Close(parent))
 		}
 	}
 	if c.Cache != nil {
 		cache, err := redis.NewClient(*c.Cache)
 		if err != nil {
-			return nil, errors.Join(err, s.Close())
+			return nil, errors.Join(err, s.Close(parent))
 		}
 		s.cache = cache
 	}
@@ -84,12 +85,15 @@ func (s *ServiceContext) Ready(parent context.Context) bool {
 }
 
 // Close waits for shared preview work that continues after request cancellation,
-// then closes the cache and database. Stop request admission and drain handlers
-// before calling Close.
-func (s *ServiceContext) Close() error {
+// then closes the cache. It uses the remaining cleanup budget to wait for the
+// database pool to close. Pool closure can continue in the background if that
+// budget expires. Stop request admission and drain handlers before calling Close.
+func (s *ServiceContext) Close(parent context.Context) error {
 	if s == nil {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), web.CleanupTimeout)
+	defer cancel()
 	s.Preview.Wait()
 	var err error
 	if s.cache != nil {
@@ -100,7 +104,10 @@ func (s *ServiceContext) Close() error {
 		}
 	}
 	if s.Notes.DB != nil {
-		s.Notes.DB.Close()
+		if closeErr := postgres.ClosePool(ctx, s.Notes.DB); closeErr != nil {
+			slog.Error("notes shutdown", slog.String("phase", "postgres_close_failed"))
+			return errors.Join(err, closeErr)
+		}
 		slog.Info("notes shutdown", slog.String("phase", "postgres_closed"))
 	}
 	return err

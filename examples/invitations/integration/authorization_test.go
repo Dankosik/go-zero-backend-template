@@ -445,7 +445,7 @@ func TestInvitationReadiness(t *testing.T) {
 			if api.reads.Load() != before {
 				t.Fatal("read with unavailable membership")
 			}
-		} else if m, err := svc.ReadMembership(t.Context(), site.App, svc.Actor{TenantID: site.team, PrincipalID: site.account}); err != nil || !m.Allows(svc.CreateInvitation) {
+		} else if m, err := (svc.Invitations{DB: site.App}).ReadMembership(t.Context(), svc.Actor{TenantID: site.team, PrincipalID: site.account}); err != nil || !m.Allows(svc.CreateInvitation) {
 			t.Fatalf("ordinary read requires lock privileges, got %+v, %v", m, err)
 		}
 		site.exec(t, "GRANT "+priv+" ON app.team_members TO invitations_app")

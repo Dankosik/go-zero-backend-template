@@ -11,8 +11,8 @@ import (
 	"example.com/backend/examples/booking/internal/api"
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/pgproblem"
 	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
@@ -23,66 +23,51 @@ type server struct {
 	svc *svc.ServiceContext
 }
 
-type authorizedMux struct {
-	*http.ServeMux
-	s *svc.ServiceContext
-}
-
 func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
-	api.HandlerWithOptions(&server{svc: s}, api.StdHTTPServerOptions{
-		BaseRouter: authorizedMux{ServeMux: mux, s: s},
+	srv := &server{svc: s}
+	routes := api.ServerInterfaceWrapper{
+		Handler: srv,
 		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			web.Problem(w, http.StatusBadRequest)
 		},
-	})
+	}
+	read := srv.staffPolicy(svc.ReadScopes()...)
+	routes.Register(web.MustProtect(mux, map[string]web.RoutePolicy{
+		api.OperationCountReservations: read,
+		api.OperationGetReservation:    read,
+		api.OperationCreateReservation: srv.staffPolicy(svc.CreateScopes()...),
+	}))
 }
 
-func (m authorizedMux) HandleFunc(pattern string, next func(http.ResponseWriter, *http.Request)) {
-	m.Handle(pattern, m.authorize(pattern, http.HandlerFunc(next)))
-}
-
-func (m authorizedMux) authorize(pattern string, next http.Handler) http.Handler {
-	switch pattern {
-	case http.MethodPost + " /v1/reservations":
+func (s *server) staffPolicy(scopes ...string) web.RoutePolicy {
+	return web.RoutePolicy{Scopes: scopes, Protect: func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			caller, ok := identity.Caller(r.Context())
 			if !ok {
 				web.Problem(w, http.StatusInternalServerError)
 				return
 			}
-			if !caller.HasScope("booking.read") || !caller.HasScope("booking.write") {
+			if !caller.HasAllScopes(scopes) {
 				web.Problem(w, http.StatusForbidden)
 				return
 			}
-			member, ok := employee(w, r, m.s)
+			member, ok := lookupStaff(w, r, s.svc)
 			if !ok {
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), staffKey{}, member)))
 		})
-	case http.MethodGet + " /v1/reservations/{id}", http.MethodGet + " /v1/reservations/count":
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			member, ok := employee(w, r, m.s)
-			if !ok {
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), staffKey{}, member)))
-		})
-	default:
-		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			web.Problem(w, http.StatusInternalServerError)
-		})
-	}
+	}}
 }
 
 func requireStaff(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
 	if member, ok := r.Context().Value(staffKey{}).(svc.Staff); ok {
 		return member, true
 	}
-	return employee(w, r, s)
+	return lookupStaff(w, r, s)
 }
 
-func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
+func lookupStaff(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
 	id, err := s.Customer(r.Context())
 	if errors.Is(err, pgx.ErrNoRows) {
 		web.Problem(w, http.StatusForbidden)
@@ -166,25 +151,17 @@ func (s *server) CreateReservation(w http.ResponseWriter, r *http.Request, _ api
 }
 
 func problem(w http.ResponseWriter, r *http.Request, err error) {
-	kind, _ := postgres.Classify(r.Context(), err)
+	if pgproblem.Handle(r.Context(), w, err) {
+		return
+	}
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown):
-		web.OutcomeUnknown(w)
 	case errors.Is(err, identity.ErrInvalid):
 		web.Problem(w, http.StatusUnauthorized)
 	case errors.Is(err, svc.ErrRoomDenied):
 		web.Problem(w, http.StatusForbidden)
 	case errors.Is(err, svc.ErrOccupied):
 		web.Problem(w, http.StatusConflict)
-	case errors.Is(err, idempotency.ErrMismatch):
-		web.PayloadMismatch(w)
-	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
-		web.Problem(w, http.StatusGatewayTimeout)
-	case errors.Is(err, context.Canceled) || kind == postgres.Canceled:
-		if r.Context().Err() == nil {
-			web.Problem(w, http.StatusInternalServerError)
-		}
 	default:
-		web.DependencyUnavailable(w)
+		web.Problem(w, http.StatusInternalServerError)
 	}
 }

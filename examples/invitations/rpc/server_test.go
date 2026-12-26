@@ -49,7 +49,8 @@ func TestCommitFailureTrailer(t *testing.T) {
 		{"deadline_before_commit", errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), codes.DeadlineExceeded, true},
 		{"deadline_after_dispatch", errors.Join(postgres.ErrCommitUnknown, context.DeadlineExceeded), codes.Internal, false},
 		{"unresolved", idempotency.ErrUnresolved, codes.Internal, false},
-		{"deadline_alone", context.DeadlineExceeded, codes.Internal, false},
+		{"deadline_alone", context.DeadlineExceeded, codes.DeadlineExceeded, true},
+		{"canceled_live", context.Canceled, codes.Canceled, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := new(commitStream)
@@ -147,6 +148,7 @@ func TestRPCErrorSourceAccessObservation(t *testing.T) {
 		{"source_unavailable", svc.ErrSourceUnavailable, codes.Unavailable, "source_unavailable", true},
 		{"dependency_timeout", svc.ErrDependencyTimeout, codes.DeadlineExceeded, "", true},
 		{"dependency_unavailable", svc.ErrDependencyUnavailable, codes.Unavailable, "", true},
+		{"missing_mail_target", postgres.ErrTarget, codes.Unavailable, "", true},
 		{"commit_aborted", postgres.ErrCommitAborted, codes.Unavailable, "", true},
 		{"commit_aborted_deadline", errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), codes.DeadlineExceeded, "", true},
 	} {

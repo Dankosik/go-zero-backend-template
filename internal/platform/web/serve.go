@@ -17,6 +17,9 @@ import (
 var (
 	ErrListen = errors.New("listen_failed")
 	ErrServe  = errors.New("serve_failed")
+	// ErrDrainTimeout also matches ErrServe when returned by Serve. Handlers
+	// may still be using their dependencies after transport connections close.
+	ErrDrainTimeout = errors.New("http_drain_timeout")
 )
 
 const (
@@ -24,7 +27,9 @@ const (
 	writeReserve = 500 * time.Millisecond
 	wrapUp       = time.Second
 	shutdownPoll = 550 * time.Millisecond
-	cleanup      = time.Second
+	// CleanupTimeout is the portion of the shutdown budget reserved for
+	// releasing application dependencies after a successful HTTP drain.
+	CleanupTimeout = time.Second
 )
 
 func ValidateHTTPS(c local.Server) error {
@@ -34,7 +39,7 @@ func ValidateHTTPS(c local.Server) error {
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	setup := wrapUp + 2*min(timeout, headerLimit)
 	wait := time.Duration(c.ShutdownWaitMillis) * time.Millisecond
-	if wait-shutdownPoll-cleanup < max(setup, timeout+writeReserve) {
+	if wait-shutdownPoll-CleanupTimeout < max(setup, timeout+writeReserve) {
 		return errors.New("ShutdownWaitMillis cannot cover HTTPS setup, response and cleanup")
 	}
 	return nil
@@ -92,6 +97,8 @@ func (s *Server) httpServer() *http.Server {
 	return server
 }
 
+// Serve withdraws readiness and stops admitting requests on cancellation.
+// On ErrDrainTimeout, exit the process without closing handler dependencies.
 func (s *Server) Serve(ctx context.Context) error {
 	if s == nil || s.otel == nil {
 		return errors.New("HTTP server is not initialized")
@@ -118,7 +125,7 @@ func shutdownBudget(c local.Server) time.Duration {
 	header := min(timeout, headerLimit)
 	budget := max(2*header, timeout+writeReserve) + shutdownPoll
 	if wait := time.Duration(c.ShutdownWaitMillis) * time.Millisecond; wait > 0 {
-		return min(budget, max(writeReserve, wait-wrapUp-cleanup))
+		return min(budget, max(writeReserve, wait-wrapUp-CleanupTimeout))
 	}
 	return budget
 }
@@ -126,10 +133,15 @@ func shutdownBudget(c local.Server) time.Duration {
 func shutdownServer(parent context.Context, server *http.Server, budget time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), budget)
 	defer cancel()
-	if err := server.Shutdown(ctx); err != nil {
-		return errors.Join(ErrServe, err, server.Close())
+	err := server.Shutdown(ctx)
+	if err == nil {
+		return nil
 	}
-	return nil
+	var drainErr error
+	if errors.Is(err, context.DeadlineExceeded) {
+		drainErr = ErrDrainTimeout
+	}
+	return errors.Join(ErrServe, drainErr, err, server.Close())
 }
 
 func (s *Server) serveBound(ctx context.Context, server *http.Server, listener net.Listener, budget time.Duration) error {

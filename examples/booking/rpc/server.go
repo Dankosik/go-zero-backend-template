@@ -14,6 +14,7 @@ import (
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
@@ -83,7 +84,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, poo
 	}))
 }
 
-func (h *Handler) authorizeStaff(ctx context.Context, required string, extra ...string) (svc.Staff, error) {
+func (h *Handler) authorizeStaff(ctx context.Context, required []string) (svc.Staff, error) {
 	if h == nil || h.pool == nil {
 		peer.MarkUncommitted(ctx)
 		return svc.Staff{}, status.Error(codes.Unavailable, "unavailable")
@@ -95,13 +96,8 @@ func (h *Handler) authorizeStaff(ctx context.Context, required string, extra ...
 	deny := func() (svc.Staff, error) {
 		return svc.Staff{}, status.Error(codes.PermissionDenied, "forbidden")
 	}
-	if !d.Access.HasScope(required) {
+	if !d.Access.HasAllScopes(required) {
 		return deny()
-	}
-	for _, scope := range extra {
-		if !d.Access.HasScope(scope) {
-			return deny()
-		}
 	}
 	customerID, err := svc.CustomerID(ctx, h.pool, d.Access.Issuer, d.Access.Subject)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -121,7 +117,7 @@ func (h *Handler) authorizeStaff(ctx context.Context, required string, extra ...
 }
 
 func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateReservationRequest) (*bookingv1.CreateReservationResponse, error) {
-	member, err := h.authorizeStaff(ctx, "booking.read", "booking.write")
+	member, err := h.authorizeStaff(ctx, svc.CreateScopes())
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +134,7 @@ func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateRe
 }
 
 func (h *Handler) GetReservation(ctx context.Context, req *bookingv1.GetReservationRequest) (*bookingv1.GetReservationResponse, error) {
-	member, err := h.authorizeStaff(ctx, "booking.read")
+	member, err := h.authorizeStaff(ctx, svc.ReadScopes())
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +157,7 @@ func rpcError(ctx context.Context, err error) error {
 	aborted := errors.Is(err, postgres.ErrCommitAborted)
 	kind, _ := postgres.Classify(ctx, err)
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown):
+	case command.IsOutcomeUnknown(err):
 		return status.Error(codes.Internal, "outcome_unknown")
 	case errors.Is(err, svc.ErrRoomDenied):
 		return status.Error(codes.PermissionDenied, "forbidden")
@@ -170,6 +166,9 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, idempotency.ErrMismatch):
 		return status.Error(codes.FailedPrecondition, "idempotency_payload_mismatch")
 	case (errors.Is(err, context.Canceled) || kind == postgres.Canceled) && (ctx.Err() != nil || !aborted):
+		if ctx.Err() == nil {
+			peer.MarkUncommitted(ctx)
+		}
 		return status.Error(codes.Canceled, "canceled")
 	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
 		peer.MarkUncommitted(ctx)
@@ -178,6 +177,7 @@ func rpcError(ctx context.Context, err error) error {
 		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	default:
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Internal, "internal")
 	}
 }

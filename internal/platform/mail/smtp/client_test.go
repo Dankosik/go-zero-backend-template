@@ -1,219 +1,23 @@
 package smtp_test
 
 import (
-	"bufio"
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/big"
-	"net"
 	netmail "net/mail"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"example.com/backend/internal/platform/mail"
 	"example.com/backend/internal/platform/mail/smtp"
+	"example.com/backend/internal/platform/mail/smtp/smtptest"
 )
-
-type smtpServerMode int
-
-const (
-	modeSTARTTLS smtpServerMode = iota
-	modeImplicitTLS
-	modePlaintextOnly
-)
-
-type testSMTPServer struct {
-	addr     string
-	port     int
-	caPath   string
-	rcptCode string
-	mu       sync.Mutex
-	received []string
-}
-
-func startTestSMTPServer(t *testing.T, mode smtpServerMode, rcptCode string) *testSMTPServer {
-	t.Helper()
-	cert, caPEM := generateLocalCert(t)
-	caPath := filepath.Join(t.TempDir(), "ca.crt")
-	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
-
-	var (
-		ln  net.Listener
-		err error
-	)
-	if mode == modeImplicitTLS {
-		ln, err = tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
-	} else {
-		ln, err = net.Listen("tcp", "127.0.0.1:0")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-
-	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
-	if !ok {
-		t.Fatalf("unexpected addr %T", ln.Addr())
-	}
-	s := &testSMTPServer{addr: ln.Addr().String(), port: tcpAddr.Port, caPath: caPath, rcptCode: rcptCode}
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go s.serve(conn, mode, tlsCfg)
-		}
-	}()
-	return s
-}
-
-func (s *testSMTPServer) serve(conn net.Conn, mode smtpServerMode, tlsCfg *tls.Config) {
-	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
-	writeLine := func(line string) bool {
-		if _, err := rw.WriteString(line + "\r\n"); err != nil {
-			return false
-		}
-		return rw.Flush() == nil
-	}
-	if !writeLine("220 localhost ESMTP ready") {
-		return
-	}
-	for {
-		line, err := rw.ReadString('\n')
-		if err != nil {
-			return
-		}
-		cmd := strings.TrimSpace(line)
-		upper := strings.ToUpper(cmd)
-		switch {
-		case strings.HasPrefix(upper, "EHLO"):
-			if mode == modeSTARTTLS {
-				if !writeLine("250-localhost") || !writeLine("250 STARTTLS") {
-					return
-				}
-			} else {
-				if !writeLine("250-localhost") || !writeLine("250 SIZE 1048576") {
-					return
-				}
-			}
-		case upper == "STARTTLS":
-			if mode != modeSTARTTLS {
-				_ = writeLine("502 not supported")
-				return
-			}
-			if !writeLine("220 Ready to start TLS") {
-				return
-			}
-			tlsConn := tls.Server(conn, tlsCfg)
-			if err := tlsConn.Handshake(); err != nil {
-				return
-			}
-			conn = tlsConn
-			rw = bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
-		case strings.HasPrefix(upper, "MAIL FROM:"):
-			if !writeLine("250 OK") {
-				return
-			}
-		case strings.HasPrefix(upper, "RCPT TO:"):
-			if s.rcptCode != "" {
-				_ = writeLine(s.rcptCode)
-				continue
-			}
-			if !writeLine("250 OK") {
-				return
-			}
-		case upper == "DATA":
-			if !writeLine("354 End data with <CR><LF>.<CR><LF>") {
-				return
-			}
-			var body strings.Builder
-			for {
-				dl, err := rw.ReadString('\n')
-				if err != nil {
-					return
-				}
-				if strings.TrimRight(dl, "\r\n") == "." {
-					break
-				}
-				body.WriteString(dl)
-			}
-			s.mu.Lock()
-			s.received = append(s.received, body.String())
-			s.mu.Unlock()
-			if !writeLine("250 Queued") {
-				return
-			}
-		case upper == "RSET" || upper == "NOOP":
-			if !writeLine("250 OK") {
-				return
-			}
-		case upper == "QUIT":
-			_ = writeLine("221 Bye")
-			return
-		default:
-			if !writeLine("250 OK") {
-				return
-			}
-		}
-	}
-}
-
-func generateLocalCert(t *testing.T) (tls.Certificate, []byte) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
-		DNSNames:              []string{"localhost"},
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cert, certPEM
-}
 
 func TestConfigValidationAndRedaction(t *testing.T) {
-	srv := startTestSMTPServer(t, modeSTARTTLS, "")
+	srv := smtptest.Start(t, smtptest.STARTTLS, "")
 	passPath := filepath.Join(t.TempDir(), "smtp.pass")
 	const passSecret = "smtp_pass_canary_4422"
 	if err := os.WriteFile(passPath, []byte(passSecret+"\n"), 0o600); err != nil {
@@ -221,10 +25,10 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 	}
 	valid := smtp.Config{
 		Host:                 "127.0.0.1",
-		Port:                 srv.port,
+		Port:                 srv.Port,
 		Username:             "mailer",
 		PasswordFile:         passPath,
-		CAFile:               srv.caPath,
+		CAFile:               srv.CAFile,
 		From:                 "Team <no-reply@example.test>",
 		ReplyTo:              "support@example.test",
 		RequestTimeoutMillis: 2000,
@@ -278,11 +82,11 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 	}
 
 	t.Run("starttls_sends_mime_plain_and_html", func(t *testing.T) {
-		srv := startTestSMTPServer(t, modeSTARTTLS, "")
+		srv := smtptest.Start(t, smtptest.STARTTLS, "")
 		client, err := smtp.New(smtp.Config{
 			Host:                 "127.0.0.1",
-			Port:                 srv.port,
-			CAFile:               srv.caPath,
+			Port:                 srv.Port,
+			CAFile:               srv.CAFile,
 			From:                 "Team <no-reply@example.test>",
 			ReplyTo:              "support@example.test",
 			RequestTimeoutMillis: 3000,
@@ -297,12 +101,11 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 		if receipt.Provider != "smtp" || receipt.MessageID != sample.DeliveryID+"@example.test" {
 			t.Fatalf("unexpected receipt: %+v", receipt)
 		}
-		srv.mu.Lock()
-		defer srv.mu.Unlock()
-		if len(srv.received) != 1 {
-			t.Fatalf("received %d messages, want 1", len(srv.received))
+		received := srv.Messages()
+		if len(received) != 1 {
+			t.Fatalf("received %d messages, want 1", len(received))
 		}
-		raw := srv.received[0]
+		raw := received[0]
 		for _, want := range []string{"Subject: Welcome aboard", "Plain hello", "<p>HTML hello</p>", "X-Entity-Ref-ID: " + sample.DeliveryID} {
 			if !strings.Contains(raw, want) {
 				t.Fatalf("MIME body missing %q:\n%s", want, raw)
@@ -316,11 +119,11 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 	})
 
 	t.Run("implicit_tls_sends_over_tls", func(t *testing.T) {
-		srv := startTestSMTPServer(t, modeImplicitTLS, "")
+		srv := smtptest.Start(t, smtptest.ImplicitTLS, "")
 		client, err := smtp.New(smtp.Config{
 			Host:                 "127.0.0.1",
-			Port:                 srv.port,
-			CAFile:               srv.caPath,
+			Port:                 srv.Port,
+			CAFile:               srv.CAFile,
 			From:                 "Team <no-reply@example.test>",
 			ImplicitTLS:          true,
 			RequestTimeoutMillis: 3000,
@@ -338,23 +141,22 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 		if receipt.MessageID != msg.DeliveryID+"@other.example.test" {
 			t.Fatalf("MessageID = %q, want the override sender domain", receipt.MessageID)
 		}
-		srv.mu.Lock()
-		defer srv.mu.Unlock()
-		if len(srv.received) != 1 {
-			t.Fatalf("received %d messages, want 1", len(srv.received))
+		received := srv.Messages()
+		if len(received) != 1 {
+			t.Fatalf("received %d messages, want 1", len(received))
 		}
-		assertMIMEAddresses(t, srv.received[0], map[string]netmail.Address{
+		assertMIMEAddresses(t, received[0], map[string]netmail.Address{
 			"From":     {Name: "Sender Name", Address: "sender@other.example.test"},
 			"Reply-To": {Name: "Reply Name", Address: "reply@other.example.test"},
 		})
 	})
 
 	t.Run("plaintext_server_refused_without_downgrade", func(t *testing.T) {
-		srv := startTestSMTPServer(t, modePlaintextOnly, "")
+		srv := smtptest.Start(t, smtptest.PlaintextOnly, "")
 		client, err := smtp.New(smtp.Config{
 			Host:                 "127.0.0.1",
-			Port:                 srv.port,
-			CAFile:               srv.caPath,
+			Port:                 srv.Port,
+			CAFile:               srv.CAFile,
 			From:                 "Team <no-reply@example.test>",
 			RequestTimeoutMillis: 2000,
 		})
@@ -364,19 +166,18 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 		if _, err := client.Send(t.Context(), sample); !errors.Is(err, mail.ErrRetryable) {
 			t.Fatalf("Send(plaintext) = %v, want ErrRetryable", err)
 		}
-		srv.mu.Lock()
-		defer srv.mu.Unlock()
-		if len(srv.received) != 0 {
-			t.Fatalf("plaintext server received %d messages, want 0", len(srv.received))
+		received := srv.Messages()
+		if len(received) != 0 {
+			t.Fatalf("plaintext server received %d messages, want 0", len(received))
 		}
 	})
 
 	t.Run("crlf_subject_rejected_permanently", func(t *testing.T) {
-		srv := startTestSMTPServer(t, modeSTARTTLS, "")
+		srv := smtptest.Start(t, smtptest.STARTTLS, "")
 		client, err := smtp.New(smtp.Config{
 			Host:   "127.0.0.1",
-			Port:   srv.port,
-			CAFile: srv.caPath,
+			Port:   srv.Port,
+			CAFile: srv.CAFile,
 			From:   "Team <no-reply@example.test>",
 		})
 		if err != nil {
@@ -397,11 +198,11 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 			{"550 5.1.1 user unknown", mail.ErrPermanent},
 			{"451 4.7.1 try again later", mail.ErrRetryable},
 		} {
-			srv := startTestSMTPServer(t, modeSTARTTLS, tc.code)
+			srv := smtptest.Start(t, smtptest.STARTTLS, tc.code)
 			client, err := smtp.New(smtp.Config{
 				Host:                 "127.0.0.1",
-				Port:                 srv.port,
-				CAFile:               srv.caPath,
+				Port:                 srv.Port,
+				CAFile:               srv.CAFile,
 				From:                 "Team <no-reply@example.test>",
 				RequestTimeoutMillis: 2000,
 			})

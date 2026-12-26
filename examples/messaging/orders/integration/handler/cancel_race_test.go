@@ -918,7 +918,7 @@ func (e *cancelEnv) observabilityLogsSpansAndMetrics(t *testing.T) {
 		SELECT FROM pg_stat_activity WHERE usename='orders_app' AND $1=ANY(pg_blocking_pids(pid))
 	)`, blockerPID)
 	cancelReq()
-	<-cancelDone
+	problem(t, <-cancelDone, http.StatusInternalServerError, "internal")
 	check(t, tx.Rollback(t.Context()))
 
 	_, err = e.observer.Exec(t.Context(), `CREATE FUNCTION app.abort_cancel_commit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1020,7 +1020,8 @@ func (e *cancelEnv) observabilityLogsSpansAndMetrics(t *testing.T) {
 		"idempotency_payload_mismatch": 1,
 		"forbidden":                    1,
 		"outcome_unknown":              1,
-		"dependency_unavailable":       3,
+		"dependency_unavailable":       2,
+		"internal":                     1,
 		"timeout":                      1,
 	}
 	if totalCount != uint64(len(expected)) || !maps.Equal(gotErrors, wantErrors) {

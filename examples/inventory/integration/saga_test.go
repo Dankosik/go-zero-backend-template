@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,6 +26,7 @@ import (
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
+	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/inventory"
 	inventoryevents "example.com/backend/examples/inventory/events"
@@ -32,6 +34,7 @@ import (
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/examples/payments"
 	payenqueue "example.com/backend/examples/payments/enqueue"
+	v1 "example.com/backend/examples/payments/events/gen/events/payments/v1"
 	"example.com/backend/examples/payments/events/jobregistry"
 	"example.com/backend/examples/payments/events/outcome"
 	payworker "example.com/backend/examples/payments/worker"
@@ -648,7 +651,71 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 	t.Run("stale_r1_outcome_after_r2_takes_unit", e.testStaleR1OutcomeAfterR2TakesUnit)
 	t.Run("delivery_commits_during_match", e.testDeliveryCommitsDuringMatch)
 	t.Run("inbox_quarantine_redrive_completes_missed_release", e.testInboxQuarantineRedriveMissedRelease)
+	t.Run("payment_contract_before_decision", e.testPaymentContract)
 	e.testSubscriberStartupConnectionCleanup(t)
+}
+
+func (e *sagaEnv) testPaymentContract(t *testing.T) {
+	ctx := t.Context()
+	const sku = "SAGA-CONTRACT"
+	r := e.reserveSKU(t, ctx, e.buyer, sku)
+	id, payment := uuid.NewV7(), uuid.NewV7()
+	msg, err := outcome.Encode(payworker.Outcome{
+		EventID: id.String(), TenantID: e.tenant.String(), PaymentID: payment.String(),
+		ReservationID: r.ID.String(), OrderID: r.OrderID.String(), Status: payworker.StatusSucceeded,
+		ProviderName: "stubpay", ProviderChargeID: "chg_contract",
+		EvidenceSource: payworker.EvidenceProviderDirect, DecidedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply, err := subscriber.NewConsumerApply(subscriber.LogicalConsumer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := inbox.Delivery{LogicalConsumer: subscriber.LogicalConsumer, Stream: subscriber.Stream, Generation: "g1-contract"}
+	for i, tc := range []struct {
+		change string
+		reason string
+	}{
+		{"entity", "invalid"},
+		{"schema", "incompatible"},
+		{"decline_on_success", "invalid"},
+	} {
+		d.Sequence = uint64(i + 1)
+		d.Message = msg
+		d.Message.Header = maps.Clone(msg.Header)
+		switch tc.change {
+		case "entity":
+			d.Message.Header["ce-subject"] = []string{uuid.NewV7().String()}
+		case "schema":
+			d.Message.Header["ce-dataschema"] = []string{"urn:example:payments:outcome:v2"}
+		case "decline_on_success":
+			var pb v1.PaymentOutcome
+			if err := proto.Unmarshal(msg.Data, &pb); err != nil {
+				t.Fatal(err)
+			}
+			pb.DeclineCode = "insufficient_funds"
+			d.Message.Data, err = proto.Marshal(&pb)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := inbox.Process(ctx, e.invWorkerPool, d, apply); !errors.Is(err, inbox.ErrQuarantined) {
+			t.Fatalf("%s: expected quarantine, got %v", tc.change, err)
+		}
+		assertSignal(t, e.invAdmin, `SELECT failure_code=$3 AND original_payload=$4
+			AND NOT EXISTS (SELECT FROM app.inbox WHERE event_id=$1)
+			FROM app.inbox_quarantine WHERE event_id=$1 AND stream_sequence=$2`, id, d.Sequence, tc.reason, d.Message.Data)
+		e.assertNoDecision(t, ctx, e.tenant, r.ID)
+	}
+	d.Sequence++
+	d.Message = msg
+	if err := inbox.Process(ctx, e.invWorkerPool, d, apply); err != nil {
+		t.Fatal(err)
+	}
+	e.assertInboxRow(t, ctx, id, r.ID)
+	e.assertDecision(t, ctx, e.tenant, r.ID, stock.OutcomeConfirmed, stock.ReasonPaymentSettled, id, "payment:"+payment.String()+":"+id.String())
 }
 
 func (e *sagaEnv) testLeastPrivilegeDiagnosticReaders(t *testing.T) {
@@ -706,6 +773,11 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 	committed := make(chan struct{})
 	e.gw.queue(p1, sagaChargeAction{dropAfterCommit: true, committed: committed, providerName: provName})
 	e.startPayment(t, ctx, e.buyer, r1, p1, 2500, token, time.Now().UTC().Add(5*time.Minute))
+	// Exhaust the ordinary job on the lost reply, before the payment is overdue.
+	if _, err := e.payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts = 1
+		WHERE kind = 'payment_settle_v1' AND args->>'payment_id' = $1`, p1); err != nil {
+		t.Fatal(err)
+	}
 
 	beforeDelivered := e.consumerDelivered(t, ctx)
 	stopW1 := e.startPaymentsWorker(t, ctx)
@@ -714,7 +786,7 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("gateway charge did not commit")
 	}
-	e.waitCond(t, e.payAdmin, `SELECT p.status = 'uncertain' AND j.attempt = 1 AND j.state IN ('retryable', 'available')
+	e.waitCond(t, e.payAdmin, `SELECT p.status = 'uncertain' AND j.attempt = 1 AND j.state = 'discarded'
 		FROM app.payments p JOIN app.river_job j ON j.queue = 'payments' AND j.args->>'payment_id' = p.payment_id::text
 		WHERE p.payment_id = $1`, p1)
 	stopW1()
@@ -733,10 +805,15 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 		FROM diagnostics.payments_saga p WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3`,
 		e.tenant, r1.ID, orderID, p1, token)
 
-	if _, err := e.payAdmin.Exec(ctx, `UPDATE app.river_job SET state = 'available', scheduled_at = now()
-		WHERE queue = 'payments' AND args->>'payment_id' = $1`, p1); err != nil {
+	// Deadline passes during downtime. Recovery cannot depend on a retained job.
+	if _, err := e.payAdmin.Exec(ctx, `WITH expired AS (
+		UPDATE app.payments SET pay_by = now() - interval '1 minute'
+		WHERE payment_id = $1 RETURNING river_job_id
+	) DELETE FROM app.river_job WHERE id IN (SELECT river_job_id FROM expired)`, p1); err != nil {
 		t.Fatal(err)
 	}
+	assertSignal(t, e.payRO, `SELECT count(*) = 1 AND max(overdue_for) >= interval '1 minute'
+		FROM diagnostics.payments_saga WHERE payment_job_id IS NULL AND overdue_for IS NOT NULL`)
 	stopW2 := e.startPaymentsWorker(t, ctx)
 	relay := startSagaProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
 	sub := startSagaProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))

@@ -16,7 +16,6 @@ import (
 )
 
 var (
-	ErrInProgress   = errors.New("same draft intent underway")
 	ErrConflict     = errors.New("offer changed")
 	ErrInvalidReply = errors.New("invalid catalog reply")
 )
@@ -33,7 +32,7 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 	}
 	if _, present := d.active.LoadOrStore(req, struct{}{}); present {
 		idempotency.RecordOutcome(ctx, repository.CreateOperation, idempotency.OutcomeInProgress)
-		return repository.Response{}, ErrInProgress
+		return repository.Response{}, idempotency.ErrInProgress
 	}
 	defer d.active.Delete(req)
 	if err := d.offer(ctx, req.Intent); err != nil {

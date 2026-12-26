@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
@@ -91,12 +92,15 @@ func encodeCancelReceipt(intent CancelIntent, resp CancelResponse) (idempotency.
 	}, nil
 }
 
-func (s Store) cancelDB() postgres.Observer {
-	return postgres.Observer{
-		Pool:      s.Pool,
-		Message:   "orders cancel postgres",
-		MapError:  mapCancelError,
-		MapCommit: mapCancelCommit,
+func (s Store) cancelDB() postgres.Operation {
+	return postgres.Operation{
+		Pool:                 s.Pool,
+		Message:              "orders cancel postgres",
+		MapError:             mapCancelError,
+		MapCommit:            mapCancelCommit,
+		AcquireTimeout:       cancelAcquireTimeout,
+		SlowAcquireThreshold: cancelSlowAcquireThreshold,
+		CommitReserve:        cancelCommitReserve,
 	}
 }
 
@@ -130,63 +134,33 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	}
 	op, cancel := correlation.OperationContext(parent, cancelWriteTimeout)
 	defer cancel()
-	work, stop := postgres.WorkContext(op, cancelCommitReserve)
-	defer stop()
-
-	db := s.cancelDB()
-	conn, err := db.Acquire(work, cancelAcquireTimeout, cancelSlowAcquireThreshold)
-	if err != nil {
-		return CancelResponse{}, "", err
-	}
-	defer conn.Release()
-
-	lookupStart := time.Now()
-	saved, lookupErr := idempotency.Lookup(work, conn, scope)
-	if lookupErr == nil {
-		resp, replayErr := replayCancel(work, conn, req, saved)
-		conn.Release()
-		if replayErr := db.Observe(work, "replay", lookupStart, replayErr); replayErr != nil {
-			recordCancelOutcome(parent, replayErr)
-			return CancelResponse{}, "", replayErr
+	lookup := func(ctx context.Context, conn *pgx.Conn) (_ cancelWriteOutcome, found bool, _ error) {
+		saved, err := idempotency.Lookup(ctx, conn, scope)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return cancelWriteOutcome{}, false, nil
 		}
-		idempotency.RecordOutcome(parent, CancelOperation, idempotency.OutcomeReplayed)
-		return resp, idempotency.OutcomeReplayed, nil
+		if err != nil {
+			return cancelWriteOutcome{}, false, err
+		}
+		resp, err := replayCancel(ctx, conn, req, saved)
+		return cancelWriteOutcome{resp: resp, outcome: idempotency.OutcomeReplayed}, true, err
 	}
-	if !errors.Is(lookupErr, pgx.ErrNoRows) {
-		conn.Release()
-		return CancelResponse{}, "", db.Observe(work, "replay", lookupStart, lookupErr)
-	}
-
-	got, err := postgres.Write(op, conn, cancelCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (cancelWriteOutcome, bool, error) {
+	got, err := s.cancelDB().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (_ cancelWriteOutcome, shouldCommit bool, _ error) {
 		return cancelTx(ctx, tx, scope, req, candResp, candReceipt)
 	})
 	if err != nil {
-		recordCancelOutcome(parent, err)
+		idempotency.RecordOutcome(parent, CancelOperation, cancelIdempotencyOutcome(err))
 		return CancelResponse{}, "", err
 	}
 	idempotency.RecordOutcome(parent, CancelOperation, got.outcome)
 	return got.resp, got.outcome, nil
 }
 
-func cancelIdempotencyOutcome(err error) (idempotency.Outcome, bool) {
-	switch {
-	case errors.Is(err, ErrUnknown), errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return idempotency.OutcomeUnknown, true
-	case errors.Is(err, idempotency.ErrMismatch):
-		return idempotency.OutcomeMismatch, true
-	case errors.Is(err, ErrForbidden):
-		return idempotency.OutcomeDenied, true
-	case errors.Is(err, postgres.ErrCommitAborted):
-		return idempotency.OutcomeAborted, true
-	default:
-		return "", false
+func cancelIdempotencyOutcome(err error) idempotency.Outcome {
+	if errors.Is(err, ErrUnknown) {
+		return idempotency.OutcomeUnknown
 	}
-}
-
-func recordCancelOutcome(ctx context.Context, err error) {
-	if outcome, ok := cancelIdempotencyOutcome(err); ok {
-		idempotency.RecordOutcome(ctx, CancelOperation, outcome)
-	}
+	return command.ErrorOutcome(err, ErrForbidden)
 }
 
 func cancelTx(ctx context.Context, tx pgx.Tx, scope idempotency.Scope, req CancelRequest, candResp CancelResponse, candReceipt idempotency.Receipt) (cancelWriteOutcome, bool, error) {
@@ -336,13 +310,15 @@ func mapCancelError(ctx context.Context, err error) postgres.Result {
 		return postgres.Result{Outcome: outcome, Cause: cause, Err: context.Canceled}
 	case postgres.Timeout:
 		return postgres.Result{Outcome: outcome, Cause: cause, Err: context.DeadlineExceeded}
-	default:
+	case postgres.Unavailable, postgres.Target:
 		return postgres.Result{Outcome: "unavailable", Cause: cause, Err: errors.Join(ErrUnavailable, err)}
+	default:
+		return postgres.Result{Outcome: "failed", Cause: cause, Err: err}
 	}
 }
 
 func CancelOperationOutcome(err error) string {
-	if outcome, ok := cancelIdempotencyOutcome(err); ok {
+	if outcome := cancelIdempotencyOutcome(err); outcome != "" {
 		return string(outcome)
 	}
 	switch {

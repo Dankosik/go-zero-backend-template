@@ -5,6 +5,7 @@ package adoption_test
 import (
 	"encoding/json/v2"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -183,7 +184,9 @@ func (i *invitations) faults(t *testing.T) {
 		result(t, client, "TestInvitationsCollectorOutage")
 		expectExit(t, app, 0)
 		logs := i.output(t, app)
-		assertShutdownPhases(t, logs, "invitations", standardShutdownPhases...)
+		wantPhases := slices.Clone(standardShutdownPhases)
+		wantPhases[slices.Index(wantPhases, "telemetry_stopped")] = "telemetry_stopped outcome=failed"
+		assertShutdownPhases(t, logs, "invitations", wantPhases...)
 		if !strings.Contains(logs, "telemetry delivery failed") {
 			t.Fatal("expected redacted telemetry delivery failure diagnostic during collector outage")
 		}

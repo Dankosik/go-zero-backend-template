@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -93,35 +92,22 @@ func CheckMembership(ctx context.Context, db *pgxpool.Pool) error {
 	return nil
 }
 
-func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Membership, error) {
+func (inv Invitations) ReadMembership(parent context.Context, actor Actor) (Membership, error) {
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
-	obs := (Invitations{DB: db}).db()
-	conn, err := obs.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
+	m, err := inv.db().Read(ctx, "membership", func(conn *pgx.Conn) (Membership, error) {
+		return scanMembership(conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID))
+	})
 	if err != nil {
-		return Membership{}, sourceError(ctx, err)
-	}
-	defer conn.Release()
-	start := time.Now()
-	var m Membership
-	err = conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID).Scan(&m.Active, &m.CanInvite, &m.CanRead)
-	conn.Release()
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = ErrForbidden
-	}
-	if err = obs.Observe(ctx, "membership", start, err); err != nil {
-		if errors.Is(err, ErrForbidden) {
-			return Membership{}, ErrForbidden
-		}
-		return Membership{}, sourceError(ctx, err)
+		return Membership{}, membershipReadError(ctx, err)
 	}
 	return m, nil
 }
 
 func RecheckCreateTx(ctx context.Context, tx pgx.Tx, actor Actor) error {
-	m, err := scanMembership(ctx, tx.QueryRow(ctx, lockMembershipSQL, actor.TenantID, actor.PrincipalID))
+	m, err := scanMembership(tx.QueryRow(ctx, lockMembershipSQL, actor.TenantID, actor.PrincipalID))
 	if err != nil {
-		return err
+		return membershipReadError(ctx, err)
 	}
 	if !m.Allows(CreateInvitation) {
 		return ErrForbidden
@@ -129,16 +115,20 @@ func RecheckCreateTx(ctx context.Context, tx pgx.Tx, actor Actor) error {
 	return nil
 }
 
-func scanMembership(ctx context.Context, row pgx.Row) (Membership, error) {
+func scanMembership(row pgx.Row) (Membership, error) {
 	var m Membership
 	err := row.Scan(&m.Active, &m.CanInvite, &m.CanRead)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Membership{}, ErrForbidden
 	}
-	if err != nil {
-		return Membership{}, sourceError(ctx, err)
+	return m, err
+}
+
+func membershipReadError(ctx context.Context, err error) error {
+	if errors.Is(err, ErrForbidden) {
+		return ErrForbidden
 	}
-	return m, nil
+	return sourceError(ctx, err)
 }
 
 func sourceError(ctx context.Context, err error) error {

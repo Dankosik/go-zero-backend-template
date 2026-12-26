@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime/correlation"
@@ -35,31 +36,28 @@ func NewServiceContext(maxBytes int64, teamID string, inv Invitations) (*Service
 				return Actor{}, ErrMissingCaller
 			}
 			caller := Caller{
-				Kind: User, TeamID: teamID,
-				CreateScope: access.HasScope(string(CreateInvitation)),
-				ReadScope:   access.HasScope(string(GetInvitation)),
+				Kind: User, TeamID: teamID, Access: access,
 			}
-			return inv.AuthorizeCaller(ctx, access, caller, action)
+			return inv.AuthorizeCaller(ctx, caller, action)
 		},
 		Create: inv.Create,
 		Get:    inv.Get,
 	}, nil
 }
 
-func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Access, caller Caller, action Action) (Actor, error) {
-	if !action.permittedBy(caller.CreateScope, caller.ReadScope) {
+func (inv Invitations) AuthorizeCaller(ctx context.Context, caller Caller, action Action) (Actor, error) {
+	if !action.permittedBy(caller.permissions()) {
 		return Actor{}, ErrForbidden
 	}
-	accountID, err := inv.resolveAccount(ctx, access)
+	accountID, err := inv.resolveAccount(ctx, caller.Access)
 	if err != nil {
 		return Actor{}, err
 	}
-	caller.AccountID = accountID
-	actor, err := caller.Candidate(action)
+	actor, err := caller.Candidate(action, accountID)
 	if err != nil {
 		return Actor{}, err
 	}
-	member, err := ReadMembership(ctx, inv.DB, actor)
+	member, err := inv.ReadMembership(ctx, actor)
 	if err != nil {
 		return Actor{}, err
 	}
@@ -72,17 +70,12 @@ func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Acce
 func (inv Invitations) resolveAccount(parent context.Context, access identity.Access) (string, error) {
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
-	db := inv.db()
-	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
+	accountID, err := inv.db().Read(ctx, "account", func(conn *pgx.Conn) (string, error) {
+		var id string
+		err := conn.QueryRow(ctx, accountSQL, access.Issuer, access.Subject).Scan(&id)
+		return id, err
+	})
 	if err != nil {
-		return "", sourceError(ctx, err)
-	}
-	defer conn.Release()
-	start := time.Now()
-	var accountID string
-	err = conn.QueryRow(ctx, accountSQL, access.Issuer, access.Subject).Scan(&accountID)
-	conn.Release()
-	if err = db.Observe(ctx, "account", start, err); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return "", ErrForbidden
 		}

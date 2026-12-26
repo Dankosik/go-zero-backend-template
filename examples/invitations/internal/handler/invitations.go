@@ -10,7 +10,7 @@ import (
 	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/idempotency/pgproblem"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
@@ -25,46 +25,35 @@ type server struct {
 	limit int64
 }
 
-type authorizedMux struct {
-	*http.ServeMux
-	s *svc.ServiceContext
-}
-
 func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
 	srv := &server{svc: s, limit: min(s.MaxBytes, maxInvitationBytes)}
-	api.HandlerWithOptions(srv, api.StdHTTPServerOptions{
-		BaseRouter: authorizedMux{ServeMux: mux, s: s},
+	routes := api.ServerInterfaceWrapper{
+		Handler: srv,
 		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			web.Problem(w, http.StatusBadRequest)
 		},
-	})
+	}
+	routes.Register(web.MustProtect(mux, map[string]web.RoutePolicy{
+		api.OperationCreateInvitation: srv.policy(svc.CreateInvitation),
+		api.OperationGetInvitation:    srv.policy(svc.GetInvitation),
+	}))
 }
 
-func (m authorizedMux) HandleFunc(pattern string, next func(http.ResponseWriter, *http.Request)) {
-	var action svc.Action
-	switch pattern {
-	case http.MethodPost + " /v1/invitations":
-		action = svc.CreateInvitation
-	case http.MethodGet + " /v1/invitations/{id}":
-		action = svc.GetInvitation
-	default:
-		m.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			web.Problem(w, http.StatusInternalServerError)
-		}))
-		return
-	}
-	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		actor, err := m.s.Authorize(r.Context(), action)
-		if err != nil {
-			problem(r.Context(), w, err)
-			return
+func (s *server) policy(action svc.Action) web.RoutePolicy {
+	return web.RoutePolicy{Scopes: action.RequiredScopes(), Protect: func(next http.Handler) http.Handler {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			actor, err := s.svc.Authorize(r.Context(), action)
+			if err != nil {
+				problem(r.Context(), w, err)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorCtxKey{}, actor)))
+		})
+		if s.svc.Auth != nil {
+			return s.svc.Auth(h)
 		}
-		next(w, r.WithContext(context.WithValue(r.Context(), actorCtxKey{}, actor)))
-	})
-	if m.s.Auth != nil {
-		h = m.s.Auth(h)
-	}
-	m.Handle(pattern, h)
+		return h
+	}}
 }
 
 func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.CreateInvitationParams) {
@@ -78,10 +67,7 @@ func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
-	opRef := idempotency.Scope{
-		TenantID: actor.TenantID, PrincipalID: actor.PrincipalID,
-		Operation: string(svc.CreateInvitation), Key: key,
-	}.Ref()
+	opRef := actor.CreateInvitationScope(key).Ref()
 	ctx := correlation.WithOperationRef(r.Context(), opRef)
 	var req api.CreateInvitationRequest
 	if !web.Decode(w, r, s.limit, &req) {
@@ -134,15 +120,11 @@ func (s *server) GetInvitation(w http.ResponseWriter, r *http.Request, id uuid.U
 }
 
 func problem(ctx context.Context, w http.ResponseWriter, err error) {
+	svc.RecordSourceError(ctx, err)
+	if pgproblem.Handle(ctx, w, err) {
+		return
+	}
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		web.OutcomeUnknown(w)
-	case errors.Is(err, idempotency.ErrMismatch):
-		web.PayloadMismatch(w)
-	case errors.Is(err, svc.ErrInProgress):
-		web.InProgress(w)
-	case errors.Is(err, svc.ErrMissingCaller):
-		web.Problem(w, http.StatusInternalServerError)
 	case errors.Is(err, svc.ErrForbidden):
 		web.Problem(w, http.StatusForbidden)
 	case errors.Is(err, svc.ErrNotFound):
@@ -150,10 +132,8 @@ func problem(ctx context.Context, w http.ResponseWriter, err error) {
 	case errors.Is(err, svc.ErrInvalidReply):
 		web.Problem(w, http.StatusBadGateway)
 	case errors.Is(err, svc.ErrDependencyUnavailable):
-		svc.RecordSourceError(ctx, err)
 		web.DependencyUnavailable(w)
 	case errors.Is(err, svc.ErrDependencyTimeout):
-		svc.RecordSourceError(ctx, err)
 		web.Problem(w, http.StatusGatewayTimeout)
 	default:
 		web.Problem(w, http.StatusInternalServerError)

@@ -60,6 +60,9 @@ func (r reply) expect(t *testing.T, status int, body string) {
 		if body == "idempotency_payload_mismatch" {
 			title = "The operation key is bound to another request"
 		}
+		if body == "version_conflict" {
+			title = "Check the latest version before retrying"
+		}
 		body = fmt.Sprintf(`{"status":%d,"code":%q,"title":%q}`, status, body, title)
 	}
 	if r.body != body {

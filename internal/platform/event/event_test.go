@@ -9,8 +9,37 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/types/known/wrapperspb"
+
 	"example.com/backend/internal/platform/event"
 )
+
+func TestProtobufBinding(t *testing.T) {
+	b := event.Binding{Subject: "meters.reading.v1", Source: "urn:meters", Type: "reading.v1", Schema: "urn:reading:v1"}
+	const id = "019ff8c0-7248-795e-8260-53bec31e66a1"
+	at := time.Date(2026, 12, 21, 1, 2, 3, 0, time.UTC)
+	msg, err := b.EncodeProto(id, "meter", 2, at, &wrapperspb.StringValue{Value: "ok"})
+	if err != nil || string(msg.Data) != "\x0a\x02ok" {
+		t.Fatalf("encoded %x, error %v", msg.Data, err)
+	}
+	for _, invalid := range []*wrapperspb.StringValue{nil, {Value: "\xff"}} {
+		if _, err := b.EncodeProto(id, "meter", 2, at, invalid); !errors.Is(err, event.ErrInvalid) {
+			t.Errorf("invalid payload returned %v", err)
+		}
+	}
+	got, value, err := b.DecodeProto[wrapperspb.StringValue](msg)
+	if err != nil || got.ID != id || got.Entity != "meter" || got.Revision != 2 || value.GetValue() != "ok" {
+		t.Fatalf("decoded %+v, %v, error %v", got, value, err)
+	}
+	msg.Data = append(msg.Data, 0x80)
+	if got, value, err := b.DecodeProto[wrapperspb.StringValue](msg); !errors.Is(err, event.ErrInvalid) || got != (event.Identity{}) || value != nil {
+		t.Fatalf("partial decode returned %+v, %v, error %v", got, value, err)
+	}
+	msg.Header["ce-dataschema"] = []string{"urn:reading:v2"}
+	if _, _, err := b.DecodeProto[wrapperspb.StringValue](msg); !errors.Is(err, event.ErrUnsupported) {
+		t.Fatalf("unsupported schema with unreadable payload returned %v", err)
+	}
+}
 
 func TestBinaryProfile(t *testing.T) {
 	b := event.Binding{

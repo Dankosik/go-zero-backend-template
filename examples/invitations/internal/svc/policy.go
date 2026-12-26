@@ -1,6 +1,16 @@
 package svc
 
-import "example.com/backend/internal/platform/runtime/strict"
+import (
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/runtime/strict"
+)
+
+type Action string
+
+const (
+	CreateInvitation Action = "invitations.create"
+	GetInvitation    Action = "invitations.get"
+)
 
 type CallerKind string
 
@@ -11,14 +21,21 @@ const (
 )
 
 type Caller struct {
-	Kind                   CallerKind
-	AccountID, TeamID      string
-	CreateScope, ReadScope bool
-	Peer                   string
-	PeerAction             Action
+	Kind       CallerKind
+	TeamID     string
+	Access     identity.Access
+	Peer       string
+	PeerAction Action
 }
 
-func (c Caller) Candidate(action Action) (Actor, error) {
+func (c Caller) permissions() permissions {
+	return permissions{
+		read:   c.Access.HasScope(string(GetInvitation)),
+		create: c.Access.HasScope(string(CreateInvitation)),
+	}
+}
+
+func (c Caller) Candidate(action Action, accountID string) (Actor, error) {
 	switch c.Kind {
 	case User:
 		if c.Peer != "" || c.PeerAction != "" {
@@ -31,8 +48,8 @@ func (c Caller) Candidate(action Action) (Actor, error) {
 	default:
 		return Actor{}, ErrForbidden
 	}
-	actor := Actor{TenantID: c.TeamID, PrincipalID: c.AccountID}
-	if !actor.valid() || !action.permittedBy(c.CreateScope, c.ReadScope) {
+	actor := Actor{TenantID: c.TeamID, PrincipalID: accountID}
+	if !actor.valid() || !action.permittedBy(c.permissions()) {
 		return Actor{}, ErrForbidden
 	}
 	return actor, nil
@@ -47,18 +64,40 @@ type Membership struct {
 }
 
 func (m Membership) Allows(action Action) bool {
-	return m.Active && action.permittedBy(m.CanInvite, m.CanRead)
+	return m.Active && action.permittedBy(permissions{read: m.CanRead, create: m.CanInvite})
 }
 
-func (a Action) permittedBy(create, read bool) bool {
+type permissions struct {
+	read, create bool
+}
+
+func (a Action) requirements() permissions {
 	switch a {
-	case CreateInvitation:
-		return create && read
 	case GetInvitation:
-		return read
+		return permissions{read: true}
+	case CreateInvitation:
+		return permissions{read: true, create: true}
 	default:
-		return false
+		return permissions{}
 	}
+}
+
+func (a Action) RequiredScopes() []string {
+	required := a.requirements()
+	var scopes []string
+	if required.read {
+		scopes = append(scopes, string(GetInvitation))
+	}
+	if required.create {
+		scopes = append(scopes, string(CreateInvitation))
+	}
+	return scopes
+}
+
+func (a Action) permittedBy(granted permissions) bool {
+	required := a.requirements()
+	return (required.read || required.create) &&
+		(!required.read || granted.read) && (!required.create || granted.create)
 }
 
 type InvitationAccess struct {

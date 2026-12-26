@@ -47,9 +47,12 @@ func WriteExchangeProblem(w http.ResponseWriter, r *http.Request, err error) {
 //
 // For write RPCs the uncommitted trailer marker maps codes.Unavailable and
 // codes.ResourceExhausted to HTTP 503 and codes.DeadlineExceeded to HTTP 504.
-// With no marker, including a nil Trailer, these write failures yield
-// OutcomeUnknown. For read RPCs the marker maps codes.ResourceExhausted to
-// HTTP 503. Without it, that read failure yields HTTP 502.
+// It maps codes.Internal and codes.Canceled with a live caller to HTTP 500
+// internal. With no marker, including a nil Trailer, these write failures yield
+// OutcomeUnknown. A write RPC returning codes.Canceled after the incoming
+// request context is done produces no response regardless of the marker.
+// For read RPCs the marker maps codes.ResourceExhausted to HTTP 503.
+// Without it, that read failure yields HTTP 502.
 type RPCFailure struct {
 	Err     error
 	Creds   Credentials
@@ -58,7 +61,7 @@ type RPCFailure struct {
 }
 
 func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) {
-	switch status.Code(f.Err) {
+	switch code := status.Code(f.Err); code {
 	case codes.InvalidArgument:
 		web.Problem(w, http.StatusBadRequest)
 	case codes.PermissionDenied:
@@ -67,23 +70,22 @@ func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) 
 		web.PayloadMismatch(w)
 	case codes.Unauthenticated:
 		writeUnauthenticated(w, f)
-	case codes.Unavailable, codes.ResourceExhausted:
-		if peer.Uncommitted(f.Trailer) {
+	case codes.Unavailable, codes.ResourceExhausted, codes.DeadlineExceeded, codes.Canceled, codes.Internal:
+		if code == codes.Canceled && r.Context().Err() != nil {
+			return
+		}
+		if !peer.Uncommitted(f.Trailer) {
+			web.OutcomeUnknown(w)
+			return
+		}
+		switch code {
+		case codes.Unavailable, codes.ResourceExhausted:
 			web.DependencyUnavailable(w)
-			return
-		}
-		web.OutcomeUnknown(w)
-	case codes.DeadlineExceeded:
-		if peer.Uncommitted(f.Trailer) {
+		case codes.DeadlineExceeded:
 			web.Problem(w, http.StatusGatewayTimeout)
-			return
+		default:
+			web.Problem(w, http.StatusInternalServerError)
 		}
-		web.OutcomeUnknown(w)
-	case codes.Canceled:
-		if r.Context().Err() != nil {
-			return
-		}
-		web.OutcomeUnknown(w)
 	default:
 		web.OutcomeUnknown(w)
 	}

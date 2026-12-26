@@ -38,6 +38,86 @@ type writeConn interface {
 	Release()
 }
 
+// Operation runs short requests on the observer's pool. The caller supplies
+// the operation deadline. AcquireTimeout must be positive. A zero
+// SlowAcquireThreshold observes every checkout. CommitReserve only applies
+// to writes and leaves the full deadline for Commit.
+type Operation struct {
+	Observer
+	AcquireTimeout       time.Duration
+	SlowAcquireThreshold time.Duration
+	CommitReserve        time.Duration
+}
+
+// Read runs query without a transaction and releases the connection before
+// reporting the phase. Finish scanning all rows before returning from query.
+// On failure it returns the zero value and the observer's mapped error.
+func (db Operation) Read[T any](ctx context.Context, phase string, query func(*pgx.Conn) (T, error)) (T, error) {
+	var zero T
+	conn, err := db.Acquire(ctx, db.AcquireTimeout, db.SlowAcquireThreshold)
+	if err != nil {
+		return zero, err
+	}
+	start := time.Now()
+	value, err := func() (T, error) {
+		defer conn.Release()
+		if err := ctx.Err(); err != nil {
+			phase = "before_" + phase
+			return zero, err
+		}
+		return query(conn.Conn())
+	}()
+	if err := db.Observe(ctx, phase, start, err); err != nil {
+		return zero, err
+	}
+	return value, nil
+}
+
+// Write checks out one connection for the entire operation. An optional
+// lookup can replay a result without opening a transaction. A hit returns
+// immediately. A lookup error stops the operation and is reported as "replay"
+// if found is true or "lookup" otherwise. Only a miss without error or a nil
+// lookup proceeds to save, which must recheck mutable preconditions in its
+// READ COMMITTED transaction.
+// When save succeeds, Write commits if shouldCommit is true. Otherwise it attempts
+// a bounded rollback and returns the value even if rollback fails. The observer
+// receives rollback errors separately, except pgx.ErrTxClosed. A save error prevents
+// a commit regardless of shouldCommit. Write returns the zero value on error.
+func (db Operation) Write[T any](op context.Context,
+	lookup func(ctx context.Context, conn *pgx.Conn) (value T, found bool, err error),
+	save func(ctx context.Context, tx pgx.Tx) (value T, shouldCommit bool, err error),
+) (T, error) {
+	var zero T
+	work, stop := WorkContext(op, db.CommitReserve)
+	defer stop()
+	conn, err := db.Acquire(work, db.AcquireTimeout, db.SlowAcquireThreshold)
+	if err != nil {
+		return zero, err
+	}
+	if lookup != nil {
+		defer conn.Release()
+		start := time.Now()
+		value, found, err := lookup(work, conn.Conn())
+		if err != nil || found {
+			conn.Release()
+			phase := "replay"
+			if !found {
+				phase = "lookup"
+			}
+			if err := db.Observe(work, phase, start, err); err != nil {
+				return zero, err
+			}
+			return value, nil
+		}
+	}
+	return write(op, work, conn, connectionTimeouts(conn), db.Observer, save)
+}
+
+func connectionTimeouts(conn *pgxpool.Conn) writeTimeouts {
+	wt, _ := conn.Conn().PgConn().CustomData()[writeTimeoutsKey].(writeTimeouts)
+	return wt
+}
+
 // Write executes save inside a READ COMMITTED transaction on conn, reserving
 // commitReserve from op's deadline for Commit. The local lock and statement
 // timeouts follow the borrowed connection. Connections without configured write
@@ -55,17 +135,16 @@ func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Dur
 	if conn == nil {
 		return result, ErrTarget
 	}
-	wt, _ := conn.Conn().PgConn().CustomData()[writeTimeoutsKey].(writeTimeouts)
-	return write(op, conn, commitReserve, wt, obs, save)
+	work, stop := WorkContext(op, commitReserve)
+	defer stop()
+	return write(op, work, conn, connectionTimeouts(conn), obs, save)
 }
 
-func write[T any](op context.Context, conn writeConn, commitReserve time.Duration,
+func write[T any](op, work context.Context, conn writeConn,
 	wt writeTimeouts,
 	obs Observer,
 	save func(context.Context, pgx.Tx) (T, bool, error),
 ) (result T, err error) {
-	work, stop := WorkContext(op, commitReserve)
-	defer stop()
 	var tx pgx.Tx
 	var committed bool
 	phase, start := "begin", time.Now()

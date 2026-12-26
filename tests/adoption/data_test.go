@@ -368,14 +368,14 @@ func TestData(t *testing.T) {
 		}
 		t.Fatal("cancellation did not reach the blocked SQL write")
 	})
-	write(t, l.scratch+"/notes_app/access", []byte("deny"))
-	t.Run("denied", func(t *testing.T) { l.probe(t, "TestDenied") })
-	write(t, l.scratch+"/notes_app/access", []byte("allow"))
 	t.Run("deferred", func(t *testing.T) { l.probe(t, "TestDeferred") })
 	t.Run("delayedRead", func(t *testing.T) { l.disconnect(t, "TestDelayedRead") })
 	t.Run("commitLoss", func(t *testing.T) {
 		l.disconnect(t, "TestCommitLoss")
 	})
+	check(t, os.Chmod(l.scratch+"/notes_app/access", 0o666))
+	t.Run("denied", func(t *testing.T) { l.probe(t, "TestDenied", withAccessGrant()) })
+	write(t, l.scratch+"/notes_app/access", []byte("allow"))
 	t.Run("reconcile", func(t *testing.T) {
 		restarted := l.another(t, "8085", false)
 		l.probe(t, "TestReconcile")

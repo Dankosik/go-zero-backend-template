@@ -158,8 +158,8 @@ func TestShutdownServerBoundsStuckHandler(t *testing.T) {
 	start := time.Now()
 	err := shutdownServer(canceled, srv.Config, 50*time.Millisecond)
 	elapsed := time.Since(start)
-	if !errors.Is(err, ErrServe) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("shutdownServer got %v, want ErrServe + context.DeadlineExceeded", err)
+	if !errors.Is(err, ErrServe) || !errors.Is(err, ErrDrainTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdownServer got %v, want a serve failure with a drain deadline", err)
 	}
 	if elapsed > time.Second {
 		t.Fatalf("shutdownServer took %v, expected bounded exit", elapsed)

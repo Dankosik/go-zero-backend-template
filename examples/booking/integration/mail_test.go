@@ -191,8 +191,8 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 		Config: cluster.Config("booking_migrator"),
 	})
 	check(t, err)
-	if applied != 3 {
-		t.Fatalf("applied %d booking migrations, want 3", applied)
+	if applied != 4 {
+		t.Fatalf("applied %d booking migrations, want 4", applied)
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -454,7 +454,7 @@ func TestBookingMailDelivery(t *testing.T) {
 			t.Fatalf("expected exactly 2 distinct emails accepted (R1, R4), got %d", env.mailSrv.count())
 		}
 
-		// Rate limit 429 with Retry-After snoozes and succeeds on retry.
+		// A 429 with Retry-After delays the next attempt, which succeeds.
 		resR6 := env.postRoom(t, "R6", uuid.New().String(), http.StatusCreated)
 		delR6 := env.deliveryIDFor(t, resR6)
 		env.mailSrv.queue(delR6, stubAction{retryAfter: "1"})

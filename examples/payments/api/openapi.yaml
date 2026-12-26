@@ -1,0 +1,301 @@
+openapi: 3.0.3
+info:
+  title: Payments API
+  version: 1.0.0
+  description: |
+    Local demo only. All requests use one configured tenant and principal.
+    A product must authenticate each caller, check order ownership and resolve
+    the amount and currency from trusted order data before accepting a payment.
+paths:
+  /v1/payments:
+    post:
+      operationId: startPayment
+      summary: Accept a payment for asynchronous settlement
+      description: |
+        Save the key and original intent before sending. If the reply is lost
+        or 500 outcome_unknown occurs, read the known Location or replay the
+        same request as the original owner with the same key while the receipt
+        is retained. The demo retains receipts without automatic expiry.
+        Replay compares reservation, order, amount and currency. It cannot
+        change the payment token or dispatch deadline.
+        On 409 idempotency_in_progress wait before checking the same operation.
+        On 409 conflict a payment already exists for the reservation. Reconcile
+        the original payment. On 422 idempotency_payload_mismatch stop and
+        check which intent owns the key. Never create a replacement on timeout.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartPaymentRequest'
+      responses:
+        '202':
+          description: |
+            Original acceptance, including on replay after settlement.
+            Save Location and read it after Retry-After to learn the current outcome.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Location:
+              required: true
+              schema:
+                type: string
+                pattern: '^/v1/payments/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+            Retry-After:
+              required: true
+              description: Delay in seconds before the first GET.
+              schema:
+                $ref: '#/components/schemas/PollDelay'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedPayment'
+        '400':
+          $ref: '#/components/responses/Problem'
+        '403':
+          $ref: '#/components/responses/Problem'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/Problem'
+        '409':
+          $ref: '#/components/responses/Problem'
+        '413':
+          $ref: '#/components/responses/Problem'
+        '415':
+          $ref: '#/components/responses/Problem'
+        '422':
+          $ref: '#/components/responses/Problem'
+        '500':
+          $ref: '#/components/responses/Problem'
+        '502':
+          $ref: '#/components/responses/Problem'
+        '503':
+          $ref: '#/components/responses/Problem'
+        '504':
+          $ref: '#/components/responses/Problem'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/payments/{id}:
+    get:
+      operationId: getPayment
+      summary: Read the current payment as its owner
+      description: |
+        Send no Idempotency-Key, body or query parameters. For pending or
+        processing, respect Retry-After and bound total waiting time.
+        On under_review, an unfamiliar state or exhaustion of the wait budget,
+        stop active polling and retain Location for later reconciliation.
+        Payment may still complete. Never assume a decline from elapsed time.
+        Only succeeded and declined are final. Success confirms payment alone.
+        Reservation release, inventory confirmation and shipment are separate.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Current payment state
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Retry-After:
+              description: Delay in seconds, present only for pending and processing.
+              schema:
+                $ref: '#/components/schemas/PollDelay'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+        '400':
+          $ref: '#/components/responses/Problem'
+        '403':
+          $ref: '#/components/responses/Problem'
+        '404':
+          $ref: '#/components/responses/Problem'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/Problem'
+        '502':
+          $ref: '#/components/responses/Problem'
+        '503':
+          $ref: '#/components/responses/Problem'
+        '504':
+          $ref: '#/components/responses/Problem'
+        default:
+          $ref: '#/components/responses/Problem'
+components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Send one nonzero UUID in double quotes, including both quotes in the header value.
+      schema:
+        type: string
+        pattern: '^"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"$'
+        not:
+          enum: ['"00000000-0000-0000-0000-000000000000"']
+        example: '"30000000-0000-4000-8000-000000000001"'
+  headers:
+    NoStore:
+      required: true
+      schema:
+        type: string
+        enum: [no-store]
+  responses:
+    MethodNotAllowed:
+      description: Check the allowed methods.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Allow:
+          required: true
+          schema:
+            type: string
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Problem:
+      description: RFC 9457 problem details. Use the status and code together.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Identifier:
+      type: string
+      format: uuid
+      x-go-type: string
+      pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+      not:
+        enum: ['00000000-0000-0000-0000-000000000000']
+    PollDelay:
+      type: integer
+      minimum: 1
+    AmountMinor:
+      type: integer
+      format: int64
+      minimum: 1
+      description: Use an exact integer in minor currency units.
+    Currency:
+      type: string
+      pattern: '^[A-Z]{3}$'
+    StartPaymentRequest:
+      type: object
+      additionalProperties: false
+      required: [reservation_id, order_id, amount_minor, currency, payment_token]
+      properties:
+        reservation_id:
+          $ref: '#/components/schemas/Identifier'
+        order_id:
+          $ref: '#/components/schemas/Identifier'
+        amount_minor:
+          $ref: '#/components/schemas/AmountMinor'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        payment_token:
+          type: string
+          writeOnly: true
+          minLength: 1
+          maxLength: 256
+          description: At most 256 UTF-8 bytes, without control characters or surrounding whitespace.
+        pay_by_seconds:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+          maximum: 86400
+          x-go-type-skip-optional-pointer: true
+          description: |
+            Seconds allowed for the worker to claim dispatch in the database.
+            Omit this field or send null or zero for the 900-second default.
+            Once authorized, the provider call may start or finish after the deadline.
+    AcceptedPayment:
+      type: object
+      additionalProperties: false
+      required: [payment_id, reservation_id, status]
+      properties:
+        payment_id:
+          $ref: '#/components/schemas/Identifier'
+        reservation_id:
+          $ref: '#/components/schemas/Identifier'
+        order_id:
+          $ref: '#/components/schemas/Identifier'
+        status:
+          type: string
+          enum: [pending]
+    Payment:
+      type: object
+      additionalProperties: false
+      required: [payment_id, reservation_id, order_id, amount_minor, currency, status, created_at]
+      properties:
+        payment_id:
+          $ref: '#/components/schemas/Identifier'
+        reservation_id:
+          $ref: '#/components/schemas/Identifier'
+        order_id:
+          $ref: '#/components/schemas/Identifier'
+        amount_minor:
+          $ref: '#/components/schemas/AmountMinor'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        status:
+          type: string
+          enum: [pending, processing, under_review, succeeded, declined]
+        created_at:
+          type: string
+          format: date-time
+        finalized_at:
+          type: string
+          format: date-time
+          description: Present only on a final decision.
+    KnownProblemCode:
+      type: string
+      enum:
+        - invalid_request
+        - forbidden
+        - not_found
+        - method_not_allowed
+        - request_timeout
+        - conflict
+        - idempotency_in_progress
+        - too_large
+        - unsupported_media_type
+        - idempotency_payload_mismatch
+        - internal
+        - outcome_unknown
+        - invalid_reply
+        - unavailable
+        - dependency_unavailable
+        - timeout
+    Problem:
+      description: |
+        Stop on 403 forbidden or 404 not_found, which may conceal another
+        owner's payment. On 503 unavailable or dependency_unavailable and
+        504 timeout, check availability and the recovery window. Never retry
+        solely because of a 5xx. Stop automatic attempts and reconcile on
+        internal, invalid_reply, unknown codes or an uncertain replay window.
+      type: object
+      additionalProperties: false
+      required: [status, code, title]
+      properties:
+        status:
+          type: integer
+          format: int32
+        code:
+          x-go-type: string
+          anyOf:
+            - $ref: '#/components/schemas/KnownProblemCode'
+            - type: string
+        title:
+          description: Display text only. Never use it to choose the next action.
+          type: string

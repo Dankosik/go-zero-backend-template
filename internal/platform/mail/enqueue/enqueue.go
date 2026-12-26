@@ -37,6 +37,8 @@ var (
 // Args identifies a recorded mail delivery row for River execution.
 type Args struct {
 	DeliveryID string `json:"delivery_id"`
+	// RetryAt carries a provider delay from Work to River's NextRetry for this attempt only.
+	RetryAt time.Time `json:"-"`
 }
 
 // Kind implements river.JobArgs.

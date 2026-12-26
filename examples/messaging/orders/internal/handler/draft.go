@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/logic"
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/pgproblem"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
@@ -86,6 +86,10 @@ func createDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			},
 		}
 		result, err := drafts.Create(r.Context(), req)
+		if err == nil {
+			web.JSON(w, http.StatusCreated, result, "")
+			return
+		}
 		if mismatch, ok := errors.AsType[*repository.MismatchError](err); ok {
 			if !buyer.CanOrder(mismatch.SavedProduct) {
 				web.Problem(w, http.StatusForbidden)
@@ -94,21 +98,22 @@ func createDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			web.PayloadMismatch(w)
 			return
 		}
-		switch {
-		case err == nil:
-			web.JSON(w, http.StatusCreated, result, "")
-		case errors.Is(err, repository.ErrUnknown):
+		if errors.Is(err, repository.ErrUnknown) {
 			web.OutcomeUnknown(w)
-		case errors.Is(err, logic.ErrInProgress):
-			web.InProgress(w)
+			return
+		}
+		if pgproblem.Handle(r.Context(), w, err) {
+			return
+		}
+		switch {
 		case errors.Is(err, logic.ErrConflict):
 			web.VersionConflict(w)
 		case errors.Is(err, logic.ErrInvalidReply):
 			web.Problem(w, http.StatusBadGateway)
-		case errors.Is(err, context.DeadlineExceeded), errors.Is(r.Context().Err(), context.DeadlineExceeded):
-			web.Problem(w, http.StatusGatewayTimeout)
-		default:
+		case errors.Is(err, repository.ErrUnavailable):
 			web.DependencyUnavailable(w)
+		default:
+			web.Problem(w, http.StatusInternalServerError)
 		}
 	}
 }
@@ -154,11 +159,14 @@ func cancelDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			return
 		}
 		slog.InfoContext(ctx, "cancel draft", slog.String("op_outcome", repository.CancelOperationOutcome(err)))
-		switch {
-		case errors.Is(err, repository.ErrUnknown), errors.Is(err, idempotency.ErrUnresolved):
+		if errors.Is(err, repository.ErrUnknown) {
 			web.OutcomeUnknown(w)
-		case errors.Is(err, idempotency.ErrMismatch):
-			web.PayloadMismatch(w)
+			return
+		}
+		if pgproblem.Handle(ctx, w, err) {
+			return
+		}
+		switch {
 		case errors.Is(err, repository.ErrForbidden):
 			web.Problem(w, http.StatusForbidden)
 		case errors.Is(err, repository.ErrNotFound):
@@ -169,14 +177,10 @@ func cancelDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			web.VersionConflict(w)
 		case errors.Is(err, repository.ErrInvalidInput):
 			web.Problem(w, http.StatusBadRequest)
-		case errors.Is(err, repository.ErrInvariant):
-			web.Problem(w, http.StatusInternalServerError)
 		case errors.Is(err, repository.ErrUnavailable):
 			web.DependencyUnavailable(w)
-		case errors.Is(err, context.DeadlineExceeded):
-			web.Problem(w, http.StatusGatewayTimeout)
 		default:
-			web.DependencyUnavailable(w)
+			web.Problem(w, http.StatusInternalServerError)
 		}
 	}
 }

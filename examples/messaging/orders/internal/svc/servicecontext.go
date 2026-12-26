@@ -2,8 +2,10 @@ package svc
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 
 	"example.com/backend/examples/messaging/orders/internal/logic"
@@ -13,11 +15,13 @@ import (
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 )
 
 type ServiceContext struct {
 	Drafts *logic.Drafts
 	conn   *grpc.ClientConn
+	pool   *pgxpool.Pool
 }
 
 func New(parent context.Context, config local.Config, remote local.Peer, db postgres.Config) (*ServiceContext, error) {
@@ -37,7 +41,9 @@ func New(parent context.Context, config local.Config, remote local.Peer, db post
 	ok := false
 	defer func() {
 		if !ok {
-			pool.Close()
+			closeCtx, done := context.WithTimeout(context.WithoutCancel(parent), web.CleanupTimeout)
+			defer done()
+			_ = postgres.ClosePool(closeCtx, pool)
 		}
 	}()
 	store := repository.Store{Pool: pool, Inserter: client}
@@ -52,7 +58,7 @@ func New(parent context.Context, config local.Config, remote local.Peer, db post
 		return nil, err
 	}
 	ok = true
-	return &ServiceContext{conn: conn, Drafts: &logic.Drafts{
+	return &ServiceContext{conn: conn, pool: pool, Drafts: &logic.Drafts{
 		Store:   store,
 		Catalog: catalogv1.NewCatalogServiceClient(conn),
 	}}, nil
@@ -65,6 +71,8 @@ func (s *ServiceContext) Ready(ctx context.Context) bool {
 }
 
 func (s *ServiceContext) Close() error {
-	s.Drafts.Store.Pool.Close()
-	return s.conn.Close()
+	err := s.conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), web.CleanupTimeout)
+	defer cancel()
+	return errors.Join(err, postgres.ClosePool(ctx, s.pool))
 }

@@ -84,11 +84,14 @@ func (s Store) CheckReplay(ctx context.Context) error {
 	return err
 }
 
-func (s Store) draftDB() postgres.Observer {
-	return postgres.Observer{
-		Pool:      s.Pool,
-		Message:   "orders draft postgres",
-		MapCommit: mapDraftCommit,
+func (s Store) draftDB() postgres.Operation {
+	return postgres.Operation{
+		Pool:                 s.Pool,
+		Message:              "orders draft postgres",
+		MapCommit:            mapDraftCommit,
+		AcquireTimeout:       draftAcquireTimeout,
+		SlowAcquireThreshold: draftSlowAcquireThreshold,
+		CommitReserve:        draftCommitReserve,
 	}
 }
 
@@ -103,21 +106,28 @@ func mapDraftCommit(err error) postgres.Result {
 func (s Store) Lookup(ctx context.Context, req Request) (Response, bool, error) {
 	readCtx, cancel := correlation.OperationContext(ctx, draftReadTimeout)
 	defer cancel()
-	conn, err := s.draftDB().Acquire(readCtx, draftAcquireTimeout, draftSlowAcquireThreshold)
+	type lookupResult struct {
+		response Response
+		found    bool
+	}
+	result, err := s.draftDB().Read(readCtx, "lookup", func(conn *pgx.Conn) (lookupResult, error) {
+		saved, err := lookup(readCtx, conn, req)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lookupResult{}, nil
+		}
+		if err != nil {
+			return lookupResult{}, err
+		}
+		return lookupResult{response: saved, found: true}, nil
+	})
 	if err != nil {
+		recordCreateDraftOutcome(ctx, err)
 		return Response{}, false, err
 	}
-	defer conn.Release()
-	resp, err := lookup(readCtx, conn, req)
-	if err == nil {
+	if result.found {
 		idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeReplayed)
-		return resp, true, nil
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Response{}, false, nil
-	}
-	recordCreateDraftOutcome(ctx, err)
-	return Response{}, false, err
+	return result.response, result.found, nil
 }
 
 func lookup(ctx context.Context, db idempotency.RowQuerier, req Request) (Response, error) {
@@ -151,14 +161,7 @@ func (s Store) Save(ctx context.Context, req Request) (Response, error) {
 	if s.Pool == nil || s.Inserter == nil {
 		return Response{}, ErrUnavailable
 	}
-	work, stop := postgres.WorkContext(ctx, draftCommitReserve)
-	defer stop()
-	db := s.draftDB()
-	conn, err := db.Acquire(work, draftAcquireTimeout, draftSlowAcquireThreshold)
-	if err != nil {
-		return Response{}, err
-	}
-	got, err := postgres.Write(ctx, conn, draftCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (draftWriteOutcome, bool, error) {
+	got, err := s.draftDB().Write(ctx, nil, func(ctx context.Context, tx pgx.Tx) (draftWriteOutcome, bool, error) {
 		return saveDraftTx(ctx, tx, s.Inserter, req)
 	})
 	if err != nil {
