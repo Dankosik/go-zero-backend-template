@@ -33,54 +33,59 @@ func Run[T any](ctx context.Context, db postgres.Operation, scope idempotency.Sc
 	if correlation.OperationRef(ctx) == "" {
 		ctx = correlation.WithOperationRef(ctx, scope.Ref())
 	}
-	var zero T
-	var outcome idempotency.Outcome
-	lookup := func(ctx context.Context, conn *pgx.Conn) (T, bool, error) {
+	type result struct {
+		value   T
+		outcome idempotency.Outcome
+	}
+	lookup := func(ctx context.Context, conn *pgx.Conn) (result, bool, error) {
 		saved, err := idempotency.Lookup(ctx, conn, scope)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return zero, false, nil
+			return result{}, false, nil
 		}
 		if err != nil {
-			return zero, false, err
+			return result{}, false, err
 		}
 		value, err := replay(ctx, conn, saved)
-		outcome = idempotency.OutcomeReplayed
-		return value, true, err
+		return result{value: value, outcome: idempotency.OutcomeReplayed}, true, err
 	}
-	value, err := db.Write(ctx, lookup, func(ctx context.Context, tx pgx.Tx) (T, bool, error) {
+	var applyAttempted bool
+	got, err := db.Write(ctx, lookup, func(ctx context.Context, tx pgx.Tx) (result, bool, error) {
 		candidate, err := prepare(ctx, tx)
 		if err != nil {
-			return zero, false, err
+			return result{}, false, err
 		}
 		saved, inserted, err := idempotency.SaveTx(ctx, tx, scope, candidate.Receipt)
 		if err != nil {
-			return zero, false, err
+			return result{}, false, err
 		}
 		if !inserted {
 			start := time.Now()
 			winner, err := replay(ctx, tx, saved)
 			if err != nil {
-				return zero, false, err
+				return result{}, false, err
 			}
 			_ = db.Observe(ctx, "replay", start, nil)
-			outcome = idempotency.OutcomeReplayedRace
-			return winner, false, nil
+			return result{value: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil
 		}
-		outcome = idempotency.OutcomeCreated
-		return candidate.Value, true, candidate.Apply()
+		applyAttempted = true
+		if err := candidate.Apply(); err != nil {
+			return result{}, false, err
+		}
+		return result{value: candidate.Value, outcome: idempotency.OutcomeCreated}, true, nil
 	})
-	metric := outcome
 	if err != nil {
-		metric = ErrorOutcome(err, denied)
-		if metric == "" && outcome == idempotency.OutcomeCreated {
+		metric := ErrorOutcome(err, denied)
+		if metric == "" && applyAttempted {
 			metric = idempotency.OutcomeAborted
 		}
-		outcome = ""
+		if metric != "" {
+			idempotency.RecordOutcome(ctx, scope.Operation, metric)
+		}
+		var zero T
+		return zero, "", err
 	}
-	if metric != "" {
-		idempotency.RecordOutcome(ctx, scope.Operation, metric)
-	}
-	return value, outcome, err
+	idempotency.RecordOutcome(ctx, scope.Operation, got.outcome)
+	return got.value, got.outcome, nil
 }
 
 // ErrorOutcome classifies receipt and commit failures for service diagnostics.

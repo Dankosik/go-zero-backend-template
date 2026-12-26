@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
@@ -156,18 +157,11 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 }
 
 func cancelIdempotencyOutcome(err error) (idempotency.Outcome, bool) {
-	switch {
-	case errors.Is(err, ErrUnknown), errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+	if errors.Is(err, ErrUnknown) {
 		return idempotency.OutcomeUnknown, true
-	case errors.Is(err, idempotency.ErrMismatch):
-		return idempotency.OutcomeMismatch, true
-	case errors.Is(err, ErrForbidden):
-		return idempotency.OutcomeDenied, true
-	case errors.Is(err, postgres.ErrCommitAborted):
-		return idempotency.OutcomeAborted, true
-	default:
-		return "", false
 	}
+	outcome := command.ErrorOutcome(err, ErrForbidden)
+	return outcome, outcome != ""
 }
 
 func recordCancelOutcome(ctx context.Context, err error) {

@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
@@ -53,24 +54,13 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 		return reserveResult{reservation: res, outcome: idempotency.OutcomeCreated}, true, nil
 	})
 	if err != nil {
-		recordInventoryReserveOutcome(parent, err)
+		if outcome := command.ErrorOutcome(err, ErrForbidden); outcome != "" {
+			idempotency.RecordOutcome(parent, string(ActionReserve), outcome)
+		}
 		return Reservation{}, "", err
 	}
 	idempotency.RecordOutcome(parent, string(ActionReserve), result.outcome)
 	return result.reservation, result.outcome, nil
-}
-
-func recordInventoryReserveOutcome(ctx context.Context, err error) {
-	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		idempotency.RecordOutcome(ctx, string(ActionReserve), idempotency.OutcomeUnknown)
-	case errors.Is(err, idempotency.ErrMismatch):
-		idempotency.RecordOutcome(ctx, string(ActionReserve), idempotency.OutcomeMismatch)
-	case errors.Is(err, ErrForbidden):
-		idempotency.RecordOutcome(ctx, string(ActionReserve), idempotency.OutcomeDenied)
-	case errors.Is(err, postgres.ErrCommitAborted):
-		idempotency.RecordOutcome(ctx, string(ActionReserve), idempotency.OutcomeAborted)
-	}
 }
 
 func ReserveTx(ctx context.Context, tx pgx.Tx, actor Actor, req ReserveRequest, authorize Authorizer) (res Reservation, created bool, err error) {

@@ -75,10 +75,12 @@ func (db Operation) Read[T any](ctx context.Context, phase string, query func(*p
 // Write checks out one connection for the entire operation. An optional
 // lookup can replay a result without opening a transaction. On a miss, save
 // must recheck mutable preconditions in its READ COMMITTED transaction.
-// Only a successful save returning changed=true commits. Errors return zero.
+// When save succeeds, Write commits if shouldCommit is true. Otherwise it attempts
+// a bounded rollback before returning the value. A save error prevents a
+// commit regardless of shouldCommit. Write returns the zero value on error.
 func (db Operation) Write[T any](op context.Context,
 	lookup func(ctx context.Context, conn *pgx.Conn) (value T, found bool, err error),
-	save func(ctx context.Context, tx pgx.Tx) (value T, changed bool, err error),
+	save func(ctx context.Context, tx pgx.Tx) (value T, shouldCommit bool, err error),
 ) (T, error) {
 	var zero T
 	work, stop := WorkContext(op, db.CommitReserve)
