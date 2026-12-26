@@ -357,7 +357,7 @@ func TestPlatformSnapshots(t *testing.T) {
 	sql(t, worker, "SELECT * FROM app.mail_deliveries")
 	files["00007_enqueue_app.sql"] = snapshot("jobs/migrate/enqueue_app.sql")
 	files["00008_mail_app.sql"] = snapshot("mail/enqueue/enqueue_app.sql")
-	o.SchemaVerifySQL = checks(jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyMailAppSQL)
+	o.SchemaVerifySQL = checks(jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyMailWithAppEnqueueSQL)
 	if n, err := migrate.Run(t.Context(), o); n != 2 || err != nil {
 		t.Fatalf("add API producer: applied=%d err=%v", n, err)
 	}
@@ -369,7 +369,7 @@ func TestPlatformSnapshots(t *testing.T) {
 	deny(t, app, "SELECT * FROM app.mail_deliveries")
 	deny(t, app, "CREATE TABLE app.unexpected(id integer)")
 	files["00009_mail_worker.sql"] = snapshot("mail/enqueue/enqueue_worker.sql")
-	o.SchemaVerifySQL = checks(jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyMailBothSQL)
+	o.SchemaVerifySQL = checks(jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyMailWithAppAndWorkerEnqueueSQL)
 	if n, err := migrate.Run(t.Context(), o); n != 1 || err != nil {
 		t.Fatalf("add worker producer: applied=%d err=%v", n, err)
 	}

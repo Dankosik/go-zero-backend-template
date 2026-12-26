@@ -55,7 +55,8 @@ var (
 		"examples/rpc/rates/cmd/rates",
 	}
 	backgroundSuffixes = []string{"/cmd/worker", "/cmd/relay", "/cmd/subscriber", "-worker", "-jobs"}
-	allowedBuildTags   = []string{"integration", "keycloak", "typescript", "unix", "linux", "darwin"}
+	suiteTags          = []string{"integration", "keycloak", "typescript"}
+	platformTags       = []string{"unix", "linux", "darwin"}
 )
 
 type listedPackage struct {
@@ -103,7 +104,7 @@ func checkTarget(ctx context.Context, modulePrefix string, target []string) erro
 	if len(target) > 0 {
 		label = strings.Join(target, " ")
 	}
-	cmd := exec.CommandContext(ctx, "go", "list", "-tags=integration,keycloak,typescript", "-deps", "-test",
+	cmd := exec.CommandContext(ctx, "go", "list", "-tags="+strings.Join(suiteTags, ","), "-deps", "-test",
 		"-json=ImportPath,ForTest,Imports,Deps", "./internal/...", "./examples/...")
 	cmd.Env = append(os.Environ(), target...)
 	cmd.Stderr = os.Stderr
@@ -338,7 +339,7 @@ func checkBuildExpr(p string, lineNum int, expr constraint.Expr) error {
 	case *constraint.NotExpr:
 		return checkBuildExpr(p, lineNum, e.X)
 	case *constraint.TagExpr:
-		if !slices.Contains(allowedBuildTags, e.Tag) {
+		if !slices.Contains(suiteTags, e.Tag) && !slices.Contains(platformTags, e.Tag) {
 			return fmt.Errorf("%s:%d: unregistered test build tag %q", p, lineNum, e.Tag)
 		}
 		return nil

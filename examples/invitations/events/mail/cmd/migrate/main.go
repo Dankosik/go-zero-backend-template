@@ -12,6 +12,6 @@ func main() {
 		Roles:           []string{"worker"},
 		Base:            migrate.Input{FS: mail.MigrationsFS, VerifySQL: mail.VerifySQL},
 		River:           jobsmigrate.Apply,
-		SchemaVerifySQL: []string{jobsmigrate.VerifyWorkerSQL, migrate.VerifyInboxSQL, migrate.VerifyMailWorkerSQL},
+		SchemaVerifySQL: []string{jobsmigrate.VerifyWorkerSQL, migrate.VerifyInboxSQL, migrate.VerifyMailWithWorkerEnqueueSQL},
 	}.Main()
 }

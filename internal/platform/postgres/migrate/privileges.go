@@ -52,10 +52,10 @@ AND attnum > 0 AND NOT attisdropped`
 // Mail privileges always include worker delivery. Choose the producer set
 // explicitly, independently of the provisioned logins.
 const (
-	VerifyMailDeliverySQL = runtimeRoles + ", producers(app, background) AS (VALUES (false, false))" + mailRights
-	VerifyMailAppSQL      = runtimeRoles + ", producers(app, background) AS (VALUES (true, false))" + mailRights
-	VerifyMailWorkerSQL   = runtimeRoles + ", producers(app, background) AS (VALUES (false, true))" + mailRights
-	VerifyMailBothSQL     = runtimeRoles + ", producers(app, background) AS (VALUES (true, true))" + mailRights
+	VerifyMailDeliverySQL                = runtimeRoles + ", producers(app, background) AS (VALUES (false, false))" + mailRights
+	VerifyMailWithAppEnqueueSQL          = runtimeRoles + ", producers(app, background) AS (VALUES (true, false))" + mailRights
+	VerifyMailWithWorkerEnqueueSQL       = runtimeRoles + ", producers(app, background) AS (VALUES (false, true))" + mailRights
+	VerifyMailWithAppAndWorkerEnqueueSQL = runtimeRoles + ", producers(app, background) AS (VALUES (true, true))" + mailRights
 )
 
 const mailRights = `
