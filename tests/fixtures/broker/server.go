@@ -102,7 +102,7 @@ func StartInvitations(t testing.TB) *Server {
 	t.Helper()
 	s := prepare(t, false)
 	names := strings.NewReplacer("orders.drafted.v1", "invitations.created.v1", "ORDERS", "INVITATIONS", "ORDER_DRAFTED", "INVITATION_CREATED")
-	for _, file := range []string{"nats.conf", "publication.conf", "orders.json", "audit.json", "advisories.json"} {
+	for _, file := range []string{"nats.conf", "publication.conf", "orders.json", "audit.json"} {
 		path := filepath.Join(s.dir, file)
 		data, err := os.ReadFile(path)
 		if err != nil {
