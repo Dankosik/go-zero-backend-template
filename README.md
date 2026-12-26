@@ -1,10 +1,10 @@
-# ![nilshift](docs/assets/nilshift.svg)
+![nilshift](docs/assets/nilshift.svg)
 
-**Your first commit should be a feature.**
+# Your first commit should be a feature
 
 nilshift is a Go backend framework for developers and coding agents. Copy the platform into your product once, then use ordinary Go imports to choose what each service needs. You own the source and can change any layer.
 
-[Build a service](docs/building-a-service.md) · [Explore the architecture](docs/architecture/README.md) · [Read the vision](docs/vision.md)
+[Create a repository](https://github.com/Dankosik/nilshift/generate) · [Build a service](docs/building-a-service.md) · [Explore the architecture](docs/architecture/README.md) · [Read the vision](docs/vision.md)
 
 ## Start with a feature
 
