@@ -3,6 +3,7 @@ ListenOn: 127.0.0.1:18090
 TimeoutMillis: 2000
 MaxBytes: 4096
 MaxConcurrent: 32
+# Local demo only. All clients share this identity.
 TenantID: 10000000-0000-4000-8000-0000000000aa
 PrincipalID: 20000000-0000-4000-8000-0000000000bb
 Postgres:

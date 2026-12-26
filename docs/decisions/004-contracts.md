@@ -34,6 +34,12 @@ Use HTTP status and problem code together. Titles are display text. A 5xx alone 
 | `forbidden` | Stop. Revoked access may hide a successful earlier write. |
 | `internal`, an unfamiliar outcome or an uncertain replay window | Keep the request for reconciliation. Do not start a replacement operation automatically. |
 
+## Asynchronous results
+
+Return an acceptance receipt with a stable resource link once the request and its required work are durable. Replaying a payment restores that acceptance even after settlement. Check the current owner on both replay and read. The local Payments demo shares a configured identity. Products must authenticate each caller, authorize the order and obtain the amount from a trusted source.
+
+Read the linked payment for the current result. Follow the polling delay only within the client's wait budget. If the budget expires or the payment enters review, stop polling and keep the link for reconciliation. The original payment may still settle. A confirmed payment alone says nothing about inventory or shipment. Keep provider evidence and raw reasons private.
+
 ## Event evolution
 
 * **Immutable occurrences:** Events carry a stable occurrence identity, original occurrence timestamp, versioned schema metadata, and immutable binary Protobuf payload bytes preserved verbatim across retries and redrives.

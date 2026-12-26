@@ -25,7 +25,7 @@ const (
 			'amount_minor','currency','payment_token','pay_by']) AS col)
 	AND (SELECT bool_and(has_column_privilege('app.payments', col, 'SELECT'))
 		FROM unnest(ARRAY['payment_id','tenant_id','principal_id','reservation_id','order_id',
-			'amount_minor','currency','pay_by','status','decline_code','created_at','finalized_at']) AS col)`
+			'amount_minor','currency','pay_by','status','last_error_code','created_at','finalized_at']) AS col)`
 )
 
 var (

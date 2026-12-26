@@ -4,12 +4,13 @@ AND NOT has_any_column_privilege('payments_app', 'app.request_receipt', 'UPDATE'
 AND NOT has_table_privilege('payments_app', 'app.request_receipt', 'DELETE,TRUNCATE')
 AND NOT has_any_column_privilege('payments_worker', 'app.request_receipt', 'SELECT,INSERT,UPDATE')
 AND NOT has_table_privilege('payments_worker', 'app.request_receipt', 'DELETE,TRUNCATE')
-AND (SELECT count(*) = 12 AND bool_and(has_column_privilege('payments_app', 'app.payments', a.attname, 'SELECT'))
+AND (SELECT count(*) = 13 AND bool_and(has_column_privilege('payments_app', 'app.payments', a.attname, 'SELECT'))
         FROM pg_catalog.pg_attribute a
         WHERE a.attrelid = 'app.payments'::regclass AND NOT a.attisdropped
           AND a.attname = ANY(ARRAY['payment_id','tenant_id','principal_id','reservation_id','order_id',
-              'amount_minor','currency','pay_by','status','decline_code','created_at','finalized_at']))
-AND NOT has_column_privilege('payments_app', 'app.payments', 'payment_token', 'SELECT')
+              'amount_minor','currency','pay_by','status','last_error_code','decline_code','created_at','finalized_at']))
+AND NOT (SELECT bool_or(has_column_privilege('payments_app', 'app.payments', col, 'SELECT'))
+        FROM unnest(ARRAY['payment_token','provider_name','provider_charge_id']) AS col)
 AND (SELECT count(*) = 9 AND bool_and(has_column_privilege('payments_app', 'app.payments', a.attname, 'INSERT'))
         FROM pg_catalog.pg_attribute a
         WHERE a.attrelid = 'app.payments'::regclass AND NOT a.attisdropped
