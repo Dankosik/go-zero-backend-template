@@ -68,12 +68,34 @@ const (
 // Registry collects River workers, queues, and maintenance-only job kinds before Run.
 type Registry struct {
 	add      []func(*river.Workers) error
+	periodic []*river.PeriodicJob
 	queues   map[string]river.QueueConfig
 	kinds    []string
 	checks   []func() error
 	invalid  bool
 	softStop time.Duration
 	drain    time.Duration
+}
+
+// RegisterPeriodic schedules a zero-value T on leader acquisition and every
+// interval thereafter. Use one schedule per kind on every eligible leader.
+// Register the worker on consumers and RegisterMaintenance on other roles.
+// Scans coalesce while outstanding and must tolerate missed or repeated runs.
+func RegisterPeriodic[T river.JobArgs](r *Registry, queue string, every time.Duration) {
+	if r == nil {
+		return
+	}
+	var args T
+	job := river.NewPeriodicJob(river.PeriodicInterval(every), func() (river.JobArgs, *river.InsertOpts) {
+		return args, &river.InsertOpts{
+			Queue: queue,
+			UniqueOpts: river.UniqueOpts{ByState: []rivertype.JobState{
+				rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning,
+				rivertype.JobStateScheduled, rivertype.JobStateRetryable,
+			}},
+		}
+	}, &river.PeriodicJobOpts{ID: args.Kind(), RunOnStart: true})
+	r.periodic = append(r.periodic, job)
 }
 
 // NewRegistry returns an empty job Registry.
@@ -269,6 +291,9 @@ func (r *Registry) newClient(pool *pgxpool.Pool, softStop time.Duration) (*river
 		Plugins:                     []rivertype.Plugin{enqueue.TracePlugin(), attemptMiddleware()},
 	})
 	if err != nil {
+		return nil, ErrRegistry
+	}
+	if _, err := client.PeriodicJobs().AddManySafely(r.periodic); err != nil {
 		return nil, ErrRegistry
 	}
 	return client, nil
