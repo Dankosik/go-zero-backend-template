@@ -121,7 +121,8 @@ func (h *Handler) authorizeStaff(ctx context.Context, required string, extra ...
 }
 
 func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateReservationRequest) (*bookingv1.CreateReservationResponse, error) {
-	member, err := h.authorizeStaff(ctx, "booking.read", "booking.write")
+	scopes := svc.CreateScopes()
+	member, err := h.authorizeStaff(ctx, scopes[0], scopes[1:]...)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +139,8 @@ func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateRe
 }
 
 func (h *Handler) GetReservation(ctx context.Context, req *bookingv1.GetReservationRequest) (*bookingv1.GetReservationResponse, error) {
-	member, err := h.authorizeStaff(ctx, "booking.read")
+	scopes := svc.ReadScopes()
+	member, err := h.authorizeStaff(ctx, scopes[0], scopes[1:]...)
 	if err != nil {
 		return nil, err
 	}

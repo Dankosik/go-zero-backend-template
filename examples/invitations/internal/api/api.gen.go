@@ -290,7 +290,13 @@ type TooManyValuesForParamError struct {
 func (e *TooManyValuesForParamError) Error() string {
 	return fmt.Sprintf("Expected one value for %s, got %d", e.ParamName, e.Count)
 }
+
+const (
+	OperationCreateInvitation = "createInvitation"
+	OperationGetInvitation    = "getInvitation"
+)
+
 func (w ServerInterfaceWrapper) Register(handle func(pattern, operation string, scopes []string, next http.HandlerFunc)) {
-	handle("POST /v1/invitations", "createInvitation", []string{"invitations.get", "invitations.create"}, w.CreateInvitation)
-	handle("GET /v1/invitations/{id}", "getInvitation", []string{"invitations.get"}, w.GetInvitation)
+	handle("POST /v1/invitations", OperationCreateInvitation, []string{"invitations.get", "invitations.create"}, w.CreateInvitation)
+	handle("GET /v1/invitations/{id}", OperationGetInvitation, []string{"invitations.get"}, w.GetInvitation)
 }

@@ -110,7 +110,7 @@ func Run(ctx context.Context, c Config, delivery *booking.Delivery) error {
 			Server:   c.Server,
 			TLS:      c.TLS,
 			Profile:  c.Identity.Profile,
-			Scope:    "booking.read",
+			Scope:    svc.ScopeRead,
 			Trust:    trust,
 			Pool:     pool,
 			Delivery: delivery,

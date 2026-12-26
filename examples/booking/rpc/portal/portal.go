@@ -46,7 +46,7 @@ func Mount(ctx context.Context, cfg Config, trust *identity.Trust, exchanger *de
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	auth, err := identity.Bearer(trust, cfg.Profile, "booking.read")
+	auth, err := identity.Bearer(trust, cfg.Profile, svc.ScopeRead)
 	if err != nil {
 		return nil, err
 	}
@@ -72,9 +72,12 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
-		if !caller.HasScope("booking.read") || !caller.HasScope("booking.write") {
-			web.Problem(w, http.StatusForbidden)
-			return
+		scopes := svc.CreateScopes()
+		for _, scope := range scopes {
+			if !caller.HasScope(scope) {
+				web.Problem(w, http.StatusForbidden)
+				return
+			}
 		}
 		if r.URL.RawQuery != "" {
 			web.Problem(w, http.StatusBadRequest)
@@ -97,7 +100,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 		stageCtx, cancel := rpcclient.WithReserve(r.Context(), local.CallerReserve)
 		defer cancel()
 
-		creds, err := exchanger.Exchange(stageCtx, target, "booking.read", "booking.write")
+		creds, err := exchanger.Exchange(stageCtx, target, scopes...)
 		if err != nil {
 			delegation.WriteExchangeProblem(w, r, err)
 			return
@@ -135,9 +138,12 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
-		if !caller.HasScope("booking.read") {
-			web.Problem(w, http.StatusForbidden)
-			return
+		scopes := svc.ReadScopes()
+		for _, scope := range scopes {
+			if !caller.HasScope(scope) {
+				web.Problem(w, http.StatusForbidden)
+				return
+			}
 		}
 		if !web.NoBody(w, r) {
 			return
@@ -151,7 +157,7 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 		stageCtx, cancel := rpcclient.WithReserve(r.Context(), local.CallerReserve)
 		defer cancel()
 
-		creds, err := exchanger.Exchange(stageCtx, target, "booking.read")
+		creds, err := exchanger.Exchange(stageCtx, target, scopes...)
 		if err != nil {
 			delegation.WriteExchangeProblem(w, r, err)
 			return
