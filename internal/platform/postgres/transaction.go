@@ -80,8 +80,9 @@ func (db Operation) Read[T any](ctx context.Context, phase string, query func(*p
 // lookup proceeds to save, which must recheck mutable preconditions in its
 // READ COMMITTED transaction.
 // When save succeeds, Write commits if shouldCommit is true. Otherwise it attempts
-// a bounded rollback before returning the value. A save error prevents a
-// commit regardless of shouldCommit. Write returns the zero value on error.
+// a bounded rollback and returns the value even if rollback fails. The observer
+// receives rollback errors separately, except pgx.ErrTxClosed. A save error prevents
+// a commit regardless of shouldCommit. Write returns the zero value on error.
 func (db Operation) Write[T any](op context.Context,
 	lookup func(ctx context.Context, conn *pgx.Conn) (value T, found bool, err error),
 	save func(ctx context.Context, tx pgx.Tx) (value T, shouldCommit bool, err error),

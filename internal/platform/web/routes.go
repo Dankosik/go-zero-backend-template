@@ -19,9 +19,15 @@ type RoutePolicy struct {
 // missing policies and disagreement with the contract's required scopes.
 func MustProtect(mux *http.ServeMux, policies map[string]RoutePolicy) func(pattern, operation string, scopes []string, next http.HandlerFunc) {
 	return func(pattern, operation string, scopes []string, next http.HandlerFunc) {
+		if operation == "" {
+			panic("missing operation ID for " + pattern)
+		}
 		p := policies[operation]
-		if operation == "" || p.Protect == nil || len(scopes) == 0 {
-			panic("missing or inconsistent route policy for " + operation + " " + pattern)
+		if p.Protect == nil {
+			panic(fmt.Sprintf("missing route policy middleware for operation %q at %s", operation, pattern))
+		}
+		if len(scopes) == 0 {
+			panic(fmt.Sprintf("missing contract scopes for operation %q at %s", operation, pattern))
 		}
 		if !slices.Equal(slices.Sorted(slices.Values(scopes)), slices.Sorted(slices.Values(p.Scopes))) {
 			panic(fmt.Sprintf("route policy scope mismatch for %s %s: expected %q, configured %q", operation, pattern, scopes, p.Scopes))

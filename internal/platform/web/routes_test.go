@@ -24,8 +24,9 @@ func TestProtectedRegistration(t *testing.T) {
 		scopes          []string
 		wantPanic       string
 	}{
-		{"missing_policy", "delete", []string{"account"}, "missing or inconsistent route policy for delete GET /missing_policy"},
-		{"missing_security", "read", nil, "missing or inconsistent route policy for read GET /missing_security"},
+		{"missing_operation", "", nil, "missing operation ID for GET /missing_operation"},
+		{"missing_policy", "delete", nil, `missing route policy middleware for operation "delete" at GET /missing_policy`},
+		{"missing_security", "read", nil, `missing contract scopes for operation "read" at GET /missing_security`},
 		{"missing_scope", "read", []string{"account"}, `route policy scope mismatch for read GET /missing_scope: expected ["account"], configured ["files.read" "account"]`},
 		{"changed_scope", "read", []string{"files.write", "account"}, `route policy scope mismatch for read GET /changed_scope: expected ["files.write" "account"], configured ["files.read" "account"]`},
 	} {

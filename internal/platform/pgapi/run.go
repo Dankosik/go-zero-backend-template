@@ -28,8 +28,9 @@ type Options struct {
 
 // Run opens the lazy pool and starts process telemetry before calling mount.
 // Check application access during mount. Its context is for startup only and
-// is canceled before serving. Returning closeTrust transfers trust cleanup to
-// Run even when mounting fails. Return nil if no trust source was opened.
+// is canceled before serving. When err is nil, mount must return an initialized
+// server ready for Serve. The optional closeTrust transfers trust cleanup to Run
+// even when mounting fails.
 // Handlers must join their work before returning. On web.ErrDrainTimeout
 // dependencies stay live for unfinished handlers and the process must exit.
 func Run(ctx context.Context, opts Options, mount func(context.Context, *pgxpool.Pool) (server *web.Server, closeTrust func(), err error)) (err error) {
@@ -54,9 +55,13 @@ func Run(ctx context.Context, opts Options, mount func(context.Context, *pgxpool
 			fmt.Fprintln(os.Stderr, opts.Owner, "phase=trust_closed")
 		}
 		if tel != nil {
-			_ = tel.Shutdown(web.CleanupTimeout / 2) //nolint:contextcheck // detached flush after signal cancellation
+			shutdownErr := tel.Shutdown(web.CleanupTimeout / 2) //nolint:contextcheck // detached flush after signal cancellation
 			stopMetrics()
-			fmt.Fprintln(os.Stderr, opts.Owner, "phase=telemetry_stopped")
+			if shutdownErr != nil {
+				fmt.Fprintln(os.Stderr, opts.Owner, "phase=telemetry_stopped outcome=failed")
+			} else {
+				fmt.Fprintln(os.Stderr, opts.Owner, "phase=telemetry_stopped")
+			}
 		}
 		closeCtx, done := context.WithTimeout(context.WithoutCancel(ctx), web.CleanupTimeout/2)
 		defer done()
