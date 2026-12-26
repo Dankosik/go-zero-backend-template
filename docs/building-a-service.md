@@ -14,18 +14,23 @@ Each executable inside the product repository imports only the platform packages
 
 ## 2. Select capabilities by topology
 
-Both single-service and multi-service products are first-class from day one:
+Start with what must survive a successful commit. A file importer that finishes its work in one PostgreSQL transaction needs a pool and a separate migrator. It can run without an HTTP listener, queue, broker or identity provider.
 
 | Product need | Platform bricks and tools to wire |
 | --- | --- |
 | External HTTP API | OpenAPI contract + standard HTTP server bindings, hardened HTTP server brick, strict JSON decode and RFC 9457 problem responses, structured logging, optional OTLP telemetry |
-| Relational state and safe retries | PostgreSQL pool and error classification, out-of-band SQL migrations, request idempotency receipts |
-| Single-service background work | Transactional durable jobs enqueued on the same PostgreSQL transaction as business state |
+| Recover a result after a lost reply | Business uniqueness or a stored receipt in the same transaction. Define which requests are equivalent and check current read access on replay |
+| Finish work later in the same service | Enqueue a River job alongside the business change and run a worker with its own database role. Decide what to do if retries run out |
 | Multi-service synchronous calls | Protobuf contracts, mTLS unary gRPC server and deadline-budgeted peer client, explicit user token exchange where acting on a user's behalf |
-| Multi-service durable events | Transactional outbox relay, JetStream broker streams, transactional inbox consumer with deduplication |
+| Notify another service reliably | Store the event identity, destination and encoded bytes in the transactional outbox. Give a separate relay the JetStream publishing credentials |
+| React independently to a fact | Use a durable JetStream consumer. Commit the inbox receipt, local decision and any required follow-up together before acknowledging. Add River only for queued follow-up work |
 | End-user sign-in | OIDC/OAuth2 Bearer verification for APIs and browser OIDC sessions for web apps, wired through the server's fail-closed auth boundary |
 | Optional display cache | Valkey direct client for small, public, delay-tolerant reads outside authorization and write correctness |
 | Common external SaaS (email, payments) | Thin provider adapters over official SDKs or standard protocols with explicit delivery and reconciliation rules |
+
+**Choose one settlement mode per Payments database.** Standalone Payments records the outcome locally. When Inventory depends on the outcome, every settlement worker must also enqueue publication in the settlement transaction. Either worker can claim the first payment on a fresh database. Mixing the two can leave a paid reservation on hold even with a healthy relay.
+
+Exercise the selected binaries on a fresh database before release. For event delivery, follow a successful payment through to a confirmed reservation and replay the retained event. The reservation must stay confirmed with a single inbox receipt. During upgrades, deploy readers for every retained job kind to all potential River leaders before enabling new writers. Once publication jobs exist, keep compatible workers through rollback ([ADR 005](decisions/005-delivery-profile.md)).
 
 ## 3. Assemble each executable in four steps
 
