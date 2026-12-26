@@ -563,15 +563,17 @@ func TestClientPreservesRequestCancellation(t *testing.T) {
 	trust := iss.Trust(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	iss.SetCertsHandler(func(_ http.ResponseWriter, r *http.Request) {
+	requestReturned := make(chan struct{})
+	iss.SetCertsHandler(func(http.ResponseWriter, *http.Request) {
 		cancel()
-		<-r.Context().Done()
+		<-requestReturned
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, iss.JWKSURL, http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp, err := trust.Client(2 * time.Second).Do(req)
+	close(requestReturned)
 	if resp != nil {
 		resp.Body.Close()
 	}
