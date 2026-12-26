@@ -136,8 +136,14 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 	err = tx.QueryRow(ctx, `SELECT status, revision, expires_at FROM app.order_draft
 		WHERE tenant_id=$1 AND draft_id=$2 FOR UPDATE`, check.TenantID, check.DraftID).
 		Scan(&status, &revision, &deadline)
-	if err != nil || revision < check.Revision {
-		return preCommitError(ctx, err, errReconcile)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errReconcile
+	}
+	if err != nil {
+		return preCommitError(ctx, err, errFailure)
+	}
+	if revision < check.Revision {
+		return errReconcile
 	}
 	switch status {
 	case "cancelled", "expired":
@@ -158,7 +164,7 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 				AND state IN ('scheduled','available','running','retryable')
 		)`, check.Kind(), check).Scan(&covered)
 		if err != nil {
-			return preCommitError(ctx, err, errReconcile)
+			return preCommitError(ctx, err, errFailure)
 		}
 		if covered {
 			return nil

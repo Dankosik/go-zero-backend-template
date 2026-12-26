@@ -54,6 +54,9 @@ func repairLoopWith(ctx context.Context, repair func(context.Context) (bool, err
 			case stopRepair:
 				return nil
 			case retryRepair:
+				if ctx.Err() != nil {
+					return nil
+				}
 				slog.ErrorContext(ctx, "projection_repair_retry", slog.String("reason", reason))
 			case failRepair:
 				return err
@@ -84,19 +87,13 @@ func decideRepairError(ctx context.Context, err error) (repairAction, string) {
 		return stopRepair, ""
 	}
 	if errors.Is(err, inbox.ErrUncertain) {
-		if interrupted != nil {
-			return stopRepair, ""
-		}
 		return retryRepair, "uncertain"
 	}
 	kind, cause := postgres.Classify(context.WithoutCancel(ctx), err)
-	switch {
-	case kind == postgres.Timeout, kind == postgres.Unavailable && cause == postgres.CauseConnection:
-		if interrupted != nil {
-			return stopRepair, ""
-		}
+	switch kind {
+	case postgres.Timeout:
 		return retryRepair, cause
-	case kind == postgres.Unavailable:
+	case postgres.Unavailable:
 		switch cause {
 		case pgerrcode.InsufficientPrivilege, pgerrcode.UndefinedTable, pgerrcode.UndefinedColumn,
 			pgerrcode.InvalidPassword, pgerrcode.InvalidAuthorizationSpecification, pgerrcode.InvalidCatalogName, postgres.CauseTrust:
