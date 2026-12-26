@@ -33,7 +33,7 @@ func BenchmarkRequestLog(b *testing.B) {
 	ctx = correlation.WithOperationRef(ctx, "0123456789abcdef")
 	b.Run("authentication", func(b *testing.B) {
 		for b.Loop() {
-			logger.InfoContext(ctx, "bearer authentication", slog.String("outcome", "success"))
+			logger.LogAttrs(ctx, slog.LevelInfo, "bearer authentication", slog.String("outcome", "accepted"))
 		}
 	})
 	b.Run("access", func(b *testing.B) {
