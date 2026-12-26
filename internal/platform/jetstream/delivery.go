@@ -94,9 +94,14 @@ func (c *Client) Bind(ctx context.Context, spec ConsumerSpec) (js.Consumer, erro
 	return consumer, nil
 }
 
-// ValidPullLimits reports whether cfg meets the minimum delivery, byte, and expiration limits for a pull subscription.
-func ValidPullLimits(cfg js.ConsumerConfig) bool {
-	return cfg.MaxDeliver >= 1 && cfg.MaxRequestMaxBytes > 0 && cfg.MaxRequestExpires >= PullExpiry
+// CheckPullLimits returns the delivery limit for comparison with message metadata.
+// It rejects unbounded delivery, missing byte limits, and pull requests that expire too soon.
+func CheckPullLimits(cfg js.ConsumerConfig) (maxDeliver uint64, ok bool) {
+	limit := cfg.MaxDeliver
+	if limit < 1 || cfg.MaxRequestMaxBytes < 1 || cfg.MaxRequestExpires < PullExpiry {
+		return 0, false
+	}
+	return uint64(limit), true
 }
 
 func validLimits(cfg js.ConsumerConfig, spec ConsumerSpec) bool {
@@ -111,7 +116,7 @@ func validLimits(cfg js.ConsumerConfig, spec ConsumerSpec) bool {
 	if maxRequestBytes == 0 {
 		maxRequestBytes = DefaultMaxRequestBytes
 	}
-	if !ValidPullLimits(cfg) || len(cfg.BackOff) > cfg.MaxDeliver ||
+	if _, ok := CheckPullLimits(cfg); !ok || len(cfg.BackOff) > cfg.MaxDeliver ||
 		cfg.MaxRequestBatch < 1 || cfg.MaxRequestMaxBytes > maxRequestBytes ||
 		cfg.MaxAckPending < 1 || cfg.MaxAckPending > maxAckPending {
 		return false

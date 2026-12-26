@@ -308,7 +308,6 @@ func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 }
 
 func TestDelegatedAccessRejectsWhitespaceInMatchingClientID(t *testing.T) {
-	t.Parallel()
 	iss := bearertest.NewIssuer(t)
 	trust := iss.Trust(t)
 	const audience = "invitations rpc"

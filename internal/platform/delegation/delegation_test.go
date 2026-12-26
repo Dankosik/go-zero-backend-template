@@ -186,7 +186,6 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 }
 
 func TestDelegationClientIDValidation(t *testing.T) {
-	t.Parallel()
 	trust := bearertest.NewIssuer(t).Trust(t)
 	for _, tc := range []struct {
 		name     string

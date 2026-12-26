@@ -68,7 +68,7 @@ type stubTx struct {
 	rollback func(context.Context) error
 }
 
-func (tx stubTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+func (stubTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
 	return pgconn.CommandTag{}, nil
 }
 

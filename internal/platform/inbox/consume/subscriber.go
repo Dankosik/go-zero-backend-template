@@ -29,20 +29,25 @@ func ValidSubscriptionName(name string) bool {
 }
 
 // ValidConsumer reports whether consumer carries cached JetStream configuration
-// meeting the minimum pull limits checked by [jetstream.ValidPullLimits].
+// meeting the minimum pull limits checked by [jetstream.CheckPullLimits].
 func ValidConsumer(consumer js.Consumer) bool {
-	return checkedConsumerInfo(consumer) != nil
+	info, _ := checkedConsumerInfo(consumer)
+	return info != nil
 }
 
-func checkedConsumerInfo(consumer js.Consumer) *js.ConsumerInfo {
+func checkedConsumerInfo(consumer js.Consumer) (*js.ConsumerInfo, uint64) {
 	if consumer == nil {
-		return nil
+		return nil, 0
 	}
 	info := consumer.CachedInfo()
-	if info == nil || !jetstream.ValidPullLimits(info.Config) {
-		return nil
+	if info == nil {
+		return nil, 0
 	}
-	return info
+	limit, ok := jetstream.CheckPullLimits(info.Config)
+	if !ok {
+		return nil, 0
+	}
+	return info, limit
 }
 
 // Run consumes deliveries sequentially from consumer using native Consumer.Messages
@@ -53,7 +58,7 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 	if s == nil || s.pool == nil {
 		return ErrConfig
 	}
-	info := checkedConsumerInfo(consumer)
+	info, maxDeliver := checkedConsumerInfo(consumer)
 	if info == nil || apply == nil ||
 		!ValidSubscriptionName(logicalConsumer) || !ValidSubscriptionName(generation) {
 		return ErrConfig
@@ -92,7 +97,7 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 		d := Delivery{
 			LogicalConsumer: logicalConsumer, Stream: md.Stream, Generation: generation, Sequence: md.Sequence.Stream,
 			Message: event.Message{Subject: msg.Subject(), Header: msg.Headers(), Data: msg.Data()},
-			Final:   md.NumDelivered >= uint64(info.Config.MaxDeliver),
+			Final:   md.NumDelivered >= maxDeliver,
 		}
 		if err := s.consume(ctx, msg, d, &info.Config, md.NumDelivered, apply); err != nil {
 			return err
