@@ -101,10 +101,7 @@ func (h *Handler) CreateInvitation(ctx context.Context, req *invitationsv1.Creat
 	if !strict.ValidUUID(key) || !strict.ValidBareEmail(email) {
 		return nil, status.Error(codes.InvalidArgument, "invalid_request")
 	}
-	opRef := idempotency.Scope{
-		TenantID: actor.TenantID, PrincipalID: actor.PrincipalID,
-		Operation: string(svc.CreateInvitation), Key: key,
-	}.Ref()
+	opRef := actor.CreateInvitationScope(key).Ref()
 	ctx = correlation.WithOperationRef(ctx, opRef)
 	if !svc.CanInviteEmail(email) {
 		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(idempotency.OutcomeDenied)))

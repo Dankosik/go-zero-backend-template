@@ -67,10 +67,7 @@ func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
-	opRef := idempotency.Scope{
-		TenantID: actor.TenantID, PrincipalID: actor.PrincipalID,
-		Operation: string(svc.CreateInvitation), Key: key,
-	}.Ref()
+	opRef := actor.CreateInvitationScope(key).Ref()
 	ctx := correlation.WithOperationRef(r.Context(), opRef)
 	var req api.CreateInvitationRequest
 	if !web.Decode(w, r, s.limit, &req) {

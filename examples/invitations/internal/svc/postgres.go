@@ -106,11 +106,21 @@ func (inv Invitations) checkAccess(ctx context.Context) error {
 	return inv.db().Observe(ctx, "ready", start, err)
 }
 
+// CreateInvitationScope identifies the same receipt for request logs and replay.
+func (a Actor) CreateInvitationScope(key string) idempotency.Scope {
+	return idempotency.Scope{
+		TenantID:    a.TenantID,
+		PrincipalID: a.PrincipalID,
+		Operation:   string(CreateInvitation),
+		Key:         key,
+	}
+}
+
 func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (api.Created, idempotency.Outcome, error) {
 	if !actor.valid() {
 		return api.Created{}, "", ErrForbidden
 	}
-	scope := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(CreateInvitation), Key: key}
+	scope := actor.CreateInvitationScope(key)
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
 	prepare := func(ctx context.Context, tx pgx.Tx) (command.Candidate[api.Created], error) {
