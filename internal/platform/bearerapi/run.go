@@ -39,7 +39,6 @@ type Config struct {
 type Options struct {
 	Owner          string
 	ServiceName    string
-	ConfigFile     string
 	Scope          string
 	StartupTimeout time.Duration
 	WriteReserve   time.Duration
@@ -52,7 +51,7 @@ type settings interface {
 
 func (c Config) base() Config { return c }
 
-type Mount[C any] func(*http.ServeMux, *pgxpool.Pool, C, *proc.Scope) (pgapi.Checks, error)
+type Mount[C any] func(*http.ServeMux, *pgxpool.Pool, C, *proc.Scope) (Checks, error)
 
 func Main[C settings](opts Options, mount Mount[C]) {
 	slog.SetDefault(local.NewLogger(os.Stdout))
@@ -67,7 +66,7 @@ func Main[C settings](opts Options, mount Mount[C]) {
 }
 
 func execute[C settings](ctx context.Context, opts Options, args []string, mount Mount[C]) error {
-	file, err := local.ParseConfigFlag(opts.Owner, opts.ConfigFile, args)
+	file, err := local.ParseConfigFlag(opts.Owner, "", args)
 	var c C
 	if err != nil || local.Load(file, &c) != nil {
 		return ErrConfig
@@ -113,7 +112,7 @@ func Run[C settings](ctx context.Context, opts Options, c C, mount Mount[C]) err
 			return nil, nil, err
 		}
 		mux := http.NewServeMux()
-		var checks pgapi.Checks
+		var checks Checks
 		resources, err := proc.Assemble(func(extra *proc.Scope) error {
 			if err := extra.OnClose(trust.Close); err != nil {
 				return err
@@ -122,24 +121,33 @@ func Run[C settings](ctx context.Context, opts Options, c C, mount Mount[C]) err
 			checks, err = mount(mux, pool, c, extra)
 			return err
 		})
-		if err != nil {
-			return nil, resources.Close, err
+		var server *web.Server
+		if err == nil {
+			server, err = opts.newServer(startup, base, trust, mux, checks, resources)
 		}
-		if err := checks.Startup(startup); err != nil {
-			return nil, resources.Close, err
-		}
-		if err := resources.CheckAccess(startup); err != nil {
-			return nil, resources.Close, err
-		}
-		auth, err := identity.Bearer(trust, base.Identity.Profile, opts.Scope)
-		if err != nil {
-			return nil, resources.Close, err
-		}
-		server, err := web.NewWithAuth(startup, base.Server, mux, auth,
-			func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
-			web.WithTLS(base.TLS), web.WithReady(checks.Ready, func(ctx context.Context) bool { return resources.CheckAccess(ctx) == nil }))
 		return server, resources.Close, err
 	})
+}
+
+func (opts Options) newServer(
+	startup context.Context, base Config, trust *identity.Trust,
+	mux *http.ServeMux, checks Checks, resources *proc.Resources,
+) (*web.Server, error) {
+	if err := checks.startup(startup); err != nil {
+		return nil, err
+	}
+	if err := resources.CheckAccess(startup); err != nil {
+		return nil, err
+	}
+	auth, err := identity.Bearer(trust, base.Identity.Profile, opts.Scope)
+	if err != nil {
+		return nil, err
+	}
+	return web.NewWithAuth(startup, base.Server, mux, auth,
+		func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
+		web.WithTLS(base.TLS),
+		web.WithReady(checks.ready, func(ctx context.Context) bool { return resources.CheckAccess(ctx) == nil }),
+	)
 }
 
 func Failure(err error) (phase, cause string) {
@@ -150,26 +158,33 @@ func Failure(err error) (phase, cause string) {
 		return "shutdown", pgapi.ErrCleanupTimeout.Error()
 	case errors.Is(err, web.ErrServe):
 		return "serve", web.ErrServe.Error()
+	default:
+		return "startup", startupCause(err)
+	}
+}
+
+func startupCause(err error) string {
+	switch {
 	case errors.Is(err, context.Canceled):
-		return "startup", "startup_canceled"
+		return "startup_canceled"
 	case pgconn.Timeout(err):
-		return "startup", "postgres_timeout"
+		return "postgres_timeout"
 	case errors.Is(err, context.DeadlineExceeded):
-		return "startup", "startup_timeout"
+		return "startup_timeout"
 	case errors.Is(err, identity.ErrUnavailable):
-		return "startup", web.ErrTrust.Error()
+		return web.ErrTrust.Error()
 	}
 	for _, known := range []error{ErrConfig, telemetry.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, identity.ErrConfig, web.ErrTrust, web.ErrListen} {
 		if errors.Is(err, known) {
-			return "startup", known.Error()
+			return known.Error()
 		}
 	}
 	switch kind, _ := postgres.Classify(context.Background(), err); kind {
 	case postgres.Timeout:
-		return "startup", "postgres_timeout"
+		return "postgres_timeout"
 	case postgres.Unavailable:
-		return "startup", "postgres_unavailable"
+		return "postgres_unavailable"
 	default:
-		return "startup", "unexpected_error"
+		return "unexpected_error"
 	}
 }

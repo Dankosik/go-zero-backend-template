@@ -11,7 +11,6 @@ import (
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/bearerapi"
-	"example.com/backend/internal/platform/pgapi"
 	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/runtime/strict"
 )
@@ -53,20 +52,20 @@ func Mount(buildDelivery func() (*Delivery, error)) bearerapi.Mount[Config] {
 		}
 		delivery = d
 	}
-	return func(mux *http.ServeMux, pool *pgxpool.Pool, c Config, extra *proc.Scope) (pgapi.Checks, error) {
+	return func(mux *http.ServeMux, pool *pgxpool.Pool, c Config, extra *proc.Scope) (bearerapi.Checks, error) {
 		inv := svc.Invitations{DB: pool}
 		if delivery != nil {
 			inv.AfterCreate = delivery.Enqueue
 			inv.DeliveryAccessSQL = delivery.AccessSQL
 			if err := extra.Require(inv.CheckDeliveryAccess); err != nil {
-				return pgapi.Checks{}, err
+				return bearerapi.Checks{}, err
 			}
 		}
 		service, err := svc.NewServiceContext(c.MaxBytes, c.TeamID, inv)
 		if err != nil {
-			return pgapi.Checks{}, bearerapi.ErrConfig
+			return bearerapi.Checks{}, bearerapi.ErrConfig
 		}
 		handler.Mount(mux, service)
-		return pgapi.Checks{Schema: inv.CheckSchema, Access: inv.CheckStoreAccess}, nil
+		return bearerapi.Checks{Schema: inv.CheckSchema, Access: inv.CheckStoreAccess}, nil
 	}
 }

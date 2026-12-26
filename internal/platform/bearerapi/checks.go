@@ -1,4 +1,4 @@
-package pgapi
+package bearerapi
 
 import (
 	"context"
@@ -10,7 +10,7 @@ type Checks struct {
 	Access func(context.Context) error
 }
 
-func (c Checks) Startup(ctx context.Context) error {
+func (c Checks) startup(ctx context.Context) error {
 	if c.Schema == nil || c.Access == nil {
 		return errors.New("schema and access checks required")
 	}
@@ -20,6 +20,6 @@ func (c Checks) Startup(ctx context.Context) error {
 	return c.Access(ctx)
 }
 
-func (c Checks) Ready(ctx context.Context) bool {
+func (c Checks) ready(ctx context.Context) bool {
 	return c.Schema != nil && c.Access != nil && c.Access(ctx) == nil
 }

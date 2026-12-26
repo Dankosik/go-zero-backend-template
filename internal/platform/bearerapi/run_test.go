@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/bearerapi"
-	"example.com/backend/internal/platform/pgapi"
 	"example.com/backend/internal/platform/postgres/postgrestest"
 	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/runtime/oteltest"
@@ -33,9 +32,9 @@ func TestFailedAssemblyReleasesResources(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			invalid := opts
 			mutate(&invalid)
-			err := bearerapi.Run(t.Context(), invalid, cfg, func(*http.ServeMux, *pgxpool.Pool, bearerapi.Config, *proc.Scope) (pgapi.Checks, error) {
+			err := bearerapi.Run(t.Context(), invalid, cfg, func(*http.ServeMux, *pgxpool.Pool, bearerapi.Config, *proc.Scope) (bearerapi.Checks, error) {
 				t.Fatal("invalid options reached mount")
-				return pgapi.Checks{}, nil
+				return bearerapi.Checks{}, nil
 			})
 			if !errors.Is(err, bearerapi.ErrConfig) {
 				t.Fatalf("invalid options: %v", err)
@@ -46,7 +45,7 @@ func TestFailedAssemblyReleasesResources(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			var closes, probes int
 			failed := errors.New("assembly refused")
-			err := bearerapi.Run(t.Context(), opts, cfg, func(_ *http.ServeMux, pool *pgxpool.Pool, _ bearerapi.Config, extra *proc.Scope) (pgapi.Checks, error) {
+			err := bearerapi.Run(t.Context(), opts, cfg, func(_ *http.ServeMux, pool *pgxpool.Pool, _ bearerapi.Config, extra *proc.Scope) (bearerapi.Checks, error) {
 				if err := extra.OnClose(func() {
 					closes++
 					if postgrestest.IsClosedPool(t.Context(), pool) {
@@ -59,7 +58,7 @@ func TestFailedAssemblyReleasesResources(t *testing.T) {
 					t.Fatal(err)
 				}
 				accepted := func(context.Context) error { return nil }
-				checks := pgapi.Checks{Schema: accepted, Access: accepted}
+				checks := bearerapi.Checks{Schema: accepted, Access: accepted}
 				switch failure {
 				case "mount":
 					return checks, failed

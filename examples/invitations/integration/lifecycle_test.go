@@ -209,9 +209,9 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			var released int
-			err := bearerapi.Run(ctx, app.Options(), cfg, func(mux *http.ServeMux, pool *pgxpool.Pool, config app.Config, extra *proc.Scope) (pgapi.Checks, error) {
+			err := bearerapi.Run(ctx, app.Options(), cfg, func(mux *http.ServeMux, pool *pgxpool.Pool, config app.Config, extra *proc.Scope) (bearerapi.Checks, error) {
 				if err := extra.OnClose(func() { released++ }); err != nil {
-					return pgapi.Checks{}, err
+					return bearerapi.Checks{}, err
 				}
 				return app.Mount(nil)(mux, pool, config, extra)
 			})
