@@ -50,6 +50,23 @@ func TestRunLifecycleAndDrainTimeoutLeakGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("callback_panic_closes_pool_and_propagates", func(t *testing.T) {
+		var poolRef *pgxpool.Pool
+		const panicValue = "worker callback panic"
+		defer func() {
+			if got := recover(); got != panicValue {
+				t.Errorf("Run panic = %v, want %v", got, panicValue)
+			}
+			if poolRef == nil || !postgrestest.IsClosedPool(t.Context(), poolRef) {
+				t.Error("pool was not closed on callback panic")
+			}
+		}()
+		_ = worker.Run(t.Context(), opts, func(_ context.Context, pool *pgxpool.Pool) error {
+			poolRef = pool
+			panic(panicValue)
+		})
+	})
+
 	t.Run("drain_timeout_skips_blocking_pool_close", func(t *testing.T) {
 		var poolRef *pgxpool.Pool
 		t.Cleanup(func() {
