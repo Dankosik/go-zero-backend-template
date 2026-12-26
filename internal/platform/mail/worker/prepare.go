@@ -19,7 +19,7 @@ type Delivery struct {
 type preparedKind uint8
 
 const (
-	preparedCancel preparedKind = iota
+	preparedCancel preparedKind = iota + 1
 	preparedReady
 	preparedRetry
 )
@@ -100,7 +100,9 @@ func classifyPrepared(prep Prepared, prepErr error) (prepDecision, error) {
 		return prepDecision{action: prepRecordRetry, reason: safeReason(prep.retryErr, mail.ErrRetryable)}, nil
 	case preparedReady:
 		return prepDecision{action: prepProceed}, nil
-	default:
+	case preparedCancel:
 		return prepDecision{action: prepCancel, cancelReason: prep.cancelReason}, nil
+	default:
+		return prepDecision{}, mail.ErrRetryable
 	}
 }

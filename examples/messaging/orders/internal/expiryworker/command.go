@@ -5,6 +5,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
@@ -47,14 +49,14 @@ func runWith(
 	}
 	startupErr := startup.Err()
 	cancel()
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(startupErr, context.DeadlineExceeded) {
-			return context.DeadlineExceeded
-		}
+	if startupErr != nil {
+		return startupErr
+	}
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == pgerrcode.InsufficientPrivilege {
 		return jobs.ErrAccess
+	}
+	if err != nil {
+		return err
 	}
 	return runJobs(ctx)
 }

@@ -38,7 +38,7 @@ func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) e
 	if err != nil || !found {
 		return river.JobCancel(ErrUnconfirmed)
 	}
-	if res.Status == StatusProcessing {
+	if validProcessing(res) {
 		return river.JobCancel(ErrProcessing)
 	}
 	if !validTerminal(res) {

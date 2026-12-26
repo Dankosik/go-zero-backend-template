@@ -14,12 +14,25 @@ import (
 	"example.com/backend/internal/platform/mail"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/postgres/postgrestest"
 )
 
 type stubSender struct{}
 
 func (stubSender) Send(context.Context, mail.Message) (mail.Receipt, error) {
 	return mail.Receipt{Provider: "stub", MessageID: "msg-1"}, nil
+}
+
+func TestMailAccessDistinguishesClosedPoolAndDeadline(t *testing.T) {
+	pool := postgrestest.ClosedPool(t)
+	if err := mailworker.CheckAccess(t.Context(), pool); err == nil || errors.Is(err, jobs.ErrAccess) {
+		t.Fatalf("closed pool returned %v", err)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := mailworker.CheckAccess(ctx, pool); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired startup returned %v", err)
+	}
 }
 
 func TestWorkerValidation(t *testing.T) {
@@ -111,6 +124,15 @@ func TestWorkerValidation(t *testing.T) {
 				t.Fatalf("ValidateWorker() = %v, want jobs.ErrRegistry", err)
 			}
 		})
+	}
+}
+
+func TestOnlyExplicitCancellationStopsDelivery(t *testing.T) {
+	if _, ok := (mailworker.Prepared{}).CancelReason(); ok {
+		t.Fatal("empty preparation cancelled delivery")
+	}
+	if reason, ok := mailworker.Cancel("").CancelReason(); !ok || reason != "" {
+		t.Fatal("explicit cancellation lost")
 	}
 }
 

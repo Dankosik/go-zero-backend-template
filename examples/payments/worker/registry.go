@@ -24,12 +24,16 @@ func ResolveMaxWorkers(configured int) (int, error) {
 }
 
 func CheckStartupAccess(ctx context.Context, pool *pgxpool.Pool, checkSink func(context.Context, *pgxpool.Pool) error) error {
+	if checkSink == nil {
+		return jobs.ErrRegistry
+	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := CheckAccess(startup, pool); err != nil {
 		return err
 	}
-	return checkSink(startup, pool)
+	err := checkSink(startup, pool)
+	return cmp.Or(startup.Err(), err)
 }
 
 func NewRegistry(maxWorkers int, worker *Worker) *jobs.Registry {

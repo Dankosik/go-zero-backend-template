@@ -34,6 +34,10 @@ type ChargeResult struct {
 	DeclineCode      string
 }
 
+func validProcessing(res ChargeResult) bool {
+	return res.Status == StatusProcessing && ValidProviderProof(res.ProviderName, res.ProviderChargeID)
+}
+
 func validTerminal(res ChargeResult) bool {
 	if !ValidProviderProof(res.ProviderName, res.ProviderChargeID) {
 		return false

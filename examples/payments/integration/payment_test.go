@@ -232,7 +232,7 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 			}
 			return payworker.ChargeResult{}, errors.New("connection reset after charge committed")
 		case "tok_lost_before_provider":
-			if gw.chargeCalls[req.PaymentID] == 1 {
+			if charges, _ := gw.counts(req.PaymentID); charges == 1 {
 				return payworker.ChargeResult{}, errors.New("dial reset before reaching provider")
 			}
 			return payworker.ChargeResult{
@@ -492,7 +492,7 @@ func startBackground(t testing.TB, parent context.Context, fn func(context.Conte
 		return runErr
 	}
 	t.Cleanup(func() { _ = stop() })
-	return done, func() error { return runErr }, stop
+	return done, func() error { <-done; return runErr }, stop
 }
 
 func awaitSQLOrDone(t testing.TB, ctx context.Context, conn *pgx.Conn, done <-chan struct{}, waitErr func() error,
@@ -505,7 +505,10 @@ func awaitSQLOrDone(t testing.TB, ctx context.Context, conn *pgx.Conn, done <-ch
 	_, err := backoff.Retry(waitCtx, func() (struct{}, error) {
 		select {
 		case <-done:
-			return struct{}{}, backoff.Permanent(fmt.Errorf("background process exited early: %w", waitErr()))
+			if err := waitErr(); err != nil {
+				return struct{}{}, backoff.Permanent(fmt.Errorf("background process exited early: %w", err))
+			}
+			return struct{}{}, backoff.Permanent(errors.New("background process exited early"))
 		default:
 		}
 		var ok bool

@@ -179,7 +179,7 @@ func TestStartupChecksAndContextLifecycle(t *testing.T) {
 	t.Run("maps_worker_access_failure_to_err_access", func(t *testing.T) {
 		err := runWith(t.Context(),
 			func(context.Context) error { return nil },
-			func(context.Context) error { return errors.New("privilege denied") },
+			func(context.Context) error { return &pgconn.PgError{Code: pgerrcode.InsufficientPrivilege} },
 			func(context.Context) error {
 				t.Error("jobs.Run ran after CheckWorkerAccess failed")
 				return nil
@@ -187,6 +187,14 @@ func TestStartupChecksAndContextLifecycle(t *testing.T) {
 		)
 		if !errors.Is(err, jobs.ErrAccess) {
 			t.Fatalf("failed worker access = %v, want ErrAccess", err)
+		}
+	})
+
+	t.Run("database_failure_is_not_access_denied", func(t *testing.T) {
+		missing := &pgconn.PgError{Code: pgerrcode.UndefinedTable}
+		err := runWith(t.Context(), func(context.Context) error { return missing }, nil, nil)
+		if !errors.Is(err, missing) || jobs.StartupReason(err) != "job_startup_failed" {
+			t.Fatalf("missing table returned %v", err)
 		}
 	})
 

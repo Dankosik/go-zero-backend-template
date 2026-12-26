@@ -8,7 +8,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
@@ -30,7 +32,7 @@ var (
 
 func StartupReason(err error) string {
 	switch {
-	case errors.Is(err, ErrConfig):
+	case errors.Is(err, ErrConfig), errors.Is(err, worker.ErrConfig):
 		return ErrConfig.Error()
 	case errors.Is(err, ErrRegistry):
 		return ErrRegistry.Error()
@@ -55,14 +57,43 @@ const (
 	drainTimeout                     = 3 * time.Second
 )
 
+func CheckAccess(ctx context.Context, pool *pgxpool.Pool, query string) error {
+	if pool == nil {
+		return ErrAccess
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var allowed bool
+	err := pool.QueryRow(ctx, query).Scan(&allowed)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == pgerrcode.InsufficientPrivilege {
+		return ErrAccess
+	}
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrAccess
+	}
+	return nil
+}
+
 func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	if pool == nil {
+		return ErrAccess
+	}
 	var allowed bool
 	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.river_job', 'SELECT')
+		AND has_table_privilege('app.river_job', 'DELETE')
 		AND (SELECT bool_and(has_column_privilege('app.river_job', col, 'UPDATE'))
 			FROM unnest(ARRAY['state','attempt','attempted_at','attempted_by',
 				'errors','finalized_at','metadata','scheduled_at']) AS col)
 		AND has_table_privilege('app.river_queue', 'SELECT')
 		AND has_table_privilege('app.river_queue', 'INSERT')
+		AND has_table_privilege('app.river_queue', 'DELETE')
 		AND has_column_privilege('app.river_queue', 'updated_at', 'UPDATE')
 		AND has_table_privilege('app.river_leader', 'SELECT')
 		AND (SELECT bool_and(has_column_privilege('app.river_leader', col, 'INSERT'))

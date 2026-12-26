@@ -12,7 +12,7 @@ import (
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/internal/paymentstate"
-	jobs "example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
 )
@@ -60,32 +60,16 @@ type Outcome struct {
 type OnSettledTx func(ctx context.Context, tx pgx.Tx, o Outcome) error
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if pool == nil {
-		return jobs.ErrAccess
-	}
-	var ok bool
-	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.payments', 'SELECT')
+	return jobs.CheckAccess(ctx, pool, `SELECT has_table_privilege('app.payments', 'SELECT')
 		AND (SELECT bool_and(has_column_privilege('app.payments', col, 'UPDATE'))
 			FROM unnest(ARRAY['payment_token','status','dispatch_count','inquiry_count',
 				'uncertain_since','provider_name','provider_charge_id','decline_code',
-				'evidence_source','outcome_event_id','last_error_code','river_job_id','finalized_at']) AS col)`).Scan(&ok)
-	if err != nil || !ok {
-		return jobs.ErrAccess
-	}
-	return nil
+				'evidence_source','outcome_event_id','last_error_code','river_job_id','finalized_at']) AS col)`)
 }
 
 func CheckFactAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if pool == nil {
-		return jobs.ErrAccess
-	}
-	var ok bool
-	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.payment_facts', 'SELECT')
-		AND has_table_privilege('app.payment_facts', 'INSERT')`).Scan(&ok)
-	if err != nil || !ok {
-		return jobs.ErrAccess
-	}
-	return nil
+	return jobs.CheckAccess(ctx, pool, `SELECT has_table_privilege('app.payment_facts', 'SELECT')
+		AND has_table_privilege('app.payment_facts', 'INSERT')`)
 }
 
 func RecordFactTx(ctx context.Context, tx pgx.Tx, o Outcome) error {
@@ -220,26 +204,23 @@ func (w *Worker) settlePreSendDecline(ctx context.Context, job *river.Job[payenq
 }
 
 func (w *Worker) applyResult(ctx context.Context, job *river.Job[payenqueue.Args], payment paymentIdentity, res ChargeResult, kind attemptKind) error {
-	if res.Status == StatusProcessing {
-		if !ValidProviderProof(res.ProviderName, res.ProviderChargeID) {
-			return ErrInvalidReply
+	if !validTerminal(res) && !validProcessing(res) {
+		if err := w.recordAttempt(ctx, payment.id, job.ID, kind, ErrInvalidReply); err != nil {
+			return err
 		}
+		return ErrInvalidReply
+	}
+	if res.Status == StatusProcessing {
 		if err := w.markProcessing(ctx, payment.id, job.ID, res, kind); err != nil {
 			return err
 		}
 		return ErrProcessing
 	}
-	if !validTerminal(res) {
-		return ErrInvalidReply
-	}
 	evidence := EvidenceProviderDirect
 	if kind == inquiryAttempt {
-		if err := w.recordAttempt(ctx, payment.id, job.ID, kind, ""); err != nil {
-			return err
-		}
 		evidence = EvidenceProviderInquiry
 	}
-	return w.settleTx(ctx, payment, res, evidence, settlementWrite{jobToComplete: job})
+	return w.settleTx(ctx, payment, res, evidence, settlementWrite{jobToComplete: job, inquiryIncrement: kind.inquiryIncrement()})
 }
 
 func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, error) {

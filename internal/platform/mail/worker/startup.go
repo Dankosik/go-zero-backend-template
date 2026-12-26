@@ -45,9 +45,10 @@ func Run(ctx context.Context, w *Worker, maxWorkers int, checkSource func(contex
 	if err == nil {
 		err = CheckAccess(startup, w.Pool)
 	}
+	err = cmp.Or(startup.Err(), err)
 	cancel()
 	if err != nil {
-		return cmp.Or(ctx.Err(), err)
+		return err
 	}
 	return jobs.Run(ctx, w.Pool, NewRegistry(w, maxWorkers))
 }
