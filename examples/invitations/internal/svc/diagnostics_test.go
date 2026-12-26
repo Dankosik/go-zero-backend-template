@@ -14,8 +14,17 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 )
+
+func TestCanceledReplayPreservesUnresolvedReceipt(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got := mapError(ctx, idempotency.ErrUnresolved); !errors.Is(got.Err, idempotency.ErrUnresolved) || got.Outcome != "outcome_unknown" {
+		t.Fatalf("unresolved receipt after cancellation = %+v", got)
+	}
+}
 
 func assertRedactedSourceError(t *testing.T, err error, forbidden ...string) {
 	t.Helper()

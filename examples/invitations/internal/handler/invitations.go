@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"net/http"
 	"uuid"
 
@@ -11,7 +10,6 @@ import (
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/idempotency/pgproblem"
-	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
@@ -67,8 +65,6 @@ func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
-	opRef := actor.CreateInvitationScope(key).Ref()
-	ctx := correlation.WithOperationRef(r.Context(), opRef)
 	var req api.CreateInvitationRequest
 	if !web.Decode(w, r, s.limit, &req) {
 		return
@@ -77,19 +73,12 @@ func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
-	if !svc.CanInviteEmail(*req.Email) {
-		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(idempotency.OutcomeDenied)))
-		web.Problem(w, http.StatusForbidden)
-		return
-	}
 
-	created, outcome, err := s.svc.Create(ctx, actor, key, *req.Email)
+	created, _, err := s.svc.Create(r.Context(), actor, key, *req.Email)
 	if err != nil {
-		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", svc.OperationOutcome(err)))
-		problem(ctx, w, err)
+		problem(r.Context(), w, err)
 		return
 	}
-	slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(outcome)))
 	web.JSON(w, http.StatusCreated, created, "/v1/invitations/"+created.ID)
 }
 

@@ -45,6 +45,9 @@ func TestCreateRequiresCommitAndResponseTimeBeforeAcquire(t *testing.T) {
 	defer pool.Close()
 	invitations := svc.Invitations{DB: pool}
 	actor := svc.Actor{TenantID: "10000000-0000-4000-8000-000000000001", PrincipalID: "20000000-0000-4000-8000-000000000001"}
+	if _, _, err := invitations.Create(t.Context(), actor, "30000000-0000-4000-8000-000000000001", "alex@outside.test"); !errors.Is(err, svc.ErrForbidden) || tr.attempts != 0 {
+		t.Fatalf("forbidden recipient returned %v with %d acquisition attempts", err, tr.attempts)
+	}
 	short, cancel := context.WithTimeout(t.Context(), 590*time.Millisecond)
 	defer cancel()
 	got, _, err := invitations.Create(short, actor, "30000000-0000-4000-8000-000000000001", "alex@example.test")

@@ -647,7 +647,7 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 	ref := idempotency.Scope{
 		TenantID: s.site.team, PrincipalID: s.site.account, Operation: string(svc.CreateInvitation), Key: strings.Trim(k2, `"`),
 	}.Ref()
-	requireRPCOutcome(t, inv1Logs, ref, "unknown")
+	requireInvitationOutcomes(t, inv1Logs, ref, "unknown")
 	for _, private := range []string{portalExchangeSecret, s03dToken, s.site.account, s.site.team, committedID, email, strings.Trim(k2, `"`)} {
 		if strings.Contains(inv1Logs, private) || strings.Contains(portal1Logs, private) {
 			t.Fatalf("logs exposed private marker %q", private)
@@ -680,10 +680,15 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 
 	s.site.exec(t, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", committedID)
 	renewedToken := s.site.issuer.Access(t, "admin", "sess-s03d-2", "portal-api")
+	s.site.exec(t, "REVOKE SELECT ON app.request_receipt FROM invitations_app")
+	defer s.execRestore(t, "GRANT SELECT ON app.request_receipt TO invitations_app")
 	for _, opKey := range []string{`"` + uuid.New().String() + `"`, k2} {
 		st, h, body = s.portalPost(t, portal2Addr, renewedToken, opKey, `{"email":"alex@outside.test"}`)
 		checkDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
 	}
+	st, h, body = s.portalPost(t, portal2Addr, renewedToken, k2, payload)
+	checkDelegationProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
+	s.site.exec(t, "GRANT SELECT ON app.request_receipt TO invitations_app")
 	st, h, body = s.portalPost(t, portal2Addr, renewedToken, k2, payload)
 	var recovered api.Created
 	if st != http.StatusCreated || json.Unmarshal(body, &recovered) != nil || recovered.ID != committedID || h.Get("Location") != collection+"/"+committedID {
@@ -718,14 +723,12 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 
 	inv2Logs := s.stopChild(t, inv2)
 	portal2Logs := s.stopChild(t, portal2)
-	requireRPCOutcome(t, inv2Logs, ref, "replayed")
-	requireRPCOutcome(t, inv2Logs, ref, "mismatch")
+	requireInvitationOutcomes(t, inv2Logs, ref, "denied", "denied", "denied", "unavailable", "replayed", "mismatch")
 	for _, private := range []string{portalExchangeSecret, renewedToken, s.site.account, s.site.team, committedID, email, "second@example.test", strings.Trim(k2, `"`)} {
 		if strings.Contains(inv2Logs, private) || strings.Contains(portal2Logs, private) {
 			t.Fatalf("replica logs exposed private marker %q", private)
 		}
 	}
-	requireRPCOutcome(t, inv2Logs, ref, "denied")
 	if !strings.Contains(inv2Logs, `"msg":"rpc"`) || !strings.Contains(inv2Logs, `"code":"PermissionDenied"`) || !strings.Contains(inv2Logs, `"code":"FailedPrecondition"`) || !strings.Contains(inv2Logs, `"code":"Unavailable"`) {
 		t.Fatalf("missing expected RPC outcomes in inv2 logs:\n%s", inv2Logs)
 	}
@@ -816,19 +819,4 @@ func (s *delegationSuite) testS03gDrainRefusesWriteAndReplicaAcceptsSameKey(t *t
 	assertStored(1)
 	s.stopChild(t, otherPortal)
 	s.stopChild(t, replicaProc)
-}
-
-func requireRPCOutcome(t *testing.T, logs, ref, outcome string) {
-	t.Helper()
-	for line := range strings.Lines(logs) {
-		var event struct {
-			Msg     string `json:"msg"`
-			Ref     string `json:"op_ref"`
-			Outcome string `json:"op_outcome"`
-		}
-		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "create invitation" && ref != "" && event.Ref == ref && event.Outcome == outcome {
-			return
-		}
-	}
-	t.Fatalf("missing RPC outcome %q for the original operation", outcome)
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -173,13 +174,16 @@ func TestProtectedInvitation(t *testing.T) {
 	if api.reads.Load() != 0 || api.attempts.Load() != 0 {
 		t.Fatal("read or started creation before action approval")
 	}
+	site.exec(t, "REVOKE SELECT ON app.request_receipt FROM invitations_app")
 	send(t, api.Server, site.post(t, api, `{"email":"guest@outside.test"}`), 403, "forbidden")
-	if api.reads.Load() == 0 || api.attempts.Load() != 0 {
-		t.Fatal("recipient denial must precede creation")
+	if api.reads.Load() == 0 || api.attempts.Load() != 1 || api.writes.Load() != 0 {
+		t.Fatal("recipient denial must reach the operation without starting a write")
 	}
+	send(t, api.Server, site.post(t, api, payload), 503, "dependency_unavailable")
+	site.exec(t, "GRANT SELECT ON app.request_receipt TO invitations_app")
 	site.count(t, 0)
 	id := create(t, api.Server, site.post(t, api, payload))
-	if api.attempts.Load() != 1 || api.writes.Load() != 1 {
+	if api.attempts.Load() != 3 || api.writes.Load() != 1 {
 		t.Fatal("expected one creation and follow-up")
 	}
 	site.count(t, 1)
@@ -200,7 +204,7 @@ func TestProtectedInvitation(t *testing.T) {
 	for _, body := range []string{payload, changed, "{"} {
 		send(t, api.Server, site.post(t, api, body), 403, "forbidden").hides(t, id)
 	}
-	if api.reads.Load() != before || api.attempts.Load() != 1 {
+	if api.reads.Load() != before || api.attempts.Load() != 3 {
 		t.Fatal("revocation did not stop access before reading the body")
 	}
 	checkRead(site.signed(t, get(), "admin"))
@@ -237,6 +241,7 @@ func TestProtectedInvitation(t *testing.T) {
 		{403, "forbidden"},
 		{403, "forbidden"},
 		{403, "forbidden"},
+		{503, "dependency_unavailable"},
 		{201, ""},
 		{200, ""},
 		{403, "forbidden"},
@@ -276,6 +281,33 @@ func TestProtectedInvitation(t *testing.T) {
 	}.Ref()
 	if dbOpRef != wantOpRef || !strings.Contains(signals, `"op_ref":"`+wantOpRef+`"`) || !strings.Contains(signals, `"phase":"membership"`) || !strings.Contains(signals, `"cause":"`+pgerrcode.InsufficientPrivilege+`"`) {
 		t.Fatalf("missing correlated op_ref %q (db=%q) or membership 42501 diagnostic", wantOpRef, dbOpRef)
+	}
+	requireInvitationOutcomes(t, signals, wantOpRef, "denied", "unavailable", "created", "denied", "denied", "replayed", "mismatch")
+	outcomes := map[string]int64{}
+	for _, p := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "idempotency_outcomes_total") {
+		outcome, _ := p.Attributes.Value("op_outcome")
+		outcomes[outcome.AsString()] += p.Value
+	}
+	if !maps.Equal(outcomes, map[string]int64{"denied": 3, "created": 1, "replayed": 1, "mismatch": 1}) {
+		t.Fatalf("idempotency outcomes for protected creation = %v", outcomes)
+	}
+}
+
+func requireInvitationOutcomes(t *testing.T, logs, ref string, want ...string) {
+	t.Helper()
+	var got []string
+	for line := range strings.Lines(logs) {
+		var event struct {
+			Msg     string `json:"msg"`
+			Ref     string `json:"op_ref"`
+			Outcome string `json:"op_outcome"`
+		}
+		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "create invitation" && ref != "" && event.Ref == ref {
+			got = append(got, event.Outcome)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("logged creation outcomes = %q, want %q", got, want)
 	}
 }
 

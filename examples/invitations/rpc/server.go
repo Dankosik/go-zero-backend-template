@@ -3,7 +3,6 @@ package invitationsrpc
 import (
 	"context"
 	"errors"
-	"log/slog"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -18,7 +17,6 @@ import (
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
@@ -101,18 +99,10 @@ func (h *Handler) CreateInvitation(ctx context.Context, req *invitationsv1.Creat
 	if !strict.ValidUUID(key) || !strict.ValidBareEmail(email) {
 		return nil, status.Error(codes.InvalidArgument, "invalid_request")
 	}
-	opRef := actor.CreateInvitationScope(key).Ref()
-	ctx = correlation.WithOperationRef(ctx, opRef)
-	if !svc.CanInviteEmail(email) {
-		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(idempotency.OutcomeDenied)))
-		return nil, status.Error(codes.PermissionDenied, "forbidden")
-	}
-	created, outcome, err := h.inv.Create(ctx, actor, key, email)
+	created, _, err := h.inv.Create(ctx, actor, key, email)
 	if err != nil {
-		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", svc.OperationOutcome(err)))
 		return nil, rpcError(ctx, err)
 	}
-	slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(outcome)))
 	return &invitationsv1.CreateInvitationResponse{Id: new(created.ID)}, nil
 }
 
