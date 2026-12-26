@@ -40,6 +40,9 @@ func TestPublicationMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := outbox.Record(t.Context(), nil, nil, "RECORDS", message); !errors.Is(err, outbox.ErrInvalid) {
+		t.Fatalf("missing transaction and inserter returned %v", err)
+	}
 	message.Header["ce-subject"][0] = "changed"
 	message.Header["traceparent"][0] = ""
 	message.Data[0] = 0

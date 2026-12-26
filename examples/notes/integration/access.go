@@ -3,23 +3,20 @@
 package main
 
 import (
-	"flag"
 	"fmt"
-	"io"
 	"os"
 
 	"example.com/backend/examples/notes/internal/notes"
+	"example.com/backend/internal/platform/runtime"
 )
 
 func main() {
-	flags := flag.NewFlagSet("notes", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := flags.String("f", "", "service configuration")
-	if err := flags.Parse(os.Args[1:]); err != nil || flags.NArg() != 0 {
+	file, err := local.ParseConfigFlag("notes", "", os.Args[1:])
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "notes failed, check local configuration, database readiness and shutdown events")
 		os.Exit(1)
 	}
-	notes.Main(*file, 1, 7, allowed)
+	notes.Main(file, 1, 7, allowed)
 }
 
 func allowed() bool {

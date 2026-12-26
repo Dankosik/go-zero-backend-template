@@ -274,15 +274,17 @@ func (e *previewEnv) lateSet(t *testing.T, ctx context.Context) {
 	e.trace.setAfterSelect(func() {
 		result, err := editor.Rename(ctx, edit)
 		if err != nil || result != (EditResult{Revision: 2, Changed: true}) {
-			t.Fatal("concurrent edit failed")
+			t.Error("concurrent edit failed")
+			return
 		}
 		var committed bool
 		if err := e.observer.QueryRow(ctx, "SELECT revision=2 AND title='after' FROM app.note WHERE space_id=1 AND id=140").Scan(&committed); err != nil || !committed {
-			t.Fatal("expected a committed change before invalidation")
+			t.Error("expected a committed change before invalidation")
+			return
 		}
 		view.Invalidate(ctx, edit.ID, result)
 		if !errors.Is(e.witness.Get(ctx, key).Err(), goredis.Nil) {
-			t.Fatal("invalidation did not remove the old value")
+			t.Error("invalidation did not remove the old value")
 		}
 	})
 	e.trace.show(t, ctx, view, 140, e.before, nil, "get source del set")

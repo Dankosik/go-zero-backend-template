@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1039,6 +1040,7 @@ func TestTrustSourceJSONRoundTrip(t *testing.T) {
 				Issuer:          "https://auth.example.test",
 				CAFile:          "system",
 				ClockSkewMillis: 45_000,
+				JWKSURL:         "https://auth.example.test/jwks",
 				AllowedAlgs:     []string{"ES256", "EdDSA"},
 			},
 		},
@@ -1053,7 +1055,8 @@ func TestTrustSourceJSONRoundTrip(t *testing.T) {
 			if err := json.Unmarshal(raw, &got); err != nil {
 				t.Fatalf("json.Unmarshal(TrustSource): %v (raw=%s)", err, raw)
 			}
-			if got.Issuer != tc.src.Issuer || got.CAFile != tc.src.CAFile || got.ClockSkewMillis != tc.src.ClockSkewMillis {
+			if got.Issuer != tc.src.Issuer || got.CAFile != tc.src.CAFile || got.ClockSkewMillis != tc.src.ClockSkewMillis ||
+				got.JWKSURL != tc.src.JWKSURL || !slices.Equal(got.AllowedAlgs, tc.src.AllowedAlgs) {
 				t.Fatalf("round-trip mismatch: got=%+v want=%+v", got, tc.src)
 			}
 		})

@@ -344,6 +344,7 @@ func TestPoolCheckTargetOnceAndTimeouts(t *testing.T) {
 	t.Run("second_connection_without_observer_pool", func(t *testing.T) {
 		assertWriteTimeouts(t, conn2, postgres.Observer{}, "820ms", "930ms")
 	})
+	conn2.Release()
 	t.Run("observer_uses_another_pool", func(t *testing.T) {
 		conn, err := pool.Acquire(ctx)
 		check(t, err)

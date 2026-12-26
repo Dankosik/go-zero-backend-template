@@ -43,8 +43,16 @@ func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 			if !errors.Is(err, bearerapi.ErrConfig) {
 				t.Fatalf("invalid configuration reached PostgreSQL: %v", err)
 			}
-			if (name == "http_issuer" || name == "empty_client_id") && !errors.Is(err, identity.ErrConfig) {
-				t.Fatalf("expected identity configuration error, got %v", err)
+			_, cause := bearerapi.Failure(err)
+			switch name {
+			case "http_issuer", "empty_client_id":
+				if !errors.Is(err, identity.ErrConfig) || cause != identity.ErrConfig.Error() {
+					t.Fatalf("identity configuration error: %v, cause=%s", err, cause)
+				}
+			case "invalid_telemetry":
+				if !errors.Is(err, telemetry.ErrConfig) || cause != telemetry.ErrConfig.Error() {
+					t.Fatalf("telemetry configuration error: %v, cause=%s", err, cause)
+				}
 			}
 		})
 	}

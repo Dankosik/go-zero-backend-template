@@ -114,6 +114,11 @@ func lockTableExclusive(t *testing.T, c *pgtest.Cluster, table string) func() {
 	t.Helper()
 	conn, err := pgx.Connect(t.Context(), c.AdminDSN("orders"))
 	check(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(ctx)
+	})
 	tx, err := conn.Begin(t.Context())
 	check(t, err)
 	_, err = tx.Exec(t.Context(), "LOCK TABLE "+table+" IN ACCESS EXCLUSIVE MODE")
@@ -122,7 +127,6 @@ func lockTableExclusive(t *testing.T, c *pgtest.Cluster, table string) func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
 		defer cancel()
 		_ = tx.Rollback(ctx)
-		_ = conn.Close(ctx)
 	})
 	t.Cleanup(release)
 	return release
@@ -351,6 +355,16 @@ func TestRiverStartupInterruptionAndCleanup(t *testing.T) {
 				restore: "GRANT INSERT (leader_id) ON app.river_leader TO orders_worker",
 			},
 			{
+				name:    "river_job_delete",
+				revoke:  "REVOKE DELETE ON app.river_job FROM orders_worker",
+				restore: "GRANT DELETE ON app.river_job TO orders_worker",
+			},
+			{
+				name:    "river_queue_delete",
+				revoke:  "REVOKE DELETE ON app.river_queue FROM orders_worker",
+				restore: "GRANT DELETE ON app.river_queue TO orders_worker",
+			},
+			{
 				name:    "river_leader_delete",
 				revoke:  "REVOKE DELETE ON app.river_leader FROM orders_worker",
 				restore: "GRANT DELETE ON app.river_leader TO orders_worker",
@@ -379,6 +393,11 @@ func TestRiverStartupInterruptionAndCleanup(t *testing.T) {
 					}
 				}()
 				checkErr := jobs.CheckWorkerAccess(t.Context(), workerPool)
+				startup, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				if err := jobs.Run(startup, workerPool, newStartupRegistry()); !errors.Is(err, jobs.ErrAccess) {
+					t.Fatalf("Run(%s) = %v, want ErrAccess before worker startup", tc.name, err)
+				}
 				if tc.wantCode != "" {
 					if pgErr, ok := errors.AsType[*pgconn.PgError](checkErr); !ok || pgErr.Code != tc.wantCode {
 						t.Fatalf("CheckWorkerAccess(%s) = %v, want SQLSTATE %s", tc.name, checkErr, tc.wantCode)
@@ -657,7 +676,11 @@ func startLocalOTLPCollector(t *testing.T) (endpoint, caFile string, captured *o
 			defer gz.Close()
 			reader = gz
 		}
-		body, _ := io.ReadAll(reader)
+		body, err := io.ReadAll(reader)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		captured.add(r.URL.Path, body)
 		w.WriteHeader(http.StatusOK)
 	})

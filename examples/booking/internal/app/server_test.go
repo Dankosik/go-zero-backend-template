@@ -87,6 +87,7 @@ func TestLoadConfig(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"-f", cfgPath, "extra"},
+		{"-f", "ignored.yaml", "-f", cfgPath},
 		{"-unknown"},
 		{"-f", filepath.Join(t.TempDir(), "missing.yaml")},
 		{"-f", badYAML},

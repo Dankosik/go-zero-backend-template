@@ -91,6 +91,7 @@ func (h *Handler) authorizeStaff(ctx context.Context, required []string) (svc.St
 	}
 	d, ok := delegation.Caller(ctx)
 	if !ok {
+		peer.MarkUncommitted(ctx)
 		return svc.Staff{}, status.Error(codes.Internal, "internal")
 	}
 	deny := func() (svc.Staff, error) {

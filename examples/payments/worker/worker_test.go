@@ -13,7 +13,22 @@ import (
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/postgres/postgrestest"
 )
+
+func TestStartupChecksPreserveCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	pool := postgrestest.ClosedPool(t)
+	for _, check := range []func(context.Context, *pgxpool.Pool) error{payworker.CheckEventsMode, payworker.CheckAccess, payworker.CheckFactAccess} {
+		if err := check(ctx, pool); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled access check returned %v", err)
+		}
+	}
+	if registry, err := payworker.EventsWorker(t.Context(), nil, 1, nil, nil); registry != nil || !errors.Is(err, jobs.ErrRegistry) {
+		t.Fatalf("missing publication returned registry=%v, err=%v", registry, err)
+	}
+}
 
 func TestResolveMaxWorkers(t *testing.T) {
 	for _, tc := range []struct {

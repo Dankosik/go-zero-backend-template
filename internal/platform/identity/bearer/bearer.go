@@ -89,6 +89,9 @@ func Bearer(trust *Trust, profile Profile, scope string) (func(http.Handler) htt
 			slog.LogAttrs(ctx, slog.LevelInfo, "bearer authentication", slog.String("outcome", auth.outcome))
 			trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", auth.outcome)))
 			w.Header().Set("Cache-Control", "no-store")
+			if auth.status != http.StatusOK {
+				web.CloseUnread(w, r)
+			}
 			switch auth.status {
 			case http.StatusOK:
 				ctx = context.WithValue(ctx, subjectKey{}, auth.subject)
@@ -102,9 +105,10 @@ func Bearer(trust *Trust, profile Profile, scope string) (func(http.Handler) htt
 				return
 			case http.StatusUnauthorized:
 				w.Header().Set("WWW-Authenticate", "Bearer")
+			case http.StatusGatewayTimeout:
+				RecordAuthSourceError(ctx, AuthSourceTimeout)
 			case http.StatusServiceUnavailable:
 				RecordAuthSourceError(ctx, AuthSourceUnavailable)
-				web.CloseUnread(w, r)
 				web.DependencyUnavailable(w)
 				return
 			}
@@ -155,8 +159,10 @@ func authenticateBearer(r *http.Request, trust *Trust, profile Profile, scope st
 	}
 	caller, err := trust.Access(r.Context(), token, profile)
 	switch {
-	case r.Context().Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
+	case r.Context().Err() == context.Canceled && errors.Is(err, context.Canceled):
 		return bearerAuth{}, false
+	case errors.Is(err, context.DeadlineExceeded):
+		return bearerAuth{outcome: string(AuthSourceTimeout), status: http.StatusGatewayTimeout}, true
 	case errors.Is(err, ErrUnavailable):
 		return bearerAuth{outcome: string(AuthSourceUnavailable), status: http.StatusServiceUnavailable}, true
 	case errors.Is(err, ErrExpired):

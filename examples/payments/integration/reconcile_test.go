@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/examples/payments"
 	payenqueue "example.com/backend/examples/payments/enqueue"
@@ -95,6 +96,36 @@ func TestPaymentsReconciliation(t *testing.T) {
 		}))
 		return id
 	}
+	t.Run("inquiry_and_settlement_roll_back_together", func(t *testing.T) {
+		gateway := newStubGateway()
+		failSink := errors.New("publication unavailable")
+		worker := payworker.Worker{
+			Pool: pool, Gateway: gateway,
+			OnSettledTx: func(context.Context, pgx.Tx, payworker.Outcome) error { return failSink },
+		}
+		job := &river.Job[payenqueue.Args]{JobRow: &rivertype.JobRow{ID: 1}, Args: payenqueue.Args{PaymentID: active}}
+		for _, interrupted := range []bool{false, true} {
+			work, cancel := context.WithCancel(t.Context())
+			gateway.statusFn = func(string) (payworker.ChargeResult, bool, error) {
+				if interrupted {
+					cancel()
+				}
+				return payworker.ChargeResult{Status: payworker.StatusSucceeded, ProviderName: "stub", ProviderChargeID: "ref_1"}, true, nil
+			}
+			err := worker.Work(work, job)
+			cancel()
+			if !errors.Is(err, failSink) {
+				t.Fatalf("interrupted=%t: confirmed inquiry did not reach settlement: %v", interrupted, err)
+			}
+			var intact bool
+			check(t, db.QueryRow(t.Context(), `SELECT status='uncertain' AND inquiry_count=0 AND river_job_id IS NULL
+				FROM app.payments WHERE payment_id=$1`, active).Scan(&intact))
+			if !intact {
+				t.Fatal("rolled back settlement left a partial inquiry update")
+			}
+		}
+	})
+
 	stale, release := make(chan struct{}), make(chan struct{})
 	clock := connectAdmin(t, ctx, c.AdminDSN("payments"))
 	gw := newStubGateway()

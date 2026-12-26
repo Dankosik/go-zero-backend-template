@@ -11,6 +11,7 @@ import (
 
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres/postgrestest"
+	"example.com/backend/internal/platform/worker"
 )
 
 type args struct{}
@@ -261,6 +262,12 @@ func TestRegistryZeroValueValidationAndReuse(t *testing.T) {
 	})
 }
 
+func TestWorkerAccessNeedsPool(t *testing.T) {
+	if err := jobs.CheckWorkerAccess(t.Context(), nil); !errors.Is(err, jobs.ErrAccess) {
+		t.Fatalf("nil worker pool returned %v", err)
+	}
+}
+
 func TestStartupReasonDistinguishesInterruptionsFromDependencyFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -268,6 +275,7 @@ func TestStartupReasonDistinguishesInterruptionsFromDependencyFailures(t *testin
 		want string
 	}{
 		{"config", jobs.ErrConfig, "worker_config_invalid"},
+		{"worker_config", worker.ErrConfig, "worker_config_invalid"},
 		{"registry", jobs.ErrRegistry, "job_registry_invalid"},
 		{"unknown_kind", jobs.ErrUnknownKind, "job_kind_unregistered, restore a worker with compatible job decoders before retrying"},
 		{"access", jobs.ErrAccess, "job_access_check_failed"},

@@ -178,7 +178,7 @@ func TestNewProtectedAPIFailsClosedOnInvalidInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
-		t.Fatal("touched database before validating inputs")
+		t.Error("touched database before validating inputs")
 		return errors.New("unexpected connect")
 	}
 	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)

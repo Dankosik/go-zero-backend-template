@@ -45,8 +45,9 @@ const (
 var methodSegmentPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 var (
-	ErrListen = errors.New("listen_failed")
-	ErrServe  = errors.New("serve_failed")
+	ErrListen       = errors.New("listen_failed")
+	ErrServe        = errors.New("serve_failed")
+	ErrDrainTimeout = errors.New("rpc_drain_timeout")
 )
 
 type serverOptions struct {
@@ -103,17 +104,19 @@ type Server struct {
 	meterProvider  metric.MeterProvider
 	tracerProvider trace.TracerProvider
 	wrapUp         time.Duration
+	slots          chan struct{}
 
-	mu           sync.Mutex
-	started      bool
-	stopped      bool
-	drainAt      time.Time
-	draining     chan struct{}
-	stopSignal   chan struct{}
-	stopDone     chan struct{}
-	serveCtx     atomic.Pointer[context.Context]
-	grpcServer   *grpc.Server
-	healthServer *health.Server
+	mu            sync.Mutex
+	started       bool
+	stopped       bool
+	drainAt       time.Time
+	draining      chan struct{}
+	stopSignal    chan struct{}
+	stopDone      chan struct{}
+	drainTimedOut bool
+	serveCtx      atomic.Pointer[context.Context]
+	grpcServer    *grpc.Server
+	healthServer  *health.Server
 }
 
 func NewServer(c local.Config, register func(*grpc.Server), opts ...ServerOption) (*Server, error) {
@@ -181,12 +184,13 @@ func newServer(c local.Server, allowedPeers []string, register func(*grpc.Server
 		meterProvider:  parsed.meterProvider,
 		tracerProvider: parsed.tracerProvider,
 		wrapUp:         wrapUpWait,
+		slots:          make(chan struct{}, c.MaxConcurrent),
 		draining:       make(chan struct{}),
 		stopSignal:     make(chan struct{}),
 		stopDone:       make(chan struct{}),
 	}
 	s.unary = make([]grpc.UnaryServerInterceptor, 0, 1+len(parsed.unary))
-	s.unary = append(s.unary, unaryServer(c.MaxConcurrent, timeout, s.isDraining, peers))
+	s.unary = append(s.unary, unaryServer(s.slots, timeout, s.isDraining, peers))
 	s.unary = append(s.unary, parsed.unary...)
 	return s, nil
 }
@@ -365,6 +369,9 @@ func (s *Server) serveBound(ctx context.Context, lis net.Listener) error {
 	close(serveDone)
 	s.Stop()
 	watcher.Wait()
+	if s.drainTimedOut {
+		return errors.Join(ErrServe, ErrDrainTimeout)
+	}
 	if err == nil || errors.Is(err, grpc.ErrServerStopped) {
 		return nil
 	}
@@ -398,9 +405,19 @@ func (s *Server) Stop() {
 	if g == nil {
 		return
 	}
-	timer := time.AfterFunc(s.forceStopBudget(drainAt), g.Stop)
+	timer := time.NewTimer(s.forceStopBudget(drainAt))
 	defer timer.Stop()
-	g.GracefulStop()
+	drained := make(chan struct{})
+	go func() {
+		g.GracefulStop()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-timer.C:
+		s.drainTimedOut = len(s.slots) != 0
+		g.Stop()
+	}
 }
 
 func (s *Server) beginDrain() {
@@ -610,10 +627,16 @@ func ServiceOnlyInterceptor(allowedPeers, allowedMethods []string) (grpc.UnarySe
 	}, nil
 }
 
-func unaryServer(limit int, timeout time.Duration, isDraining func() bool, allowedPeers []string) grpc.UnaryServerInterceptor {
-	slots := make(chan struct{}, max(limit, 1))
+func unaryServer(slots chan struct{}, timeout time.Duration, isDraining func() bool, allowedPeers []string) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
 		start := time.Now()
+		var busy bool
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			busy = true
+		}
 		defer func() {
 			if recover() != nil {
 				reply, err = nil, status.Error(codes.Internal, "internal error")
@@ -629,10 +652,7 @@ func unaryServer(limit int, timeout time.Duration, isDraining func() bool, allow
 			MarkUncommitted(ctx)
 			return nil, status.Error(codes.Unavailable, "shutting down")
 		}
-		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
-		default:
+		if busy {
 			MarkUncommitted(ctx)
 			return nil, status.Error(codes.ResourceExhausted, "busy")
 		}

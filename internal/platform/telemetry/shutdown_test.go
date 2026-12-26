@@ -53,7 +53,7 @@ func TestShutdownStopsBothExporters(t *testing.T) {
 			srv.StartTLS()
 			rt, err := telemetry.Start(t.Context(), "sample", telemetry.Config{
 				Enabled: true, Endpoint: strings.TrimPrefix(srv.URL, "https://"),
-				CAFile: writeCertPEM(t, srv.Certificate()), SampleRatio: 1, ExportIntervalMs: 1000,
+				CAFile: writeCertPEM(t, srv.Certificate()), SampleRatio: 1, ExportIntervalMs: 60_000,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -70,6 +70,9 @@ func TestShutdownStopsBothExporters(t *testing.T) {
 			err = rt.Shutdown(250 * time.Millisecond)
 			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 750*time.Millisecond {
 				t.Errorf("expected bounded shutdown deadline, got %v in %v", err, time.Since(start))
+			}
+			if again := rt.Shutdown(time.Second); !errors.Is(again, context.DeadlineExceeded) {
+				t.Errorf("second shutdown lost original failure: %v", again)
 			}
 			if metrics.Load() != 1 || traces.Load() != 1 {
 				t.Errorf("shutdown exports before return: metrics=%d traces=%d", metrics.Load(), traces.Load())

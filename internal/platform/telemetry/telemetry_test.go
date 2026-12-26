@@ -253,6 +253,9 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 	if err := rt.Shutdown(2 * time.Second); err != nil {
 		t.Fatalf("telemetry shutdown failed: %v", err)
 	}
+	if err := rt.Shutdown(2 * time.Second); err != nil {
+		t.Fatalf("repeated telemetry shutdown failed: %v", err)
+	}
 
 	traceReqs, metricReqs := unmarshalOTLP(t, captured)
 	if len(traceReqs) == 0 || len(metricReqs) == 0 {

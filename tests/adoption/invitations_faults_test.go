@@ -38,7 +38,7 @@ func requireHTTPEvent(t *testing.T, logs string, want httpLogEvent) {
 	opSpans := map[string]bool{}
 	if needsOp {
 		for _, got := range events {
-			if got.Msg != "create invitation" {
+			if got.Msg != "create invitation" || got.TraceID == "" || got.SpanID == "" {
 				continue
 			}
 			if want.OpRef != "" && got.OpRef != want.OpRef {

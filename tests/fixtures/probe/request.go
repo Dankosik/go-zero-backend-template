@@ -68,7 +68,7 @@ func SendWith(client *http.Client, req *http.Request, limit int64) HTTPResult {
 
 func WaitReady(ctx context.Context, address string, want int, limit int64) HTTPResult {
 	pending := errors.New("service not ready")
-	r, _ := backoff.Retry(ctx, func() (HTTPResult, error) {
+	r, err := backoff.Retry(ctx, func() (HTTPResult, error) {
 		r := Get(ctx, address+"/readyz", limit)
 		if r.Status != 0 && r.Err != nil {
 			return r, backoff.Permanent(r.Err)
@@ -81,5 +81,8 @@ func WaitReady(ctx context.Context, address string, want int, limit int64) HTTPR
 		}
 		return r, pending
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		r.Err = err
+	}
 	return r
 }

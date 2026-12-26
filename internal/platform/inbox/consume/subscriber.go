@@ -9,6 +9,7 @@ import (
 	"time"
 
 	js "github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/event"
@@ -66,9 +67,6 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 		if mdErr != nil || md.Stream != info.Stream || md.Consumer != info.Name || md.Sequence.Stream == 0 || md.NumDelivered == 0 {
 			return ErrMetadataMismatch
 		}
-		if ctx.Err() != nil {
-			return nil
-		}
 		d := Delivery{
 			LogicalConsumer: logicalConsumer, Stream: md.Stream, Generation: generation, Sequence: md.Sequence.Stream,
 			Message: event.Message{Subject: msg.Subject(), Header: msg.Headers(), Data: msg.Data()},
@@ -103,19 +101,21 @@ func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg
 		ctx, span = d.Message.StartAttempt(ctx, "inbox.receive")
 	}
 	defer span.End()
+	log := deliveryLogger(d).With(slog.Uint64("attempt", attempt))
 	defer func() {
 		if recover() != nil {
+			span.SetStatus(codes.Error, "inbox_panic")
+			log.ErrorContext(ctx, "inbox_panic")
 			failure = errors.New("inbox delivery interrupted")
 		}
 	}()
-	log := deliveryLogger(d).With(slog.Uint64("attempt", attempt))
 	log.InfoContext(ctx, "inbox_received")
 	if retry {
 		log.InfoContext(ctx, "inbox_redelivery")
 	}
 	work, stop := context.WithTimeout(ctx, HandlerBudget-ackReserve)
 	defer stop()
-	err := Process(work, s.pool, d, apply)
+	err := process(ctx, work, s.pool, d, apply)
 	switch {
 	case err == nil:
 		if msg.DoubleAck(ctx) != nil {

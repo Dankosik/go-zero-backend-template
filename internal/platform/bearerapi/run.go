@@ -91,7 +91,7 @@ func (opts Options) validate(c Config) error {
 		return errors.Join(ErrConfig, err)
 	}
 	if c.Telemetry != nil && c.Telemetry.Validate() != nil {
-		return ErrConfig
+		return errors.Join(ErrConfig, telemetry.ErrConfig)
 	}
 	return nil
 }
@@ -174,7 +174,7 @@ func startupCause(err error) string {
 	case errors.Is(err, identity.ErrUnavailable):
 		return web.ErrTrust.Error()
 	}
-	for _, known := range []error{ErrConfig, telemetry.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, identity.ErrConfig, web.ErrTrust, web.ErrListen} {
+	for _, known := range []error{telemetry.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, identity.ErrConfig, web.ErrTrust, web.ErrListen, ErrConfig} {
 		if errors.Is(err, known) {
 			return known.Error()
 		}

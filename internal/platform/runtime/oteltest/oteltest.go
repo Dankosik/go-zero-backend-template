@@ -21,10 +21,12 @@ func IsolateGlobals(t testing.TB) {
 	prevTP := otel.GetTracerProvider()
 	prevMP := otel.GetMeterProvider()
 	prevProp := otel.GetTextMapPropagator()
+	prevHandler := otel.GetErrorHandler()
 	t.Cleanup(func() {
 		otel.SetTracerProvider(prevTP)
 		otel.SetMeterProvider(prevMP)
 		otel.SetTextMapPropagator(prevProp)
+		otel.SetErrorHandler(prevHandler)
 	})
 }
 

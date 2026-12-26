@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -626,7 +627,7 @@ func (s *eventMailSuite) testSourceOutageRecoversAutomatically(t *testing.T) {
 	_, err = s.mailAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1 AND state IN ('retryable', 'available')`, rpcDownDelID)
 	check(t, err)
 	runOutageWorkerUntil(`SELECT status='sent' AND last_error_code IS NULL FROM app.mail_deliveries WHERE delivery_id=$1`, rpcDownDelID)
-	if sent, ok := s.mailSrv.byKey(rpcDownDelID); !ok || sent.To[0] != rpcDownEmail {
+	if sent, ok := s.mailSrv.byKey(rpcDownDelID); !ok || !slices.Equal(sent.To, []string{rpcDownEmail}) {
 		t.Fatalf("rpc-down recovery email missing: ok=%v msg=%+v", ok, sent)
 	}
 }

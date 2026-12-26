@@ -17,17 +17,14 @@ import (
 const persistTimeout = 1500 * time.Millisecond
 
 type settlementWrite struct {
-	jobToComplete   *river.Job[payenqueue.Args]
-	preSendSnapshot *dispatchSnapshot
+	inquiryIncrement int64
+	jobToComplete    *river.Job[payenqueue.Args]
+	preSendSnapshot  *dispatchSnapshot
 }
 
 func (w *Worker) settleTx(ctx context.Context, payment paymentIdentity, res ChargeResult, evidence string, write settlementWrite) error {
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
 	defer cancel()
-	var settlementJobID *int64
-	if write.jobToComplete != nil {
-		settlementJobID = &write.jobToComplete.ID
-	}
 	decidedAt := time.Now().UTC()
 	o := Outcome{
 		EventID:          uuid.NewV7().String(),
@@ -43,7 +40,7 @@ func (w *Worker) settleTx(ctx context.Context, payment paymentIdentity, res Char
 		DecidedAt:        decidedAt,
 	}
 	return postgres.Transact(persistCtx, w.Pool, func(tx pgx.Tx) error {
-		updated, err := updateSettledPayment(persistCtx, tx, o, settlementJobID, write.preSendSnapshot)
+		updated, err := updateSettledPayment(persistCtx, tx, o, write)
 		if err != nil {
 			return err
 		}
@@ -60,15 +57,20 @@ func (w *Worker) settleTx(ctx context.Context, payment paymentIdentity, res Char
 	})
 }
 
-func updateSettledPayment(ctx context.Context, tx pgx.Tx, o Outcome, settlementJobID *int64, snapshot *dispatchSnapshot) (bool, error) {
+func updateSettledPayment(ctx context.Context, tx pgx.Tx, o Outcome, write settlementWrite) (bool, error) {
+	var settlementJobID *int64
+	if write.jobToComplete != nil {
+		settlementJobID = &write.jobToComplete.ID
+	}
 	var priorStatus *string
 	var dispatchCount *int64
-	if snapshot != nil {
+	if snapshot := write.preSendSnapshot; snapshot != nil {
 		priorStatus = new(string(snapshot.status))
 		dispatchCount = &snapshot.dispatchCount
 	}
 	tag, err := tx.Exec(ctx, `UPDATE app.payments
 			SET status = @status, payment_token = NULL, provider_name = @provider_name,
+				inquiry_count = inquiry_count + @inquiry_increment,
 				provider_charge_id = @provider_charge_id, decline_code = @decline_code,
 				evidence_source = @evidence_source, outcome_event_id = @outcome_event_id,
 				last_error_code = NULL, river_job_id = COALESCE(@river_job_id, river_job_id), finalized_at = @finalized_at
@@ -77,6 +79,7 @@ func updateSettledPayment(ctx context.Context, tx pgx.Tx, o Outcome, settlementJ
 					(status = @prior_status AND dispatch_count = @dispatch_count
 						AND last_error_code IS DISTINCT FROM '`+paymentstate.ReviewCode+`'))`, pgx.StrictNamedArgs{
 		"status":             string(o.Status),
+		"inquiry_increment":  write.inquiryIncrement,
 		"provider_name":      nullableText(o.ProviderName),
 		"provider_charge_id": nullableText(o.ProviderChargeID),
 		"decline_code":       nullableText(o.DeclineCode),

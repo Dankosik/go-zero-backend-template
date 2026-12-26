@@ -38,7 +38,7 @@ const (
 )
 
 func Classify(ctx context.Context, err error) (kind Kind, cause string) {
-	if interrupted := ctx.Err(); interrupted != nil {
+	if interrupted := ctx.Err(); err != nil && interrupted != nil {
 		err = interrupted
 	}
 	kind, cause = classifyError(err)

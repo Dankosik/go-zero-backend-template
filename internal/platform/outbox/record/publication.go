@@ -146,6 +146,9 @@ func (pub PublishEventV1) message(parse func(event.Message) (event.Identity, err
 }
 
 func Record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], destination string, msg event.Message) (Recording, error) {
+	if tx == nil || client == nil {
+		return Recording{}, ErrInvalid
+	}
 	pub, err := New(destination, msg)
 	if err != nil {
 		return Recording{}, err

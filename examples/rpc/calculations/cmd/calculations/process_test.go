@@ -41,6 +41,7 @@ const (
 type control struct {
 	healthpb.UnimplementedHealthServer
 	calls, checks atomic.Int32
+	refusal       atomic.Pointer[status.Status]
 	next          atomic.Pointer[hold]
 }
 
@@ -77,6 +78,9 @@ func (c *control) hold(t *testing.T) *hold {
 
 func (c *control) begin(ctx context.Context) error {
 	c.calls.Add(1)
+	if refusal := c.refusal.Load(); refusal != nil {
+		return refusal.Err()
+	}
 	if h := c.next.Swap(nil); h != nil {
 		h.entered <- ctx
 		select {
@@ -411,6 +415,8 @@ func (h *calcHarness) testStartupAndRecovery(t *testing.T) {
 
 func (h *calcHarness) testInvalidReplies(t *testing.T) {
 	t.Cleanup(func() {
+		h.rates.refusal.Store(nil)
+		h.catalog.refusal.Store(nil)
 		h.rates.reply.Store(nil)
 		h.catalog.reply.Store(nil)
 	})
@@ -454,11 +460,13 @@ func (h *calcHarness) testInvalidReplies(t *testing.T) {
 		{codes.NotFound, 404, "not_found"},
 		{codes.Internal, 502, "invalid_reply"},
 	} {
-		h.catalog.hold(t).release <- status.Error(refusal.code, "rejected")
+		h.catalog.refusal.Store(status.New(refusal.code, "rejected"))
 		post(t.Context(), h.base, "/preview").check(t, refusal.status, refusal.problem)
 	}
-	h.rates.hold(t).release <- status.Error(codes.Internal, "internal")
+	h.catalog.refusal.Store(nil)
+	h.rates.refusal.Store(status.New(codes.Internal, "internal"))
 	post(t.Context(), h.base, "/final").check(t, 502, "invalid_reply")
+	h.rates.refusal.Store(nil)
 	h.both(t, 200, complete)
 }
 

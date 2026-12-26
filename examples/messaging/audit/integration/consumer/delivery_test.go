@@ -127,6 +127,28 @@ func TestPullOne(t *testing.T) {
 		}
 		expectSQL(t, admin, "SELECT count(*)=$1 FROM app.audit_entry", last)
 	}
+
+	cfg.MaxDeliver = 1
+	cfg.BackOff = nil
+	_, err = provisioner.JS.UpdateConsumer(ctx, drafted.Destination, cfg)
+	check(t, err)
+	sub, err = client.Bind(ctx, jetstream.ConsumerSpec{Stream: drafted.Destination, Durable: cfg.Durable, Subject: drafted.Subject, HandlerBudget: inbox.HandlerBudget})
+	check(t, err)
+	msg := delivery(t, last+1).Message
+	ack, err := pub.Publish(ctx, drafted.Destination, &nats.Msg{Subject: msg.Subject, Header: msg.Header, Data: msg.Data})
+	check(t, err)
+	run, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	check(t, runner.Run(run, sub, logical, "g1", func(work context.Context, _ pgx.Tx, d inbox.Delivery) error {
+		if !d.Final || d.Sequence != ack.Sequence {
+			t.Fatalf("expected last attempt for sequence %d", ack.Sequence)
+		}
+		stop()
+		<-work.Done()
+		return work.Err()
+	}))
+	expectSQL(t, admin, `SELECT count(*)=1 FROM app.inbox_quarantine
+		WHERE stream_sequence=$1 AND failure_code='exhausted'`, ack.Sequence)
 }
 
 func TestAuditDelivery(t *testing.T) {

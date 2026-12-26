@@ -70,6 +70,8 @@ func (c Config) loadRoots() (*x509.CertPool, error) {
 }
 
 type Runtime struct {
+	shutdownOnce               sync.Once
+	shutdownErr                error
 	tracerProvider             *sdktrace.TracerProvider
 	traceExporter              sdktrace.SpanExporter
 	meterProvider              *sdkmetric.MeterProvider
@@ -189,6 +191,11 @@ func (r *Runtime) Shutdown(timeout time.Duration) error {
 	if r == nil {
 		return nil
 	}
+	r.shutdownOnce.Do(func() { r.shutdownErr = r.shutdown(timeout) })
+	return r.shutdownErr
+}
+
+func (r *Runtime) shutdown(timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = defaultShutdownWait
 	}

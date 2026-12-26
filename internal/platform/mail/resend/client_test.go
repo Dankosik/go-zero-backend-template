@@ -90,6 +90,7 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 		{"invalid_reply_to", func(c *resend.Config) { c.ReplyTo = "bad\r\nheader" }},
 		{"timeout_too_low", func(c *resend.Config) { c.RequestTimeoutMillis = 50 }},
 		{"timeout_too_high", func(c *resend.Config) { c.RequestTimeoutMillis = 10000 }},
+		{"timeout_overflow", func(c *resend.Config) { c.RequestTimeoutMillis = 18_446_744_074_710 }},
 		{"missing_ca_file", func(c *resend.Config) { c.CAFile = filepath.Join(t.TempDir(), "missing.crt") }},
 	}
 	for _, tc := range cases {
@@ -127,6 +128,28 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 		TemplateName:    "invitation",
 		TemplateVersion: 1,
 	}
+
+	t.Run("invalid_message", func(t *testing.T) {
+		_, cfg, _ := newTestServer(t, func(http.ResponseWriter, *http.Request) {
+			t.Error("invalid message reached provider")
+		})
+		client, err := resend.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.CloseIdleConnections()
+		for name, invalidate := range map[string]func(*mail.Message){
+			"subject":   func(m *mail.Message) { m.Subject = "Hello\r\nBcc: other@example.test" },
+			"recipient": func(m *mail.Message) { m.To = "invalid" },
+			"delivery":  func(m *mail.Message) { m.DeliveryID = "" },
+		} {
+			msg := sample
+			invalidate(&msg)
+			if _, err := client.Send(t.Context(), msg); !errors.Is(err, mail.ErrPermanent) {
+				t.Errorf("invalid %s returned %v", name, err)
+			}
+		}
+	})
 
 	t.Run("success_with_idempotency_key_and_tags", func(t *testing.T) {
 		var gotAuth, gotIdem, gotPath string
@@ -174,25 +197,30 @@ func TestSendSuccessHeadersTagsAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("rate_limit_429_maps_retry_after", func(t *testing.T) {
-		_, cfg, _ := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Retry-After", "4")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"name":"rate_limit_exceeded","message":"slow down"}`))
-		})
-		client, err := resend.New(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer client.CloseIdleConnections()
+	for _, tc := range []struct {
+		header string
+		want   time.Duration
+	}{{"4", 4 * time.Second}, {"9223372037", time.Hour}} {
+		t.Run("rate_limit_429_"+tc.header, func(t *testing.T) {
+			_, cfg, _ := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", tc.header)
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"name":"rate_limit_exceeded","message":"slow down"}`))
+			})
+			client, err := resend.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.CloseIdleConnections()
 
-		_, err = client.Send(t.Context(), sample)
-		rl, ok := errors.AsType[*mail.RateLimitError](err)
-		if !ok || !errors.Is(err, mail.ErrRateLimited) || rl.RetryAfter != 4*time.Second {
-			t.Fatalf("Send(429) = %v (%T), want RateLimitError(4s)", err, err)
-		}
-	})
+			_, err = client.Send(t.Context(), sample)
+			rl, ok := errors.AsType[*mail.RateLimitError](err)
+			if !ok || !errors.Is(err, mail.ErrRateLimited) || rl.RetryAfter != tc.want {
+				t.Fatalf("Send(429) = %+v, want delay %v", rl, tc.want)
+			}
+		})
+	}
 
 	t.Run("status_and_hardening_mappings", func(t *testing.T) {
 		cases := []struct {

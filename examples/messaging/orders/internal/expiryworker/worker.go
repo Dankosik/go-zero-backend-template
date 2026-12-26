@@ -15,6 +15,7 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/expiry"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
 )
 
@@ -44,21 +45,14 @@ func (w *Worker) CheckPermissions(ctx context.Context) error {
 	if w == nil || w.Pool == nil {
 		return jobs.ErrAccess
 	}
-	var ready bool
-	err := w.Pool.QueryRow(ctx, `SELECT has_column_privilege('app.order_draft', 'tenant_id', 'SELECT')
+	return jobs.CheckAccess(ctx, w.Pool, `SELECT has_column_privilege('app.order_draft', 'tenant_id', 'SELECT')
 		AND has_column_privilege('app.order_draft', 'draft_id', 'SELECT')
 		AND has_column_privilege('app.order_draft', 'status', 'SELECT')
 		AND has_column_privilege('app.order_draft', 'revision', 'SELECT')
 		AND has_column_privilege('app.order_draft', 'expires_at', 'SELECT')
 		AND has_column_privilege('app.order_draft', 'status', 'UPDATE')
-		AND has_column_privilege('app.order_draft', 'revision', 'UPDATE')`).Scan(&ready)
-	if err != nil {
-		return err
-	}
-	if !ready {
-		return jobs.ErrAccess
-	}
-	return nil
+		AND has_column_privilege('app.order_draft', 'revision', 'UPDATE')
+		AND `+enqueue.InsertAccess)
 }
 
 func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {

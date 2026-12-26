@@ -91,6 +91,8 @@ func New(cfg Config) (*Client, error) {
 	opts := []gomail.Option{
 		gomail.WithPort(port),
 		gomail.WithTimeout(timeout),
+		gomail.WithoutNoop(),
+		gomail.WithoutRset(),
 		gomail.WithTLSConfig(&tls.Config{
 			MinVersion: tls.VersionTLS12,
 			ServerName: cfg.Host,
@@ -138,13 +140,26 @@ func (c *Client) Send(ctx context.Context, msg mail.Message) (mail.Receipt, erro
 		return mail.Receipt{}, mail.ErrPermanent
 	}
 	m, msgID, err := c.buildMIME(msg)
-	if err != nil {
+	receipt := mail.Receipt{Provider: providerName, MessageID: msgID}
+	if err != nil || !receipt.Valid() {
 		return mail.Receipt{}, mail.ErrPermanent
 	}
-	if err := c.client.DialAndSendWithContext(ctx, m); err != nil {
+	sendCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	session, err := c.client.DialToSMTPClientWithContext(sendCtx)
+	if err != nil {
 		return mail.Receipt{}, classifyError(ctx, err)
 	}
-	return mail.Receipt{Provider: providerName, MessageID: msgID}, nil
+	stop := context.AfterFunc(sendCtx, func() { _ = session.Text.Close() })
+	defer stop()
+	defer func() { _ = c.client.CloseWithSMTPClient(session) }()
+	if err := sendCtx.Err(); err != nil {
+		return mail.Receipt{}, classifyError(ctx, err)
+	}
+	if err := c.client.SendWithSMTPClient(session, m); err != nil {
+		return mail.Receipt{}, classifyError(ctx, err)
+	}
+	return receipt, nil
 }
 
 func (c *Client) buildMIME(msg mail.Message) (*gomail.Msg, string, error) {
@@ -189,16 +204,15 @@ func classifyError(ctx context.Context, err error) error {
 		if !sendErr.IsTemp() && sendErr.ErrorCode() >= 500 && sendErr.ErrorCode() < 600 {
 			return mail.ErrPermanent
 		}
-		return mail.ErrRetryable
 	}
-	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+	if ctx.Err() == context.Canceled {
 		return context.Canceled
 	}
 	return mail.ErrRetryable
 }
 
 func validHost(host string) bool {
-	return host != "" && strict.CleanText(host) && !strings.ContainsAny(host, " /:\\") && !strings.HasPrefix(host, "unix")
+	return host != "" && strict.CleanText(host) && !strings.ContainsAny(host, " /:\\")
 }
 
 func parseSender(raw string) (*netmail.Address, string) {

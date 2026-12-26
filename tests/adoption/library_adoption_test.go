@@ -69,7 +69,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 	if wholeLibrary {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform"), os.DirFS(filepath.Join(root, "internal", "platform"))))
 	} else {
-		for _, pkg := range []string{"endpoint", "httpapi", "runtime", "web"} {
+		for _, pkg := range []string{"endpoint", "httpapi", "regfile", "runtime", "web"} {
 			check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 		}
 	}
@@ -104,6 +104,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 
 	required := []adoptiontest.RequiredTest{
 		{Package: module + "/internal/platform/endpoint", Test: "TestTarget"},
+		{Package: module + "/internal/platform/regfile", Test: "TestReadAcceptsRegularFilesAndSymlinks"},
 		{Package: module + "/internal/platform/runtime", Test: "TestServerConfig"},
 		{Package: module + "/internal/platform/runtime", Test: "TestLoggerRedactsSecretsAndCorrelatesContext"},
 		{Package: module + "/internal/platform/runtime", Test: "TestLoadStrictnessPointersMapsAndSideEffectFree"},
@@ -126,7 +127,6 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/mail/worker", Test: "TestWorkerValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/outbox/record", Test: "TestPublicationMessage"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/postgres", Test: "TestCommitOutcome"},
-			adoptiontest.RequiredTest{Package: module + "/internal/platform/regfile", Test: "TestReadAcceptsRegularFilesAndSymlinks"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/redis", Test: "TestNewClientRejectsInvalidConfig"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/telemetry", Test: "TestConfigValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/worker", Test: "TestRunLifecycleAndDrainTimeoutLeakGuard"},
@@ -195,6 +195,7 @@ func assertStandaloneExecutedTests(t *testing.T, full, selected *adoptedStandalo
 	shared := func(rel string) bool {
 		return rel == "internal/platform/endpoint" ||
 			rel == "internal/platform/httpapi" ||
+			rel == "internal/platform/regfile" ||
 			rel == "internal/platform/runtime" ||
 			strings.HasPrefix(rel, "internal/platform/runtime/") ||
 			rel == "internal/platform/web" ||
@@ -255,7 +256,6 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 		"internal/platform/peer",
 		"internal/platform/postgres",
 		"internal/platform/redis",
-		"internal/platform/regfile",
 		"internal/platform/telemetry",
 		"internal/platform/worker",
 	}

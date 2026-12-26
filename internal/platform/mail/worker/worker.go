@@ -11,7 +11,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
-	jobs "example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/mail"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"example.com/backend/internal/platform/mail/internal/reason"
@@ -34,18 +34,10 @@ type Sender interface {
 }
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if pool == nil {
-		return jobs.ErrAccess
-	}
-	var ok bool
-	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.mail_deliveries', 'SELECT')
+	return jobs.CheckAccess(ctx, pool, `SELECT has_table_privilege('app.mail_deliveries', 'SELECT')
 		AND (SELECT bool_and(has_column_privilege('app.mail_deliveries', col, 'UPDATE'))
 			FROM unnest(ARRAY['status','provider_name','provider_message_id',
-				'attempt_count','last_error_code','river_job_id','finalized_at']) AS col)`).Scan(&ok)
-	if err != nil || !ok {
-		return jobs.ErrAccess
-	}
-	return nil
+				'attempt_count','last_error_code','river_job_id','finalized_at']) AS col)`)
 }
 
 func ValidateTimeouts(prepare, send time.Duration) error {
@@ -77,6 +69,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	if w.ValidateWorker() != nil {
 		return jobs.ErrRegistry
 	}
+	job.Args.RetryAt = time.Time{}
 	if !strict.ValidUUID(job.Args.DeliveryID) {
 		return river.JobCancel(mail.ErrPermanent)
 	}
@@ -266,6 +259,8 @@ func (w *Worker) handleSendError(ctx context.Context, job *river.Job[mailenqueue
 	if ctx.Err() == context.Canceled && errors.Is(sendErr, context.Canceled) {
 		return context.Canceled
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+	defer cancel()
 	if errors.Is(sendErr, mail.ErrPermanent) {
 		if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return failTx(ctx, tx, deliveryID, jobID, mail.ErrPermanent) }); err != nil {
 			return err

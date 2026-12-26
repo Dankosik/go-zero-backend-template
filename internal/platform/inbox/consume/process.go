@@ -17,13 +17,17 @@ var (
 )
 
 func Process(ctx context.Context, pool *pgxpool.Pool, d Delivery, apply func(context.Context, pgx.Tx, Delivery) error) error {
+	return process(ctx, ctx, pool, d, apply)
+}
+
+func process(ctx, work context.Context, pool *pgxpool.Pool, d Delivery, apply Apply) error {
 	if apply == nil {
 		return ErrConfig
 	}
 	if pool == nil {
 		return ErrAccess
 	}
-	err := Transact(ctx, pool, func(tx pgx.Tx) error { return apply(ctx, tx, d) })
+	err := Transact(work, pool, func(tx pgx.Tx) error { return apply(work, tx, d) })
 	var reason Reason
 	switch {
 	case err == nil, errors.Is(err, ErrUncertain):
@@ -44,7 +48,7 @@ func Process(ctx context.Context, pool *pgxpool.Pool, d Delivery, apply func(con
 	if err := Transact(ctx, pool, func(tx pgx.Tx) error { return CaptureTx(ctx, tx, d, reason) }); err != nil {
 		return err
 	}
-	slog.InfoContext(ctx, "inbox_quarantined", slog.String("reason", string(reason)))
+	deliveryLogger(d).InfoContext(ctx, "inbox_quarantined", slog.String("reason", string(reason)))
 	return ErrQuarantined
 }
 

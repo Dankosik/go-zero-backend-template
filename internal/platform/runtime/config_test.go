@@ -109,6 +109,19 @@ func TestLoadNestedSettings(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsOversizeConfigWithoutPublishing(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "service.yaml")
+	if err := os.WriteFile(file, []byte("Limit: 10\n#"+strings.Repeat("x", 1<<20)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := struct {
+		Limit int `yaml:"Limit"`
+	}{Limit: 5}
+	if err := Load(file, &cfg); err == nil || strings.Contains(err.Error(), file) || cfg.Limit != 5 {
+		t.Fatalf("oversized YAML returned %v, limit=%d", err, cfg.Limit)
+	}
+}
+
 func TestLoadRequiresRegularNonEmptyYAMLMapping(t *testing.T) {
 	type limitConfig struct {
 		Limit int `yaml:"Limit"`

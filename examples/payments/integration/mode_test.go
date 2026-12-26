@@ -105,13 +105,13 @@ func TestPaymentsSettlementMode(t *testing.T) {
 				start := func(binary string) *probe.Process {
 					return probe.StartProcess(t, probe.ProcessConfig{Env: cleanPGEnv(os.Environ())}, binary, "-f", cfg)
 				}
-				refuse := func(binary string) {
+				refuse := func(binary, reason string) {
 					t.Helper()
 					proc := start(binary)
 					timeout, cancel := context.WithTimeout(ctx, 10*time.Second)
 					defer cancel()
-					if err := proc.WaitContext(timeout); err == nil || !strings.Contains(proc.Stderr(), "job_access_check_failed") {
-						t.Fatalf("%s startup: %v, %s", filepath.Base(binary), err, proc.Output())
+					if err := proc.WaitContext(timeout); err == nil || !strings.Contains(proc.Stderr(), reason) {
+						t.Fatalf("%s startup: %v, want %s, got %s", filepath.Base(binary), err, reason, proc.Output())
 					}
 					var untouched bool
 					check(t, db.QueryRow(ctx, `SELECT p.status='pending' AND p.dispatch_count=0 AND p.inquiry_count=0
@@ -124,7 +124,7 @@ func TestPaymentsSettlementMode(t *testing.T) {
 					}
 				}
 				if installation == "upgrade" {
-					refuse(tc.worker)
+					refuse(tc.worker, "job_startup_failed")
 					apply(opts, 2)
 				}
 				apply(opts, 0)
@@ -142,9 +142,9 @@ func TestPaymentsSettlementMode(t *testing.T) {
 					t.Errorf("opposite profile: applied=%d err=%v", n, err)
 				}
 				apply(opts, 0)
-				refuse(tc.wrong)
+				refuse(tc.wrong, "job_access_check_failed")
 				if tc.worker == local {
-					refuse(relay)
+					refuse(relay, "job_access_check_failed")
 				}
 				for _, role := range []*pgxpool.Pool{app, worker} {
 					_, err := role.Exec(ctx, "UPDATE app.settlement_mode SET mode=$1", filepath.Base(tc.wrong))
@@ -159,10 +159,10 @@ func TestPaymentsSettlementMode(t *testing.T) {
 						check(t, err)
 					}
 					exec("REVOKE SELECT ON app.settlement_mode FROM payments_worker")
-					refuse(tc.worker)
+					refuse(tc.worker, "job_access_check_failed")
 					exec("GRANT SELECT ON app.settlement_mode TO payments_worker")
 					exec("DELETE FROM app.settlement_mode")
-					refuse(tc.worker)
+					refuse(tc.worker, "job_access_check_failed")
 					if n, err := migrate.Run(ctx, opts); n != 0 || !errors.Is(err, migrate.ErrPostconditions) {
 						t.Fatalf("missing mode: applied=%d err=%v", n, err)
 					}
@@ -170,10 +170,10 @@ func TestPaymentsSettlementMode(t *testing.T) {
 					exec(`CREATE TABLE app.settlement_mode (mode text);
 						GRANT SELECT ON app.settlement_mode TO payments_worker;
 						INSERT INTO app.settlement_mode VALUES ('unknown')`)
-					refuse(tc.worker)
+					refuse(tc.worker, "job_access_check_failed")
 					exec("UPDATE app.settlement_mode SET mode=$1", tc.name)
 					exec("INSERT INTO app.settlement_mode VALUES ($1)", tc.name)
-					refuse(tc.worker)
+					refuse(tc.worker, "job_access_check_failed")
 					exec("DROP TABLE app.settlement_mode; ALTER TABLE app.original_mode RENAME TO settlement_mode")
 					exec("INSERT INTO app.settlement_mode (mode) VALUES ($1)", tc.name)
 					apply(opts, 0)

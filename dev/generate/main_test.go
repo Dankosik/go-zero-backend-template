@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -113,7 +114,7 @@ func snapshotDir(t *testing.T, root string) map[string][]byte {
 func assertSnapshotEqual(t *testing.T, got, want map[string][]byte) {
 	t.Helper()
 	if !maps.EqualFunc(got, want, bytes.Equal) {
-		t.Fatalf("workspace snapshot mismatch:\ngot keys:  %v\nwant keys: %v", maps.Keys(got), maps.Keys(want))
+		t.Fatalf("workspace snapshot mismatch:\ngot keys:  %v\nwant keys: %v", slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(want)))
 	}
 }
 

@@ -12,7 +12,7 @@ import (
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/internal/paymentstate"
-	jobs "example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
 )
@@ -191,26 +191,23 @@ func (w *Worker) settlePreSendDecline(ctx context.Context, job *river.Job[payenq
 }
 
 func (w *Worker) applyResult(ctx context.Context, job *river.Job[payenqueue.Args], payment paymentIdentity, res ChargeResult, kind attemptKind) error {
-	if res.Status == StatusProcessing {
-		if !ValidProviderProof(res.ProviderName, res.ProviderChargeID) {
-			return ErrInvalidReply
+	if !validTerminal(res) && !validProcessing(res) {
+		if err := w.recordAttempt(ctx, payment.id, job.ID, kind, ErrInvalidReply); err != nil {
+			return err
 		}
+		return ErrInvalidReply
+	}
+	if res.Status == StatusProcessing {
 		if err := w.markProcessing(ctx, payment.id, job.ID, res, kind); err != nil {
 			return err
 		}
 		return ErrProcessing
 	}
-	if !validTerminal(res) {
-		return ErrInvalidReply
-	}
 	evidence := EvidenceProviderDirect
 	if kind == inquiryAttempt {
-		if err := w.recordAttempt(ctx, payment.id, job.ID, kind, ""); err != nil {
-			return err
-		}
 		evidence = EvidenceProviderInquiry
 	}
-	return w.settleTx(ctx, payment, res, evidence, settlementWrite{jobToComplete: job})
+	return w.settleTx(ctx, payment, res, evidence, settlementWrite{jobToComplete: job, inquiryIncrement: kind.inquiryIncrement()})
 }
 
 func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, error) {

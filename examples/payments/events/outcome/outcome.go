@@ -11,6 +11,7 @@ import (
 	v1 "example.com/backend/examples/payments/events/gen/events/payments/v1"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/runtime/strict"
@@ -24,12 +25,7 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := payworker.CheckFactAccess(ctx, pool); err != nil {
 		return err
 	}
-	var ok bool
-	err := pool.QueryRow(ctx, AccessSQL).Scan(&ok)
-	if err != nil || !ok {
-		return enqueue.ErrAccess
-	}
-	return nil
+	return jobs.CheckAccess(ctx, pool, AccessSQL)
 }
 
 func Encode(o payworker.Outcome) (event.Message, error) {

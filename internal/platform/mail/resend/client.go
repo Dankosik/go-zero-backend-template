@@ -130,7 +130,8 @@ func (c *Client) CloseIdleConnections() {
 }
 
 func (c *Client) Send(ctx context.Context, msg mail.Message) (mail.Receipt, error) {
-	if c == nil || c.sdk == nil || !strict.CleanBounded(msg.DeliveryID, 256) || !strict.ValidBareEmail(msg.To) {
+	if c == nil || c.sdk == nil || !strict.CleanBounded(msg.DeliveryID, 256) || !strict.ValidBareEmail(msg.To) ||
+		msg.Subject == "" || !strict.CleanText(msg.Subject) {
 		return mail.Receipt{}, mail.ErrPermanent
 	}
 	from := cmp.Or(msg.From, c.from)
@@ -208,11 +209,11 @@ func parseRetryAfter(raw string) time.Duration {
 	if raw == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(raw); err == nil {
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
 		if secs <= 0 {
 			return 0
 		}
-		return min(time.Duration(secs)*time.Second, maxRetryAfter)
+		return time.Duration(min(secs, int64(maxRetryAfter/time.Second))) * time.Second
 	}
 	if when, err := http.ParseTime(raw); err == nil {
 		if d := time.Until(when); d > 0 {

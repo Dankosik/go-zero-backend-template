@@ -7,6 +7,8 @@ import (
 	"strings"
 	texttmpl "text/template"
 	"unicode/utf8"
+
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
@@ -140,5 +142,5 @@ func (r Rendered) Normalize() (Rendered, error) {
 }
 
 func validSubject(s string) bool {
-	return s != "" && len(s) <= MaxSubjectBytes && utf8.ValidString(s) && !strings.ContainsAny(s, "\r\n\x00")
+	return strict.CleanBounded(s, MaxSubjectBytes)
 }

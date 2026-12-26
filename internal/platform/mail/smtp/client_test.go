@@ -2,6 +2,7 @@ package smtp_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"example.com/backend/internal/platform/mail"
 	"example.com/backend/internal/platform/mail/smtp"
@@ -37,6 +39,11 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New(valid) = %v", err)
 	}
+	relay := valid
+	relay.Host = "unix-relay.internal"
+	if _, err := smtp.New(relay); err != nil {
+		t.Fatal(err)
+	}
 	var logBuf bytes.Buffer
 	slog.New(slog.NewJSONHandler(&logBuf, nil)).Info("cfg", "cfg", valid, "client", client)
 	formatted := fmt.Sprintf("%v %+v %#v %v %+v %#v %s", valid, valid, valid, client, client, client, logBuf.String())
@@ -49,6 +56,7 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 		mutate func(*smtp.Config)
 	}{
 		{"empty_host", func(c *smtp.Config) { c.Host = "" }},
+		{"control_in_host", func(c *smtp.Config) { c.Host = "smtp\x00.test" }},
 		{"unix_socket_rejected", func(c *smtp.Config) { c.Host = "unix:///tmp/mail.sock" }},
 		{"port_out_of_range", func(c *smtp.Config) { c.Port = 70000 }},
 		{"username_without_password", func(c *smtp.Config) { c.PasswordFile = "" }},
@@ -116,6 +124,63 @@ func TestSendSTARTTLSImplicitTLSNoDowngradeAndErrors(t *testing.T) {
 			"Reply-To": {Address: "support@example.test"},
 			"To":       {Address: "alice@example.test"},
 		})
+	})
+
+	t.Run("cancel_while_waiting_for_acceptance", func(t *testing.T) {
+		srv := smtptest.Start(t, smtptest.STARTTLS, "")
+		client, err := smtp.New(smtp.Config{
+			Host: "127.0.0.1", Port: srv.Port, CAFile: srv.CAFile, From: "sender@example.test",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		received := srv.HoldNextReply()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := client.Send(ctx, sample)
+			done <- err
+		}()
+		select {
+		case <-received:
+		case err := <-done:
+			t.Fatalf("send ended before DATA: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("server did not receive DATA")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled send returned %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("canceled send still waiting for DATA reply")
+		}
+	})
+
+	t.Run("acceptance_survives_disconnect", func(t *testing.T) {
+		srv := smtptest.Start(t, smtptest.CloseAfterAcceptance, "")
+		client, err := smtp.New(smtp.Config{
+			Host: "127.0.0.1", Port: srv.Port, CAFile: srv.CAFile, From: "sender@example.test", ImplicitTLS: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.DropNextReply()
+		if _, err := client.Send(t.Context(), sample); !errors.Is(err, mail.ErrRetryable) {
+			t.Fatalf("unconfirmed DATA returned %v", err)
+		}
+		receipt, err := client.Send(t.Context(), sample)
+		if err != nil || !receipt.Valid() || len(srv.Messages()) != 2 {
+			t.Fatalf("accepted DATA returned %+v, %v", receipt, err)
+		}
+		longID := sample
+		longID.DeliveryID = strings.Repeat("x", 256)
+		if _, err := client.Send(t.Context(), longID); !errors.Is(err, mail.ErrPermanent) || len(srv.Messages()) != 2 {
+			t.Fatalf("oversize message ID reached transport or returned %v", err)
+		}
 	})
 
 	t.Run("implicit_tls_sends_over_tls", func(t *testing.T) {

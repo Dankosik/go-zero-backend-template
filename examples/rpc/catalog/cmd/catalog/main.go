@@ -3,9 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -21,14 +19,12 @@ import (
 
 func main() {
 	slog.SetDefault(local.NewLogger(os.Stdout))
-	flags := flag.NewFlagSet("catalog", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := flags.String("f", "examples/rpc/catalog/etc/catalog.yaml", "service configuration")
-	if err := flags.Parse(os.Args[1:]); err != nil || flags.NArg() != 0 {
+	file, err := local.ParseConfigFlag("catalog", "examples/rpc/catalog/etc/catalog.yaml", os.Args[1:])
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "catalog startup or shutdown failed")
 		os.Exit(1)
 	}
-	if err := run(*file); err != nil {
+	if err := run(file); err != nil {
 		if errors.Is(err, peer.ErrListen) {
 			fmt.Fprintln(os.Stderr, "catalog listen_failed")
 		} else {

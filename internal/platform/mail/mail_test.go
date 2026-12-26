@@ -3,9 +3,21 @@ package mail_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"example.com/backend/internal/platform/mail"
 )
+
+func TestSendTimeoutBounds(t *testing.T) {
+	for _, tc := range []struct {
+		ms   int64
+		want time.Duration
+	}{{0, 5 * time.Second}, {99, 0}, {100, 100 * time.Millisecond}, {7000, 7 * time.Second}, {7001, 0}, {18_446_744_074_710, 0}} {
+		if got, ok := mail.ResolveSendTimeoutMillis(tc.ms); got != tc.want || ok != (tc.want > 0) {
+			t.Errorf("%d ms returned %v, %v", tc.ms, got, ok)
+		}
+	}
+}
 
 func TestReceiptValid(t *testing.T) {
 	for _, tc := range []struct {

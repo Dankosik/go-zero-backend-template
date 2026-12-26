@@ -1,6 +1,7 @@
 package smtptest
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -26,6 +27,7 @@ const (
 	STARTTLS Mode = iota
 	ImplicitTLS
 	PlaintextOnly
+	CloseAfterAcceptance
 )
 
 type Server struct {
@@ -35,6 +37,7 @@ type Server struct {
 	mu       sync.Mutex
 	received []string
 	dropNext bool
+	holdNext chan struct{}
 }
 
 func Start(t *testing.T, mode Mode, rcptCode string) *Server {
@@ -50,7 +53,7 @@ func Start(t *testing.T, mode Mode, rcptCode string) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode == ImplicitTLS {
+	if mode == ImplicitTLS || mode == CloseAfterAcceptance {
 		ln = tls.NewListener(ln, tlsCfg)
 	}
 	var workers sync.WaitGroup
@@ -70,10 +73,21 @@ func Start(t *testing.T, mode Mode, rcptCode string) *Server {
 			if err != nil {
 				return
 			}
-			workers.Go(func() { s.serve(conn, mode, tlsCfg) })
+			workers.Go(func() {
+				stop := context.AfterFunc(t.Context(), func() { _ = conn.Close() })
+				defer stop()
+				s.serve(conn, mode, tlsCfg)
+			})
 		}
 	})
 	return s
+}
+
+func (s *Server) HoldNextReply() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.holdNext = make(chan struct{})
+	return s.holdNext
 }
 
 func (s *Server) DropNextReply() {
@@ -121,14 +135,10 @@ func (s *Server) serve(conn net.Conn, mode Mode, tlsCfg *tls.Config) {
 				reply = s.rcptCode
 			}
 		case "DATA":
-			if wire.PrintfLine("354 End data with <CR><LF>.<CR><LF>") != nil {
+			if !s.receiveData(wire) || mode == CloseAfterAcceptance {
 				return
 			}
-			body, err := wire.ReadDotBytes()
-			if err != nil || !s.accept(string(body)) {
-				return
-			}
-			reply = "250 Queued"
+			continue
 		case "QUIT":
 			_ = wire.PrintfLine("221 Bye")
 			return
@@ -139,13 +149,25 @@ func (s *Server) serve(conn net.Conn, mode Mode, tlsCfg *tls.Config) {
 	}
 }
 
-func (s *Server) accept(body string) bool {
+func (s *Server) receiveData(wire *textproto.Conn) bool {
+	if wire.PrintfLine("354 End data with <CR><LF>.<CR><LF>") != nil {
+		return false
+	}
+	body, err := wire.ReadDotBytes()
+	if err != nil {
+		return false
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.received = append(s.received, body)
-	reply := !s.dropNext
-	s.dropNext = false
-	return reply
+	s.received = append(s.received, string(body))
+	drop, hold := s.dropNext, s.holdNext
+	s.dropNext, s.holdNext = false, nil
+	s.mu.Unlock()
+	if hold != nil {
+		close(hold)
+		_, _ = wire.ReadLine()
+		return false
+	}
+	return !drop && wire.PrintfLine("250 Queued") == nil
 }
 
 func generateLocalCert(t *testing.T) (tls.Certificate, []byte) {

@@ -1,6 +1,7 @@
 package telemetry_test
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/http"
@@ -51,7 +52,13 @@ func TestObserveRuntimeAndProducerMetrics(t *testing.T) {
 
 	reader := sdkmetric.NewManualReader(sdkmetric.WithProducer(telemetry.NewSchedulerLatencyProducer()))
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		if err := mp.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	})
 
 	stop, err := telemetry.ObserveRuntime(mp)
 	if err != nil {

@@ -1387,6 +1387,10 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	validFiles := writeProtectedCertPair(t, dir, "valid", now.Add(-time.Hour), now.Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	oversize := writeProtectedCertPair(t, dir, "oversize", now.Add(-time.Hour), now.Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	if err := os.Truncate(oversize.KeyFile, (4<<20)+1); err != nil {
+		t.Fatal(err)
+	}
 	clientOnlyFiles := writeProtectedCertPair(t, dir, "client_only", now.Add(-time.Hour), now.Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 	expiredFiles := writeProtectedCertPair(t, dir, "expired", now.Add(-2*time.Hour), now.Add(-time.Minute), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
 	futureFiles := writeProtectedCertPair(t, dir, "future", now.Add(time.Hour), now.Add(2*time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
@@ -1416,6 +1420,7 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 		files web.TLS
 	}{
 		{"missing_server_auth_eku", clientOnlyFiles},
+		{"oversize_key", oversize},
 		{"expired_cert", expiredFiles},
 		{"not_yet_valid_cert", futureFiles},
 		{"dir_as_cert", web.TLS{CertFile: dir, KeyFile: validFiles.KeyFile}},

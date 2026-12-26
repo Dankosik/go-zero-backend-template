@@ -50,10 +50,7 @@ type Spec struct {
 }
 
 func (s Spec) Validate() error {
-	if s.DeliveryKey == "" || len(s.DeliveryKey) > 256 || !strict.CleanText(s.DeliveryKey) {
-		return ErrInvalid
-	}
-	if s.SourceKind == "" || len(s.SourceKind) > 64 || !strict.CleanText(s.SourceKind) {
+	if !strict.CleanBounded(s.DeliveryKey, 256) || !strict.CleanBounded(s.SourceKind, 64) {
 		return ErrInvalid
 	}
 	if !strict.ValidUUID(s.SourceID) {

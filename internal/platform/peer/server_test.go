@@ -119,7 +119,7 @@ func TestRuntimeRejectsInvalidSettingsBeforeStartup(t *testing.T) {
 func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 	const private = "private-request"
 	logs := captureLogs(t)
-	serve := unaryServer(1, time.Second, nil, nil)
+	serve := unaryServer(make(chan struct{}, 1), time.Second, nil, nil)
 	info := &grpc.UnaryServerInfo{FullMethod: "/example.Service/Read"}
 	for _, tc := range []struct {
 		want   codes.Code
@@ -159,7 +159,7 @@ func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
 	discardLogs(t)
 	synctest.Test(t, func(t *testing.T) {
 		draining := make(chan struct{})
-		serve := unaryServer(1, time.Second, func() bool { return isClosed(draining) }, nil)
+		serve := unaryServer(make(chan struct{}, 1), time.Second, func() bool { return isClosed(draining) }, nil)
 		info := &grpc.UnaryServerInfo{FullMethod: "/example.Service/Read"}
 		expired := make(chan struct{})
 		release := make(chan struct{})
@@ -853,6 +853,79 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 			t.Fatal("Serve did not exit after concurrent Stop")
 		}
 	})
+}
+
+func TestForcedDrainReturnsBeforeBlockedHandler(t *testing.T) {
+	t.Run("business_operation", func(t *testing.T) { testBlockedDrain(t, false) })
+	t.Run("completion_log", func(t *testing.T) { testBlockedDrain(t, true) })
+}
+
+func testBlockedDrain(t *testing.T, blockLog bool) {
+	discardLogs(t)
+	lis := listenLocal(t)
+	addr := lis.Addr().String()
+	entered, release, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	block := sync.OnceFunc(func() {
+		close(entered)
+		<-release
+		close(exited)
+	})
+	srv, err := NewServer(local.Config{
+		Profile: "local", ListenOn: addr, TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 1,
+	}, func(g *grpc.Server) {
+		g.RegisterService(&workServiceDesc, unaryHandler[healthpb.HealthCheckRequest, healthpb.HealthCheckResponse](func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+			if blockLog {
+				slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{
+					ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+						if attr.Key == slog.MessageKey {
+							block()
+						}
+						return attr
+					},
+				})))
+			} else {
+				block()
+			}
+			return &healthpb.HealthCheckResponse{}, nil
+		}))
+	})
+	if err != nil {
+		_ = lis.Close()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.serveWithListener(t.Context(), lis) }()
+	defer srv.Stop()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	call := make(chan error, 1)
+	go func() {
+		call <- conn.Invoke(t.Context(), workRunFullMethod, &healthpb.HealthCheckRequest{}, new(healthpb.HealthCheckResponse), grpc.WaitForReady(true))
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("RPC never entered")
+	}
+	go srv.Stop()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrServe) || !errors.Is(err, ErrDrainTimeout) {
+			t.Fatalf("forced shutdown returned %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown still waiting for handler after force stop")
+	}
+	if err := <-call; err == nil {
+		t.Fatal("interrupted RPC succeeded")
+	}
+	unblock()
+	<-exited
 }
 
 func TestServerDrainPreservesInFlightAndRefusesNew(t *testing.T) {
