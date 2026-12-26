@@ -58,6 +58,9 @@ func run(file string) (err error) {
 		return errors.Join(err, svcCtx.Close())
 	}
 	defer func() {
+		if errors.Is(err, web.ErrDrainTimeout) {
+			return
+		}
 		err = errors.Join(err, svcCtx.Close())
 		slog.Info("quotes shutdown", slog.String("phase", "logger_closing"))
 	}()

@@ -17,7 +17,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	dir := t.TempDir()
 	binDir := t.TempDir()
 	platform := []string{
-		"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency",
+		"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "telemetry", "web", "pgapi", "postgres", "idempotency",
 		"identity/bearer", "event", "outbox/record", "outbox/relay",
 		"inbox/consume", "inbox/runner", "jetstream", "jobs", "mail", "peer", "worker",
 	}

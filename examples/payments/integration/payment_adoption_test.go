@@ -48,6 +48,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		"internal/platform/endpoint",
 		"internal/platform/idempotency",
 		"internal/platform/jobs",
+		"internal/platform/pgapi",
 		"internal/platform/postgres",
 		"internal/platform/regfile",
 		"internal/platform/runtime",

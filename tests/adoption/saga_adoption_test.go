@@ -23,7 +23,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 	}
 	platformDirs := []string{
 		"endpoint", "event", "idempotency", "inbox/consume", "inbox/runner",
-		"jetstream", "jobs", "outbox/record", "outbox/relay", "postgres",
+		"jetstream", "jobs", "outbox/record", "outbox/relay", "pgapi", "postgres",
 		"regfile", "runtime", "secretfile", "telemetry", "tlsroots", "web", "worker",
 	}
 	for _, rel := range platformDirs {

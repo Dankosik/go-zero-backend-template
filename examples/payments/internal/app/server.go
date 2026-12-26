@@ -10,8 +10,11 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"example.com/backend/examples/payments/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/pgapi"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
@@ -139,42 +142,20 @@ func Run(ctx context.Context, c Config) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
-	startup, cancelStartup := context.WithTimeout(ctx, 10*time.Second)
-	defer cancelStartup()
-	var telCfg telemetry.Config
-	if c.Telemetry != nil {
-		telCfg = *c.Telemetry
-	}
-	tel, err := telemetry.Start(startup, "payments-api", telCfg)
-	if err != nil {
-		return err
-	}
-	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
-		_ = tel.Shutdown(500 * time.Millisecond)
-	}()
-	pool, err := postgres.NewPool(startup, "payments", c.Postgres)
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
-	stopMetrics := postgres.ObservePool(pool, "app")
-	defer stopMetrics()
-	service, err := svc.New(pool)
-	if err != nil {
-		return err
-	}
-	if err := service.CheckAccess(startup); err != nil {
-		return err
-	}
-	server, err := Mount(c.Config, service, svc.Actor{TenantID: c.TenantID, PrincipalID: c.PrincipalID})
-	if err != nil {
-		return err
-	}
-	if err := startup.Err(); err != nil {
-		return err
-	}
-	cancelStartup()
-	return server.Serve(ctx)
+	return pgapi.Run(ctx, pgapi.Options{
+		Owner: "payments", ServiceName: "payments-api", StartupTimeout: 10 * time.Second,
+		Postgres: c.Postgres, Telemetry: c.Telemetry,
+	}, func(startup context.Context, pool *pgxpool.Pool) (*web.Server, func(), error) {
+		service, err := svc.New(pool)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := service.CheckAccess(startup); err != nil {
+			return nil, nil, err
+		}
+		server, err := Mount(c.Config, service, svc.Actor{TenantID: c.TenantID, PrincipalID: c.PrincipalID})
+		return server, nil, err
+	})
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
