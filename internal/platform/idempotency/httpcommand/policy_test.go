@@ -49,6 +49,24 @@ func TestPolicy(t *testing.T) {
 	next := func(w http.ResponseWriter, r *http.Request) {
 		write.JSON(w, r, `"`+strings.ToUpper(key)+`"`, op, success)
 	}
+	for name, incomplete := range map[string]httpcommand.Policy[string]{
+		"missing_authorize": {Scopes: write.Scopes, Problem: write.Problem},
+		"missing_problem":   {Scopes: write.Scopes, Authorize: write.Authorize},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			register := web.MustProtect(mux, map[string]web.RoutePolicy{"write": incomplete.Route()})
+			defer func() {
+				if recover() == nil {
+					t.Fatal("registration accepted an incomplete policy")
+				}
+				if _, pattern := mux.Handler(httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/write", nil)); pattern != "" {
+					t.Fatalf("registered refused pattern %s", pattern)
+				}
+			}()
+			register("POST /write", "write", write.Scopes, next)
+		})
+	}
 	mux := http.NewServeMux()
 	register := web.MustProtect(mux, map[string]web.RoutePolicy{"write": write.Route(), "other": other.Route()})
 	register("POST /write", "write", write.Scopes, next)
