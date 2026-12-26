@@ -121,45 +121,48 @@ func Decode(msg event.Message) (event.Identity, Outcome, error) {
 	if !okTenant || !okPay || !okRes || !okOrder || id.Entity != pb.GetReservationId() {
 		return event.Identity{}, Outcome{}, inbox.ErrInvalid
 	}
-	out := Outcome{
+	outcome, reason, err := stockDecision(pb)
+	if err != nil {
+		return event.Identity{}, Outcome{}, err
+	}
+	return id, Outcome{
 		EventID:       eventID,
 		TenantID:      tenantID,
 		PaymentID:     paymentID,
 		ReservationID: reservationID,
 		OrderID:       orderID,
+		Outcome:       outcome,
+		Reason:        reason,
 		EvidenceRef:   "payment:" + paymentID.String() + ":" + eventID.String(),
-	}
+	}, nil
+}
+
+func stockDecision(pb *v1.PaymentOutcome) (stock.Outcome, stock.Reason, error) {
 	evidence := pb.GetEvidenceSource()
 	switch pb.GetStatus() {
 	case v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_SUCCEEDED:
 		if !isProviderEvidence(evidence) || !validProviderProof(pb) || pb.GetDeclineCode() != "" {
-			return event.Identity{}, Outcome{}, inbox.ErrInvalid
+			return "", "", inbox.ErrInvalid
 		}
-		out.Outcome = stock.OutcomeConfirmed
-		out.Reason = stock.ReasonPaymentSettled
+		return stock.OutcomeConfirmed, stock.ReasonPaymentSettled, nil
 	case v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_DECLINED:
 		if !strict.CleanBounded(pb.GetDeclineCode(), maxDeclineCodeBytes) {
-			return event.Identity{}, Outcome{}, inbox.ErrInvalid
+			return "", "", inbox.ErrInvalid
 		}
 		switch {
 		case isProviderEvidence(evidence):
 			if !validProviderProof(pb) {
-				return event.Identity{}, Outcome{}, inbox.ErrInvalid
+				return "", "", inbox.ErrInvalid
 			}
-			out.Reason = stock.ReasonPaymentDeclined
+			return stock.OutcomeReleased, stock.ReasonPaymentDeclined, nil
 		case evidence == "pre_send_rejected" || evidence == "operator_asserted":
 			if pb.GetProviderName() != "" || pb.GetProviderChargeId() != "" {
-				return event.Identity{}, Outcome{}, inbox.ErrInvalid
+				return "", "", inbox.ErrInvalid
 			}
-			out.Reason = stock.ReasonCancelledBeforePayment
-		default:
-			return event.Identity{}, Outcome{}, inbox.ErrInvalid
+			return stock.OutcomeReleased, stock.ReasonCancelledBeforePayment, nil
 		}
-		out.Outcome = stock.OutcomeReleased
-	default:
-		return event.Identity{}, Outcome{}, inbox.ErrInvalid
 	}
-	return id, out, nil
+	return "", "", inbox.ErrInvalid
 }
 
 func NewApply(sagaPrincipal uuid.UUID, authorize stock.Authorizer) (inbox.Apply, error) {

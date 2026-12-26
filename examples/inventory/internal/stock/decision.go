@@ -49,10 +49,10 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 	parent = withOperationRef(parent, actor, action, req.Key)
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	lookup := func(ctx context.Context, conn *pgx.Conn) (Decision, bool, error) {
+	lookup := func(ctx context.Context, conn *pgx.Conn) (value Decision, found bool, lookupErr error) {
 		return readDecision(ctx, conn, actor, outcome, req, s.Authorize)
 	}
-	return s.db().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
+	return s.db().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (value Decision, shouldCommit bool, saveErr error) {
 		dec, changed, err := decideTx(ctx, tx, actor, outcome, req, s.Authorize)
 		if err != nil {
 			return Decision{}, false, err

@@ -34,11 +34,11 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 	parent = withOperationRef(parent, actor, ActionReserve, req.Key)
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	lookup := func(ctx context.Context, conn *pgx.Conn) (reserveResult, bool, error) {
-		saved, found, err := s.lookupReservation(ctx, conn, actor, req)
-		return reserveResult{reservation: saved, outcome: idempotency.OutcomeReplayed}, found, err
+	lookup := func(ctx context.Context, conn *pgx.Conn) (value reserveResult, found bool, lookupErr error) {
+		saved, matched, err := s.lookupReservation(ctx, conn, actor, req)
+		return reserveResult{reservation: saved, outcome: idempotency.OutcomeReplayed}, matched, err
 	}
-	result, err := s.db().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
+	result, err := s.db().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (value reserveResult, shouldCommit bool, saveErr error) {
 		res, changed, err := ReserveTx(ctx, tx, actor, req, s.Authorize)
 		if err != nil {
 			return reserveResult{}, false, err
