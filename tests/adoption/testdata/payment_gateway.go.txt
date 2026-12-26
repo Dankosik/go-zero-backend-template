@@ -1,0 +1,38 @@
+package payworker
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+)
+
+type DemoGateway struct{}
+
+func (DemoGateway) Charge(_ context.Context, req ChargeRequest) (ChargeResult, error) {
+	return recordCall("charge", req.PaymentID)
+}
+
+func (DemoGateway) Status(_ context.Context, id string) (ChargeResult, bool, error) {
+	result, err := recordCall("status", id)
+	if err != nil {
+		return ChargeResult{}, false, err
+	}
+	calls, err := os.ReadFile("provider.log")
+	if err != nil || !strings.HasPrefix(string(calls), "charge "+id+"\n") {
+		return ChargeResult{}, false, err
+	}
+	return result, true, nil
+}
+
+func recordCall(operation, id string) (ChargeResult, error) {
+	log, err := os.OpenFile("provider.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return ChargeResult{}, err
+	}
+	_, err = log.WriteString(operation + " " + id + "\n")
+	if err := errors.Join(err, log.Close()); err != nil {
+		return ChargeResult{}, err
+	}
+	return ChargeResult{Status: StatusSucceeded, ProviderName: "testpay", ProviderChargeID: "chg_" + id}, nil
+}
