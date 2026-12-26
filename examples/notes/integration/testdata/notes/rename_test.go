@@ -406,8 +406,8 @@ func (e *rollbackEnv) runRollbackCase(t *testing.T, ctx context.Context, index i
 		}
 	}
 	snap := e.trace.snapshot()
-	if strings.Join(snap.commands, " ") != "BEGIN SET INSERT UPDATE "+tc.end || snap.state != tc.state {
-		t.Fatal("unexpected transaction sequence or server error")
+	if strings.Join(snap.commands, " ") != "BEGIN INSERT UPDATE "+tc.end || snap.state != tc.state {
+		t.Fatalf("unexpected transaction sequence %v or SQLSTATE %q", snap.commands, snap.state)
 	}
 	if tc.end == "ROLLBACK" && !snap.bounded || !snap.rolledBack {
 		t.Fatal("missing bounded cleanup or rollback confirmation")
@@ -426,7 +426,7 @@ func (e *rollbackEnv) runRollbackCase(t *testing.T, ctx context.Context, index i
 	finish()
 	snap = e.trace.snapshot()
 	if failure != nil || got != (EditResult{Revision: 2, Changed: true}) || snap.pid != pid ||
-		strings.Join(snap.commands, " ") != "BEGIN SET INSERT UPDATE COMMIT" {
+		strings.Join(snap.commands, " ") != "BEGIN INSERT UPDATE COMMIT" {
 		t.Fatal("expected one successful write on the same connection")
 	}
 	if snap.commitEnd.Sub(snap.updateEnd) != 550*time.Millisecond || deadline.Sub(snap.commitEnd) != 50*time.Millisecond {
@@ -437,14 +437,14 @@ func (e *rollbackEnv) runRollbackCase(t *testing.T, ctx context.Context, index i
 		got, failure = e.notes.Rename(ctx, edit)
 		snap = e.trace.snapshot()
 		if failure != nil || got != (EditResult{Revision: 2}) || !snap.bounded || snap.rolledBack ||
-			strings.Join(snap.commands, " ") != "BEGIN SET INSERT SELECT ROLLBACK" || e.pool.Ping(ctx) != nil {
+			strings.Join(snap.commands, " ") != "BEGIN INSERT SELECT ROLLBACK" || e.pool.Ping(ctx) != nil {
 			t.Fatal("cleanup failure changed the replay outcome or exhausted the pool")
 		}
 		e.trace.reset(renameTraceConfig{})
 		got, failure = e.notes.Rename(ctx, edit)
 		snap = e.trace.snapshot()
 		if failure != nil || got != (EditResult{Revision: 2}) || snap.pid == pid || !snap.rolledBack ||
-			strings.Join(snap.commands, " ") != "BEGIN SET INSERT SELECT ROLLBACK" {
+			strings.Join(snap.commands, " ") != "BEGIN INSERT SELECT ROLLBACK" {
 			t.Fatal("expected a replay on a replacement connection")
 		}
 	}
