@@ -80,6 +80,7 @@ func TestCache(t *testing.T) {
 		)
 	})
 	a, b := l.serve(t), l.another(t, "8083", false)
+	l.probe(t, "TestCacheReplicasReady")
 	beforeA, beforeB := instance(t, a), instance(t, b)
 	t.Run("display", func(t *testing.T) { l.probe(t, "TestDisplay") })
 	t.Run("revoked", func(t *testing.T) { l.probe(t, "TestRevoked", withAccessGrant()) })

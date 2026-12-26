@@ -366,23 +366,6 @@ func (e *bookingDelegationEnv) delegatedWriteCtx(t *testing.T) context.Context {
 	return metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+tok))
 }
 
-func checkDelegatedProblem(t *testing.T, st int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
-	t.Helper()
-	var p struct {
-		Status int    `json:"status"`
-		Code   string `json:"code"`
-	}
-	if st != wantStatus || json.Unmarshal(body, &p) != nil || p.Status != wantStatus || p.Code != wantCode ||
-		h.Get("Cache-Control") != "no-store" || h.Get("Content-Type") != "application/problem+json" || h.Get("Location") != "" {
-		t.Fatalf("got HTTP %d %s (loc=%q), want %d %s", st, string(body), h.Get("Location"), wantStatus, wantCode)
-	}
-	for _, s := range hidden {
-		if s != "" && (strings.Contains(string(body), s) || strings.Contains(h.Get("Location"), s)) {
-			t.Fatalf("response exposed %q", s)
-		}
-	}
-}
-
 func stopChildCleanly(t *testing.T, p *probe.Process, label string) string {
 	t.Helper()
 	if err := p.Stop(); err != nil {
@@ -417,9 +400,9 @@ func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
 	ctx := t.Context()
 	beforeExchanges := e.provider.TokenExchanges()
 	st, h, body := e.post(t, e.readOnlyToken, requestKey, "R1")
-	checkDelegatedProblem(t, st, h, body, http.StatusForbidden, "forbidden")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden")
 	st, h, body = e.postTo(t, e.readOnlyToken, reservations+"?room=R2", requestKey, "R1")
-	checkDelegatedProblem(t, st, h, body, http.StatusForbidden, "forbidden")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden")
 	if e.provider.TokenExchanges() != beforeExchanges {
 		t.Fatal("read-only scope contacted token exchange")
 	}
@@ -430,7 +413,7 @@ func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
 	if exchanges := e.provider.TokenExchanges() - beforeExchanges; rows != 0 || exchanges != 0 {
 		t.Fatalf("POST with query returned HTTP %d, created %d reservations and exchanged %d tokens", st, rows, exchanges)
 	}
-	checkDelegatedProblem(t, st, h, body, http.StatusBadRequest, "invalid_request")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusBadRequest, "invalid_request")
 
 	st, h, body = e.post(t, e.empToken, requestKey, "R1")
 	if exchanges := e.provider.TokenExchanges() - beforeExchanges; st != http.StatusCreated || h.Get("Cache-Control") != "no-store" || exchanges != 1 {
@@ -458,15 +441,15 @@ func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
 		}
 	}
 	st, h, body = e.get(t, e.visitorToken, location)
-	checkDelegatedProblem(t, st, h, body, http.StatusNotFound, "not_found", e.resID, "R1")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusNotFound, "not_found", e.resID, "R1")
 
 	st, h, body = e.post(t, e.empToken, uuid.New().String(), "R1")
-	checkDelegatedProblem(t, st, h, body, http.StatusConflict, "conflict", e.resID, "R1")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusConflict, "conflict", e.resID, "R1")
 
 	st, h, body = e.post(t, e.visitorToken, requestKey, "R1")
-	checkDelegatedProblem(t, st, h, body, http.StatusForbidden, "forbidden", e.resID, "R1")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", e.resID, "R1")
 	st, h, body = e.post(t, e.inactiveToken, requestKey, "R1")
-	checkDelegatedProblem(t, st, h, body, http.StatusForbidden, "forbidden", e.resID, "R1")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", e.resID, "R1")
 
 	_, err := e.owner.Exec(ctx, `UPDATE office_staff SET rooms = '{R2}'
 		WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
@@ -481,10 +464,10 @@ func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
 	})
 	for _, room := range []string{"R1", "R2"} {
 		st, h, body = e.post(t, e.empToken, requestKey, room)
-		checkDelegatedProblem(t, st, h, body, http.StatusForbidden, "forbidden", e.resID, "R1")
+		probe.CheckDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", e.resID, "R1")
 	}
 	st, h, body = e.get(t, e.empToken, location)
-	checkDelegatedProblem(t, st, h, body, http.StatusNotFound, "not_found", e.resID, "R1")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusNotFound, "not_found", e.resID, "R1")
 
 	_, err = e.owner.Exec(ctx, `UPDATE office_staff SET rooms = '{R1,R2}'
 		WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
@@ -503,8 +486,8 @@ func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
 		}
 	})
 
-	probe := e.dialRPC(t, "probe.test")
-	if rpcclient.Ready(ctx, probe) {
+	healthConn := e.dialRPC(t, "probe.test")
+	if rpcclient.Ready(ctx, healthConn) {
 		t.Fatal("booking RPC reported ready without reservation INSERT")
 	}
 	st, h, body = e.post(t, e.empToken, requestKey, "R1")
@@ -515,10 +498,10 @@ func (e *bookingDelegationEnv) testPolicyAndRevocation(t *testing.T) {
 		t.Fatalf("replay recovery returned HTTP %d %s (loc=%q), want %s", st, string(body), h.Get("Location"), e.resID)
 	}
 	st, h, body = e.post(t, e.empToken, requestKey, "R2")
-	checkDelegatedProblem(t, st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", e.resID, "R1")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", e.resID, "R1")
 	_, err = e.owner.Exec(ctx, "GRANT INSERT ON reservations TO "+e.role)
 	check(t, err)
-	if !rpcclient.Ready(ctx, probe) {
+	if !rpcclient.Ready(ctx, healthConn) {
 		t.Fatal("booking RPC did not recover after restoring reservation INSERT")
 	}
 }
@@ -540,7 +523,7 @@ func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T
 		}
 	})
 	st, h, body := e.post(t, e.empToken, uuid.New().String(), "R2")
-	checkDelegatedProblem(t, st, h, body, http.StatusGatewayTimeout, "timeout", e.resID, "R1")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusGatewayTimeout, "timeout", e.resID, "R1")
 	_, err = e.owner.Exec(ctx, `DROP TRIGGER trg_fail_bkg_57014 ON reservations; DROP FUNCTION fail_bkg_57014()`)
 	check(t, err)
 
@@ -570,7 +553,7 @@ func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T
 		t.Fatalf("before-insert rejection = %v trailer=%v, want Internal with uncommitted", unclassifiedErr, unclassifiedTrailer)
 	}
 	st, h, body = e.post(t, e.empToken, rejectedKey, "R2")
-	checkDelegatedProblem(t, st, h, body, http.StatusInternalServerError, "internal", e.resID, "R1", rejectedKey, "unclassified trigger failure")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusInternalServerError, "internal", e.resID, "R1", rejectedKey, "unclassified trigger failure")
 	var absent bool
 	check(t, e.owner.QueryRow(ctx, "SELECT NOT EXISTS(SELECT FROM reservations WHERE request_key=$1)", rejectedKey).Scan(&absent))
 	if !absent {
@@ -604,7 +587,7 @@ func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T
 		t.Fatalf("commit-unknown RPC = %v trailer=%v, want Internal without uncommitted", commitErr, commitTrailer)
 	}
 	st, h, body = e.post(t, e.empToken, uuid.New().String(), "R2")
-	checkDelegatedProblem(t, st, h, body, http.StatusInternalServerError, "outcome_unknown", e.resID, "R1")
+	probe.CheckDelegationProblem(t, st, h, body, http.StatusInternalServerError, "outcome_unknown", e.resID, "R1")
 	check(t, holdTx.Rollback(ctx))
 	_, err = e.owner.Exec(ctx, `ALTER TABLE reservations ALTER CONSTRAINT
 		reservations_customer_id_fkey NOT DEFERRABLE`)
@@ -641,7 +624,7 @@ func (e *bookingDelegationEnv) testReadinessAndShutdownLogs(t *testing.T) {
 	portalLogs := stopChildCleanly(t, e.portalProc, "booking portal")
 	for _, secret := range []string{bookingPortalSecret, e.empToken, e.visitorToken, e.inactiveToken, e.resID, requestKey} {
 		if secret != "" && (strings.Contains(rpcLogs, secret) || strings.Contains(portalLogs, secret)) {
-			t.Fatalf("logs exposed private marker %q", secret)
+			t.Fatal("booking logs exposed a private value")
 		}
 	}
 	if !strings.Contains(rpcLogs, `"msg":"rpc"`) || !strings.Contains(rpcLogs, `"code":"PermissionDenied"`) {
