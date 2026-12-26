@@ -381,7 +381,6 @@ func TestJWKSRejectsRedirectAndOversizeBody(t *testing.T) {
 }
 
 func TestTrustBoundsDiscoveryAndJWKSResponses(t *testing.T) {
-	t.Parallel()
 	const limit = 1024
 	iss := bearertest.NewIssuer(t)
 	key := bearertest.NewRSAKey(t, "signing")

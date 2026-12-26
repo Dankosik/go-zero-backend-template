@@ -332,7 +332,7 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 	base, _ := testConfig(t)
 	dir := t.TempDir()
 	const canary = "redisConfigSecretCanary91"
-	requireRefusal := func(t *testing.T, cfg redis.Config) error {
+	requireRefusal := func(t *testing.T, cfg redis.Config) string {
 		t.Helper()
 		client, err := redis.NewClient(cfg)
 		if client != nil {
@@ -344,7 +344,7 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 		if strings.Contains(err.Error(), canary) {
 			t.Fatalf("error disclosed sensitive input: %q", err.Error())
 		}
-		return err
+		return err.Error()
 	}
 	for _, user := range []string{"", "2service", "-role", "_role", "Upper", "bad role", "role\n", "a" + strings.Repeat("x", 63)} {
 		cfg := base
@@ -383,10 +383,10 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 		} {
 			cfg := base
 			tc.mutate(&cfg)
-			err := requireRefusal(t, cfg)
+			got := requireRefusal(t, cfg)
 			want := tc.field + " (milliseconds): redis_config"
-			if err.Error() != want {
-				t.Errorf("NewClient error = %q, want %q", err, want)
+			if got != want {
+				t.Errorf("NewClient error = %q, want %q", got, want)
 			}
 		}
 	}

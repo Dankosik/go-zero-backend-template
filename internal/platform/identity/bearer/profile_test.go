@@ -23,6 +23,7 @@ func TestAccessHasExactScopes(t *testing.T) {
 		{name: "empty_grant_and_request"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			access := identity.Access{Scope: tt.scope}
 			if got := access.HasExactScopes(tt.want); got != tt.match {
 				t.Fatalf("HasExactScopes(%q) for %q = %t, want %t", tt.want, tt.scope, got, tt.match)
