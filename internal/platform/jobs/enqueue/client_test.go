@@ -39,6 +39,26 @@ func BenchmarkTraceMetadata(b *testing.B) {
 	}
 }
 
+func TestTraceMetadataOmitsMissingFields(t *testing.T) {
+	const parent = "00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01"
+	for _, tc := range []struct {
+		ctx  context.Context
+		want string
+	}{
+		{t.Context(), "{}"},
+		{correlation.WithOperationRef(t.Context(), "0123456789abcdef"), `{"op_ref":"0123456789abcdef"}`},
+		{trace.ContextWithSpanContext(t.Context(), correlation.ParseTraceparent(parent)), `{"traceparent":"` + parent + `"}`},
+	} {
+		job := &rivertype.JobInsertParams{Metadata: []byte("{}")}
+		_, err := injectTraceMetadata(tc.ctx, []*rivertype.JobInsertParams{job}, func(context.Context) ([]*rivertype.JobInsertResult, error) {
+			return nil, nil
+		})
+		if err != nil || string(job.Metadata) != tc.want {
+			t.Errorf("metadata = %s, error = %v, want %s", job.Metadata, err, tc.want)
+		}
+	}
+}
+
 func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 	tp := sdktrace.NewTracerProvider()
 	t.Cleanup(func() {
