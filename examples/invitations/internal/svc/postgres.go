@@ -29,11 +29,14 @@ type Invitations struct {
 	DeliveryAccessSQL string
 }
 
-func (inv Invitations) db() postgres.Observer {
-	return postgres.Observer{
-		Pool:     inv.DB,
-		Message:  "invitations postgres",
-		MapError: mapError,
+func (inv Invitations) db() postgres.Operation {
+	return postgres.Operation{
+		Pool:                 inv.DB,
+		Message:              "invitations postgres",
+		MapError:             mapError,
+		AcquireTimeout:       acquireTimeout,
+		SlowAcquireThreshold: slowAcquireThreshold,
+		CommitReserve:        commitReserve,
 	}
 }
 
@@ -117,27 +120,13 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 	}
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	work, stop := postgres.WorkContext(op, commitReserve)
-	defer stop()
-
 	db := inv.db()
-	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return api.Created{}, "", err
+	lookup := func(ctx context.Context, conn *pgx.Conn) (createResult, bool, error) {
+		saved, found, err := inv.lookup(ctx, conn, actor, scope, email)
+		return createResult{created: saved, outcome: idempotency.OutcomeReplayed}, found, err
 	}
-	defer conn.Release()
-
-	start := time.Now()
-	if saved, found, err := inv.lookup(work, conn, actor, scope, email); err != nil || found {
-		if err := db.ReleaseAndObserveReplay(work, conn, start, err); err != nil {
-			recordInvitationOutcome(parent, err)
-			return api.Created{}, "", err
-		}
-		idempotency.RecordOutcome(parent, string(CreateInvitation), idempotency.OutcomeReplayed)
-		return saved, idempotency.OutcomeReplayed, nil
-	}
-	result, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (createResult, bool, error) {
-		return inv.save(ctx, db, tx, actor, scope, email)
+	result, err := db.Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (createResult, bool, error) {
+		return inv.save(ctx, db.Observer, tx, actor, scope, email)
 	})
 	if err != nil {
 		recordInvitationOutcome(parent, err)

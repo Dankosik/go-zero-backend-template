@@ -208,6 +208,64 @@ func TestWorkerTransactionRetryAfterRollback(t *testing.T) {
 	assert(t, admin, "SELECT count(*) = 1 FROM app.effects WHERE id = 1")
 }
 
+func TestOperationSingleConnection(t *testing.T) {
+	c := pgtest.Start(t)
+	c.Prepare(t, "orders", "app")
+	admin := connect(t, c.AdminDSN("orders"))
+	sql(t, admin, "CREATE TABLE app.effects (id int PRIMARY KEY); GRANT SELECT, INSERT ON app.effects TO orders_app")
+	cfg := c.Config("orders_app")
+	cfg.MaxConns = 1
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	pool, err := postgres.NewPool(ctx, "orders", cfg)
+	check(t, err)
+	defer pool.Close()
+	db := postgres.Operation{Pool: pool, AcquireTimeout: time.Second, CommitReserve: time.Second}
+	lookup := func(work context.Context, conn *pgx.Conn) (int, bool, error) {
+		var id int
+		err := conn.QueryRow(work, "SELECT id FROM app.effects WHERE id = 1").Scan(&id)
+		return id, err == nil, err
+	}
+	insert := func(id int, changed bool, failure error, cancel context.CancelFunc) func(context.Context, pgx.Tx) (int, bool, error) {
+		return func(work context.Context, tx pgx.Tx) (int, bool, error) {
+			_, err := tx.Exec(work, "INSERT INTO app.effects VALUES ($1)", id)
+			check(t, err)
+			if cancel != nil {
+				cancel()
+			}
+			return id, changed, failure
+		}
+	}
+	rejected := errors.New("effect rejected")
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for _, step := range []struct {
+		name   string
+		ctx    context.Context
+		lookup func(context.Context, *pgx.Conn) (int, bool, error)
+		save   func(context.Context, pgx.Tx) (int, bool, error)
+		want   int
+		fail   error
+	}{
+		{"create", ctx, nil, insert(1, true, nil, nil), 1, nil},
+		{"replay", ctx, lookup, nil, 1, nil},
+		{"unchanged", ctx, nil, insert(2, false, nil, nil), 2, nil},
+		{"error", ctx, nil, insert(2, true, rejected, nil), 0, rejected},
+		{"cancel", attempt, nil, insert(2, true, nil, cancel), 0, context.Canceled},
+		{"recover", ctx, nil, insert(2, true, nil, nil), 2, nil},
+	} {
+		before := pool.Stat().AcquireCount()
+		got, err := db.Write(step.ctx, step.lookup, step.save)
+		if got != step.want || !errors.Is(err, step.fail) {
+			t.Fatalf("%s returned (%d, %v), want (%d, %v)", step.name, got, err, step.want, step.fail)
+		}
+		if stat := pool.Stat(); stat.AcquireCount() != before+1 || stat.AcquiredConns() != 0 {
+			t.Fatalf("%s acquired %d connections and left %d checked out", step.name, stat.AcquireCount()-before, stat.AcquiredConns())
+		}
+	}
+	assert(t, admin, "SELECT array_agg(id ORDER BY id) = ARRAY[1,2] FROM app.effects")
+}
+
 func TestPoolCheckTargetOnceAndTimeouts(t *testing.T) {
 	c := pgtest.Start(t)
 	c.Provision(t, fixture+"/orders", "orders", "app,worker")
