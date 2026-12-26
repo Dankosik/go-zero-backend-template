@@ -40,7 +40,7 @@ case "$1" in
     case "$3" in
       local)
         baseline "$target"
-        unleash replay --mutant "$2" "$target"
+        unleash replay --timeout-min 90s --mutant "$2" "$target"
         ;;
       cross)
         baseline ./...
