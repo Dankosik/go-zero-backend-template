@@ -17,6 +17,23 @@ Keep wire contracts next to the service that owns them—**OpenAPI** specificati
 * **Bearer-protected APIs** take each method and path from OpenAPI. Registration fails at startup if a generated operation lacks an explicit Bearer requirement or its scopes differ from the service policy. Authenticate and check scopes before binding request parameters or reading the body. The data owner verifies current resource permissions before reading, writing, or disclosing saved idempotent outcomes or payload-mismatch conflicts.
 * **Write uncertainty:** Map confirmed pre-commit timeouts and pre-execution unavailability distinctly from unconfirmed writes; any write whose commit outcome cannot be verified must surface as an unknown outcome so callers reconcile under the original idempotency key rather than inventing a new one.
 
+## Client recovery
+
+Give each protected operation a stable identifier and one explicit Bearer rule with its required scopes. Describe the request, response headers, success body and machine-readable failures in the service specification. Generate the bindings, register the handler with its matching policy, then exercise the mounted route with an authorized caller and a denied caller. Verify the response against the contract and regenerate again to catch drift.
+
+Before the first write, save the operation key, account, tenant and original parameters including any preconditions. A replay restores a past decision. Follow the returned resource link to read current state. The product owns the replay window and must make it known to callers before they automate recovery.
+
+Use HTTP status and problem code together. Titles are display text. A 5xx alone never authorizes a retry.
+
+| Observation | Client action |
+| --- | --- |
+| Lost response or `outcome_unknown` | Check the original resource if known. Within the guaranteed window, replay only the same authorized request with the original key. |
+| `idempotency_in_progress` | Wait before checking the same operation. Bound the total wait. |
+| `idempotency_payload_mismatch` | Stop and identify which intent owns the key. |
+| `version_conflict` on a conditional write | Read the current resource and resolve the edit before making a new decision. Never advance the precondition silently. |
+| `forbidden` | Stop. Revoked access may hide a successful earlier write. |
+| `internal`, an unfamiliar outcome or an uncertain replay window | Keep the request for reconciliation. Do not start a replacement operation automatically. |
+
 ## Event evolution
 
 * **Immutable occurrences:** Events carry a stable occurrence identity, original occurrence timestamp, versioned schema metadata, and immutable binary Protobuf payload bytes preserved verbatim across retries and redrives.

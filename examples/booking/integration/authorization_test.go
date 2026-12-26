@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/booking"
+	"example.com/backend/examples/booking/internal/api"
 	bookingsvc "example.com/backend/examples/booking/internal/svc"
 	bookingschema "example.com/backend/examples/booking/schema"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -151,13 +152,9 @@ func refusal(t *testing.T, w *httptest.ResponseRecorder, location string) {
 	if w.Code == 422 {
 		title = "The operation key is bound to another request"
 	}
-	var got struct {
-		Status int    `json:"status"`
-		Code   string `json:"code"`
-		Title  string `json:"title"`
-	}
+	var got api.Problem
 	if code == "" || json.Unmarshal(w.Body.Bytes(), &got, json.RejectUnknownMembers(true)) != nil ||
-		got.Status != w.Code || got.Code != code || got.Title != title ||
+		int(got.Status) != w.Code || got.Code != code || !api.KnownProblemCode(got.Code).Valid() || got.Title != title ||
 		w.Header().Get("Content-Type") != "application/problem+json" || w.Header().Get("Location") != "" ||
 		w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("expected only the public problem")
@@ -368,11 +365,9 @@ func TestBookingContention(t *testing.T) {
 			_, err = tx.Exec(ctx, lock)
 			check(t, err)
 			w := o.waitingPost(t, tx, "R1", 500, nil)
-			var problem struct {
-				Code string `json:"code"`
-			}
-			check(t, json.Unmarshal(w.Body.Bytes(), &problem))
-			if problem.Code != tc.code || w.Header().Get("Location") != "" {
+			var problem api.Problem
+			check(t, json.Unmarshal(w.Body.Bytes(), &problem, json.RejectUnknownMembers(true)))
+			if int(problem.Status) != w.Code || problem.Code != tc.code || !api.KnownProblemCode(problem.Code).Valid() || w.Header().Get("Location") != "" {
 				t.Fatalf("canceled POST gave %q, want %q without Location", problem.Code, tc.code)
 			}
 			check(t, tx.Commit(ctx))
