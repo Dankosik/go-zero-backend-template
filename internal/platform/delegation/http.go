@@ -59,7 +59,7 @@ type RPCFailure struct {
 }
 
 func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) {
-	switch status.Code(f.Err) {
+	switch code := status.Code(f.Err); code {
 	case codes.InvalidArgument:
 		web.Problem(w, http.StatusBadRequest)
 	case codes.PermissionDenied:
@@ -81,7 +81,7 @@ func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) 
 		}
 		web.OutcomeUnknown(w)
 	case codes.Canceled, codes.Internal:
-		if status.Code(f.Err) == codes.Canceled && r.Context().Err() != nil {
+		if code == codes.Canceled && r.Context().Err() != nil {
 			return
 		}
 		if peer.Uncommitted(f.Trailer) {

@@ -22,17 +22,18 @@ func TestProtectedRegistration(t *testing.T) {
 	for _, tc := range []struct {
 		name, operation string
 		scopes          []string
+		wantPanic       string
 	}{
-		{"missing_policy", "delete", []string{"account"}},
-		{"missing_security", "read", nil},
-		{"missing_scope", "read", []string{"account"}},
-		{"changed_scope", "read", []string{"files.write", "account"}},
+		{"missing_policy", "delete", []string{"account"}, "missing or inconsistent route policy for delete GET /missing_policy"},
+		{"missing_security", "read", nil, "missing or inconsistent route policy for read GET /missing_security"},
+		{"missing_scope", "read", []string{"account"}, `route policy scope mismatch for read GET /missing_scope: expected ["account"], configured ["files.read" "account"]`},
+		{"changed_scope", "read", []string{"files.write", "account"}, `route policy scope mismatch for read GET /changed_scope: expected ["files.write" "account"], configured ["files.read" "account"]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := "/" + tc.name
 			defer func() {
-				if recover() == nil {
-					t.Fatal("registration succeeded without a matching policy")
+				if got := recover(); got != tc.wantPanic {
+					t.Errorf("registration panic = %v, want %q", got, tc.wantPanic)
 				}
 				if _, pattern := mux.Handler(httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)); pattern != "" {
 					t.Fatalf("registered refused pattern %s", pattern)

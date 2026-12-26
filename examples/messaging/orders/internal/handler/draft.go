@@ -94,13 +94,18 @@ func createDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			web.PayloadMismatch(w)
 			return
 		}
-		switch {
-		case err == nil:
+		if err == nil {
 			web.JSON(w, http.StatusCreated, result, "")
-		case errors.Is(err, repository.ErrUnknown):
-			web.OutcomeUnknown(w)
-		case pgproblem.Handle(r.Context(), w, err):
 			return
+		}
+		if errors.Is(err, repository.ErrUnknown) {
+			web.OutcomeUnknown(w)
+			return
+		}
+		if pgproblem.Handle(r.Context(), w, err) {
+			return
+		}
+		switch {
 		case errors.Is(err, logic.ErrConflict):
 			web.VersionConflict(w)
 		case errors.Is(err, logic.ErrInvalidReply):
@@ -154,11 +159,14 @@ func cancelDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			return
 		}
 		slog.InfoContext(ctx, "cancel draft", slog.String("op_outcome", repository.CancelOperationOutcome(err)))
-		switch {
-		case errors.Is(err, repository.ErrUnknown):
+		if errors.Is(err, repository.ErrUnknown) {
 			web.OutcomeUnknown(w)
-		case pgproblem.Handle(ctx, w, err):
 			return
+		}
+		if pgproblem.Handle(ctx, w, err) {
+			return
+		}
+		switch {
 		case errors.Is(err, repository.ErrForbidden):
 			web.Problem(w, http.StatusForbidden)
 		case errors.Is(err, repository.ErrNotFound):

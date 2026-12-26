@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 )
@@ -19,9 +20,11 @@ type RoutePolicy struct {
 func MustProtect(mux *http.ServeMux, policies map[string]RoutePolicy) func(pattern, operation string, scopes []string, next http.HandlerFunc) {
 	return func(pattern, operation string, scopes []string, next http.HandlerFunc) {
 		p := policies[operation]
-		if operation == "" || p.Protect == nil || len(scopes) == 0 ||
-			!slices.Equal(slices.Sorted(slices.Values(scopes)), slices.Sorted(slices.Values(p.Scopes))) {
+		if operation == "" || p.Protect == nil || len(scopes) == 0 {
 			panic("missing or inconsistent route policy for " + operation + " " + pattern)
+		}
+		if !slices.Equal(slices.Sorted(slices.Values(scopes)), slices.Sorted(slices.Values(p.Scopes))) {
+			panic(fmt.Sprintf("route policy scope mismatch for %s %s: expected %q, configured %q", operation, pattern, scopes, p.Scopes))
 		}
 		mux.Handle(pattern, p.Protect(next))
 	}

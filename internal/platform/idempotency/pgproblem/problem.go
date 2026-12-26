@@ -13,7 +13,7 @@ import (
 
 // Handle reports whether err settled the response, including cancellation
 // by the caller. On false, handle domain errors and default to HTTP 500.
-// Only pass errors from operations that classify uncertain commits.
+// For write errors, the operation must classify uncertain commits before calling Handle.
 func Handle(ctx context.Context, w http.ResponseWriter, err error) bool {
 	kind, _ := postgres.Classify(context.WithoutCancel(ctx), err)
 	switch {
