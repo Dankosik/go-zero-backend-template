@@ -109,7 +109,7 @@ func TestOffline(t *testing.T) {
 							Code string `json:"code"`
 						}
 						code := "other"
-						if json.Unmarshal([]byte(got.r.body), &problem) == nil && slices.Contains([]string{"internal", "unavailable", "conflict", "outcome_unknown", "timeout"}, problem.Code) {
+						if json.Unmarshal([]byte(got.r.body), &problem) == nil && slices.Contains([]string{"internal", "unavailable", "version_conflict", "idempotency_payload_mismatch", "outcome_unknown", "timeout"}, problem.Code) {
 							code = problem.Code
 						}
 						var persisted bool

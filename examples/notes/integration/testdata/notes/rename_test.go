@@ -394,7 +394,7 @@ func (e *rollbackEnv) runRollbackCase(t *testing.T, ctx context.Context, index i
 		defer func() { caught = recover() }()
 		got, failure = e.notes.Rename(call, edit)
 	}()
-	if tc.name == "stale" && (!errors.Is(call.Err(), context.Canceled) || !errors.Is(failure, ErrConflict)) {
+	if tc.name == "stale" && (!errors.Is(call.Err(), context.Canceled) || !errors.Is(failure, ErrVersionConflict)) {
 		t.Fatal("cancellation during rollback replaced an established revision conflict")
 	}
 	if caught != wantPanic || got != (EditResult{}) || !errors.Is(failure, tc.want) {
@@ -469,7 +469,7 @@ func TestRollback(t *testing.T) {
 	for i, tc := range []rollbackCase{
 		{"panic", "", "ROLLBACK", nil},
 		{"cancel", "", "ROLLBACK", context.Canceled},
-		{"stale", "", "ROLLBACK", ErrConflict},
+		{"stale", "", "ROLLBACK", ErrVersionConflict},
 		{"update", pgerrcode.LockNotAvailable, "ROLLBACK", ErrUnavailable},
 		{"timeout", pgerrcode.QueryCanceled, "ROLLBACK", ErrTimeout},
 		{"aborted", pgerrcode.DivisionByZero, "SELECT COMMIT", ErrAborted},

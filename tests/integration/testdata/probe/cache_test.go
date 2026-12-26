@@ -242,7 +242,7 @@ func TestDisplay(t *testing.T) {
 		t.Fatal("missing new display")
 	}
 	request(ctx, replica, rename, body).expect(t, 200, `{"revision":2}`)
-	request(ctx, api, rename, change(1, 1, 101, "rejected")).expect(t, 409, "conflict")
+	request(ctx, api, rename, change(1, 1, 101, "rejected")).expect(t, 409, "version_conflict")
 	if after, err := op.Get(ctx, key(1)).Result(); err != nil || after != current {
 		t.Fatal("replay or conflict invalidated the fresh display")
 	}

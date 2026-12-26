@@ -110,7 +110,7 @@ func outcome(err error, kind postgres.Kind) string {
 		return "not_found"
 	case kind == postgres.Target:
 		return "target_rejected"
-	case errors.Is(err, ErrConflict):
+	case errors.Is(err, ErrVersionConflict), errors.Is(err, ErrPayloadMismatch):
 		return "conflict"
 	case errors.Is(err, ErrUnavailable):
 		return "unavailable"

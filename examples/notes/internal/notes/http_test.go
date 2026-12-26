@@ -164,7 +164,8 @@ func TestRenameHTTP(t *testing.T) {
 		status int
 		code   string
 	}{
-		{"conflict", ErrConflict, http.StatusConflict, "conflict"},
+		{"version_conflict", ErrVersionConflict, http.StatusConflict, "version_conflict"},
+		{"payload_mismatch", ErrPayloadMismatch, http.StatusUnprocessableEntity, "idempotency_payload_mismatch"},
 		{"unavailable", ErrUnavailable, http.StatusServiceUnavailable, "unavailable"},
 		{"outcome_unknown", ErrOutcomeUnknown, http.StatusInternalServerError, "outcome_unknown"},
 		{"timeout", ErrTimeout, http.StatusGatewayTimeout, "timeout"},

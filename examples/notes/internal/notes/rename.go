@@ -20,11 +20,12 @@ const (
 )
 
 var (
-	ErrConflict       = errors.New("note edit conflict")
-	ErrInvariant      = errors.New("unexpected note revision")
-	ErrAborted        = errors.New("note edit aborted")
-	ErrTimeout        = errors.New("note edit timed out")
-	ErrOutcomeUnknown = errors.New("note edit outcome unknown")
+	ErrVersionConflict = errors.New("note revision conflict")
+	ErrPayloadMismatch = errors.New("note edit key already used for a different request")
+	ErrInvariant       = errors.New("unexpected note revision")
+	ErrAborted         = errors.New("note edit aborted")
+	ErrTimeout         = errors.New("note edit timed out")
+	ErrOutcomeUnknown  = errors.New("note edit outcome unknown")
 )
 
 type Edit struct {
@@ -67,7 +68,7 @@ func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult,
 			return EditResult{}, err
 		}
 		if id != edit.ID || expected != edit.Expected || title != edit.Title {
-			return EditResult{}, ErrConflict
+			return EditResult{}, ErrPayloadMismatch
 		}
 		return EditResult{Revision: expected + 1}, nil
 	}
@@ -77,7 +78,7 @@ func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult,
 		WHERE space_id = $1 AND id = $2 AND revision = $4
 		RETURNING revision`, spaceID, edit.ID, edit.Title, edit.Expected).Scan(&revision)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return EditResult{}, ErrConflict
+		return EditResult{}, ErrVersionConflict
 	}
 	if err != nil {
 		return EditResult{}, err

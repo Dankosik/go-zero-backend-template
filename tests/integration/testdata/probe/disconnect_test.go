@@ -182,7 +182,7 @@ func TestReconcile(t *testing.T) {
 	const restarted = "http://127.0.0.1:8085"
 	awaitReady(t, restarted)
 	request(t.Context(), restarted, rename, change(30, 1, 30, "persisted")).expect(t, 200, `{"revision":2}`)
-	request(t.Context(), restarted, rename, change(30, 1, 30, "changed")).expect(t, 409, "conflict")
+	request(t.Context(), restarted, rename, change(30, 1, 30, "changed")).expect(t, 422, "idempotency_payload_mismatch")
 	observer := session(t, "postgres")
 	assertSQL(t, observer, `SELECT revision=2 AND title='persisted' AND (SELECT count(*)=1 FROM app.edit WHERE note_id=30) FROM app.note WHERE space_id=1 AND id=30`)
 }
