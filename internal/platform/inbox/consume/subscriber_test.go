@@ -167,8 +167,8 @@ func TestSubscriberClassifiesPullFailures(t *testing.T) {
 				return nil
 			}
 			err := subscriber.Run(t.Context(), consumer, "orders.created", "g1", apply)
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("Run = %v, want %v", err, tc.want)
+			if !errors.Is(err, tc.want) || errors.Is(err, brokerErr) || err.Error() != tc.want.Error() {
+				t.Fatalf("Run = %v, want only the safe failure %v", err, tc.want)
 			}
 			if tc.iter != nil && !tc.iter.stopped {
 				t.Fatal("Run did not stop the iterator")
