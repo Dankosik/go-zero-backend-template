@@ -464,8 +464,12 @@ func TestWriteRPCProblems(t *testing.T) {
 		if w.Code != wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Status != wantHTTP || p.Code != wantCode {
 			t.Fatalf("got HTTP %d status %d %s, want %d %s", w.Code, p.Status, p.Code, wantHTTP, wantCode)
 		}
-		if wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
-			t.Fatal("missing Bearer challenge")
+		wantChallenge := ""
+		if wantHTTP == http.StatusUnauthorized {
+			wantChallenge = "Bearer"
+		}
+		if got := w.Header().Get("WWW-Authenticate"); got != wantChallenge {
+			t.Fatalf("got WWW-Authenticate %q, want %q", got, wantChallenge)
 		}
 	}
 
@@ -506,6 +510,7 @@ func TestWriteRPCProblems(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	liveCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now.Add(time.Minute)}}
 	expiredCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now.Add(-time.Second)}}
+	expiringCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now}}
 	uncommitted := metadata.Pairs("write-outcome", "uncommitted")
 
 	for _, tc := range []struct {
@@ -521,6 +526,8 @@ func TestWriteRPCProblems(t *testing.T) {
 		{"mismatch", liveCreds, nil, status.Error(codes.FailedPrecondition, "FailedPrecondition"), 422, "idempotency_payload_mismatch"},
 		{"unauth_live", liveCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 503, "dependency_unavailable"},
 		{"unauth_expired", expiredCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
+		{"unauth_at_expiry", expiringCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
+		{"unauth_zero", delegation.Credentials{}, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
 		{"unavail_uncommitted", liveCreds, uncommitted, status.Error(codes.Unavailable, "Unavailable"), 503, "dependency_unavailable"},
 		{"unavail_unknown", liveCreds, nil, status.Error(codes.Unavailable, "Unavailable"), 500, "outcome_unknown"},
 		{"exhausted_uncommitted", liveCreds, uncommitted, status.Error(codes.ResourceExhausted, "ResourceExhausted"), 503, "dependency_unavailable"},
@@ -570,6 +577,8 @@ func TestWriteRPCProblems(t *testing.T) {
 		{"not_found", liveCreds, nil, status.Error(codes.NotFound, "NotFound"), 404, "not_found"},
 		{"unauth_live", liveCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 503, "dependency_unavailable"},
 		{"unauth_expired", expiredCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
+		{"unauth_at_expiry", expiringCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
+		{"unauth_zero", delegation.Credentials{}, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
 		{"unavailable", liveCreds, nil, status.Error(codes.Unavailable, "Unavailable"), 503, "dependency_unavailable"},
 		{"exhausted_uncommitted", liveCreds, uncommitted, status.Error(codes.ResourceExhausted, "ResourceExhausted"), 503, "dependency_unavailable"},
 		{"exhausted_oversize", liveCreds, nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), 502, "invalid_reply"},

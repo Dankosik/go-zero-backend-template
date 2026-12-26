@@ -47,6 +47,11 @@ type Target struct {
 	AudienceScope string
 }
 
+type frozenTarget struct {
+	profile       identity.DelegatedProfile
+	audienceScope string
+}
+
 // ExchangerConfig configures RFC 8693 token exchange for a delegating service.
 type ExchangerConfig struct {
 	ClientID     string
@@ -60,7 +65,8 @@ type ExchangerConfig struct {
 func (ExchangerConfig) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // Credentials carries a verified delegated access token as gRPC PerRPCCredentials.
-// Its string, log, and text representations are redacted.
+// String formatting and structured logging redact the credentials. Text
+// marshaling returns an error.
 type Credentials struct {
 	Access identity.Access
 	raw    string
@@ -89,11 +95,10 @@ func (c Credentials) GetRequestMetadata(context.Context, ...string) (map[string]
 type Exchanger struct {
 	trust      *identity.Trust
 	client     *http.Client
-	clientID   string
 	authHeader string
 	timeout    time.Duration
 	maxBytes   int64
-	targets    map[string]Target
+	targets    map[string]frozenTarget
 }
 
 func (Exchanger) String() string        { return "[redacted]" }
@@ -101,6 +106,9 @@ func (Exchanger) GoString() string      { return "delegation.Exchanger{[redacted
 func (*Exchanger) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // NewExchanger validates cfg and constructs an Exchanger bound to trust.
+// Exchange resolves endpoints on demand and returns identity.ErrUnavailable
+// if TokenURL is missing. Configuring an explicit JWKSURL skips discovery
+// and provides only the key endpoint.
 func NewExchanger(trust *identity.Trust, cfg ExchangerConfig) (*Exchanger, error) {
 	if trust == nil || trust.Issuer() == "" {
 		return nil, fmt.Errorf("token exchange requires an initialized trust source: %w", identity.ErrConfig)
@@ -114,25 +122,25 @@ func NewExchanger(trust *identity.Trust, cfg ExchangerConfig) (*Exchanger, error
 	if len(cfg.Targets) == 0 {
 		return nil, fmt.Errorf("delegation exchanger requires at least one target: %w", identity.ErrConfig)
 	}
-	targets := make(map[string]Target, len(cfg.Targets))
+	targets := make(map[string]frozenTarget, len(cfg.Targets))
 	for name, target := range cfg.Targets {
 		if strings.TrimSpace(name) == "" || strings.TrimSpace(name) != name {
 			return nil, fmt.Errorf("delegation target name %q must be non-empty and trimmed: %w", name, identity.ErrConfig)
 		}
-		if err := (identity.DelegatedProfile{DelegatorClientID: cfg.ClientID, Audience: target.Audience}).Validate(); err != nil {
+		profile := identity.DelegatedProfile{DelegatorClientID: cfg.ClientID, Audience: target.Audience}
+		if err := profile.Validate(); err != nil {
 			return nil, fmt.Errorf("delegation target %q: %w", name, err)
 		}
 		if target.AudienceScope != "" && !validDelegationScope(target.AudienceScope) {
 			return nil, fmt.Errorf("delegation target %q has invalid audience scope: %w", name, identity.ErrConfig)
 		}
-		targets[name] = target
+		targets[name] = frozenTarget{profile: profile, audienceScope: target.AudienceScope}
 	}
 	client := trust.Client(0)
 	creds := url.QueryEscape(cfg.ClientID) + ":" + url.QueryEscape(cfg.ClientSecret)
 	return &Exchanger{
 		trust:      trust,
 		client:     client,
-		clientID:   cfg.ClientID,
 		authHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte(creds)),
 		timeout:    cfg.Timeout,
 		maxBytes:   cfg.MaxBytes,
@@ -223,10 +231,7 @@ func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...s
 		return Credentials{}, err
 	}
 
-	access, err := e.trust.DelegatedAccess(callCtx, rawToken, identity.DelegatedProfile{
-		DelegatorClientID: e.clientID,
-		Audience:          target.Audience,
-	})
+	access, err := e.trust.DelegatedAccess(callCtx, rawToken, target.profile)
 	if err != nil {
 		switch {
 		case errors.Is(err, context.Canceled) && ctx.Err() != nil:
@@ -250,17 +255,17 @@ func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...s
 	return Credentials{Access: access, raw: rawToken}, nil
 }
 
-func (e *Exchanger) requestExchange(ctx, callCtx context.Context, tokenURL, subjectRaw string, target Target, delegatedScopes []string) (string, error) {
+func (e *Exchanger) requestExchange(ctx, callCtx context.Context, tokenURL, subjectRaw string, target frozenTarget, delegatedScopes []string) (string, error) {
 	form := url.Values{
 		"grant_type":           {tokenExchangeGrant},
 		"subject_token":        {subjectRaw},
 		"subject_token_type":   {accessTokenType},
 		"requested_token_type": {accessTokenType},
-		"audience":             {target.Audience},
+		"audience":             {target.profile.Audience},
 	}
 	tokenRequestScopes := delegatedScopes
-	if target.AudienceScope != "" && !slices.Contains(tokenRequestScopes, target.AudienceScope) {
-		tokenRequestScopes = append(slices.Clone(tokenRequestScopes), target.AudienceScope)
+	if target.audienceScope != "" && !slices.Contains(tokenRequestScopes, target.audienceScope) {
+		tokenRequestScopes = append(slices.Clone(tokenRequestScopes), target.audienceScope)
 	}
 	form.Set("scope", strings.Join(tokenRequestScopes, " "))
 

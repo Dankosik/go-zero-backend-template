@@ -58,10 +58,6 @@ type RPCFailure struct {
 }
 
 func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) {
-	now := f.Now
-	if now == nil {
-		now = time.Now
-	}
 	switch status.Code(f.Err) {
 	case codes.InvalidArgument:
 		web.Problem(w, http.StatusBadRequest)
@@ -70,12 +66,7 @@ func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) 
 	case codes.FailedPrecondition:
 		web.PayloadMismatch(w)
 	case codes.Unauthenticated:
-		if !f.Creds.Access.ExpiresAt.After(now()) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			web.Problem(w, http.StatusUnauthorized)
-			return
-		}
-		web.DependencyUnavailable(w)
+		writeUnauthenticated(w, f)
 	case codes.Unavailable, codes.ResourceExhausted:
 		if peer.Uncommitted(f.Trailer) {
 			web.DependencyUnavailable(w)
@@ -99,10 +90,6 @@ func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) 
 }
 
 func WriteRPCReadProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) {
-	now := f.Now
-	if now == nil {
-		now = time.Now
-	}
 	switch status.Code(f.Err) {
 	case codes.InvalidArgument:
 		web.Problem(w, http.StatusBadRequest)
@@ -111,12 +98,7 @@ func WriteRPCReadProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) {
 	case codes.NotFound:
 		web.Problem(w, http.StatusNotFound)
 	case codes.Unauthenticated:
-		if !f.Creds.Access.ExpiresAt.After(now()) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			web.Problem(w, http.StatusUnauthorized)
-			return
-		}
-		web.DependencyUnavailable(w)
+		writeUnauthenticated(w, f)
 	case codes.Unavailable:
 		web.DependencyUnavailable(w)
 	case codes.ResourceExhausted:
@@ -135,4 +117,17 @@ func WriteRPCReadProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) {
 	default:
 		web.Problem(w, http.StatusInternalServerError)
 	}
+}
+
+func writeUnauthenticated(w http.ResponseWriter, f RPCFailure) {
+	now := f.Now
+	if now == nil {
+		now = time.Now
+	}
+	if !f.Creds.Access.ExpiresAt.After(now()) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		web.Problem(w, http.StatusUnauthorized)
+		return
+	}
+	web.DependencyUnavailable(w)
 }

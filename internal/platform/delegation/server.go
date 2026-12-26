@@ -52,14 +52,13 @@ func Caller(ctx context.Context) (VerifiedCaller, bool) {
 }
 
 type frozenPeer struct {
-	clientID string
-	methods  map[string]Grant
+	profile identity.DelegatedProfile
+	methods map[string]Grant
 }
 
 // Server enforces per-peer mTLS authorization and delegated user token binding on gRPC methods.
 type Server struct {
 	trust        *identity.Trust
-	audience     string
 	allowedPeers []string
 	peers        map[string]frozenPeer
 }
@@ -94,8 +93,10 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 			}
 			methods[method] = grant
 		}
+		var profile identity.DelegatedProfile
 		if peerNeedsUser {
-			if err := (identity.DelegatedProfile{DelegatorClientID: policy.ClientID, Audience: cfg.Audience}).Validate(); err != nil {
+			profile = identity.DelegatedProfile{DelegatorClientID: policy.ClientID, Audience: cfg.Audience}
+			if err := profile.Validate(); err != nil {
 				return nil, fmt.Errorf("delegation peer %q: %w", peerDNS, err)
 			}
 			if _, exists := seenClients[policy.ClientID]; exists {
@@ -105,7 +106,7 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 		} else if policy.ClientID != "" {
 			return nil, fmt.Errorf("service-only delegation peer %q must not configure a client ID: %w", peerDNS, identity.ErrConfig)
 		}
-		peers[peerDNS] = frozenPeer{clientID: policy.ClientID, methods: methods}
+		peers[peerDNS] = frozenPeer{profile: profile, methods: methods}
 	}
 	if needsTrust && (trust == nil || trust.Issuer() == "") {
 		return nil, fmt.Errorf("delegation server with RequiresUser methods requires an initialized trust source: %w", identity.ErrConfig)
@@ -113,7 +114,6 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 	allowedPeers := slices.Sorted(maps.Keys(peers))
 	return &Server{
 		trust:        trust,
-		audience:     cfg.Audience,
 		allowedPeers: allowedPeers,
 		peers:        peers,
 	}, nil
@@ -151,10 +151,7 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 		if bearerStatus != identity.BearerValid {
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
-		access, err := s.trust.DelegatedAccess(ctx, raw, identity.DelegatedProfile{
-			DelegatorClientID: policy.clientID,
-			Audience:          s.audience,
-		})
+		access, err := s.trust.DelegatedAccess(ctx, raw, policy.profile)
 		if err != nil {
 			switch {
 			case ctx.Err() != nil && errors.Is(err, context.Canceled):
