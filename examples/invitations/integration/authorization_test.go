@@ -88,7 +88,7 @@ func seedSite(t *testing.T, db *testDB) *invitationSite {
 	return site
 }
 
-func openInvitations(t *testing.T, pool *pgxpool.Pool, mail bool, hook svc.EnqueueTx) svc.Invitations {
+func openInvitations(t *testing.T, pool *pgxpool.Pool, mail bool, hook svc.EnqueueTx) *svc.OpenedInvitations {
 	t.Helper()
 	profile := svc.WithDelivery(func(extra *proc.Scope, pool *pgxpool.Pool) (svc.EnqueueTx, error) {
 		if !mail {
@@ -105,10 +105,10 @@ func openInvitations(t *testing.T, pool *pgxpool.Pool, mail bool, hook svc.Enque
 			return hook(ctx, tx, id)
 		}, nil
 	})
-	inv, err := profile.Open(pool)
+	opened, err := profile.Open(pool)
 	check(t, err)
-	t.Cleanup(inv.Close)
-	return inv
+	t.Cleanup(opened.Close)
+	return opened
 }
 
 type replica struct {
@@ -129,14 +129,14 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 	}
 	t.Cleanup(trust.Close)
 	api := new(replica)
-	inv := openInvitations(t, pool, site.mail, func(context.Context, pgx.Tx, string) error {
+	opened := openInvitations(t, pool, site.mail, func(context.Context, pgx.Tx, string) error {
 		api.writes.Add(1)
 		if api.beforeCommit != nil {
 			return api.beforeCommit()
 		}
 		return nil
 	})
-	service, err := newServiceContext(4096, trust, identity.Profile{ClientID: "team-web", Audience: "team-api"}, team, inv)
+	service, err := newServiceContext(4096, trust, identity.Profile{ClientID: "team-web", Audience: "team-api"}, team, opened.Service())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,11 +149,11 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 		}
 		return result, outcome, err
 	}
-	if err := inv.CheckStartup(t.Context()); err != nil {
+	if err := opened.CheckStartup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	ready := func(ctx context.Context) bool {
-		return trust.Ready(ctx) == nil && inv.Ready(ctx)
+		return trust.Ready(ctx) == nil && opened.Ready(ctx)
 	}
 	api.Server = mountInvitations(t, service, ready, &api.reads)
 	return api

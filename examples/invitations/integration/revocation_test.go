@@ -69,10 +69,11 @@ func TestMembershipRevocation(t *testing.T) {
 			writing := make(chan struct{})
 			revokerPID := revoker.Conn().PgConn().PID()
 			if tc.writerFirst {
-				inv = openInvitations(t, db.App, false, func(work context.Context, tx pgx.Tx, _ string) error {
+				opened := openInvitations(t, db.App, false, func(work context.Context, tx pgx.Tx, _ string) error {
 					close(writing)
 					return waitForMembershipLock(work, observer.Conn(), tx.Conn().PgConn().PID(), revokerPID)
 				})
+				inv = opened.Service()
 			} else {
 				revoke()
 			}

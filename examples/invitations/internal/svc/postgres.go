@@ -8,7 +8,6 @@ import (
 
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
@@ -22,9 +21,8 @@ const (
 )
 
 type Invitations struct {
-	DB           *pgxpool.Pool
-	enqueueNewTx EnqueueTx
-	resources    *proc.Resources
+	DB                *pgxpool.Pool
+	enqueueDeliveryTx EnqueueTx
 }
 
 func (inv Invitations) observer() postgres.Observer {
@@ -40,13 +38,6 @@ func (inv Invitations) db() postgres.Operation {
 		SlowAcquireThreshold: slowAcquireThreshold,
 		CommitReserve:        commitReserve,
 	}
-}
-
-func (inv Invitations) CheckStartup(ctx context.Context) error {
-	if err := inv.CheckSchema(ctx); err != nil {
-		return err
-	}
-	return inv.checkAccess(ctx)
 }
 
 func (inv Invitations) CheckSchema(ctx context.Context) error {
@@ -68,23 +59,6 @@ func (inv Invitations) CheckSchema(ctx context.Context) error {
 			(attname IN ('team_id', 'account_id') AND atttypid = 'uuid'::regtype)
 			OR (attname IN ('active', 'can_invite', 'can_read_invitations') AND atttypid = 'boolean'::regtype)
 		END`)
-}
-
-func (inv Invitations) Ready(ctx context.Context) bool {
-	return inv.checkAccess(ctx) == nil
-}
-
-func (inv Invitations) checkAccess(ctx context.Context) error {
-	if inv.enqueueNewTx != nil && inv.resources == nil {
-		return proc.ErrRegistration
-	}
-	if err := inv.CheckStoreAccess(ctx); err != nil {
-		return err
-	}
-	if inv.resources != nil {
-		return inv.resources.CheckAccess(ctx)
-	}
-	return nil
 }
 
 func (inv Invitations) CheckStoreAccess(ctx context.Context) error {

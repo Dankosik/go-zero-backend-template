@@ -162,7 +162,7 @@ func newInvitationsDBSuite(t *testing.T) *invitationsDBSuite {
 	}
 	t.Cleanup(db.Close)
 	inv := svc.Invitations{DB: db}
-	if !inv.Ready(t.Context()) {
+	if err := inv.CheckStoreAccess(t.Context()); err != nil {
 		t.Fatal("application login not ready")
 	}
 	return &invitationsDBSuite{
@@ -395,10 +395,10 @@ func (s *invitationsDBSuite) testReadOnly(t *testing.T) {
 		defer cancel()
 		_, _ = s.db.Exec(cleanCtx, "RESET default_transaction_read_only")
 	}()
-	if _, err := s.db.Exec(ctx, "SET default_transaction_read_only=on"); err != nil || s.inv.Ready(ctx) {
+	if _, err := s.db.Exec(ctx, "SET default_transaction_read_only=on"); err != nil || s.inv.CheckStoreAccess(ctx) == nil {
 		t.Fatal("read-only session admitted a writer")
 	}
-	if _, err := s.db.Exec(ctx, "RESET default_transaction_read_only"); err != nil || !s.inv.Ready(ctx) {
+	if _, err := s.db.Exec(ctx, "RESET default_transaction_read_only"); err != nil || s.inv.CheckStoreAccess(ctx) != nil {
 		t.Fatal("writer failed to recover")
 	}
 }

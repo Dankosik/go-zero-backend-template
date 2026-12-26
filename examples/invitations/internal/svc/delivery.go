@@ -2,6 +2,7 @@ package svc
 
 import (
 	"context"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,30 +30,66 @@ func WithDelivery(attach func(*proc.Scope, *pgxpool.Pool) (EnqueueTx, error)) Pr
 		if enqueue == nil {
 			return Invitations{}, proc.ErrRegistration
 		}
-		return Invitations{DB: pool, enqueueNewTx: enqueue}, nil
+		return Invitations{DB: pool, enqueueDeliveryTx: enqueue}, nil
 	}
 }
 
-func (p Profile) Open(pool *pgxpool.Pool) (Invitations, error) {
+type OpenedInvitations struct {
+	service   Invitations
+	resources *proc.Resources
+	close     func()
+}
+
+func (p Profile) Open(pool *pgxpool.Pool) (*OpenedInvitations, error) {
 	if p == nil || pool == nil {
-		return Invitations{}, proc.ErrRegistration
+		return nil, proc.ErrRegistration
 	}
 	var inv Invitations
 	resources, err := proc.Assemble(func(extra *proc.Scope) error {
 		var err error
 		inv, err = p(extra, pool)
+		if err == nil && inv.DB == nil {
+			return proc.ErrRegistration
+		}
 		return err
 	})
 	if err != nil {
 		resources.Close()
-		return Invitations{}, err
+		return nil, err
 	}
-	inv.resources = resources
-	return inv, nil
+	return &OpenedInvitations{service: inv, resources: resources, close: sync.OnceFunc(resources.Close)}, nil
 }
 
-func (inv Invitations) Close() {
-	if inv.resources != nil {
-		inv.resources.Close()
+func (opened *OpenedInvitations) Service() Invitations {
+	if opened == nil {
+		return Invitations{}
+	}
+	return opened.service
+}
+
+func (opened *OpenedInvitations) CheckStartup(ctx context.Context) error {
+	if opened == nil || opened.resources == nil {
+		return proc.ErrRegistration
+	}
+	if err := opened.service.CheckSchema(ctx); err != nil {
+		return err
+	}
+	return opened.checkAccess(ctx)
+}
+
+func (opened *OpenedInvitations) Ready(ctx context.Context) bool {
+	return opened != nil && opened.resources != nil && opened.checkAccess(ctx) == nil
+}
+
+func (opened *OpenedInvitations) checkAccess(ctx context.Context) error {
+	if err := opened.service.CheckStoreAccess(ctx); err != nil {
+		return err
+	}
+	return opened.resources.CheckAccess(ctx)
+}
+
+func (opened *OpenedInvitations) Close() {
+	if opened != nil && opened.close != nil {
+		opened.close()
 	}
 }

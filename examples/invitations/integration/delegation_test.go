@@ -116,7 +116,7 @@ func serveInvitationsRPCChild(t *testing.T) {
 		}
 	}
 
-	inv := openInvitations(t, pool, true, beforeCommit)
+	opened := openInvitations(t, pool, true, beforeCommit)
 	maxConcurrent := 8
 	if raw := os.Getenv("TEST_DELEG_MAX_CONCURRENT"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -160,7 +160,7 @@ func serveInvitationsRPCChild(t *testing.T) {
 				},
 			},
 		},
-	}, trust, inv)
+	}, trust, opened)
 	check(t, err)
 	defer server.Stop()
 	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
