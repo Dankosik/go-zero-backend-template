@@ -31,7 +31,7 @@ func Run[T any](parent context.Context, db postgres.Operation, op Op[T]) (T, ide
 	defer cancel()
 	value, outcome, err := op.execute(ctx, db)
 	idempotency.RecordOutcome(ctx, op.Scope.Operation, outcome)
-	slog.InfoContext(ctx, op.Message, slog.String("op_outcome", op.logOutcome(outcome, err)))
+	slog.LogAttrs(ctx, slog.LevelInfo, op.Message, slog.String("op_outcome", op.logOutcome(outcome, err)))
 	if err != nil {
 		var zero T
 		return zero, "", err
