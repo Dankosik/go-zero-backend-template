@@ -59,6 +59,13 @@ func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 	if err := bearerapi.Run(t.Context(), app.Options(), validConfig(), app.Mount(nil)); !errors.Is(err, bearerapi.ErrConfig) {
 		t.Fatal("missing delivery profile did not prevent startup")
 	}
+	attach := func(*proc.Scope, *pgxpool.Pool) (svc.EnqueueMailTx, error) {
+		t.Fatal("attached mail before validating routes")
+		return nil, proc.ErrRegistration
+	}
+	if err := bearerapi.Run(t.Context(), app.Options(), validConfig(), app.MountWithMail(attach, nil)); !errors.Is(err, bearerapi.ErrConfig) {
+		t.Fatal("missing resend registration did not prevent startup")
+	}
 	if err := bearerapi.Run(t.Context(), app.Options(), validConfig(), app.Mount(svc.NoDelivery)); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatalf("expected PostgreSQL configuration check after validating server settings, got %v", err)
 	}

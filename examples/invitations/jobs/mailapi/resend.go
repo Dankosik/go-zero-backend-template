@@ -16,11 +16,10 @@ import (
 )
 
 func Mount() bearerapi.Mount[app.Config] {
-	return app.Routes(svc.WithMail(producer.Attach), register)
+	return app.MountWithMail(producer.Attach, registerResend)
 }
 
-func register(mux *http.ServeMux, service *svc.ServiceContext) {
-	handler.Mount(mux, service)
+func registerResend(mux *http.ServeMux, service *svc.ServiceContext) {
 	policy := handler.Policy(service, svc.ResendInvitation)
 	routes := api.ServerInterfaceWrapper{
 		Handler:          server{service, policy},
@@ -42,14 +41,15 @@ func (s server) ResendInvitation(w http.ResponseWriter, r *http.Request, id uuid
 		return
 	}
 	key, err := idempotency.ParseKey(params.IdempotencyKey)
-	if err != nil || id == uuid.Nil() || id.String() != r.PathValue("id") || r.URL.RawQuery != "" {
+	rawID := r.PathValue("id")
+	if err != nil || id == uuid.Nil() || id.String() != rawID || r.URL.RawQuery != "" {
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
 	if !web.NoBody(w, r) {
 		return
 	}
-	accepted, _, err := s.service.Resend(r.Context(), actor, key, id.String())
+	accepted, _, err := s.service.Resend(r.Context(), actor, key, rawID)
 	switch {
 	case errors.Is(err, svc.ErrResendLimited):
 		web.RateLimited(w)
