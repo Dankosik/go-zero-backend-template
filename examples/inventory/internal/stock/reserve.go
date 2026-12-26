@@ -33,27 +33,11 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 	parent = withOperationRef(parent, actor, ActionReserve, req.Key)
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	work, stop := postgres.WorkContext(op, commitReserve)
-	defer stop()
-
-	db := s.db()
-	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return Reservation{}, "", err
+	lookup := func(ctx context.Context, conn *pgx.Conn) (reserveResult, bool, error) {
+		saved, found, err := s.lookupReservation(ctx, conn, actor, req)
+		return reserveResult{reservation: saved, outcome: idempotency.OutcomeReplayed}, found, err
 	}
-	defer conn.Release()
-
-	start := time.Now()
-	saved, found, err := s.lookupReservation(work, conn, actor, req)
-	if err != nil || found {
-		if err := db.ReleaseAndObserveReplay(work, conn, start, err); err != nil {
-			recordInventoryReserveOutcome(parent, err)
-			return Reservation{}, "", err
-		}
-		idempotency.RecordOutcome(parent, string(ActionReserve), idempotency.OutcomeReplayed)
-		return saved, idempotency.OutcomeReplayed, nil
-	}
-	result, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
+	result, err := s.db().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
 		res, changed, err := ReserveTx(ctx, tx, actor, req, s.Authorize)
 		if err != nil {
 			return reserveResult{}, false, err

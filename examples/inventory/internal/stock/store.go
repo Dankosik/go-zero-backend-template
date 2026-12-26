@@ -164,11 +164,14 @@ func validateDecisionRequest(outcome Outcome, req DecisionRequest) error {
 	return nil
 }
 
-func (s Store) db() postgres.Observer {
-	return postgres.Observer{
-		Pool:     s.DB,
-		Message:  "inventory postgres",
-		MapError: mapStockError,
+func (s Store) db() postgres.Operation {
+	return postgres.Operation{
+		Pool:                 s.DB,
+		Message:              "inventory postgres",
+		MapError:             mapStockError,
+		AcquireTimeout:       acquireTimeout,
+		SlowAcquireThreshold: slowAcquireThreshold,
+		CommitReserve:        commitReserve,
 	}
 }
 
@@ -184,35 +187,23 @@ func (s Store) Get(parent context.Context, actor Actor, reservationID uuid.UUID)
 	}
 	op, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
-	db := s.db()
-	conn, err := db.Acquire(op, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return Reservation{}, err
-	}
-	defer conn.Release()
-	start := time.Now()
-	if err := s.Authorize(op, conn, actor, ActionRead, Reservation{}); err != nil {
-		conn.Release()
-		return Reservation{}, db.Observe(op, "read", start, err)
-	}
-	res, err := queryReservationByID(op, conn, actor.TenantID, reservationID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = ErrNotFound
-	}
-	if err == nil {
-		if authErr := s.Authorize(op, conn, actor, ActionRead, res); authErr != nil {
-			if errors.Is(authErr, ErrForbidden) {
-				err = ErrNotFound
-			} else {
-				err = authErr
-			}
+	return s.db().Read(op, "read", func(conn *pgx.Conn) (Reservation, error) {
+		if err := s.Authorize(op, conn, actor, ActionRead, Reservation{}); err != nil {
+			return Reservation{}, err
 		}
-	}
-	conn.Release()
-	if err := db.Observe(op, "read", start, err); err != nil {
-		return Reservation{}, err
-	}
-	return res, nil
+		res, err := queryReservationByID(op, conn, actor.TenantID, reservationID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Reservation{}, ErrNotFound
+		}
+		if err != nil {
+			return Reservation{}, err
+		}
+		err = s.Authorize(op, conn, actor, ActionRead, res)
+		if errors.Is(err, ErrForbidden) {
+			return Reservation{}, ErrNotFound
+		}
+		return res, err
+	})
 }
 
 func mapStockError(ctx context.Context, err error) postgres.Result {

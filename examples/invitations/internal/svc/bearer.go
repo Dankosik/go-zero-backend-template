@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime/correlation"
@@ -72,17 +73,12 @@ func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Acce
 func (inv Invitations) resolveAccount(parent context.Context, access identity.Access) (string, error) {
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
-	db := inv.db()
-	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
+	accountID, err := inv.db().Read(ctx, "account", func(conn *pgx.Conn) (string, error) {
+		var id string
+		err := conn.QueryRow(ctx, accountSQL, access.Issuer, access.Subject).Scan(&id)
+		return id, err
+	})
 	if err != nil {
-		return "", sourceError(ctx, err)
-	}
-	defer conn.Release()
-	start := time.Now()
-	var accountID string
-	err = conn.QueryRow(ctx, accountSQL, access.Issuer, access.Subject).Scan(&accountID)
-	conn.Release()
-	if err = db.Observe(ctx, "account", start, err); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return "", ErrForbidden
 		}

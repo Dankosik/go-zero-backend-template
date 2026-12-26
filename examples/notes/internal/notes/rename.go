@@ -41,14 +41,7 @@ type EditResult struct {
 func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
 	op, cancel := correlation.OperationContext(parent, renameBudget)
 	defer cancel()
-	work, stop := postgres.WorkContext(op, renameCommitReserve)
-	defer stop()
-	db := n.db()
-	conn, err := db.Acquire(work, acquireTimeout, 0)
-	if err != nil {
-		return EditResult{}, err
-	}
-	return postgres.Write(op, conn, renameCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (EditResult, bool, error) {
+	return n.db().Write(op, nil, func(ctx context.Context, tx pgx.Tx) (EditResult, bool, error) {
 		result, err := save(ctx, tx, n.SpaceID, edit)
 		return result, result.Changed, err
 	})

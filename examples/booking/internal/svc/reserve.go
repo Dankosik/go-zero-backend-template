@@ -47,11 +47,14 @@ const visibleReservationSQL = `FROM reservations r JOIN office_staff m USING (of
 	WHERE m.customer_id = $1 AND m.office = $2 AND
 	((r.customer_id = $1 AND r.room = ANY(m.rooms)) OR r.room = ANY(m.manages))`
 
-func bookingDB(pool *pgxpool.Pool) postgres.Observer {
-	return postgres.Observer{
-		Pool:     pool,
-		Message:  "booking postgres",
-		MapError: mapBookingError,
+func bookingDB(pool *pgxpool.Pool) postgres.Operation {
+	return postgres.Operation{
+		Pool:                 pool,
+		Message:              "booking postgres",
+		MapError:             mapBookingError,
+		AcquireTimeout:       acquireTimeout,
+		SlowAcquireThreshold: slowAcquireThreshold,
+		CommitReserve:        commitReserve,
 	}
 }
 
@@ -71,22 +74,13 @@ func mapBookingError(ctx context.Context, err error) postgres.Result {
 }
 
 func queryRow[T any](parent context.Context, pool *pgxpool.Pool, sql string, args ...any) (T, error) {
-	var zero, value T
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
-	db := bookingDB(pool)
-	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return zero, err
-	}
-	defer conn.Release()
-	start := time.Now()
-	err = conn.QueryRow(ctx, sql, args...).Scan(&value)
-	conn.Release()
-	if err := db.Observe(ctx, "read", start, err); err != nil {
-		return zero, err
-	}
-	return value, nil
+	return bookingDB(pool).Read(ctx, "read", func(conn *pgx.Conn) (T, error) {
+		var value T
+		err := conn.QueryRow(ctx, sql, args...).Scan(&value)
+		return value, err
+	})
 }
 
 func OfficeStaff(parent context.Context, pool *pgxpool.Pool, customerID uuid.UUID) (Staff, error) {
@@ -115,14 +109,7 @@ type reserveResult struct {
 func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room string, afterReserve func(context.Context, pgx.Tx, string) error) (string, error) {
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	work, stop := postgres.WorkContext(op, commitReserve)
-	defer stop()
-	db := bookingDB(pool)
-	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
-	if err != nil {
-		return "", err
-	}
-	res, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
+	res, err := bookingDB(pool).Write(op, nil, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
 		var rooms []string
 		err := tx.QueryRow(ctx, `SELECT rooms FROM office_staff
 			WHERE customer_id = $1 AND office = $2 FOR UPDATE`, member.ID, member.Office).Scan(&rooms)
