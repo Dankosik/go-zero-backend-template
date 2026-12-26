@@ -97,12 +97,7 @@ func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Memb
 	defer cancel()
 	obs := (Invitations{DB: db}).db()
 	m, err := obs.Read(ctx, "membership", func(conn *pgx.Conn) (Membership, error) {
-		var member Membership
-		err := conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID).Scan(&member.Active, &member.CanInvite, &member.CanRead)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Membership{}, ErrForbidden
-		}
-		return member, err
+		return scanMembership(conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID))
 	})
 	if err != nil {
 		if errors.Is(err, ErrForbidden) {
@@ -114,9 +109,12 @@ func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Memb
 }
 
 func RecheckCreateTx(ctx context.Context, tx pgx.Tx, actor Actor) error {
-	m, err := scanMembership(ctx, tx.QueryRow(ctx, lockMembershipSQL, actor.TenantID, actor.PrincipalID))
+	m, err := scanMembership(tx.QueryRow(ctx, lockMembershipSQL, actor.TenantID, actor.PrincipalID))
 	if err != nil {
-		return err
+		if errors.Is(err, ErrForbidden) {
+			return ErrForbidden
+		}
+		return sourceError(ctx, err)
 	}
 	if !m.Allows(CreateInvitation) {
 		return ErrForbidden
@@ -124,16 +122,13 @@ func RecheckCreateTx(ctx context.Context, tx pgx.Tx, actor Actor) error {
 	return nil
 }
 
-func scanMembership(ctx context.Context, row pgx.Row) (Membership, error) {
+func scanMembership(row pgx.Row) (Membership, error) {
 	var m Membership
 	err := row.Scan(&m.Active, &m.CanInvite, &m.CanRead)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Membership{}, ErrForbidden
 	}
-	if err != nil {
-		return Membership{}, sourceError(ctx, err)
-	}
-	return m, nil
+	return m, err
 }
 
 func sourceError(ctx context.Context, err error) error {

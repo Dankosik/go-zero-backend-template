@@ -2,6 +2,7 @@ package svc_test
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"example.com/backend/examples/invitations/internal/svc"
@@ -76,6 +77,26 @@ func TestInvitationCaller(t *testing.T) {
 			got, err := tt.caller.Candidate(tt.action)
 			if !errors.Is(err, svc.ErrForbidden) || got != (svc.Actor{}) {
 				t.Fatalf("candidate = %+v, %v, want no actor and forbidden", got, err)
+			}
+		})
+	}
+}
+
+func TestInvitationRequiredScopes(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		action svc.Action
+		want   []string
+	}{
+		{"read", svc.GetInvitation, []string{"invitations.get"}},
+		{"create", svc.CreateInvitation, []string{"invitations.get", "invitations.create"}},
+		{"unknown", "invitations.delete", nil},
+		{"zero", "", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.action.RequiredScopes()
+			if !slices.Equal(got, tt.want) || (got == nil) != (tt.want == nil) {
+				t.Errorf("scopes = %#v, want %#v", got, tt.want)
 			}
 		})
 	}

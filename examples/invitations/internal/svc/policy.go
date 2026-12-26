@@ -32,7 +32,7 @@ func (c Caller) Candidate(action Action) (Actor, error) {
 		return Actor{}, ErrForbidden
 	}
 	actor := Actor{TenantID: c.TeamID, PrincipalID: c.AccountID}
-	if !actor.valid() || !action.permittedBy(c.CreateScope, c.ReadScope) {
+	if !actor.valid() || !action.permittedBy(permissions{read: c.ReadScope, create: c.CreateScope}) {
 		return Actor{}, ErrForbidden
 	}
 	return actor, nil
@@ -47,29 +47,40 @@ type Membership struct {
 }
 
 func (m Membership) Allows(action Action) bool {
-	return m.Active && action.permittedBy(m.CanInvite, m.CanRead)
+	return m.Active && action.permittedBy(permissions{read: m.CanRead, create: m.CanInvite})
+}
+
+type permissions struct {
+	read, create bool
+}
+
+func (a Action) requirements() permissions {
+	switch a {
+	case GetInvitation:
+		return permissions{read: true}
+	case CreateInvitation:
+		return permissions{read: true, create: true}
+	default:
+		return permissions{}
+	}
 }
 
 func (a Action) RequiredScopes() []string {
-	switch a {
-	case CreateInvitation:
-		return []string{string(GetInvitation), string(CreateInvitation)}
-	case GetInvitation:
-		return []string{string(GetInvitation)}
-	default:
-		return nil
+	required := a.requirements()
+	var scopes []string
+	if required.read {
+		scopes = append(scopes, string(GetInvitation))
 	}
+	if required.create {
+		scopes = append(scopes, string(CreateInvitation))
+	}
+	return scopes
 }
 
-func (a Action) permittedBy(create, read bool) bool {
-	granted := map[Action]bool{CreateInvitation: create, GetInvitation: read}
-	required := a.RequiredScopes()
-	for _, scope := range required {
-		if !granted[Action(scope)] {
-			return false
-		}
-	}
-	return len(required) > 0
+func (a Action) permittedBy(granted permissions) bool {
+	required := a.requirements()
+	return (required.read || required.create) &&
+		(!required.read || granted.read) && (!required.create || granted.create)
 }
 
 type InvitationAccess struct {

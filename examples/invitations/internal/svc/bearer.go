@@ -48,7 +48,7 @@ func NewServiceContext(maxBytes int64, teamID string, inv Invitations) (*Service
 }
 
 func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Access, caller Caller, action Action) (Actor, error) {
-	if !action.permittedBy(caller.CreateScope, caller.ReadScope) {
+	if !action.permittedBy(permissions{read: caller.ReadScope, create: caller.CreateScope}) {
 		return Actor{}, ErrForbidden
 	}
 	accountID, err := inv.resolveAccount(ctx, access)
