@@ -133,13 +133,15 @@ func shutdownBudget(c local.Server) time.Duration {
 func shutdownServer(parent context.Context, server *http.Server, budget time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), budget)
 	defer cancel()
-	if err := server.Shutdown(ctx); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return errors.Join(ErrServe, ErrDrainTimeout, err, server.Close())
-		}
-		return errors.Join(ErrServe, err, server.Close())
+	err := server.Shutdown(ctx)
+	if err == nil {
+		return nil
 	}
-	return nil
+	var drainErr error
+	if errors.Is(err, context.DeadlineExceeded) {
+		drainErr = ErrDrainTimeout
+	}
+	return errors.Join(ErrServe, drainErr, err, server.Close())
 }
 
 func (s *Server) serveBound(ctx context.Context, server *http.Server, listener net.Listener, budget time.Duration) error {

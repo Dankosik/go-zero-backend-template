@@ -49,8 +49,10 @@ func WriteExchangeProblem(w http.ResponseWriter, r *http.Request, err error) {
 // codes.ResourceExhausted to HTTP 503 and codes.DeadlineExceeded to HTTP 504.
 // It maps codes.Internal and codes.Canceled with a live caller to HTTP 500
 // internal. With no marker, including a nil Trailer, these write failures yield
-// OutcomeUnknown. For read RPCs the marker maps codes.ResourceExhausted to
-// HTTP 503. Without it, that read failure yields HTTP 502.
+// OutcomeUnknown. A write RPC returning codes.Canceled after the incoming
+// request context is done produces no response regardless of the marker.
+// For read RPCs the marker maps codes.ResourceExhausted to HTTP 503.
+// Without it, that read failure yields HTTP 502.
 type RPCFailure struct {
 	Err     error
 	Creds   Credentials
@@ -68,27 +70,22 @@ func WriteRPCWriteProblem(w http.ResponseWriter, r *http.Request, f RPCFailure) 
 		web.PayloadMismatch(w)
 	case codes.Unauthenticated:
 		writeUnauthenticated(w, f)
-	case codes.Unavailable, codes.ResourceExhausted:
-		if peer.Uncommitted(f.Trailer) {
-			web.DependencyUnavailable(w)
-			return
-		}
-		web.OutcomeUnknown(w)
-	case codes.DeadlineExceeded:
-		if peer.Uncommitted(f.Trailer) {
-			web.Problem(w, http.StatusGatewayTimeout)
-			return
-		}
-		web.OutcomeUnknown(w)
-	case codes.Canceled, codes.Internal:
+	case codes.Unavailable, codes.ResourceExhausted, codes.DeadlineExceeded, codes.Canceled, codes.Internal:
 		if code == codes.Canceled && r.Context().Err() != nil {
 			return
 		}
-		if peer.Uncommitted(f.Trailer) {
-			web.Problem(w, http.StatusInternalServerError)
+		if !peer.Uncommitted(f.Trailer) {
+			web.OutcomeUnknown(w)
 			return
 		}
-		web.OutcomeUnknown(w)
+		switch code {
+		case codes.Unavailable, codes.ResourceExhausted:
+			web.DependencyUnavailable(w)
+		case codes.DeadlineExceeded:
+			web.Problem(w, http.StatusGatewayTimeout)
+		default:
+			web.Problem(w, http.StatusInternalServerError)
+		}
 	default:
 		web.OutcomeUnknown(w)
 	}
