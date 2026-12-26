@@ -47,23 +47,23 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	)
 
 	commands := "./" + filepath.Join(productService, profile, "cmd")
-	deps := run(t, dir, "go", "list", "-deps", commands+"/api")
+	deps := adoptiontest.Paths(strings.Fields(run(t, dir, "go", "list", "-mod=readonly", "-deps", commands+"/api")))
 	const jobs = "example.org/acme/internal/platform/jobs"
 	const mailPkg = "example.org/acme/internal/platform/mail"
 	const mailJob = "example.org/acme/internal/platform/mailjob"
-	for dep := range strings.Lines(deps) {
-		if name := strings.TrimSpace(dep); strings.HasPrefix(name, jobs) && name != jobs+"/enqueue" {
+	for _, name := range deps {
+		if (name == jobs || strings.HasPrefix(name, jobs+"/")) && name != jobs+"/enqueue" {
 			t.Fatalf("producer API pulled in %s", name)
-		} else if strings.HasPrefix(name, mailPkg) && name != mailPkg+"/enqueue" && name != mailJob {
+		} else if (name == mailPkg || strings.HasPrefix(name, mailPkg+"/")) && name != mailPkg+"/enqueue" {
 			t.Fatalf("producer API pulled in %s", name)
 		}
 	}
-	if strings.Contains(deps, jobs+"/enqueue") != (profile != "") ||
-		strings.Contains(deps, "example.org/acme/internal/platform/delegation") ||
-		strings.Contains(deps, "example.org/acme/internal/platform/peer") {
-		t.Fatal("unexpected enqueue or delegation dependencies")
+	const platform = "example.org/acme/internal/platform/"
+	deps.Reject(t, platform+"delegation", platform+"delegation/", platform+"peer", platform+"peer/")
+	if deps.Has(jobs+"/enqueue") != (profile != "") {
+		t.Fatal("unexpected enqueue dependency")
 	}
-	if strings.Contains(deps, mailPkg+"/enqueue") != (profile == "jobs") || strings.Contains(deps, mailJob) != (profile == "jobs") {
+	if deps.Has(mailPkg+"/enqueue") != (profile == "jobs") || deps.Has(mailJob) != (profile == "jobs") {
 		t.Fatal("unexpected mail enqueue dependencies")
 	}
 	for _, binary := range []string{"api", "migrate"} {

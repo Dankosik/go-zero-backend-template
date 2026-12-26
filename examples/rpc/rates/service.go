@@ -1,4 +1,4 @@
-package logic
+package rates
 
 import (
 	"context"
@@ -9,7 +9,11 @@ import (
 	"example.com/backend/examples/rpc/gen/ratesv1"
 )
 
-func GetRate(ctx context.Context, in *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
+type Service struct {
+	ratesv1.UnimplementedRatesServiceServer
+}
+
+func (Service) GetRate(ctx context.Context, in *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}

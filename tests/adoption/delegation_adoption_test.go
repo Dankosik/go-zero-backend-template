@@ -59,28 +59,21 @@ func TestDelegationAdoption(t *testing.T) {
 	)
 
 	run(t, dir, "go", "build", "-mod=readonly", "./...")
-	clientDeps := run(t, dir, "go", "list", "-deps", "./internal/platform/peer/rpcclient")
-	for _, forbidden := range []string{"github.com/zeromicro/go-zero", "k8s.io/", "go.etcd.io/etcd/"} {
-		if strings.Contains(clientDeps, forbidden) {
-			t.Fatalf("peer/rpcclient pulled forbidden dependency %q", forbidden)
-		}
+	dependencies := func(packages ...string) adoptiontest.Paths {
+		t.Helper()
+		args := append([]string{"list", "-mod=readonly", "-deps"}, packages...)
+		return adoptiontest.Paths(strings.Fields(run(t, dir, "go", args...)))
 	}
-	bearerDeps := run(t, dir, "go", "list", "-deps", "./internal/platform/identity/bearer")
-	for _, forbidden := range []string{"identity/browser", "internal/platform/delegation", "internal/platform/peer"} {
-		if strings.Contains(bearerDeps, forbidden) {
-			t.Fatalf("identity/bearer pulled forbidden dependency %q", forbidden)
-		}
-	}
-	deps := run(t, dir, "go", "list", "-deps", "./internal/platform/peer", "./internal/platform/delegation", "./services/invitations/rpc/...", "./services/booking/rpc/...")
-	for _, forbidden := range []string{"github.com/zeromicro/go-zero", "k8s.io/client-go", "k8s.io/api/", "k8s.io/apimachinery/", "go.etcd.io/etcd/", "identity/browser", "github.com/riverqueue/", "github.com/nats-io/", "github.com/pressly/goose/", "tests/fixtures"} {
-		if strings.Contains(deps, forbidden) {
-			t.Fatalf("delegated RPC package pulled forbidden dependency %q", forbidden)
-		}
-	}
-	bookingRPCDeps := run(t, dir, "go", "list", "-deps", "./services/booking/rpc")
-	for _, forbidden := range []string{"services/booking/internal/api", "services/booking/rpc/portal"} {
-		if strings.Contains(bookingRPCDeps, forbidden) {
-			t.Fatalf("booking RPC server pulled HTTP portal dependency %q", forbidden)
-		}
-	}
+	const platform = "example.org/acme/internal/platform/"
+	const browser = platform + "identity/browser"
+	dependencies("./internal/platform/peer/rpcclient").Reject(t,
+		"github.com/zeromicro/go-zero", "github.com/zeromicro/go-zero/", "k8s.io/", "go.etcd.io/etcd/")
+	dependencies("./internal/platform/identity/bearer").Reject(t,
+		browser, browser+"/", platform+"delegation", platform+"delegation/", platform+"peer", platform+"peer/")
+	dependencies("./internal/platform/peer", "./internal/platform/delegation", "./services/invitations/rpc/...", "./services/booking/rpc/...").Reject(t,
+		"github.com/zeromicro/go-zero", "github.com/zeromicro/go-zero/", "k8s.io/client-go", "k8s.io/client-go/",
+		"k8s.io/api/", "k8s.io/apimachinery/", "go.etcd.io/etcd/", browser, browser+"/", "github.com/riverqueue/",
+		"github.com/nats-io/", "github.com/pressly/goose/", "example.org/acme/tests/fixtures", "example.org/acme/tests/fixtures/")
+	const booking = "example.org/acme/services/booking/"
+	dependencies("./services/booking/rpc").Reject(t, booking+"internal/api", booking+"internal/api/", booking+"rpc/portal", booking+"rpc/portal/")
 }
