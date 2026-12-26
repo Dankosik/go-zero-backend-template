@@ -13,13 +13,17 @@ import (
 )
 
 func PaymentWorker(ctx context.Context, pool *pgxpool.Pool, maxWorkers int, gateway payworker.Gateway) (*jobs.Registry, error) {
-	return payworker.EventsWorker(ctx, pool, maxWorkers, gateway, func(ctx context.Context, pool *pgxpool.Pool, r *jobs.Registry) (payworker.OnSettledTx, error) {
+	r, err := payworker.EventsWorker(ctx, pool, maxWorkers, gateway, func(ctx context.Context, pool *pgxpool.Pool) (payworker.OnSettledTx, error) {
 		if err := outcome.CheckAccess(ctx, pool); err != nil {
 			return nil, err
 		}
-		jobs.RegisterMaintenance[outbox.PublishEventV1](r)
 		return outcome.NewOnSettledTx()
 	})
+	if err != nil {
+		return nil, err
+	}
+	jobs.RegisterMaintenance[outbox.PublishEventV1](r)
+	return r, nil
 }
 
 func Relay[W river.Worker[outbox.PublishEventV1]](worker W) *jobs.Registry {

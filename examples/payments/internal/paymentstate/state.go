@@ -11,3 +11,8 @@ const (
 )
 
 const ReviewCode = "payment_review"
+
+const (
+	SettlementLocal  = "local"
+	SettlementEvents = "events"
+)

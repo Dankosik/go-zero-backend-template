@@ -4,6 +4,7 @@ import (
 	"embed"
 	"io/fs"
 
+	"example.com/backend/examples/payments/internal/paymentstate"
 	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres/migrate"
 )
@@ -18,18 +19,19 @@ var verifySQL string
 var profiles embed.FS
 
 func LocalMigrations() migrate.Options {
-	return migrationOptions("profiles/local", "SELECT mode = 'local' FROM app.settlement_mode")
+	return migrationOptions("profiles/local", paymentstate.SettlementLocal)
 }
 
 func EventsMigrations() migrate.Options {
-	return migrationOptions("profiles/events", "SELECT mode = 'events' FROM app.settlement_mode")
+	return migrationOptions("profiles/events", paymentstate.SettlementEvents)
 }
 
-func migrationOptions(path, verifyMode string) migrate.Options {
+func migrationOptions(path, expectedMode string) migrate.Options {
 	files, err := fs.Sub(profiles, path)
 	if err != nil {
 		return migrate.Options{}
 	}
+	verifyMode := "SELECT mode = '" + expectedMode + "' FROM app.settlement_mode"
 	return migrate.Options{
 		Owner:           "payments",
 		Roles:           []string{"app", "worker"},
