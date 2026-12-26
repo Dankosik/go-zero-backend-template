@@ -148,6 +148,30 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 		t.Fatalf("API never became ready: %v\n%s", err, apiProc.Output())
 	}
 
+	verifyStatus := func(method, path string, want int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, apiBase+path, http.NoBody)
+		check(t, err)
+		got := probe.SendWith(client, req, 4096)
+		if got.Err != nil || got.Status != want {
+			t.Fatalf("%s %s: got %d %v, want %d", method, path, got.Status, got.Err, want)
+		}
+		if want == http.StatusUnauthorized && (got.Header.Get("WWW-Authenticate") != "Bearer" || got.Header.Get("Cache-Control") != "no-store") {
+			t.Fatal("routing failure bypassed protected response headers")
+		}
+	}
+	verifyStatus(http.MethodGet, "/unknown", http.StatusUnauthorized)
+	verifyStatus(http.MethodDelete, "/v1/invitations", http.StatusUnauthorized)
+	for _, permission := range []string{"INSERT (email) ON app.invitations", "INSERT ON app.request_receipt", "INSERT (delivery_id) ON app.mail_deliveries", "INSERT (args) ON app.river_job"} {
+		_, err = admin.Exec(ctx, "REVOKE "+permission+" FROM invitations_app")
+		check(t, err)
+		verifyStatus(http.MethodGet, "/readyz", http.StatusServiceUnavailable)
+		verifyStatus(http.MethodGet, "/livez", http.StatusOK)
+		_, err = admin.Exec(ctx, "GRANT "+permission+" TO invitations_app")
+		check(t, err)
+		verifyStatus(http.MethodGet, "/readyz", http.StatusOK)
+	}
+
 	_, err = admin.Exec(ctx, `WITH linked AS (
 		INSERT INTO app.invitation_accounts (issuer, subject, account_id) VALUES ($1, 'employee', $2)
 		RETURNING account_id

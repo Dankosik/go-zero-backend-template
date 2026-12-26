@@ -460,6 +460,13 @@ func TestInvitationReadiness(t *testing.T) {
 	}
 	probe("/readyz", 200)
 	id := create(t, api.Server, site.post(t, api, payload))
+	site.issuer.Down(true)
+	site.issuer.Advance(time.Hour)
+	probe("/readyz", 503)
+	probe("/livez", 200)
+	site.issuer.Down(false)
+	site.issuer.Advance(time.Minute)
+	probe("/readyz", 200)
 	for _, priv := range []string{"SELECT (active)", "UPDATE (lock_anchor)"} {
 		site.exec(t, "REVOKE "+priv+" ON app.team_members FROM invitations_app")
 		if err := site.App.Ping(t.Context()); err != nil {

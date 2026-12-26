@@ -39,6 +39,13 @@ func (inv Invitations) db() postgres.Operation {
 }
 
 func (inv Invitations) CheckStartup(ctx context.Context) error {
+	if err := inv.CheckSchema(ctx); err != nil {
+		return err
+	}
+	return inv.checkAccess(ctx)
+}
+
+func (inv Invitations) CheckSchema(ctx context.Context) error {
 	start := time.Now()
 	var compatible bool
 	err := inv.DB.QueryRow(ctx, `SELECT count(*) = 22 FROM pg_catalog.pg_attribute
@@ -62,10 +69,7 @@ func (inv Invitations) CheckStartup(ctx context.Context) error {
 	if err == nil && !compatible {
 		err = postgres.ErrTarget
 	}
-	if err := inv.db().Observe(ctx, "schema", start, err); err != nil {
-		return err
-	}
-	return inv.checkAccess(ctx)
+	return inv.observeCheck(ctx, "schema", start, err)
 }
 
 func (inv Invitations) Ready(ctx context.Context) bool {
@@ -73,6 +77,16 @@ func (inv Invitations) Ready(ctx context.Context) bool {
 }
 
 func (inv Invitations) checkAccess(ctx context.Context) error {
+	if err := inv.CheckStoreAccess(ctx); err != nil {
+		return err
+	}
+	if inv.DeliveryAccessSQL != "" {
+		return inv.CheckDeliveryAccess(ctx)
+	}
+	return nil
+}
+
+func (inv Invitations) CheckStoreAccess(ctx context.Context) error {
 	start := time.Now()
 	var ready bool
 	err := inv.DB.QueryRow(ctx, `SELECT NOT pg_is_in_recovery()
@@ -94,11 +108,21 @@ func (inv Invitations) checkAccess(ctx context.Context) error {
 	if err == nil {
 		err = idempotency.CheckReplay(ctx, inv.DB)
 	}
-	if err == nil && inv.DeliveryAccessSQL != "" {
-		err = inv.DB.QueryRow(ctx, inv.DeliveryAccessSQL).Scan(&ready)
-		if err == nil && !ready {
-			err = postgres.ErrTarget
-		}
+	return inv.observeCheck(ctx, "ready", start, err)
+}
+
+func (inv Invitations) CheckDeliveryAccess(ctx context.Context) error {
+	start := time.Now()
+	var ready bool
+	err := inv.DB.QueryRow(ctx, inv.DeliveryAccessSQL).Scan(&ready)
+	if err == nil && !ready {
+		err = postgres.ErrTarget
 	}
-	return inv.db().Observe(ctx, "ready", start, err)
+	return inv.observeCheck(ctx, "delivery", start, err)
+}
+
+func (inv Invitations) observeCheck(ctx context.Context, phase string, start time.Time, err error) error {
+	observer := inv.db().Observer
+	observer.MapError = nil
+	return observer.Observe(ctx, phase, start, err)
 }
