@@ -148,6 +148,7 @@ func TestRPCErrorSourceAccessObservation(t *testing.T) {
 		{"source_unavailable", svc.ErrSourceUnavailable, codes.Unavailable, "source_unavailable", true},
 		{"dependency_timeout", svc.ErrDependencyTimeout, codes.DeadlineExceeded, "", true},
 		{"dependency_unavailable", svc.ErrDependencyUnavailable, codes.Unavailable, "", true},
+		{"missing_mail_target", postgres.ErrTarget, codes.Unavailable, "", true},
 		{"commit_aborted", postgres.ErrCommitAborted, codes.Unavailable, "", true},
 		{"commit_aborted_deadline", errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), codes.DeadlineExceeded, "", true},
 	} {

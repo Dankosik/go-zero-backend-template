@@ -89,7 +89,7 @@ func TestInvitationRequiresNewMail(t *testing.T) {
 	}()
 	next := uuid.New().String()
 	reader := oteltest.RecordMetrics(t)
-	send(t, api, invite(next, changed), http.StatusInternalServerError, "internal")
+	send(t, api, invite(next, changed), http.StatusServiceUnavailable, "dependency_unavailable")
 	checkState(1)
 	_, err = admin.Exec(ctx, "DROP INDEX app.one_notice_per_kind")
 	check(t, err)
