@@ -27,12 +27,13 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	service := filepath.Join(dir, productService)
 	invitationBindings(t, l.root, dir, productService)
 	if profile == "jobs" {
-		run(t, filepath.Join(service, "jobs", "api"), oapiCodegenBin(l.root), "-config", "oapi-codegen.yaml", "openapi.yaml")
+		regenerateOpenAPI(t, l.root, filepath.Join(service, "jobs"))
 	}
 	if profile == "events" {
-		run(t, filepath.Join(service, "events"), "buf", "generate", "api/events")
+		regenerateProto(t, filepath.Join(service, "events"), "api/events", "internal/gen")
 	}
 	run(t, dir, "go", "mod", "tidy")
+	assertNoTemplateReferences(t, dir)
 	mod := adoptiontest.Product(t, dir)
 	hasRiver := slices.ContainsFunc(mod.Require, func(req *modfile.Require) bool {
 		return strings.HasPrefix(req.Mod.Path, "github.com/riverqueue/")
@@ -135,7 +136,7 @@ func CanInviteEmail(email string) bool {
 	}
 	updated := bytes.Replace(original, []byte(emailField), []byte(emailField+"\n        source:\n          type: string"), 1)
 	write(t, specFile, updated)
-	run(t, filepath.Join(service, "api"), oapiCodegenBin(root), "-config", "oapi-codegen.yaml", "openapi.yaml")
+	regenerateOpenAPI(t, root, service)
 }
 
 func oapiCodegenBin(root string) string {

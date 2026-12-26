@@ -12,6 +12,7 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 
+	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/probe"
 )
 
@@ -63,10 +64,10 @@ func TestInvitationObligations(t *testing.T) {
 			if i.obligation(t, profile) != before {
 				t.Fatal("authorized replay replaced the accepted decision or its obligation")
 			}
-			stop(t, replacement)
 			if profile == "jobs" {
 				i.runDispatch(t)
 			}
+			stop(t, replacement)
 			check(t, probe.StopPostgres(i.pg))
 		})
 	}
@@ -75,6 +76,7 @@ func TestInvitationObligations(t *testing.T) {
 func (i *invitations) runDispatch(t *testing.T) {
 	t.Helper()
 	i.compile(t, i.checkout, i.scratch+"/worker", "build", "./"+productService+"/jobs/cmd/worker")
+	adoptiontest.Binary(t, i.scratch+"/worker").Reject(t, "github.com/nats-io/", "github.com/pressly/goose/v3", "golang.org/x/oauth2")
 	config := i.scratch + "/invitations_worker"
 	password := probe.Password()
 	mailKey := probe.Password()
@@ -96,14 +98,26 @@ func (i *invitations) runDispatch(t *testing.T) {
 		"--mount", bind(i.scratch+"/hosts", "/etc/hosts"),
 		"--mount", bind(config, "/config"),
 	}, i.runtime, "-f", "/config/worker.yaml")
+	i.waitSent(t, id, "1")
+	i.probe(t, "TestInvitationResend")
+	i.waitSent(t, id, "2")
+	stop(t, id)
+	i.output(t, id)
+	if i.psql(t, "postgres", "SELECT count(*) FROM pg_stat_activity WHERE usename='invitations_worker'") != "0" {
+		t.Fatal("worker kept a session after shutdown")
+	}
+}
+
+func (i *invitations) waitSent(t *testing.T, id, want string) {
+	t.Helper()
 	pollCtx, pollCancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer pollCancel()
 	pending := errors.New("delivery not yet completed")
 	_, err := backoff.Retry(pollCtx, func() (struct{}, error) {
 		if i.psql(t, "invitations", `SELECT count(*) FROM app.mail_deliveries d
-			JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.status='sent' AND d.provider_name='resend' AND d.provider_message_id='adopt-msg-1'
-				AND d.finalized_at IS NOT NULL AND j.state='completed'`) == "1" {
+			JOIN app.river_job j ON j.id=d.river_job_id AND j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.status='sent' AND d.provider_name='resend' AND d.provider_message_id='adopt-'||d.delivery_id::text
+				AND d.finalized_at IS NOT NULL AND j.state='completed'`) == want {
 			return struct{}{}, nil
 		}
 		if docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
@@ -112,12 +126,7 @@ func (i *invitations) runDispatch(t *testing.T) {
 		return struct{}{}, pending
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(100*time.Millisecond)), backoff.WithMaxElapsedTime(0))
 	if err != nil {
-		t.Fatal("worker did not complete the mail delivery")
-	}
-	stop(t, id)
-	i.output(t, id)
-	if i.psql(t, "postgres", "SELECT count(*) FROM pg_stat_activity WHERE usename='invitations_worker'") != "0" {
-		t.Fatal("worker kept a session after shutdown")
+		t.Fatalf("expected %s completed mail deliveries: %v", want, err)
 	}
 }
 
