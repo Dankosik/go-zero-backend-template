@@ -237,3 +237,56 @@ groups:
             pool acquire wait saturation). Check SQLSTATE cause, primary writability, and grants.
             Tune threshold and for-duration to your product traffic.
           runbook_section: "docs/operations/README.md#database-and-pool-failures"
+
+      - alert: BackendGoGCLimiterTriggered
+        expr: >-
+          (max by (job, instance) (go_gc_limiter_last_enabled_cycle > 0 and changes(go_gc_limiter_last_enabled_cycle[5m]) > 0) > 0)
+          or
+          (max by (job, instance) (go_gc_limiter_last_enabled_cycle > 0 unless (max_over_time(go_gc_limiter_last_enabled_cycle[1h] offset 5m) >= go_gc_limiter_last_enabled_cycle)) > 0)
+        labels:
+          signal_class: capacity
+          tuning_required: "no"
+        annotations:
+          summary: "Go GC CPU limiter triggered in {{ $labels.job }} ({{ $labels.instance }})"
+          description: >-
+            The Go GC CPU limiter tripped in {{ $labels.job }} instance {{ $labels.instance }},
+            meaning GC hit its CPU cap trying to defend GOMEMLIMIT and is allowing heap growth
+            toward OOMKill. Compare live heap, Go-managed memory, GOMEMLIMIT, and container RSS.
+          runbook_section: "docs/operations/README.md#go-runtime-and-container-resources"
+
+      - alert: BackendGoMemoryNearLimit
+        expr: >-
+          (
+            sum by (job, instance) (go_memory_used_bytes)
+            /
+            max by (job, instance) (go_memory_limit_bytes > 0)
+          ) > 0.9
+        for: 5m
+        labels:
+          signal_class: capacity
+          tuning_required: product
+        annotations:
+          summary: "Go runtime memory near GOMEMLIMIT in {{ $labels.job }} ({{ $labels.instance }})"
+          description: >-
+            Go-managed memory in {{ $labels.job }} instance {{ $labels.instance }} stayed above
+            90% of GOMEMLIMIT for 5m. Compare live heap, allocation rate, GC CPU share, and
+            container RSS. Tune ratio and for-duration to your product workload.
+          runbook_section: "docs/operations/README.md#go-runtime-and-container-resources"
+
+      - alert: BackendGoSchedulerLatencyHigh
+        expr: >-
+          histogram_quantile(
+            0.99,
+            sum by (job, instance, le) (rate(go_schedule_duration_seconds_bucket[5m]))
+          ) > 0.05
+        for: 5m
+        labels:
+          signal_class: capacity
+          tuning_required: product
+        annotations:
+          summary: "Go scheduler p99 latency elevated in {{ $labels.job }} ({{ $labels.instance }})"
+          description: >-
+            Runnable goroutines in {{ $labels.job }} instance {{ $labels.instance }} waited over
+            50ms at p99 for CPU execution. Check container cgroup CPU throttling, GOMAXPROCS,
+            and runnable goroutine depth. Tune threshold and for-duration to your product workload.
+          runbook_section: "docs/operations/README.md#go-runtime-and-container-resources"

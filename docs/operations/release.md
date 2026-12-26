@@ -31,4 +31,5 @@ Before promoting to production, the deployment owner independently verifies:
 * Live identity provider configuration, token profiles, key rotation, and authorization mappings.
 * Real TLS/mTLS PKI chains, SAN coverage, ingress behavior, secret mounts, and rotation procedures.
 * Provisioned database, cache, and broker capacity, replication, retention margins, backup/restore rehearsals (RPO/RTO), and alert routing.
+* Container CPU/memory budgets, derived `GOMEMLIMIT` headroom, termination grace periods above process drain budgets, and cluster DNS/THP settings ([Go runtime and container resources](README.md#go-runtime-and-container-resources)).
 * Compatibility with the actual running predecessor binary and real external providers.

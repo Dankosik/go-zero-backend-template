@@ -1620,3 +1620,62 @@ func TestServerConcurrentCancelAndStop(t *testing.T) {
 		t.Fatalf("explicit Stop waited for wrapUp (%v)", elapsed)
 	}
 }
+
+func TestServeLogsProcessRuntimeOnlyAfterStart(t *testing.T) {
+	logs := captureLogs(t)
+
+	canceled, cancelCanceled := context.WithCancel(t.Context())
+	cancelCanceled()
+	failedLis, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedSrv, err := NewServer(local.Config{
+		Profile: "local", ListenOn: failedLis.Addr().String(),
+		TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
+	}, func(*grpc.Server) {})
+	if err != nil {
+		_ = failedLis.Close()
+		t.Fatal(err)
+	}
+	if err := failedSrv.serveWithListener(canceled, failedLis); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled serve = %v, want context.Canceled", err)
+	}
+	if strings.Contains(logs.String(), `"process_runtime"`) {
+		t.Fatalf("canceled startup emitted process_runtime log: %s", logs.String())
+	}
+
+	lis, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lis.Addr().String()
+	srv, err := NewServer(local.Config{
+		Profile: "local", ListenOn: addr,
+		TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
+	}, func(*grpc.Server) {})
+	if err != nil {
+		_ = lis.Close()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.serveWithListener(t.Context(), lis) }()
+
+	conn, err := rpcclient.ConnectLocal("runtime-log",
+		rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 1500, MaxBytes: 4096},
+		rpcclient.Target{Target: addr, TimeoutMillis: 500},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	waitServerReady(t, conn)
+	srv.Stop()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve() = %v", err)
+	}
+	out := logs.String()
+	if !strings.Contains(out, `"msg":"process_runtime"`) || !strings.Contains(out, `"role":"rpc"`) {
+		t.Fatalf("missing process_runtime rpc log: %s", out)
+	}
+}

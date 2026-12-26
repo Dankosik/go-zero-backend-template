@@ -73,6 +73,7 @@ type Runtime struct {
 	tracerProvider *sdktrace.TracerProvider
 	traceExporter  sdktrace.SpanExporter
 	meterProvider  *sdkmetric.MeterProvider
+	stopRuntime    func()
 	transport      *http.Transport
 }
 
@@ -154,18 +155,34 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 			sdktrace.WithExportTimeout(exportTimeout),
 		),
 	)
-	otel.SetTracerProvider(tp)
-	local.ConfigureTrace()
 	mp := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
 		sdkmetric.WithView(local.MetricViews()...),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp,
 			sdkmetric.WithInterval(interval),
 			sdkmetric.WithTimeout(exportTimeout),
+			sdkmetric.WithProducer(NewRuntimeProducer()),
 		)),
 	)
+	stopRuntime, err := ObserveRuntime(mp)
+	if err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exportTimeout)
+		defer cancel()
+		_ = mp.Shutdown(shutdownCtx)
+		_ = tp.Shutdown(shutdownCtx)
+		transport.CloseIdleConnections()
+		return nil, ErrConfig
+	}
+	otel.SetTracerProvider(tp)
+	local.ConfigureTrace()
 	otel.SetMeterProvider(mp)
-	return &Runtime{tracerProvider: tp, traceExporter: traceExp, meterProvider: mp, transport: transport}, nil
+	return &Runtime{
+		tracerProvider: tp,
+		traceExporter:  traceExp,
+		meterProvider:  mp,
+		stopRuntime:    stopRuntime,
+		transport:      transport,
+	}, nil
 }
 
 func (r *Runtime) Shutdown(timeout time.Duration) error {
@@ -192,6 +209,9 @@ func (r *Runtime) Shutdown(timeout time.Duration) error {
 		}
 	}
 	wg.Wait()
+	if r.stopRuntime != nil {
+		r.stopRuntime()
+	}
 	err = errors.Join(metricErr, err)
 	if r.transport != nil {
 		r.transport.CloseIdleConnections()

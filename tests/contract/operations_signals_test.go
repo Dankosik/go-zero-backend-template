@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,7 +26,9 @@ import (
 	"github.com/yuin/goldmark"
 	mdast "github.com/yuin/goldmark/ast"
 	mdtext "github.com/yuin/goldmark/text"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.yaml.in/yaml/v3"
 	"google.golang.org/grpc"
@@ -41,6 +44,7 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -320,7 +324,15 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 	t.Helper()
 	discardLogs(t)
-	reader := oteltest.RecordMetrics(t)
+	prevLimit := debug.SetMemoryLimit(512 << 20)
+	t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
+
+	reader := oteltest.RecordMetrics(t, sdkmetric.WithProducer(telemetry.NewRuntimeProducer()))
+	stopRuntime, err := telemetry.ObserveRuntime(otel.GetMeterProvider())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopRuntime()
 
 	emitWebMetrics(t)
 	emitRPCMetrics(t)
@@ -352,8 +364,29 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 
 	promName := func(m metricdata.Metrics) string {
 		name := strings.ReplaceAll(m.Name, ".", "_")
-		if m.Unit == "s" && !strings.HasSuffix(name, "_seconds") {
-			name += "_seconds"
+		switch m.Unit {
+		case "s":
+			if !strings.HasSuffix(name, "_seconds") {
+				name += "_seconds"
+			}
+		case "By":
+			if !strings.HasSuffix(name, "_bytes") {
+				name += "_bytes"
+			}
+		case "%":
+			if !strings.HasSuffix(name, "_percent") {
+				name += "_percent"
+			}
+		}
+		switch data := m.Data.(type) {
+		case metricdata.Sum[int64]:
+			if data.IsMonotonic && !strings.HasSuffix(name, "_total") {
+				name += "_total"
+			}
+		case metricdata.Sum[float64]:
+			if data.IsMonotonic && !strings.HasSuffix(name, "_total") {
+				name += "_total"
+			}
 		}
 		return name
 	}
@@ -408,6 +441,20 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 		"db_pool_empty_wait_seconds_total",
 		"jobs_attempts_total",
 		"jobs_attempt_duration_seconds_bucket",
+		"go_memory_used_bytes",
+		"go_memory_limit_bytes",
+		"go_memory_gc_goal_bytes",
+		"go_memory_allocated_bytes_total",
+		"go_memory_gc_cycles_total",
+		"go_memory_heap_live_bytes",
+		"go_gc_limiter_last_enabled_cycle",
+		"go_cpu_time_seconds_total",
+		"go_goroutine_count",
+		"go_goroutines_runnable",
+		"go_processor_limit",
+		"go_threads",
+		"go_config_gogc_percent",
+		"go_schedule_duration_seconds_bucket",
 	} {
 		if schema[required] == nil {
 			t.Fatalf("live platform emission did not produce %s", required)
