@@ -56,6 +56,7 @@ type sagaChargeAction struct {
 	committed       chan struct{}
 	declineCode     string
 	providerName    string
+	inquiries       []payworker.ChargeResult
 }
 
 type sagaGateway struct {
@@ -122,6 +123,9 @@ func (g *sagaGateway) Status(_ context.Context, key string) (payworker.ChargeRes
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.statuses[key]++
+	if replies := g.actions[key].inquiries; g.statuses[key] <= len(replies) {
+		return replies[g.statuses[key]-1], true, nil
+	}
 	if res, ok := g.settled[key]; ok {
 		return res, true, nil
 	}
@@ -765,7 +769,14 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 	p1 := uuid.NewV7().String()
 	provName := strings.Repeat("x", 64)
 	committed := make(chan struct{})
-	e.gw.queue(p1, sagaChargeAction{dropAfterCommit: true, committed: committed, providerName: provName})
+	chargeID := "chg_" + p1[:8]
+	e.gw.queue(p1, sagaChargeAction{
+		dropAfterCommit: true, committed: committed, providerName: provName,
+		inquiries: []payworker.ChargeResult{
+			{Status: payworker.StatusProcessing, ProviderName: provName, ProviderChargeID: chargeID},
+			{Status: payworker.StatusDeclined, ProviderName: provName, ProviderChargeID: "different", DeclineCode: "refused"},
+		},
+	})
 	e.startPayment(t, ctx, e.buyer, r1, p1, 2500, token, time.Now().UTC().Add(5*time.Minute))
 	if _, err := e.payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts = 1
 		WHERE kind = 'payment_settle_v1' AND args->>'payment_id' = $1`, p1); err != nil {
@@ -798,10 +809,11 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 		FROM diagnostics.payments_saga p WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3`,
 		e.tenant, r1.ID, orderID, p1, token)
 
-	if _, err := e.payAdmin.Exec(ctx, `WITH expired AS (
+	var originalJob int64
+	if err := e.payAdmin.QueryRow(ctx, `WITH expired AS (
 		UPDATE app.payments SET pay_by = now() - interval '1 minute'
 		WHERE payment_id = $1 RETURNING river_job_id
-	) DELETE FROM app.river_job WHERE id IN (SELECT river_job_id FROM expired)`, p1); err != nil {
+	) DELETE FROM app.river_job WHERE id IN (SELECT river_job_id FROM expired) RETURNING id`, p1).Scan(&originalJob); err != nil {
 		t.Fatal(err)
 	}
 	assertSignal(t, e.payRO, `SELECT count(*) = 1 AND max(overdue_for) >= interval '1 minute'
@@ -810,6 +822,28 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 	relay := startSagaProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
 	sub := startSagaProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 
+	e.waitCond(t, e.payAdmin, `SELECT EXISTS (SELECT FROM app.river_job
+		WHERE kind='payment_reconcile_v1' AND state='cancelled')`)
+	for count := 1; count <= 2; count++ {
+		e.assertPaymentRows(t, ctx, p1, "processing", 0, 0)
+		assertSignal(t, e.payAdmin, `SELECT last_error_code='payment_review' AND inquiry_count=$2
+			AND provider_name=$3 AND provider_charge_id=$4 AND river_job_id=$5 AND outcome_event_id IS NULL
+			AND NOT EXISTS (SELECT FROM app.river_job WHERE kind='publish_event_v1')
+			FROM app.payments WHERE payment_id=$1`, p1, count, provName, chargeID, originalJob)
+		e.assertNoDecision(t, ctx, e.tenant, r1.ID)
+		e.assertStock(t, ctx, e.tenant, sku, 1, 0)
+		var jobID int64
+		if err := postgres.Transact(ctx, e.payWorkerPool, func(tx pgx.Tx) error {
+			job, err := e.payInserter.InsertTx(ctx, tx, payworker.ReconcileArgs{PaymentID: p1}, nil)
+			if err == nil {
+				jobID = job.Job.ID
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.waitCond(t, e.payAdmin, `SELECT state IN ('cancelled','completed') FROM app.river_job WHERE id=$1`, jobID)
+	}
 	e.waitCond(t, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", e.tenant, r1.ID)
 	e.waitCond(t, e.payRO, "SELECT outbox_job_state = 'completed' FROM diagnostics.payments_saga WHERE payment_id = $1", p1)
 	e.waitConsumerIdle(t, ctx, beforeDelivered+1)
@@ -819,10 +853,13 @@ func (e *sagaEnv) testSuccessWithLostChargeReply(t *testing.T) {
 
 	eventID := e.paymentOutcomeEventID(t, ctx, p1)
 	charges, statuses = e.gw.counts(p1)
-	if charges != 1 || statuses != 1 {
-		t.Fatalf("after inquiry settlement: charges=%d statuses=%d, want 1/1 (inquiry-before-retry)", charges, statuses)
+	if charges != 1 || statuses != 3 {
+		t.Fatalf("after inquiry settlement: charges=%d statuses=%d, want 1/3", charges, statuses)
 	}
 	e.assertPaymentRows(t, ctx, p1, "succeeded", 1, 1)
+	assertSignal(t, e.payAdmin, `SELECT p.inquiry_count=3 AND p.river_job_id=$2 AND p.last_error_code IS NULL
+		AND f.provider_charge_id=$3 FROM app.payments p JOIN app.payment_facts f USING (payment_id)
+		WHERE payment_id=$1`, p1, originalJob, chargeID)
 	e.assertDecision(t, ctx, e.tenant, r1.ID, stock.OutcomeConfirmed, stock.ReasonPaymentSettled, eventID, "payment:"+p1+":"+eventID.String())
 	e.assertStock(t, ctx, e.tenant, sku, 1, 0)
 	seq := e.assertInboxRow(t, ctx, eventID, r1.ID)

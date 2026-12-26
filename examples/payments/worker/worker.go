@@ -192,13 +192,14 @@ func (w *Worker) applyResult(ctx context.Context, job *river.Job[payenqueue.Args
 		}
 		return ErrInvalidReply
 	}
+	write := providerWrite(job, kind)
 	if res.Status == StatusProcessing {
-		if err := w.markProcessing(ctx, payment.id, job.ID, res, kind); err != nil {
+		if err := w.settlement().markProcessing(ctx, payment.id, res, write); err != nil {
 			return err
 		}
 		return ErrProcessing
 	}
-	return w.settlement().settleTx(ctx, payment, res, providerWrite(job, kind))
+	return w.settlement().settleTx(ctx, payment, res, write)
 }
 
 func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, error) {
@@ -266,33 +267,6 @@ func claimDispatchTx(ctx context.Context, tx pgx.Tx, row paymentRow, jobID int64
 		return dispatchClaimed, nil
 	}
 	return dispatchExpired, nil
-}
-
-func (w *Worker) markProcessing(ctx context.Context, id string, jobID int64, res ChargeResult, kind attemptKind) error {
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
-	defer cancel()
-	var markedForReview bool
-	err := postgres.Transact(persistCtx, w.Pool, func(tx pgx.Tx) error {
-		inquiryIncrement := kind.inquiryIncrement()
-		tag, err := tx.Exec(persistCtx, `UPDATE app.payments
-			SET status = '`+string(paymentstate.StatusProcessing)+`', inquiry_count = inquiry_count + @inquiry_increment,
-				provider_name = @provider_name, provider_charge_id = @provider_charge_id,
-				last_error_code = @last_error_code, river_job_id = @river_job_id
-			WHERE payment_id = @payment_id AND `+automaticPaymentSQL+`
-				AND `+processingProviderMatchSQL, pgx.StrictNamedArgs{
-			"payment_id":         id,
-			"provider_name":      res.ProviderName,
-			"provider_charge_id": res.ProviderChargeID,
-			"river_job_id":       jobID,
-			"inquiry_increment":  inquiryIncrement,
-			"last_error_code":    string(ErrProcessing),
-		})
-		if err == nil && tag.RowsAffected() == 0 {
-			markedForReview, err = markReviewOnProviderConflict(persistCtx, tx, id, res, inquiryIncrement)
-		}
-		return err
-	})
-	return settlementResult(markedForReview, err)
 }
 
 type attemptKind uint8

@@ -73,6 +73,41 @@ func (write settlementWrite) isPreSendRejected() bool {
 	return write.evidenceSource == EvidencePreSendRejected
 }
 
+func (write settlementWrite) jobID() *int64 {
+	if write.jobToComplete == nil {
+		return nil
+	}
+	return &write.jobToComplete.ID
+}
+
+func (s settlement) markProcessing(ctx context.Context, id string, res ChargeResult, write settlementWrite) error {
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+	defer cancel()
+	var markedForReview bool
+	err := postgres.Transact(persistCtx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(persistCtx, `UPDATE app.payments
+			SET status = '`+string(paymentstate.StatusProcessing)+`', inquiry_count = inquiry_count + @inquiry_increment,
+				provider_name = @provider_name, provider_charge_id = @provider_charge_id,
+				last_error_code = CASE WHEN last_error_code = @review THEN last_error_code ELSE @processing END,
+				river_job_id = CASE WHEN last_error_code = @review THEN river_job_id ELSE @river_job_id END
+			WHERE payment_id = @payment_id AND `+nonFinalPaymentSQL+`
+				AND `+processingProviderMatchSQL, pgx.StrictNamedArgs{
+			"payment_id":         id,
+			"provider_name":      res.ProviderName,
+			"provider_charge_id": res.ProviderChargeID,
+			"river_job_id":       write.jobID(),
+			"inquiry_increment":  write.inquiryIncrement,
+			"review":             paymentstate.ReviewCode,
+			"processing":         string(ErrProcessing),
+		})
+		if err == nil && tag.RowsAffected() == 0 {
+			markedForReview, err = markReviewOnProviderConflict(persistCtx, tx, id, res, write.inquiryIncrement)
+		}
+		return err
+	})
+	return settlementResult(markedForReview, err)
+}
+
 func (s settlement) settleTx(ctx context.Context, payment paymentIdentity, res ChargeResult, write settlementWrite) error {
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
 	defer cancel()
@@ -141,10 +176,6 @@ func markReviewOnProviderConflict(ctx context.Context, tx pgx.Tx, id string, res
 }
 
 func updateSettledPayment(ctx context.Context, tx pgx.Tx, o Outcome, write settlementWrite) (bool, error) {
-	var settlementJobID *int64
-	if write.jobToComplete != nil {
-		settlementJobID = &write.jobToComplete.ID
-	}
 	var priorStatus *string
 	var dispatchCount *int64
 	preSendRejected := write.isPreSendRejected()
@@ -170,7 +201,7 @@ func updateSettledPayment(ctx context.Context, tx pgx.Tx, o Outcome, write settl
 		"decline_code":       nullableText(o.DeclineCode),
 		"evidence_source":    o.EvidenceSource,
 		"outcome_event_id":   o.EventID,
-		"river_job_id":       settlementJobID,
+		"river_job_id":       write.jobID(),
 		"pre_send_rejected":  preSendRejected,
 		"prior_status":       priorStatus,
 		"dispatch_count":     dispatchCount,

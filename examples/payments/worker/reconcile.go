@@ -39,6 +39,9 @@ func (s settlement) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]
 		return river.JobCancel(ErrUnconfirmed)
 	}
 	if validProcessing(res) {
+		if err := s.markProcessing(ctx, payment.id, res, reviewInquiryWrite()); err != nil {
+			return err
+		}
 		return river.JobCancel(ErrProcessing)
 	}
 	if !validTerminal(res) {
