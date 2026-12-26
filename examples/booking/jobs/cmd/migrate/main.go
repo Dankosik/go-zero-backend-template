@@ -14,6 +14,6 @@ func main() {
 		Base:            schema.Migrations(),
 		Extra:           []migrate.Input{{FS: jobs.MigrationsFS, VerifySQL: jobs.VerifySQL}},
 		River:           jobsmigrate.Apply,
-		SchemaVerifySQL: []string{jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyMailBothSQL},
+		SchemaVerifySQL: []string{jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyMailAppSQL},
 	}.Main()
 }

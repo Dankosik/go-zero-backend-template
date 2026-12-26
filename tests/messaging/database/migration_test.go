@@ -398,6 +398,49 @@ func TestPlatformSnapshots(t *testing.T) {
 	}
 }
 
+func TestLocalMailPrivilegesUpgrade(t *testing.T) {
+	c := pgtest.Start(t)
+	for _, owner := range []string{"booking", "invitations"} {
+		t.Run(owner, func(t *testing.T) {
+			c.Prepare(t, owner, "app,worker")
+			base := "../../../examples/" + owner
+			jobs := base + "/jobs"
+			if owner == "booking" {
+				base += "/schema"
+			}
+			const legacy = "00003_river.sql"
+			n, err := migrate.Run(t.Context(), migrate.Options{
+				Owner:  owner,
+				Roles:  []string{"app", "worker"},
+				Config: c.Config(owner + "_migrator"),
+				River:  jobsmigrate.Apply,
+				Base:   migrate.Input{FS: os.DirFS(base + "/migrations")},
+				Extra: []migrate.Input{{FS: fstest.MapFS{
+					legacy: &fstest.MapFile{Data: read(t, jobs+"/migrations/"+legacy)},
+				}}},
+			})
+			if n != 3 || err != nil {
+				t.Fatalf("previous release: applied=%d err=%v", n, err)
+			}
+			app := connect(t, c.DSN(owner+"_app"))
+			worker := connect(t, c.DSN(owner+"_worker"))
+			const insert = `INSERT INTO app.mail_deliveries
+				(delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
+				VALUES (gen_random_uuid(), current_user, 'transaction', gen_random_uuid(), 'receipt', 1, now())`
+			sql(t, app, insert)
+			assert(t, worker, "SELECT has_any_column_privilege('app.mail_deliveries', 'INSERT')")
+			run := func() *exec.Cmd { return c.Migration(t, jobs, owner) }
+			migration(t, run(), "applied=1")
+			deny(t, worker, insert)
+			assert(t, worker, "SELECT count(*)=1 AND bool_and(status='pending') FROM app.mail_deliveries")
+			migration(t, run(), "applied=0")
+			admin := connect(t, c.AdminDSN(owner))
+			sql(t, admin, "GRANT INSERT(send_by) ON app.mail_deliveries TO "+owner+"_worker")
+			migration(t, run(), "migration_postconditions")
+		})
+	}
+}
+
 func populated(t *testing.T) {
 	c := pgtest.Start(t)
 	c.Prepare(t, "orders", "app")

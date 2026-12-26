@@ -17,7 +17,7 @@ Isolate relational state per service and separate schema management strictly fro
 
 Copy each selected platform schema or grant as a complete, newly numbered service migration at assembly time. Commit that snapshot and embed it in the migrator. This keeps the plan and the checksum ledger on the same files, with no second version registry or dependency on a later platform release. Keep a single service sequence across all inputs. Install tables before their grants and enable the River migration hook before granting queue access.
 
-Select producer rights explicitly. A service can have both application and worker logins while only its worker creates jobs or mail. Pair the selected rights with the matching platform privilege checks and the service's own schema checks on every run. When a table already exists, retain its original migration, adopt checks directly and append only the necessary corrections. Never replay a creation script or regenerate a historical snapshot.
+Select producer rights explicitly. A local mail worker reads and updates deliveries created by the application. An event subscriber that creates deliveries also needs permission to insert them. Pair the selected rights with the matching platform privilege checks and the service's own schema checks on every run. When a table already exists, retain its original migration, adopt checks directly and append only the necessary corrections. Never replay a creation script or regenerate a historical snapshot.
 
 ## Rejected alternatives and trade-offs
 
