@@ -11,8 +11,8 @@ import (
 	"example.com/backend/examples/booking/internal/api"
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/pgproblem"
 	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
@@ -153,25 +153,17 @@ func (s *server) CreateReservation(w http.ResponseWriter, r *http.Request, _ api
 }
 
 func problem(w http.ResponseWriter, r *http.Request, err error) {
-	kind, _ := postgres.Classify(r.Context(), err)
+	if pgproblem.Handle(r.Context(), w, err) {
+		return
+	}
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown):
-		web.OutcomeUnknown(w)
 	case errors.Is(err, identity.ErrInvalid):
 		web.Problem(w, http.StatusUnauthorized)
 	case errors.Is(err, svc.ErrRoomDenied):
 		web.Problem(w, http.StatusForbidden)
 	case errors.Is(err, svc.ErrOccupied):
 		web.Problem(w, http.StatusConflict)
-	case errors.Is(err, idempotency.ErrMismatch):
-		web.PayloadMismatch(w)
-	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
-		web.Problem(w, http.StatusGatewayTimeout)
-	case errors.Is(err, context.Canceled) || kind == postgres.Canceled:
-		if r.Context().Err() == nil {
-			web.Problem(w, http.StatusInternalServerError)
-		}
 	default:
-		web.DependencyUnavailable(w)
+		web.Problem(w, http.StatusInternalServerError)
 	}
 }

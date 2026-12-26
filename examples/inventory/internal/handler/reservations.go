@@ -1,14 +1,13 @@
 package handler
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"uuid"
 
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/idempotency/pgproblem"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
@@ -182,9 +181,10 @@ func parseOperationKey(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool)
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	if pgproblem.Handle(r.Context(), w, err) {
+		return
+	}
 	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		web.OutcomeUnknown(w)
 	case errors.Is(err, stock.ErrInvalidInput):
 		web.Problem(w, http.StatusBadRequest)
 	case errors.Is(err, stock.ErrForbidden):
@@ -193,16 +193,10 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		web.Problem(w, http.StatusNotFound)
 	case errors.Is(err, stock.ErrUnavailable), errors.Is(err, stock.ErrAlreadyConfirmed), errors.Is(err, stock.ErrAlreadyReleased):
 		web.Problem(w, http.StatusConflict)
-	case errors.Is(err, idempotency.ErrMismatch):
-		web.PayloadMismatch(w)
-	case errors.Is(err, stock.ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, stock.ErrDependencyTimeout):
 		web.Problem(w, http.StatusGatewayTimeout)
-	case errors.Is(err, stock.ErrDependencyUnavailable), errors.Is(err, postgres.ErrTarget), errors.Is(err, postgres.ErrCommitAborted):
+	case errors.Is(err, stock.ErrDependencyUnavailable):
 		web.DependencyUnavailable(w)
-	case errors.Is(err, context.Canceled):
-		if r.Context().Err() == nil {
-			web.Problem(w, http.StatusInternalServerError)
-		}
 	default:
 		web.Problem(w, http.StatusInternalServerError)
 	}

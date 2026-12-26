@@ -42,6 +42,7 @@ var (
 	ErrConflict              = errors.New("payment_conflict")
 	ErrDependencyTimeout     = errors.New("payment_dependency_timeout")
 	ErrDependencyUnavailable = errors.New("payment_dependency_unavailable")
+	errQuery                 = errors.New("payment query failed")
 )
 
 type Actor struct {
@@ -357,6 +358,6 @@ func mapPaymentError(ctx context.Context, err error) postgres.Result {
 	case postgres.Target:
 		return postgres.Result{Outcome: outcome, Cause: cause, Err: postgres.ErrTarget}
 	default:
-		return postgres.Result{Outcome: "unavailable", Cause: cause, Err: ErrDependencyUnavailable}
+		return postgres.Result{Outcome: "failed", Cause: cause, Err: errQuery}
 	}
 }

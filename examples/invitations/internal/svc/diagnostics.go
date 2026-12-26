@@ -72,7 +72,7 @@ func OperationOutcome(err error) string {
 		return string(outcome)
 	}
 	switch {
-	case errors.Is(err, ErrInProgress):
+	case errors.Is(err, idempotency.ErrInProgress):
 		return string(idempotency.OutcomeInProgress)
 	case errors.Is(err, ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
 		return "timeout"

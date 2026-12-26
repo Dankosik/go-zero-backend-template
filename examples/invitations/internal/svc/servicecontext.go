@@ -20,7 +20,6 @@ const (
 var (
 	ErrForbidden             = errors.New("access denied")
 	ErrNotFound              = errors.New("invitation not found")
-	ErrInProgress            = errors.New("matching creation in progress")
 	ErrInvalidReply          = errors.New("invalid dependency reply")
 	ErrDependencyUnavailable = errors.New("dependency unavailable")
 	ErrDependencyTimeout     = errors.New("dependency timed out")

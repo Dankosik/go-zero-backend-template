@@ -411,9 +411,40 @@ func TestInvitationsDelegation(t *testing.T) {
 	t.Run("S02_ServiceOnlyAndRefusals", s.testS02ServiceOnlyAndRefusals)
 	t.Run("S03b_WrongAudiencePeerMismatchAndForgedClaims", s.testS03bWrongAudiencePeerMismatchAndForgedClaims)
 	t.Run("S03a_AllowedDelegatedCreateAndReadLocation", s.testS03aAllowedDelegatedCreateAndReadLocation)
+	t.Run("DirectAndDelegatedWrite", s.testDirectAndDelegatedWrite)
 	t.Run("S03d_LostCommitReplyAndReplicaReplayAfterRevocation", s.testS03dLostCommitReplyAndReplicaReplayAfterRevocation)
 	t.Run("S03f_OverloadConfirmedUncommitted", s.testS03fOverloadConfirmedUncommitted)
 	t.Run("S03g_DrainRefusesWriteAndReplicaAcceptsSameKey", s.testS03gDrainRefusesWriteAndReplicaAcceptsSameKey)
+}
+
+func (s *delegationSuite) testDirectAndDelegatedWrite(t *testing.T) {
+	before := s.site.countNow(t)
+	direct := s.site.mount(t, s.site.App, s.site.team)
+	defer direct.Close()
+	token := s.site.issuer.SignAccess(t, map[string]any{
+		"sub": "admin", "client_id": "team-web", "aud": "team-api", "scope": "invitations.get invitations.create",
+	})
+	opKey := `"` + uuid.New().String() + `"`
+	request := func() *http.Request {
+		r := post(t, direct.Server, payload)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Idempotency-Key", opKey)
+		return r
+	}
+	s.site.exec(t, "ALTER TABLE app.invitations ADD CONSTRAINT private_failure CHECK (false) NOT VALID")
+	send(t, direct.Server, request(), http.StatusInternalServerError, "internal")
+	st, h, body := s.portalPost(t, s.portal1Addr, s.userToken, opKey, payload)
+	checkDelegationProblem(t, st, h, body, http.StatusInternalServerError, "internal", "private_failure", email, strings.Trim(opKey, `"`))
+	s.site.count(t, before)
+
+	s.site.exec(t, "ALTER TABLE app.invitations DROP CONSTRAINT private_failure")
+	id := create(t, direct.Server, request())
+	st, h, body = s.portalPost(t, s.portal1Addr, s.userToken, opKey, payload)
+	var replay api.Created
+	if st != http.StatusCreated || h.Get("Location") != collection+"/"+id || json.Unmarshal(body, &replay) != nil || replay.ID != id {
+		t.Fatalf("delegated replay HTTP %d %s, want direct result %s", st, body, id)
+	}
+	s.site.count(t, before+1)
 }
 
 func (s *delegationSuite) testS02ServiceOnlyAndRefusals(t *testing.T) {
