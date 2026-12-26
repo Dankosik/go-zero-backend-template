@@ -24,9 +24,8 @@ func Attach(extra *proc.Scope, pool *pgxpool.Pool) (func(context.Context, pgx.Tx
 		return nil, err
 	}
 	if err := extra.Require(func(ctx context.Context) error {
-		start := time.Now()
-		err := postgres.CheckTargetQuery(ctx, pool, "SELECT "+enqueue.InsertAccess)
-		return (postgres.Observer{Pool: pool, Message: "invitations postgres"}).Observe(ctx, "delivery", start, err)
+		observer := postgres.Observer{Pool: pool, Message: "invitations postgres"}
+		return observer.CheckPredicate(ctx, "delivery", "SELECT "+enqueue.InsertAccess)
 	}); err != nil {
 		return nil, err
 	}

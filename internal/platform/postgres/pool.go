@@ -219,9 +219,9 @@ func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool
 	return pgxpool.NewWithConfig(ctx, poolCfg)
 }
 
-func CheckTargetQuery(ctx context.Context, pool *pgxpool.Pool, query string) error {
+func CheckPredicate(ctx context.Context, pool *pgxpool.Pool, query string, args ...any) error {
 	var ok bool
-	if err := pool.QueryRow(ctx, query).Scan(&ok); err != nil {
+	if err := pool.QueryRow(ctx, query, args...).Scan(&ok); err != nil {
 		return err
 	}
 	if !ok {

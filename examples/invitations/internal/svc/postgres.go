@@ -50,8 +50,7 @@ func (inv Invitations) CheckStartup(ctx context.Context) error {
 }
 
 func (inv Invitations) CheckSchema(ctx context.Context) error {
-	start := time.Now()
-	err := postgres.CheckTargetQuery(ctx, inv.DB, `SELECT count(*) = 22 FROM pg_catalog.pg_attribute
+	return inv.observer().CheckPredicate(ctx, "schema", `SELECT count(*) = 22 FROM pg_catalog.pg_attribute
 		WHERE attnotnull AND NOT attisdropped AND CASE attrelid
 		WHEN 'app.invitations'::regclass THEN
 			(attname IN ('id', 'team_id', 'created_by') AND atttypid = 'uuid'::regtype)
@@ -69,7 +68,6 @@ func (inv Invitations) CheckSchema(ctx context.Context) error {
 			(attname IN ('team_id', 'account_id') AND atttypid = 'uuid'::regtype)
 			OR (attname IN ('active', 'can_invite', 'can_read_invitations') AND atttypid = 'boolean'::regtype)
 		END`)
-	return inv.observer().Observe(ctx, "schema", start, err)
 }
 
 func (inv Invitations) Ready(ctx context.Context) bool {
@@ -91,7 +89,7 @@ func (inv Invitations) checkAccess(ctx context.Context) error {
 
 func (inv Invitations) CheckStoreAccess(ctx context.Context) error {
 	start := time.Now()
-	err := postgres.CheckTargetQuery(ctx, inv.DB, `SELECT NOT pg_is_in_recovery()
+	err := postgres.CheckPredicate(ctx, inv.DB, `SELECT NOT pg_is_in_recovery()
 		AND NOT current_setting('transaction_read_only')::boolean
 		AND has_column_privilege('app.invitations', 'id', 'INSERT')
 		AND has_column_privilege('app.invitations', 'team_id', 'INSERT')

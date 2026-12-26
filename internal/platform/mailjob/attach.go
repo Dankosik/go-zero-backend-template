@@ -22,9 +22,8 @@ func Attach[T any](extra *proc.Scope, pool *pgxpool.Pool, spec func(T, time.Time
 		return nil, err
 	}
 	if err := extra.Require(func(ctx context.Context) error {
-		start := time.Now()
-		err := postgres.CheckTargetQuery(ctx, pool, "SELECT "+mailenqueue.AccessSQL)
-		return (postgres.Observer{Pool: pool, Message: "mail producer"}).Observe(ctx, "delivery", start, err)
+		observer := postgres.Observer{Pool: pool, Message: "mail producer"}
+		return observer.CheckPredicate(ctx, "delivery", "SELECT "+mailenqueue.AccessSQL)
 	}); err != nil {
 		return nil, err
 	}
