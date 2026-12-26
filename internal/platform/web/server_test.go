@@ -957,8 +957,15 @@ func TestAllowAndMethodNotAllowedContracts(t *testing.T) {
 		mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, r.PathValue("id"))
 		})
-		mux.HandleFunc("PATCH /items/{id}", func(w http.ResponseWriter, _ *http.Request) {
+		mux.HandleFunc("PATCH /items/{id}", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Allow", "GET")
+			if r.PathValue("id") == "custom" {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_, _ = io.WriteString(w, `{"reason":"locked"}`)
+				return
+			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			_, _ = io.WriteString(w, "handler rejection")
@@ -969,6 +976,11 @@ func TestAllowAndMethodNotAllowedContracts(t *testing.T) {
 	serve.ServeHTTP(rejected, httptest.NewRequest(http.MethodDelete, "/items/42", http.NoBody))
 	checkProblem(t, rejected, 405, "method_not_allowed")
 	checkAllow(t, rejected.Header(), "GET", "HEAD", "PATCH")
+	custom := httptest.NewRecorder()
+	serve.ServeHTTP(custom, httptest.NewRequest(http.MethodPatch, "/items/custom", http.NoBody))
+	if custom.Code != http.StatusMethodNotAllowed || custom.Body.String() != `{"reason":"locked"}` {
+		t.Fatalf("custom rejection replaced: %d %q", custom.Code, custom.Body)
+	}
 	checkProblem(t, get(serve, "/items/42/extra"), 404, "not_found")
 	if w := get(serve, "/items/42"); w.Code != 200 || w.Body.String() != "42" {
 		t.Errorf("GET returned %d %q", w.Code, w.Body)
@@ -1475,10 +1487,11 @@ func TestResponseControllerFlush(t *testing.T) {
 		if !w.Flushed || w.Code != http.StatusOK {
 			t.Fatalf("Flushed=%v Code=%d, want true and 200", w.Flushed, w.Code)
 		}
-		if got := w.Header().Get("Traceparent"); got == "" {
+		headers := w.Result().Header
+		if got := headers.Get("Traceparent"); got == "" {
 			t.Fatal("Flush() before WriteHeader dropped Traceparent")
 		}
-		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+		if got := headers.Get("Cache-Control"); got != "no-store" {
 			t.Fatalf("Cache-Control = %q, want no-store", got)
 		}
 		checkCompletion(t, logs.Bytes(), http.MethodGet, "/implicit", http.StatusOK, "", false)

@@ -242,7 +242,8 @@ func loadServerCert(files TLS) (*tls.Certificate, error) {
 	}
 	leaf, now := cert.Leaf, time.Now()
 	if leaf == nil || now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) ||
-		len(leaf.ExtKeyUsage) > 0 && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
+		(len(leaf.ExtKeyUsage) > 0 || len(leaf.UnknownExtKeyUsage) > 0) &&
+			!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
 		return nil, ErrTrust
 	}
 	return &cert, nil

@@ -123,6 +123,7 @@ func TestProtectedStartup(t *testing.T) {
 	}{
 		{},
 		{ready: unreadyCheck},
+		{ready: func(context.Context) bool { return true }},
 		{mw: unreadyMW},
 		{mw: unreadyMW, ready: unreadyCheck},
 	} {

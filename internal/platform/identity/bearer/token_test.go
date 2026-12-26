@@ -109,6 +109,30 @@ func TestAccessSupportsMultiAlgorithmAndThumbprintHeaders(t *testing.T) {
 	}
 }
 
+func TestSigningKeyAlgorithmMetadata(t *testing.T) {
+	t.Parallel()
+	iss := bearertest.NewIssuer(t)
+	profile := identity.Profile{ClientID: "web", Audience: "api"}
+	rsaKey := bearertest.NewRSAKey(t, "rsa")
+	for _, k := range []bearertest.Key{rsaKey, bearertest.NewECDSAKey(t, "ec"), bearertest.NewEdDSAKey(t, "ed")} {
+		pub := k.Public
+		pub.Algorithm = ""
+		iss.PublishKeys(pub)
+		token := k.Sign(t, "at+jwt", iss.Claims("at+jwt"))
+		if _, err := iss.Trust(t).Access(t.Context(), token, profile); err != nil {
+			t.Errorf("key %q without algorithm rejected: %v", pub.KeyID, err)
+		}
+	}
+	pub := rsaKey.Public
+	pub.Algorithm = "RS512"
+	iss.PublishKeys(pub)
+	trust := iss.Trust(t, func(c *identity.Config) { c.AllowedAlgs = []string{"RS256", "RS512"} })
+	token := rsaKey.Sign(t, "at+jwt", iss.Claims("at+jwt"))
+	if _, err := trust.Access(t.Context(), token, profile); !errors.Is(err, identity.ErrInvalid) {
+		t.Errorf("conflicting key and token algorithms: %v", err)
+	}
+}
+
 func TestAccessClockSkewLeeway(t *testing.T) {
 	t.Parallel()
 	iss := bearertest.NewIssuer(t)

@@ -118,10 +118,8 @@ func shutdownBudget(c local.Server) time.Duration {
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	header := min(timeout, headerLimit)
 	budget := max(2*header, timeout+writeReserve) + shutdownPoll
-	if wait := time.Duration(c.ShutdownWaitMillis) * time.Millisecond; wait > 0 {
-		return min(budget, max(writeReserve, wait-wrapUp-CleanupTimeout))
-	}
-	return budget
+	wait := time.Duration(c.ShutdownWaitMillis) * time.Millisecond
+	return min(budget, max(writeReserve, wait-wrapUp-CleanupTimeout))
 }
 
 func shutdownServer(parent context.Context, server *http.Server, budget time.Duration) error {
