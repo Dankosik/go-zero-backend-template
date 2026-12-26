@@ -51,6 +51,7 @@ type Operation struct {
 
 // Read runs query without a transaction and releases the connection before
 // reporting the phase. Finish scanning all rows before returning from query.
+// On failure it returns the zero value and the observer's mapped error.
 func (db Operation) Read[T any](ctx context.Context, phase string, query func(*pgx.Conn) (T, error)) (T, error) {
 	var zero T
 	conn, err := db.Acquire(ctx, db.AcquireTimeout, db.SlowAcquireThreshold)
@@ -58,12 +59,12 @@ func (db Operation) Read[T any](ctx context.Context, phase string, query func(*p
 		return zero, err
 	}
 	start := time.Now()
-	if err := ctx.Err(); err != nil {
-		conn.Release()
-		return zero, db.Observe(ctx, "before_"+phase, start, err)
-	}
 	value, err := func() (T, error) {
 		defer conn.Release()
+		if err := ctx.Err(); err != nil {
+			phase = "before_" + phase
+			return zero, err
+		}
 		return query(conn.Conn())
 	}()
 	if err := db.Observe(ctx, phase, start, err); err != nil {
@@ -73,8 +74,11 @@ func (db Operation) Read[T any](ctx context.Context, phase string, query func(*p
 }
 
 // Write checks out one connection for the entire operation. An optional
-// lookup can replay a result without opening a transaction. On a miss, save
-// must recheck mutable preconditions in its READ COMMITTED transaction.
+// lookup can replay a result without opening a transaction. A hit returns
+// immediately. A lookup error stops the operation and is reported as "replay"
+// if found is true or "lookup" otherwise. Only a miss without error or a nil
+// lookup proceeds to save, which must recheck mutable preconditions in its
+// READ COMMITTED transaction.
 // When save succeeds, Write commits if shouldCommit is true. Otherwise it attempts
 // a bounded rollback before returning the value. A save error prevents a
 // commit regardless of shouldCommit. Write returns the zero value on error.
