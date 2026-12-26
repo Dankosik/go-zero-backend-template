@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"example.com/backend/internal/platform/regfile"
 )
+
+const maxConfigBytes = 1 << 20
 
 func Load(file string, config any) error {
 	rv := reflect.ValueOf(config)
@@ -20,10 +23,10 @@ func Load(file string, config any) error {
 	if ext := strings.ToLower(filepath.Ext(file)); ext != ".yaml" && ext != ".yml" {
 		return errors.New("expected a .yaml or .yml configuration")
 	}
-	if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
+	data, err := regfile.Read(file, maxConfigBytes)
+	if errors.Is(err, regfile.ErrNotRegular) {
 		return errors.New("expected a regular configuration file")
 	}
-	data, err := os.ReadFile(file) //nolint:gosec // G304: operator-configured YAML file path
 	if err != nil {
 		return err
 	}

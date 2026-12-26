@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -21,6 +20,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
 
+	"example.com/backend/internal/platform/regfile"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
@@ -231,12 +231,16 @@ func finishServer(
 }
 
 func loadServerCert(files TLS) (*tls.Certificate, error) {
-	for _, file := range []string{files.CertFile, files.KeyFile} {
-		if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
-			return nil, ErrTrust
-		}
+	const maxTLSFileBytes = 4 << 20
+	certPEM, err := regfile.Read(files.CertFile, maxTLSFileBytes)
+	if err != nil {
+		return nil, ErrTrust
 	}
-	cert, err := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
+	keyPEM, err := regfile.Read(files.KeyFile, maxTLSFileBytes)
+	if err != nil {
+		return nil, ErrTrust
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, ErrTrust
 	}

@@ -3,9 +3,7 @@ package app
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -34,11 +32,9 @@ type Config struct {
 var ErrConfig = errors.New("configuration_invalid")
 
 func LoadConfig(args []string) (Config, error) {
-	flags := flag.NewFlagSet("booking", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := flags.String("f", "", "service configuration")
+	file, err := local.ParseConfigFlag("booking", "", args)
 	var c Config
-	if flags.Parse(args) != nil || flags.NArg() != 0 || local.Load(*file, &c) != nil {
+	if err != nil || local.Load(file, &c) != nil {
 		return Config{}, ErrConfig
 	}
 	return c, nil

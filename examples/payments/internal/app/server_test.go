@@ -185,6 +185,9 @@ func TestConfigRejectsTimeoutBelowWriteReserve(t *testing.T) {
 }
 
 func TestLoadConfigLoadsCheckedInYAML(t *testing.T) {
+	if _, err := app.LoadConfig([]string{"-f", "ignored.yaml", "-f", "../../cmd/api/api.yaml"}); !errors.Is(err, app.ErrConfig) {
+		t.Fatalf("duplicate file flag returned %v", err)
+	}
 	c, err := app.LoadConfig([]string{"-f", "../../cmd/api/api.yaml"})
 	if err != nil {
 		t.Fatalf("LoadConfig(api.yaml) failed: %v", err)

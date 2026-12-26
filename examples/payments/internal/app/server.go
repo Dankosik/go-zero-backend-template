@@ -3,9 +3,7 @@ package app
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -56,11 +54,9 @@ func Failure(err error) string {
 }
 
 func LoadConfig(args []string) (Config, error) {
-	flags := flag.NewFlagSet("payments-api", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := flags.String("f", "", "payments api configuration")
+	file, err := local.ParseConfigFlag("payments-api", "", args)
 	var c Config
-	if flags.Parse(args) != nil || flags.NArg() != 0 || local.Load(*file, &c) != nil {
+	if err != nil || local.Load(file, &c) != nil {
 		return Config{}, ErrConfig
 	}
 	return c, nil

@@ -5,9 +5,7 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -36,14 +34,12 @@ func (c config) Validate() error {
 
 func main() {
 	slog.SetDefault(local.NewLogger(os.Stdout))
-	flags := flag.NewFlagSet("orders", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := flags.String("f", "examples/messaging/orders/etc/orders.yaml", "service configuration")
-	if err := flags.Parse(os.Args[1:]); err != nil || flags.NArg() != 0 {
+	file, err := local.ParseConfigFlag("orders", "examples/messaging/orders/etc/orders.yaml", os.Args[1:])
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "orders startup or shutdown failed")
 		os.Exit(1)
 	}
-	if err := run(*file); err != nil {
+	if err := run(file); err != nil {
 		if errors.Is(err, web.ErrListen) {
 			fmt.Fprintln(os.Stderr, "orders listen_failed")
 		} else {

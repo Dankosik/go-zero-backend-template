@@ -3,9 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -22,14 +20,12 @@ import (
 
 func main() {
 	slog.SetDefault(local.NewLogger(os.Stdout))
-	flags := flag.NewFlagSet("rates", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := flags.String("f", "examples/rpc/rates/etc/rates.yaml", "service configuration")
-	if err := flags.Parse(os.Args[1:]); err != nil || flags.NArg() != 0 {
+	file, err := local.ParseConfigFlag("rates", "examples/rpc/rates/etc/rates.yaml", os.Args[1:])
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "rates failed to start or close, check configuration and local ports")
 		os.Exit(1)
 	}
-	if err := run(*file); err != nil {
+	if err := run(file); err != nil {
 		if errors.Is(err, peer.ErrListen) {
 			fmt.Fprintln(os.Stderr, "rates listen_failed")
 		} else {
