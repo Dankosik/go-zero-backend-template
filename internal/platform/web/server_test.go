@@ -488,6 +488,9 @@ func TestTransparentWritersPreserveUploadAndProblemCode(t *testing.T) {
 
 func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
 	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("/lookup/{id}", func(w http.ResponseWriter, _ *http.Request) {
+			web.Problem(w, http.StatusNotFound)
+		})
 		mux.HandleFunc("POST /example/{id}", func(w http.ResponseWriter, r *http.Request) {
 			switch r.PathValue("id") {
 			case "unknown":
@@ -514,6 +517,7 @@ func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
 	}{
 		{"GET", "/livez?secret", "GET", "/livez", 200, ""},
 		{"GET", "/secret?token=secret", "GET", "unmatched", 404, "not_found"},
+		{"GET", "/lookup/secret", "GET", "/lookup/{id}", 404, "not_found"},
 		{"GET", "/example/secret", "GET", "unmatched", 405, "method_not_allowed"},
 		{"POST", "/example/secret", "POST", "/example/{id}", 500, "internal"},
 		{"POST", "/example/broken", "POST", "/example/{id}", 500, "internal"},
