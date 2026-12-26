@@ -10,6 +10,7 @@ import (
 
 	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
@@ -105,77 +106,41 @@ func (inv Invitations) checkAccess(ctx context.Context) error {
 	return inv.db().Observe(ctx, "ready", start, err)
 }
 
-type createResult struct {
-	created api.Created
-	outcome idempotency.Outcome
-}
-
 func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (api.Created, idempotency.Outcome, error) {
 	if !actor.valid() {
 		return api.Created{}, "", ErrForbidden
 	}
 	scope := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(CreateInvitation), Key: key}
-	if correlation.OperationRef(parent) == "" {
-		parent = correlation.WithOperationRef(parent, scope.Ref())
-	}
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
-	db := inv.db()
-	lookup := func(ctx context.Context, conn *pgx.Conn) (createResult, bool, error) {
-		saved, found, err := inv.lookup(ctx, conn, actor, scope, email)
-		return createResult{created: saved, outcome: idempotency.OutcomeReplayed}, found, err
-	}
-	result, err := db.Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (createResult, bool, error) {
-		return inv.save(ctx, db.Observer, tx, actor, scope, email)
-	})
-	if err != nil {
-		recordInvitationOutcome(parent, err)
-		return api.Created{}, "", err
-	}
-	idempotency.RecordOutcome(parent, string(CreateInvitation), result.outcome)
-	return result.created, result.outcome, nil
-}
-
-func recordInvitationOutcome(ctx context.Context, err error) {
-	if outcome, ok := idempotencyOutcome(err); ok {
-		idempotency.RecordOutcome(ctx, string(CreateInvitation), outcome)
-	}
-}
-
-func (inv Invitations) save(ctx context.Context, db postgres.Observer, tx pgx.Tx, actor Actor, scope idempotency.Scope, email string) (createResult, bool, error) {
-	if err := RecheckCreateTx(ctx, tx, actor); err != nil {
-		return createResult{}, false, err
-	}
-	created := api.Created{ID: uuid.New().String()}
-	candidate, err := receipt(created, email)
-	if err != nil {
-		return createResult{}, false, err
-	}
-	saved, inserted, err := idempotency.SaveTx(ctx, tx, scope, candidate)
-	if err != nil {
-		return createResult{}, false, err
-	}
-	if !inserted {
-		replayStart := time.Now()
-		winner, err := replay(ctx, tx, actor, saved, email)
-		if err != nil {
-			return createResult{}, false, err
+	prepare := func(ctx context.Context, tx pgx.Tx) (command.Candidate[api.Created], error) {
+		if err := RecheckCreateTx(ctx, tx, actor); err != nil {
+			return command.Candidate[api.Created]{}, err
 		}
-		_ = db.Observe(ctx, "replay", replayStart, nil)
-		return createResult{created: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil
+		created := api.Created{ID: uuid.New().String()}
+		saved, err := receipt(created, email)
+		return command.Candidate[api.Created]{
+			Value: created, Receipt: saved,
+			Apply: func() error { return inv.insert(ctx, tx, actor, created.ID, email) },
+		}, err
 	}
+	return command.Run(op, inv.db(), scope, ErrForbidden, prepare,
+		func(ctx context.Context, db idempotency.RowQuerier, saved idempotency.Receipt) (api.Created, error) {
+			return replay(ctx, db, actor, saved, email)
+		})
+}
+
+func (inv Invitations) insert(ctx context.Context, tx pgx.Tx, actor Actor, id, email string) error {
 	tag, err := tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
-		VALUES ($1, $2, $3, $4)`, created.ID, actor.TenantID, actor.PrincipalID, email)
+		VALUES ($1, $2, $3, $4)`, id, actor.TenantID, actor.PrincipalID, email)
 	if err != nil {
-		return createResult{}, false, err
+		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return createResult{}, false, postgres.ErrTarget
+		return postgres.ErrTarget
 	}
 	if inv.AfterCreate != nil {
-		if err := inv.AfterCreate(ctx, tx, created.ID); err != nil {
-			return createResult{}, false, err
-		}
+		return inv.AfterCreate(ctx, tx, id)
 	}
-	return createResult{created: created, outcome: idempotency.OutcomeCreated}, true, nil
+	return nil
 }
