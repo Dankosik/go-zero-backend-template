@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/otelconfig"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/web"
 )
@@ -679,7 +680,7 @@ func TestOtelHTTPMetricsCardinalityAndErrorType(t *testing.T) {
 	discardLogs(t)
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(
-		sdkmetric.WithView(local.MetricViews()...),
+		sdkmetric.WithView(otelconfig.MetricViews()...),
 		sdkmetric.WithReader(reader),
 	)
 	t.Cleanup(func() { _ = mp.Shutdown(context.WithoutCancel(t.Context())) })

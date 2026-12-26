@@ -31,6 +31,7 @@ import (
 	"example.com/backend/internal/platform/peer/internal/rpcstatus"
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/otelconfig"
 )
 
 const (
@@ -154,7 +155,7 @@ func newServer(c local.Server, allowedPeers []string, register func(*grpc.Server
 			return nil, err
 		}
 	}
-	local.ConfigureTrace()
+	otelconfig.ConfigureTrace()
 
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	peers := slices.Clone(allowedPeers)

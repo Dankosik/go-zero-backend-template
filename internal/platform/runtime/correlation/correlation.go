@@ -49,9 +49,6 @@ func WithOperationRef(ctx context.Context, ref string) context.Context {
 
 func OperationRef(ctx context.Context) string {
 	ref, _ := ctx.Value(operationRefKey{}).(string)
-	if !ValidOperationRef(ref) {
-		return ""
-	}
 	return ref
 }
 

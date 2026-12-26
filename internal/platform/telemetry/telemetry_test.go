@@ -161,22 +161,27 @@ func TestConfigValidation(t *testing.T) {
 	if err := os.WriteFile(badFile, []byte("not pem"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for name, cfg := range map[string]telemetry.Config{
-		"missing endpoint":  {Enabled: true, CAFile: caFile, SampleRatio: 1},
-		"url endpoint":      {Enabled: true, Endpoint: srv.URL, CAFile: caFile, SampleRatio: 1},
-		"system ca":         {Enabled: true, Endpoint: endpoint, CAFile: "system", SampleRatio: 1},
-		"missing ca":        {Enabled: true, Endpoint: endpoint, CAFile: filepath.Join(t.TempDir(), "none.pem"), SampleRatio: 1},
-		"invalid pem":       {Enabled: true, Endpoint: endpoint, CAFile: badFile, SampleRatio: 1},
-		"zero sample":       {Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 0},
-		"negative sample":   {Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: -0.5},
-		"nan sample":        {Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: math.NaN()},
-		"inf sample":        {Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: math.Inf(1)},
-		"over sample":       {Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1.5},
-		"short interval":    {Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1, ExportIntervalMs: 50},
-		"too long interval": {Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1, ExportIntervalMs: 60001},
+	for _, tc := range []struct {
+		field string
+		cfg   telemetry.Config
+	}{
+		{"Endpoint", telemetry.Config{Enabled: true, CAFile: caFile, SampleRatio: 1}},
+		{"Endpoint", telemetry.Config{Enabled: true, Endpoint: srv.URL, CAFile: caFile, SampleRatio: 1}},
+		{"CAFile", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: "system", SampleRatio: 1}},
+		{"CAFile", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: filepath.Join(t.TempDir(), "none.pem"), SampleRatio: 1}},
+		{"CAFile", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: badFile, SampleRatio: 1}},
+		{"SampleRatio", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 0}},
+		{"SampleRatio", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: -0.5}},
+		{"SampleRatio", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: math.NaN()}},
+		{"SampleRatio", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: math.Inf(1)}},
+		{"SampleRatio", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1.5}},
+		{"ExportIntervalMs", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1, ExportIntervalMs: 50}},
+		{"ExportIntervalMs", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1, ExportIntervalMs: 60001}},
 	} {
-		if err := cfg.Validate(); !errors.Is(err, telemetry.ErrConfig) {
-			t.Errorf("%s: got %v, want ErrConfig", name, err)
+		err := tc.cfg.Validate()
+		if !errors.Is(err, telemetry.ErrConfig) || !strings.Contains(err.Error(), tc.field) ||
+			strings.Contains(err.Error(), endpoint) || strings.Contains(err.Error(), tc.cfg.CAFile) {
+			t.Errorf("expected safe ErrConfig identifying %s, got %v", tc.field, err)
 		}
 	}
 	if _, err := telemetry.Start(t.Context(), "Bad Service", telemetry.Config{}); !errors.Is(err, telemetry.ErrConfig) {

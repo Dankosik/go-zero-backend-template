@@ -41,8 +41,8 @@ import (
 
 	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpctls"
-	local "example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/otelconfig"
 	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
@@ -837,7 +837,7 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
 
 		mr := sdkmetric.NewManualReader()
-		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(mr), sdkmetric.WithView(local.MetricViews()...))
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(mr), sdkmetric.WithView(otelconfig.MetricViews()...))
 		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
 
 		conn, err := ConnectLocal("explicit",

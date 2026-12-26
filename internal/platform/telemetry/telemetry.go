@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"net/http"
@@ -21,7 +22,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 
 	"example.com/backend/internal/platform/endpoint"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/otelconfig"
 	"example.com/backend/internal/platform/tlsroots"
 )
 
@@ -48,23 +49,26 @@ func (c Config) Validate() error {
 	if !c.Enabled {
 		return nil
 	}
-	_, err := c.loadRoots()
+	_, err := c.validateAndLoadRoots()
 	return err
 }
 
-func (c Config) loadRoots() (*x509.CertPool, error) {
-	if _, _, err := endpoint.Target(c.Endpoint); err != nil || c.CAFile == "system" {
-		return nil, ErrConfig
+func (c Config) validateAndLoadRoots() (*x509.CertPool, error) {
+	if _, _, err := endpoint.Target(c.Endpoint); err != nil {
+		return nil, fmt.Errorf("%w: invalid Endpoint", ErrConfig)
+	}
+	if c.CAFile == "system" {
+		return nil, fmt.Errorf("%w: CAFile requires explicit trust roots", ErrConfig)
 	}
 	if math.IsNaN(c.SampleRatio) || c.SampleRatio <= 0 || c.SampleRatio > 1 {
-		return nil, ErrConfig
+		return nil, fmt.Errorf("%w: SampleRatio must be in (0, 1]", ErrConfig)
 	}
 	if c.ExportIntervalMs != 0 && (c.ExportIntervalMs < 100 || c.ExportIntervalMs > 60000) {
-		return nil, ErrConfig
+		return nil, fmt.Errorf("%w: ExportIntervalMs must be 0 or 100..60000", ErrConfig)
 	}
 	roots, err := tlsroots.LoadFile(c.CAFile)
 	if err != nil {
-		return nil, ErrConfig
+		return nil, fmt.Errorf("%w: cannot load CAFile", ErrConfig)
 	}
 	return roots, nil
 }
@@ -76,23 +80,35 @@ type Runtime struct {
 	traceExporter              sdktrace.SpanExporter
 	meterProvider              *sdkmetric.MeterProvider
 	unregisterRuntimeObservers func()
-	transport                  *http.Transport
+	client                     *http.Client
 }
 
 func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error) {
 	if !ValidServiceName(serviceName) {
-		return nil, ErrConfig
+		return nil, fmt.Errorf("%w: invalid service name", ErrConfig)
 	}
 	if !cfg.Enabled {
 		tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample()))
 		otel.SetTracerProvider(tp)
-		local.ConfigureTrace()
+		otelconfig.ConfigureTrace()
 		return &Runtime{tracerProvider: tp}, nil
 	}
-	roots, err := cfg.loadRoots()
+	roots, err := cfg.validateAndLoadRoots()
 	if err != nil {
 		return nil, err
 	}
+	rt := &Runtime{client: newCollectorClient(roots)}
+	if err := rt.startExport(ctx, serviceName, cfg); err != nil {
+		_ = rt.shutdown(context.WithoutCancel(ctx), exportTimeout)
+		return nil, err
+	}
+	otel.SetTracerProvider(rt.tracerProvider)
+	otelconfig.ConfigureTrace()
+	otel.SetMeterProvider(rt.meterProvider)
+	return rt, nil
+}
+
+func newCollectorClient(roots *x509.CertPool) *http.Client {
 	transport := &http.Transport{
 		Proxy: nil,
 		DialContext: (&net.Dialer{
@@ -108,13 +124,16 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 		MaxIdleConnsPerHost: 4,
 		IdleConnTimeout:     30 * time.Second,
 	}
-	client := &http.Client{
+	return &http.Client{
 		Transport: transport,
 		Timeout:   exportTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func (r *Runtime) startExport(ctx context.Context, serviceName string, cfg Config) error {
 	interval := defaultExportInterval
 	if cfg.ExportIntervalMs > 0 {
 		interval = time.Duration(cfg.ExportIntervalMs) * time.Millisecond
@@ -125,29 +144,16 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 	)
 	traceExp, err := otlptracehttp.New(ctx,
 		otlptracehttp.WithEndpoint(cfg.Endpoint),
-		otlptracehttp.WithHTTPClient(client),
+		otlptracehttp.WithHTTPClient(r.client),
 		otlptracehttp.WithRetry(otlptracehttp.RetryConfig{Enabled: false}),
 		otlptracehttp.WithMaxResponseSize(maxCollectorResponse),
 	)
 	if err != nil {
-		transport.CloseIdleConnections()
-		return nil, ErrConfig
+		return fmt.Errorf("%w: trace exporter initialization failed", ErrConfig)
 	}
-	metricExp, err := otlpmetrichttp.New(ctx,
-		otlpmetrichttp.WithEndpoint(cfg.Endpoint),
-		otlpmetrichttp.WithHTTPClient(client),
-		otlpmetrichttp.WithRetry(otlpmetrichttp.RetryConfig{Enabled: false}),
-		otlpmetrichttp.WithMaxResponseSize(maxCollectorResponse),
-	)
-	if err != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exportTimeout)
-		defer cancel()
-		_ = traceExp.Shutdown(shutdownCtx)
-		transport.CloseIdleConnections()
-		return nil, ErrConfig
-	}
+	r.traceExporter = traceExp
 	batchTimeout := min(interval, 2*time.Second)
-	tp := sdktrace.NewTracerProvider(
+	r.tracerProvider = sdktrace.NewTracerProvider(
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(cfg.SampleRatio))),
 		sdktrace.WithBatcher(traceExp,
@@ -157,49 +163,45 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 			sdktrace.WithExportTimeout(exportTimeout),
 		),
 	)
-	mp := sdkmetric.NewMeterProvider(
+
+	metricExp, err := otlpmetrichttp.New(ctx,
+		otlpmetrichttp.WithEndpoint(cfg.Endpoint),
+		otlpmetrichttp.WithHTTPClient(r.client),
+		otlpmetrichttp.WithRetry(otlpmetrichttp.RetryConfig{Enabled: false}),
+		otlpmetrichttp.WithMaxResponseSize(maxCollectorResponse),
+	)
+	if err != nil {
+		return fmt.Errorf("%w: metric exporter initialization failed", ErrConfig)
+	}
+	r.meterProvider = sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
-		sdkmetric.WithView(local.MetricViews()...),
+		sdkmetric.WithView(otelconfig.MetricViews()...),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp,
 			sdkmetric.WithInterval(interval),
 			sdkmetric.WithTimeout(exportTimeout),
 			sdkmetric.WithProducer(NewSchedulerLatencyProducer()),
 		)),
 	)
-	unregisterRuntimeObservers, err := ObserveRuntime(mp)
+	r.unregisterRuntimeObservers, err = ObserveRuntime(r.meterProvider)
 	if err != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exportTimeout)
-		defer cancel()
-		_ = mp.Shutdown(shutdownCtx)
-		_ = tp.Shutdown(shutdownCtx)
-		transport.CloseIdleConnections()
-		return nil, ErrConfig
+		return fmt.Errorf("%w: runtime metric registration failed", ErrConfig)
 	}
-	otel.SetTracerProvider(tp)
-	local.ConfigureTrace()
-	otel.SetMeterProvider(mp)
-	return &Runtime{
-		tracerProvider:             tp,
-		traceExporter:              traceExp,
-		meterProvider:              mp,
-		unregisterRuntimeObservers: unregisterRuntimeObservers,
-		transport:                  transport,
-	}, nil
+	return nil
 }
 
 func (r *Runtime) Shutdown(timeout time.Duration) error {
 	if r == nil {
 		return nil
 	}
-	r.shutdownOnce.Do(func() { r.shutdownErr = r.shutdown(timeout) })
+	r.shutdownOnce.Do(func() { r.shutdownErr = r.shutdown(context.Background(), timeout) })
 	return r.shutdownErr
 }
 
-func (r *Runtime) shutdown(timeout time.Duration) error {
+func (r *Runtime) shutdown(parent context.Context, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = defaultShutdownWait
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	var wg sync.WaitGroup
 	var metricErr error
@@ -220,8 +222,8 @@ func (r *Runtime) shutdown(timeout time.Duration) error {
 		r.unregisterRuntimeObservers()
 	}
 	err = errors.Join(metricErr, err)
-	if r.transport != nil {
-		r.transport.CloseIdleConnections()
+	if r.client != nil {
+		r.client.CloseIdleConnections()
 	}
 	return err
 }
