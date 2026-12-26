@@ -76,22 +76,22 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	defer span.End()
 	tx, err := w.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return preCommitError(ctx, err, errFailure)
+		return preCommitError(ctx, err)
 	}
 	defer func() { _ = postgres.Rollback(ctx, tx) }()
 	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'`); err != nil {
-		return preCommitError(ctx, err, errFailure)
+		return preCommitError(ctx, err)
 	}
 	if err := expire(ctx, tx, job.Args); err != nil {
 		return err
 	}
 	done, err := river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
 	if err != nil || done.State != rivertype.JobStateCompleted {
-		return preCommitError(ctx, err, errFailure)
+		return preCommitError(ctx, err)
 	}
 	if err := postgres.Commit(ctx, tx); err != nil {
 		if errors.Is(err, postgres.ErrCommitAborted) {
-			return preCommitError(ctx, err, errFailure)
+			return preCommitError(ctx, err)
 		}
 		confirm, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
 		defer cancel()
@@ -107,11 +107,11 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	return nil
 }
 
-func preCommitError(ctx context.Context, err, fallback error) error {
+func preCommitError(ctx context.Context, err error) error {
 	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
 		return context.Canceled
 	}
-	return fallback
+	return errFailure
 }
 
 func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error {
@@ -125,7 +125,7 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 		WHERE tenant_id=$1 AND draft_id=$2 AND revision=$3 AND status='draft' AND expires_at <= now()`,
 		check.TenantID, check.DraftID, check.Revision)
 	if err != nil {
-		return preCommitError(ctx, err, errFailure)
+		return preCommitError(ctx, err)
 	}
 	if tag.RowsAffected() == 1 {
 		return nil
@@ -136,8 +136,14 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 	err = tx.QueryRow(ctx, `SELECT status, revision, expires_at FROM app.order_draft
 		WHERE tenant_id=$1 AND draft_id=$2 FOR UPDATE`, check.TenantID, check.DraftID).
 		Scan(&status, &revision, &deadline)
-	if err != nil || revision < check.Revision {
-		return preCommitError(ctx, err, errReconcile)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errReconcile
+	}
+	if err != nil {
+		return preCommitError(ctx, err)
+	}
+	if revision < check.Revision {
+		return errReconcile
 	}
 	switch status {
 	case "cancelled", "expired":
@@ -158,7 +164,7 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 				AND state IN ('scheduled','available','running','retryable')
 		)`, check.Kind(), check).Scan(&covered)
 		if err != nil {
-			return preCommitError(ctx, err, errReconcile)
+			return preCommitError(ctx, err)
 		}
 		if covered {
 			return nil

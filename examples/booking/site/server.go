@@ -35,6 +35,9 @@ func customers(pool *pgxpool.Pool) browser.Accounts {
 }
 
 func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
 	auth, err := browser.New(cfg, trust, pool, customers(pool))
 	if err != nil {
 		return nil, err

@@ -262,6 +262,12 @@ func TestConstructorsRequireLiveBoundedContext(t *testing.T) {
 	badConnectTimeout := cfg
 	badConnectTimeout.ConnectTimeoutMillis = -1
 	requireRefusal(t, canceled, cfg.Database, badConnectTimeout, context.Canceled)
+	badLockTimeout := cfg
+	badLockTimeout.LockTimeoutMillis = -1
+	requireRefusal(t, canceled, cfg.Database, badLockTimeout, context.Canceled)
+	badMigrationPool := cfg
+	badMigrationPool.MaxConns = 2
+	requireMigrationRefusal(t, canceled, cfg.Database, badMigrationPool, context.Canceled)
 	expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
 	defer cancel()
 	requireRefusal(t, expired, cfg.Database, cfg, context.DeadlineExceeded)

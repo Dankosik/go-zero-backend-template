@@ -174,6 +174,9 @@ func write[T any](op, work context.Context, conn writeConn,
 }
 
 func Transact(ctx context.Context, pool *pgxpool.Pool, work func(pgx.Tx) error) error {
+	if pool == nil {
+		return ErrTarget
+	}
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err

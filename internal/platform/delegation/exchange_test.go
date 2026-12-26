@@ -279,6 +279,34 @@ func TestExchangerFailsClosedWhenTokenEndpointMissing(t *testing.T) {
 	}
 }
 
+func TestExchangeRejectsOversizeHeadersWithoutWaitingForBody(t *testing.T) {
+	p := newExchangeProvider(t)
+	trust := p.trust(t)
+	ex, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
+		ClientID: "portal-api", ClientSecret: "secret", Timeout: 2 * time.Second, MaxBytes: 4096,
+		Targets: map[string]delegation.Target{"invitations": {Audience: "invitations-rpc"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	p.SetTokenHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1048576")
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+	subject := p.authenticatedContext(t, trust, p.signSubject(t, "invitations.get", 60))
+	ctx, cancel := context.WithTimeout(subject, time.Second)
+	defer cancel()
+	if _, err := ex.Exchange(ctx, "invitations", "invitations.get"); !errors.Is(err, delegation.ErrInvalidReply) || ctx.Err() != nil {
+		t.Fatalf("oversized reply = %v, caller = %v", err, ctx.Err())
+	}
+}
+
 func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	p := newExchangeProvider(t)
 	trust := p.trust(t)

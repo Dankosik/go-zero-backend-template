@@ -56,7 +56,13 @@ func Failure(err error) string {
 func LoadConfig(args []string) (Config, error) {
 	file, err := local.ParseConfigFlag("payments-api", "", args)
 	var c Config
-	if err != nil || local.Load(file, &c) != nil {
+	if err != nil {
+		return Config{}, ErrConfig
+	}
+	if err := local.Load(file, &c); err != nil {
+		if errors.Is(err, telemetry.ErrConfig) {
+			return Config{}, fmt.Errorf("%w: %w", ErrConfig, telemetry.ErrConfig)
+		}
 		return Config{}, ErrConfig
 	}
 	return c, nil

@@ -40,6 +40,10 @@ func Handle[T any](decode func(event.Message) (event.Identity, T, error), effect
 }
 
 func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effect func(context.Context, pgx.Tx) error) error {
+	if claim := pendingRedrive(ctx, tx, d.LogicalConsumer, id); claim != nil {
+		claim.tx = nil
+		return effect(ctx, tx)
+	}
 	inserted, err := recordReceiptTx(ctx, tx, d, id)
 	if err != nil {
 		return err
@@ -90,6 +94,9 @@ type RowQuerier interface {
 }
 
 func Match(ctx context.Context, db RowQuerier, logicalConsumer string, id event.Identity) (bool, error) {
+	if pendingRedrive(ctx, db, logicalConsumer, id) != nil {
+		return false, nil
+	}
 	var saved event.Identity
 	err := db.QueryRow(ctx, `SELECT event_id::text, subject, ce_source, ce_type, ce_subject,
         ce_time_raw, ce_dataschema, ce_entityrevision, ce_causationid, payload_sha256

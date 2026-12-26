@@ -191,6 +191,9 @@ func acquireError(ctx, wait context.Context) error {
 }
 
 func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool.Pool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	timeouts, err := resolveTimeouts(cfg, defaultLockTimeoutMillis, defaultStatementTimeoutMs)
 	if err != nil {
 		return nil, err
@@ -220,6 +223,9 @@ func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool
 }
 
 func CheckPredicate(ctx context.Context, pool *pgxpool.Pool, query string, args ...any) error {
+	if pool == nil {
+		return ErrTarget
+	}
 	var ok bool
 	if err := pool.QueryRow(ctx, query, args...).Scan(&ok); err != nil {
 		return err
@@ -231,6 +237,9 @@ func CheckPredicate(ctx context.Context, pool *pgxpool.Pool, query string, args 
 }
 
 func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if cfg.MaxConns != 1 {
 		return nil, ErrConfig
 	}
@@ -264,9 +273,6 @@ func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.P
 }
 
 func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgxpool.Config, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	connectMs, ok := resolveMillis(cfg.ConnectTimeoutMillis, defaultConnectTimeoutMillis, maxConnectTimeoutMillis)
 	if !ok {
 		return nil, fmt.Errorf("ConnectTimeoutMillis (milliseconds): %w", ErrConfig)

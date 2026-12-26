@@ -192,6 +192,7 @@ func TestBrokerlessExpiryRecovery(t *testing.T) {
 		{"extension", func(t *testing.T) { l.obsolete(t, false) }},
 		{"cancellation", func(t *testing.T) { l.obsolete(t, true) }},
 		{"early_wakeup", l.early},
+		{"lookup_failures", l.lookupFailures},
 		{"missing_successor", l.uncovered},
 		{"completion_rejected", l.rejected},
 		{"lost_completion_reply", func(t *testing.T) { l.lostCompletion(t, false) }},
@@ -390,6 +391,30 @@ func (l *lab) early(t *testing.T) {
 	l.await(t, `SELECT count(*)=1 FROM app.river_job WHERE state='completed'`)
 	l.assert(t, `SELECT count(*)=1 FROM app.order_draft d JOIN app.river_job j ON d.expires_at=j.scheduled_at
 		WHERE d.status='draft' AND d.revision=4 AND j.state='scheduled' AND j.args->>'revision'='4'`)
+}
+
+func (l *lab) lookupFailures(t *testing.T) {
+	ctx := t.Context()
+	w := expiryworker.Worker{Pool: workerPool(t, l.c.Config("orders_worker"))}
+	job := &river.Job[expiry.DraftExpiryCheck]{JobRow: &rivertype.JobRow{}, Args: l.args}
+	if err := w.Work(ctx, job); err == nil || err.Error() != "expiry_reconciliation_required" {
+		t.Fatalf("missing draft = %v, want reconciliation", err)
+	}
+	l.save(t, time.Now().Add(time.Hour), true)
+	l.exec(t, "UPDATE app.order_draft SET revision=revision+1")
+	blockLookup := func(lock string) {
+		t.Helper()
+		tx, err := l.db.Begin(ctx)
+		check(t, err)
+		defer rollback(t, tx)
+		_, err = tx.Exec(ctx, lock)
+		check(t, err)
+		if err := w.Work(ctx, job); err == nil || err.Error() != "expiry_failed" {
+			t.Errorf("blocked lookup (%s) = %v, want expiry_failed", lock, err)
+		}
+	}
+	blockLookup("SELECT FROM app.order_draft FOR UPDATE")
+	blockLookup("LOCK app.river_job IN ACCESS EXCLUSIVE MODE")
 }
 
 func (l *lab) uncovered(t *testing.T) {
