@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import createClient from "openapi-fetch";
 import type { paths } from "./invitations.js";
-import { newIdempotencyParams } from "./idempotency.ts";
-import { nextAction } from "./recovery.ts";
+import { newIdempotencyParams, nextAction } from "./idempotency.ts";
 
 const client = createClient<paths>({
   baseUrl: process.argv[2],

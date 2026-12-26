@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { setTimeout as wait } from "node:timers/promises";
 import createClient from "openapi-fetch";
 import type { components, paths } from "./payments.js";
-import { newIdempotencyParams } from "./idempotency.ts";
-import { nextAction } from "./recovery.ts";
+import { newIdempotencyParams, nextAction } from "./idempotency.ts";
 
 const client = createClient<paths>({ baseUrl: process.argv[2], redirect: "error" });
 const operationBudgetMs = 10_000;
