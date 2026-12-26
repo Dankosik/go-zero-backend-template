@@ -78,14 +78,13 @@ func (h *Handler) authorize(ctx context.Context, action svc.Action) (svc.Actor, 
 		return svc.Actor{}, status.Error(codes.Internal, "internal")
 	}
 	caller := svc.Caller{
-		Kind:        svc.Delegated,
-		TeamID:      h.teamID,
-		CreateScope: d.Access.HasScope(string(svc.CreateInvitation)),
-		ReadScope:   d.Access.HasScope(string(svc.GetInvitation)),
-		Peer:        d.Peer,
-		PeerAction:  action,
+		Kind:       svc.Delegated,
+		TeamID:     h.teamID,
+		Access:     d.Access,
+		Peer:       d.Peer,
+		PeerAction: action,
 	}
-	actor, err := h.inv.AuthorizeCaller(ctx, d.Access, caller, action)
+	actor, err := h.inv.AuthorizeCaller(ctx, caller, action)
 	if err != nil {
 		return svc.Actor{}, rpcError(ctx, err)
 	}

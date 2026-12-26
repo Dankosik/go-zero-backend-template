@@ -92,18 +92,14 @@ func CheckMembership(ctx context.Context, db *pgxpool.Pool) error {
 	return nil
 }
 
-func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Membership, error) {
+func (inv Invitations) ReadMembership(parent context.Context, actor Actor) (Membership, error) {
 	ctx, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
-	obs := (Invitations{DB: db}).db()
-	m, err := obs.Read(ctx, "membership", func(conn *pgx.Conn) (Membership, error) {
+	m, err := inv.db().Read(ctx, "membership", func(conn *pgx.Conn) (Membership, error) {
 		return scanMembership(conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID))
 	})
 	if err != nil {
-		if errors.Is(err, ErrForbidden) {
-			return Membership{}, ErrForbidden
-		}
-		return Membership{}, sourceError(ctx, err)
+		return Membership{}, membershipReadError(ctx, err)
 	}
 	return m, nil
 }
@@ -111,10 +107,7 @@ func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Memb
 func RecheckCreateTx(ctx context.Context, tx pgx.Tx, actor Actor) error {
 	m, err := scanMembership(tx.QueryRow(ctx, lockMembershipSQL, actor.TenantID, actor.PrincipalID))
 	if err != nil {
-		if errors.Is(err, ErrForbidden) {
-			return ErrForbidden
-		}
-		return sourceError(ctx, err)
+		return membershipReadError(ctx, err)
 	}
 	if !m.Allows(CreateInvitation) {
 		return ErrForbidden
@@ -129,6 +122,13 @@ func scanMembership(row pgx.Row) (Membership, error) {
 		return Membership{}, ErrForbidden
 	}
 	return m, err
+}
+
+func membershipReadError(ctx context.Context, err error) error {
+	if errors.Is(err, ErrForbidden) {
+		return ErrForbidden
+	}
+	return sourceError(ctx, err)
 }
 
 func sourceError(ctx context.Context, err error) error {

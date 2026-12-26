@@ -10,13 +10,6 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 )
 
-type Action string
-
-const (
-	CreateInvitation Action = "invitations.create"
-	GetInvitation    Action = "invitations.get"
-)
-
 var (
 	ErrForbidden             = errors.New("access denied")
 	ErrNotFound              = errors.New("invitation not found")
