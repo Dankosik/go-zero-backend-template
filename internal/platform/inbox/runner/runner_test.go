@@ -305,22 +305,39 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		}
 	})
 
-	t.Run("already_done_exits_cleanly", func(t *testing.T) {
+	t.Run("checks_wiring_and_flags_then_context_before_loading", func(t *testing.T) {
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
-		var buf bytes.Buffer
-		wrapped := false
-		code := spec.execute(canceled, execEnv{
-			waitStopNotice: func() { wrapped = true },
-			defaultConfig:  cfgPath,
-			run: func(context.Context, Config) error {
-				t.Fatal("runFn must not run when context is already canceled")
-				return nil
-			},
-			stderr: &buf,
-		})
-		if code != 0 || wrapped || buf.String() != "" {
-			t.Fatalf("already done got code=%d wrapped=%v stderr=%q", code, wrapped, buf.String())
+		expired, expire := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer expire()
+		missingConfig := filepath.Join(t.TempDir(), "missing.yaml")
+		for _, tc := range []struct {
+			name     string
+			ctx      context.Context
+			spec     Subscriber
+			args     []string
+			wantLine string
+		}{
+			{"missing_wiring", canceled, Subscriber{}, nil, "subscriber failed inbox_config_invalid\n"},
+			{"invalid_flags", canceled, spec, []string{"-f"}, "orders subscriber failed inbox_config_invalid\n"},
+			{"canceled", canceled, spec, nil, "orders subscriber failed startup_canceled\n"},
+			{"expired", expired, spec, nil, "orders subscriber failed startup_timeout\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var buf bytes.Buffer
+				code := tc.spec.execute(tc.ctx, execEnv{
+					defaultConfig: missingConfig,
+					args:          tc.args,
+					run: func(context.Context, Config) error {
+						t.Fatal("runFn must not run when context is already done")
+						return nil
+					},
+					stderr: &buf,
+				})
+				if code != 1 || buf.String() != tc.wantLine {
+					t.Fatalf("got code=%d stderr=%q, want code=1 stderr=%q", code, buf.String(), tc.wantLine)
+				}
+			})
 		}
 	})
 }

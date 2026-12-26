@@ -31,11 +31,18 @@ func ValidSubscriptionName(name string) bool {
 // ValidConsumer reports whether consumer carries cached JetStream configuration
 // meeting the minimum pull limits checked by [jetstream.ValidPullLimits].
 func ValidConsumer(consumer js.Consumer) bool {
+	return checkedConsumerInfo(consumer) != nil
+}
+
+func checkedConsumerInfo(consumer js.Consumer) *js.ConsumerInfo {
 	if consumer == nil {
-		return false
+		return nil
 	}
 	info := consumer.CachedInfo()
-	return info != nil && jetstream.ValidPullLimits(info.Config)
+	if info == nil || !jetstream.ValidPullLimits(info.Config) {
+		return nil
+	}
+	return info
 }
 
 // Run consumes deliveries sequentially from consumer using native Consumer.Messages
@@ -43,12 +50,12 @@ func ValidConsumer(consumer js.Consumer) bool {
 // Cancellation stops new reads. Run waits for any delivery already being handled
 // to finish within [HandlerBudget], which includes time reserved for acknowledgement.
 func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, apply Apply) error {
-	if s == nil || s.pool == nil || !ValidConsumer(consumer) || apply == nil ||
-		!ValidSubscriptionName(logicalConsumer) || !ValidSubscriptionName(generation) {
+	if s == nil || s.pool == nil {
 		return ErrConfig
 	}
-	info := consumer.CachedInfo()
-	if info == nil || info.Config.MaxDeliver < 1 {
+	info := checkedConsumerInfo(consumer)
+	if info == nil || apply == nil ||
+		!ValidSubscriptionName(logicalConsumer) || !ValidSubscriptionName(generation) {
 		return ErrConfig
 	}
 	if ctx.Err() != nil {

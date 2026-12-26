@@ -208,18 +208,20 @@ func (s Subscriber) execute(ctx context.Context, env execEnv) int {
 	if s.validate() != nil {
 		return s.fail(env.stderr, ErrConfig)
 	}
-	if ctx.Err() != nil {
-		return 0
-	}
 	file, err := local.ParseConfigFlag(s.ServiceName, env.defaultConfig, env.args)
 	if err != nil {
 		return s.fail(env.stderr, ErrConfig)
+	}
+	if err := ctx.Err(); err != nil {
+		return s.fail(env.stderr, err)
 	}
 	var cfg Config
 	if local.Load(file, &cfg) != nil {
 		return s.fail(env.stderr, ErrConfig)
 	}
-	err = env.run(ctx, cfg)
+	if err = ctx.Err(); err == nil {
+		err = env.run(ctx, cfg)
+	}
 	if ctx.Err() != nil && env.waitStopNotice != nil {
 		env.waitStopNotice()
 	}

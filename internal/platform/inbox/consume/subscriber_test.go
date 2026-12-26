@@ -60,6 +60,41 @@ func TestSubscriberFailClosedOnNilAndCanceledStartup(t *testing.T) {
 	}
 }
 
+type cachedConsumer struct {
+	js.Consumer
+	info *js.ConsumerInfo
+	next *js.ConsumerInfo
+}
+
+func (c *cachedConsumer) CachedInfo() *js.ConsumerInfo {
+	info := c.info
+	c.info = c.next
+	return info
+}
+
+func TestSubscriberUsesValidatedConsumerInfo(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	valid := &js.ConsumerInfo{Config: js.ConsumerConfig{
+		MaxDeliver:         3,
+		MaxRequestMaxBytes: 1024,
+		MaxRequestExpires:  time.Second,
+	}}
+	unlimited := &js.ConsumerInfo{Config: valid.Config}
+	unlimited.Config.MaxDeliver = -1
+	apply := func(context.Context, pgx.Tx, Delivery) error { return nil }
+	subscriber := &Subscriber{pool: &pgxpool.Pool{}}
+
+	consumer := &cachedConsumer{info: valid, next: unlimited}
+	if err := subscriber.Run(ctx, consumer, "orders.created", "g1", apply); err != nil {
+		t.Fatalf("Run with a valid first snapshot = %v, want nil", err)
+	}
+	consumer = &cachedConsumer{info: unlimited, next: valid}
+	if err := subscriber.Run(ctx, consumer, "orders.created", "g1", apply); !errors.Is(err, ErrConfig) {
+		t.Fatalf("Run with an invalid first snapshot = %v, want ErrConfig", err)
+	}
+}
+
 func TestProcessAndTransactFailClosedOnNilDependencies(t *testing.T) {
 	noopApply := func(context.Context, pgx.Tx, Delivery) error { return nil }
 	noopWork := func(pgx.Tx) error { return nil }
