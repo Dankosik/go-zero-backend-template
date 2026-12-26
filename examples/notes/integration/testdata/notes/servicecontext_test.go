@@ -36,7 +36,7 @@ func TestCloseClients(t *testing.T) {
 	var closeErr error
 	startClose := sync.OnceFunc(func() {
 		go func() {
-			closeErr = s.Close()
+			closeErr = s.Close(t.Context())
 			close(closeDone)
 		}()
 	})

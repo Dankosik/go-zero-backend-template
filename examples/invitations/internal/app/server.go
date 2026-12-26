@@ -17,6 +17,7 @@ import (
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/pgapi"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
@@ -131,75 +132,22 @@ func Run(ctx context.Context, c Config, delivery *Delivery) error {
 	if delivery != nil && (delivery.Enqueue == nil || delivery.AccessSQL == "") {
 		return ErrConfig
 	}
-	startup, cancelStartup := context.WithTimeout(ctx, 3*time.Second)
-	defer cancelStartup()
-	var telCfg telemetry.Config
-	if c.Telemetry != nil {
-		telCfg = *c.Telemetry
-	}
-	tel, err := telemetry.Start(startup, "invitations", telCfg)
-	if err != nil {
-		return err
-	}
-	var (
-		pool            *pgxpool.Pool
-		stopPoolMetrics func()
-		trust           *identity.Trust
-		server          *web.Server
-	)
-	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
-		if stopPoolMetrics != nil {
-			stopPoolMetrics()
+	return pgapi.Run(ctx, pgapi.Options{
+		Owner: "invitations", ServiceName: "invitations", StartupTimeout: 3 * time.Second,
+		Postgres: c.Postgres, Telemetry: c.Telemetry,
+	}, func(startup context.Context, pool *pgxpool.Pool) (*web.Server, func(), error) {
+		trust, err := identity.OpenTrust(c.Identity.TrustSource)
+		if err != nil {
+			return nil, nil, err
 		}
-		if pool != nil {
-			pool.Close()
-			fmt.Fprintln(os.Stderr, "invitations phase=postgres_closed")
+		invitations := svc.Invitations{DB: pool}
+		if delivery != nil {
+			invitations.AfterCreate = delivery.Enqueue
+			invitations.DeliveryAccessSQL = delivery.AccessSQL
 		}
-		if trust != nil {
-			trust.Close()
-			fmt.Fprintln(os.Stderr, "invitations phase=trust_closed")
-		}
-		_ = tel.Shutdown(500 * time.Millisecond)
-		if server != nil {
-			fmt.Fprintln(os.Stderr, "invitations phase=logger_closing")
-		}
-	}()
-	pool, err = postgres.NewPool(startup, "invitations", c.Postgres)
-	if err != nil {
-		return err
-	}
-	stopPoolMetrics = postgres.ObservePool(pool, "app")
-	trust, err = identity.OpenTrust(c.Identity.TrustSource)
-	if err != nil {
-		return err
-	}
-	invitations := svc.Invitations{DB: pool}
-	if delivery != nil {
-		invitations.AfterCreate = delivery.Enqueue
-		invitations.DeliveryAccessSQL = delivery.AccessSQL
-	}
-	server, err = Mount(startup, c, trust, invitations)
-	if err != nil {
-		return err
-	}
-	if err := startup.Err(); err != nil {
-		return err
-	}
-	cancelStartup()
-	noticeDone := make(chan struct{})
-	stopNotice := context.AfterFunc(ctx, func() {
-		defer close(noticeDone)
-		fmt.Fprintln(os.Stderr, "invitations phase=stopping")
+		server, err := Mount(startup, c, trust, invitations)
+		return server, trust.Close, err
 	})
-	serveErr := server.Serve(ctx)
-	if !stopNotice() {
-		<-noticeDone
-	}
-	if serveErr != nil {
-		return serveErr
-	}
-	fmt.Fprintf(os.Stderr, "invitations phase=users_done acquired=%d\n", pool.Stat().AcquiredConns())
-	return nil
 }
 
 func Mount(startup context.Context, c Config, trust *identity.Trust, invitations svc.Invitations) (*web.Server, error) {

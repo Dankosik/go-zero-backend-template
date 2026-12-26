@@ -31,11 +31,10 @@ Both single-service and multi-service products are first-class from day one:
 
 1. **Define wire contracts first:** Write OpenAPI schemas for external HTTP routes (for both frontend client generation and server bindings) and Protobuf schemas for inter-service RPCs and versioned events ([ADR 004](decisions/004-contracts.md)). Generate wire bindings with standard tooling and never hand-edit generated output.
 2. **Define storage and privileges:** Write service-local SQL schemas, expand-first migrations, and least-privilege role grants (`app`, `worker`, `migrate`) ([ADR 011](decisions/011-postgres.md)).
-3. **Wire the process entrypoint in shutdown order:** Load and validate strict exact-case YAML configuration, initialize redacted structured logging, derive a cooperative signal-cancellation context, and open resources so LIFO `defer` cleanup naturally enforces ordered shutdown ([ADR 012](decisions/012-runtime.md)):
-   * Open storage pools first (closed last).
-   * Start telemetry next (flushed after traffic drains and before pools close).
-   * Open outbound peer clients and auth trust sources next (released immediately after serving stops).
-   * Mount generated routes on a standard HTTP multiplexer (or register gRPC services on a standard gRPC server), pass them into the hardened server brick with fail-closed auth and readiness checks, and block on cooperative serving until cancellation.
+3. **Wire the process entrypoint.** Validate strict exact-case YAML configuration, initialize redacted logging and derive a signal-cancellation context ([ADR 012](decisions/012-runtime.md)).
+   * A stateless local HTTP process can serve its multiplexer directly through the HTTP server brick without database or identity credentials.
+   * For a PostgreSQL API, let the shared runner manage the application pool, telemetry and HTTP lifecycle. During startup, check application access, mount routes and configure authentication and readiness. Hand back the trust cleanup function even if mounting fails.
+   * For custom lifecycles, unwind partial startup in reverse order. After a successful drain, release clients and trust, flush telemetry and close storage pools last under a deadline. If handlers outlive the drain budget, exit with a failure while their dependencies remain available.
 4. **Keep business handlers strictly about business logic:** Inside each handler, check resource permissions, decode the body strictly after authentication, run atomic database transactions (never holding transactions open across remote calls), and map domain outcomes to uniform RFC 9457 problems or explicit unknown-outcome responses. Do not scatter manual telemetry, audit, or shutdown hooks through handlers—those belong to automatic middleware and platform bricks.
 
 ## 4. Morning handoff checklist

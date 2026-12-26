@@ -2,6 +2,7 @@ package svc
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"google.golang.org/grpc"
@@ -13,6 +14,7 @@ import (
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 )
 
 type ServiceContext struct {
@@ -37,7 +39,9 @@ func New(parent context.Context, config local.Config, remote local.Peer, db post
 	ok := false
 	defer func() {
 		if !ok {
-			pool.Close()
+			closeCtx, done := context.WithTimeout(context.WithoutCancel(parent), web.CleanupTimeout)
+			defer done()
+			_ = postgres.ClosePool(closeCtx, pool)
 		}
 	}()
 	store := repository.Store{Pool: pool, Inserter: client}
@@ -65,6 +69,8 @@ func (s *ServiceContext) Ready(ctx context.Context) bool {
 }
 
 func (s *ServiceContext) Close() error {
-	s.Drafts.Store.Pool.Close()
-	return s.conn.Close()
+	err := s.conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), web.CleanupTimeout)
+	defer cancel()
+	return errors.Join(err, postgres.ClosePool(ctx, s.Drafts.Store.Pool))
 }

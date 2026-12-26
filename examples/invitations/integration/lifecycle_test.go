@@ -3,25 +3,32 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/internal/app"
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/pgapi"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/oteltest"
+	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/tlsroots"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
@@ -99,6 +106,65 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			t.Fatal("PostgreSQL or issuer connection survived startup failure")
 		}
 	}
+	t.Run("drainTimeout", func(t *testing.T) {
+		oteltest.IsolateGlobals(t)
+		trust, err := identity.OpenTrust(c.Identity.TrustSource)
+		check(t, err)
+		defer trust.Close()
+		check(t, trust.Ready(t.Context()))
+		cfg := c.Server
+		cfg.ListenOn = freeAddress(t)
+		cfg.TimeoutMillis, cfg.ShutdownWaitMillis = 500, 2500
+		base := "http://" + cfg.ListenOn
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		release := make(chan struct{})
+		defer close(release)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		entered := make(chan struct{})
+		done := make(chan error, 1)
+		var pool *pgxpool.Pool
+		wg.Go(func() {
+			done <- pgapi.Run(ctx, pgapi.Options{
+				Owner: "invitations", ServiceName: "invitations", Postgres: c.Postgres, StartupTimeout: time.Second,
+			}, func(_ context.Context, p *pgxpool.Pool) (*web.Server, func(), error) {
+				pool = p
+				t.Cleanup(pool.Close)
+				s, err := web.New(cfg, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					conn, err := p.Acquire(r.Context())
+					if err != nil {
+						t.Errorf("acquire: %T", err)
+						return
+					}
+					defer conn.Release()
+					close(entered)
+					<-release
+				}))
+				return s, trust.Close, err
+			})
+		})
+		if got := probe.WaitReady(ctx, base, 200, 4096); got.Status != 200 {
+			t.Fatalf("readiness: %d %v", got.Status, got.Err)
+		}
+		wg.Go(func() { probe.Get(t.Context(), base+"/hold", 4096) })
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("request did not acquire a connection")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, web.ErrDrainTimeout) || pool.Stat().AcquiredConns() != 1 {
+				t.Fatalf("expected drain timeout with active lease, got %v", err)
+			}
+		case <-time.After(time.Duration(cfg.ShutdownWaitMillis) * time.Millisecond):
+			t.Fatal("shutdown blocked on an active request")
+		}
+		check(t, trust.Ready(t.Context()))
+		check(t, pool.Ping(t.Context()))
+	})
 	for _, tc := range []struct {
 		name, key string
 		failure   error
@@ -191,6 +257,23 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			listenOn := freeAddress(t)
 			liveCfg := c
 			liveCfg.ListenOn = listenOn
+			// The interval exceeds the process lifetime, so only shutdown exports metrics.
+			var finalPoolSnapshot atomic.Bool
+			collector := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/metrics" {
+					body, err := io.ReadAll(r.Body)
+					if err == nil && bytes.Contains(body, []byte("db_pool_connections")) && hasSession() && connections.Load() == 0 {
+						finalPoolSnapshot.Store(true)
+					}
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			collector.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
+			collector.StartTLS()
+			liveCfg.Telemetry = &telemetry.Config{
+				Enabled: true, Endpoint: collector.Listener.Addr().String(), CAFile: c.Identity.CAFile,
+				SampleRatio: 1, ExportIntervalMs: 60000,
+			}
 			cfgFile := writeJSONFile(t, t.TempDir(), "live.yaml", liveCfg)
 			proc := probe.StartProcess(t, probe.ProcessConfig{WaitDelay: 8 * time.Second}, bin, "-f", cfgFile)
 			roots, err := tlsroots.LoadFile(dir + "/ca.pem")
@@ -257,7 +340,14 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			if authResp.StatusCode != http.StatusOK {
 				t.Fatalf("authorized GET = %d, want 200", authResp.StatusCode)
 			}
+			if connections.Load() == 0 || !hasSession() {
+				t.Fatal("expected live issuer and application connections before shutdown")
+			}
 			check(t, proc.Stop())
+			collector.Close()
+			if !finalPoolSnapshot.Load() {
+				t.Fatal("missing final pool metrics between issuer disconnect and PostgreSQL close")
+			}
 			assertClosed(t)
 		})
 	})

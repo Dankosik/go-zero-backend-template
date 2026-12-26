@@ -6,12 +6,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/pgapi"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
@@ -96,69 +98,23 @@ func Run(ctx context.Context, c Config, delivery *booking.Delivery) error {
 	if err := delivery.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
-	startup, cancelStartup := context.WithTimeout(ctx, 3*time.Second)
-	defer cancelStartup()
-	var telCfg telemetry.Config
-	if c.Telemetry != nil {
-		telCfg = *c.Telemetry
-	}
-	tel, err := telemetry.Start(startup, "booking-api", telCfg)
-	if err != nil {
-		return err
-	}
-	pool, err := postgres.NewPool(startup, "booking", c.Postgres)
-	if err != nil {
-		_ = tel.Shutdown(500 * time.Millisecond) //nolint:contextcheck // detached telemetry flush during shutdown
-		return err
-	}
-	stopPoolMetrics := postgres.ObservePool(pool, "app")
-	var server *web.Server
-	var trust *identity.Trust
-	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
-		stopPoolMetrics()
-		pool.Close()
-		fmt.Fprintln(os.Stderr, "booking phase=postgres_closed")
-		if trust != nil {
-			trust.Close()
-			fmt.Fprintln(os.Stderr, "booking phase=trust_closed")
+	return pgapi.Run(ctx, pgapi.Options{
+		Owner: "booking", ServiceName: "booking-api", StartupTimeout: 3 * time.Second,
+		Postgres: c.Postgres, Telemetry: c.Telemetry,
+	}, func(startup context.Context, pool *pgxpool.Pool) (*web.Server, func(), error) {
+		trust, err := identity.OpenTrust(c.Identity.TrustSource)
+		if err != nil {
+			return nil, nil, err
 		}
-		_ = tel.Shutdown(500 * time.Millisecond)
-		if server != nil {
-			fmt.Fprintln(os.Stderr, "booking phase=logger_closing")
-		}
-	}()
-	trust, err = identity.OpenTrust(c.Identity.TrustSource)
-	if err != nil {
-		return err
-	}
-	server, err = booking.NewProtectedAPI(startup, booking.ProtectedAPIConfig{
-		Server:   c.Server,
-		TLS:      c.TLS,
-		Profile:  c.Identity.Profile,
-		Scope:    "booking.read",
-		Trust:    trust,
-		Pool:     pool,
-		Delivery: delivery,
+		server, err := booking.NewProtectedAPI(startup, booking.ProtectedAPIConfig{
+			Server:   c.Server,
+			TLS:      c.TLS,
+			Profile:  c.Identity.Profile,
+			Scope:    "booking.read",
+			Trust:    trust,
+			Pool:     pool,
+			Delivery: delivery,
+		})
+		return server, trust.Close, err
 	})
-	if err != nil {
-		return err
-	}
-	if err := startup.Err(); err != nil {
-		return err
-	}
-	cancelStartup()
-	noticeDone := make(chan struct{})
-	stopNotice := context.AfterFunc(ctx, func() {
-		defer close(noticeDone)
-		fmt.Fprintln(os.Stderr, "booking phase=stopping")
-	})
-	serveErr := server.Serve(ctx)
-	if !stopNotice() {
-		<-noticeDone
-	}
-	if serveErr != nil {
-		return serveErr
-	}
-	fmt.Fprintf(os.Stderr, "booking phase=users_done acquired=%d\n", pool.Stat().AcquiredConns())
-	return nil
 }

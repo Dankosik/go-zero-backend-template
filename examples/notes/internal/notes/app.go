@@ -47,10 +47,13 @@ func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
 	}
 	server, err := web.New(c.Server(), mux, web.WithNoStore(), web.WithReady(svcCtx.Ready))
 	if err != nil {
-		return errors.Join(err, svcCtx.Close())
+		return errors.Join(err, svcCtx.Close(ctx))
 	}
 	defer func() {
-		err = errors.Join(err, svcCtx.Close())
+		if errors.Is(err, web.ErrDrainTimeout) {
+			return
+		}
+		err = errors.Join(err, svcCtx.Close(ctx))
 		slog.Info("notes shutdown", slog.String("phase", "logger_closing"))
 	}()
 	if err := server.Serve(ctx); err != nil {
