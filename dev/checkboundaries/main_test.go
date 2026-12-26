@@ -41,8 +41,8 @@ func TestRunUsesDeclaredModule(t *testing.T) {
 
 	write("go.mod", "go 1.27.5\n")
 	err = run(t.Context())
-	if err == nil || !strings.Contains(err.Error(), "go list (host): exit status 1") {
-		t.Fatalf("check without module directive = %v, want go list failure", err)
+	if err == nil || !strings.Contains(err.Error(), "go.mod: missing module declaration") {
+		t.Fatalf("check without module directive = %v, want missing module declaration", err)
 	}
 }
 

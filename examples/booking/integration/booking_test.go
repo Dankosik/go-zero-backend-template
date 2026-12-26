@@ -143,6 +143,14 @@ func TestBooking(t *testing.T) {
 
 	t.Run("MethodAndAuthBoundaries", func(t *testing.T) {
 		e := newBookingSiteEnv(t, dsn)
+		missingProfile, public := e.serverCfg, e.serverCfg
+		missingProfile.Profile = ""
+		public.ListenOn = "0.0.0.0:8080"
+		for _, cfg := range []local.Config{missingProfile, public} {
+			if site, err := bookingsite.New(cfg, e.browser, e.trust, e.pool); err == nil || site != nil {
+				t.Errorf("accepted invalid local site configuration %+v", cfg)
+			}
+		}
 		assertProblem(t, serveRec(e.site, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, operation, http.NoBody)), http.StatusUnauthorized, "unauthorized", "")
 		assertProblem(t, serveRec(e.site, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody)), http.StatusUnauthorized, "unauthorized", "")
 		assertProblem(t, serveRec(e.site, e.postSite(t, nil)), http.StatusUnauthorized, "unauthorized", "")

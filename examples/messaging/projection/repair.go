@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 
@@ -11,6 +12,26 @@ import (
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
 )
+
+var ErrPending = errors.New("projection predecessor pending")
+
+func (s *Store) Redrive(ctx context.Context, caseID uuid.UUID) error {
+	return inbox.Transact(ctx, s.pool, func(tx pgx.Tx) error {
+		return inbox.RedriveTx(ctx, tx, caseID, func(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
+			if err := s.Apply(ctx, tx, d); err != nil {
+				return err
+			}
+			applied, err := s.Match(ctx, tx, d)
+			if err != nil {
+				return err
+			}
+			if !applied {
+				return ErrPending
+			}
+			return nil
+		})
+	})
+}
 
 type pendingChange struct {
 	eventID  string

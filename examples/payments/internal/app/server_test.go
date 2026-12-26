@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -194,6 +196,22 @@ func TestLoadConfigLoadsCheckedInYAML(t *testing.T) {
 	}
 	if c.ListenOn != "127.0.0.1:18090" || c.Postgres.Database != "payments" || c.TenantID == "" || c.PrincipalID == "" {
 		t.Fatalf("unexpected api.yaml values: %+v", c)
+	}
+}
+
+func TestLoadConfigClassifiesInvalidTelemetry(t *testing.T) {
+	raw, err := os.ReadFile("../../cmd/api/api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "private-config.yaml")
+	raw = append(raw, "\nTelemetry:\n  Enabled: true\n  Endpoint: private-canary\n"...)
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = app.LoadConfig([]string{"-f", file})
+	if !errors.Is(err, app.ErrConfig) || app.Failure(err) != "telemetry_config" || strings.Contains(err.Error(), "private") {
+		t.Fatalf("invalid telemetry returned %v", err)
 	}
 }
 

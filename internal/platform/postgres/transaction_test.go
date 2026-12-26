@@ -152,6 +152,24 @@ func TestCanceledCommitAndBoundedRollback(t *testing.T) {
 	})
 }
 
+func TestMissingPool(t *testing.T) {
+	t.Run("transaction", func(t *testing.T) {
+		err := postgres.Transact(t.Context(), nil, func(pgx.Tx) error {
+			t.Fatal("transaction started without a pool")
+			return nil
+		})
+		if !errors.Is(err, postgres.ErrTarget) {
+			t.Fatalf("Transact = %v, want ErrTarget", err)
+		}
+	})
+	t.Run("predicate", func(t *testing.T) {
+		var observer postgres.Observer
+		if err := observer.CheckPredicate(t.Context(), "ready", "SELECT true"); !errors.Is(err, postgres.ErrTarget) {
+			t.Fatalf("CheckPredicate = %v, want ErrTarget", err)
+		}
+	})
+}
+
 func TestWriteRejectsNilConn(t *testing.T) {
 	t.Parallel()
 	val, err := postgres.Write(t.Context(), nil, 100*time.Millisecond, postgres.Observer{}, func(context.Context, pgx.Tx) (int, bool, error) {

@@ -5,6 +5,7 @@ package redrive_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -16,6 +17,7 @@ import (
 	"example.com/backend/examples/messaging/internal/drafted"
 	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
 	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -84,7 +86,12 @@ func TestRedriveTx(t *testing.T) {
 		qID := captureQuarantine(t, pool, d, inbox.Exhausted)
 
 		check(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-			return inbox.RedriveTx(ctx, tx, qID, consumer.Apply)
+			return inbox.RedriveTx(ctx, tx, qID, func(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
+				if err := consumer.Apply(ctx, tx, d); err != nil {
+					return err
+				}
+				return consumer.Apply(ctx, tx, d)
+			})
 		}))
 		verify(t, pool, `SELECT (SELECT resolution_state='resolved_redriven' FROM app.inbox_quarantine WHERE quarantine_id=$1)
 			AND (SELECT count(*)=1 FROM app.inbox WHERE stream_sequence=1)
@@ -156,6 +163,42 @@ func TestRedriveTx(t *testing.T) {
 			AND (SELECT count(*)=1 FROM app.audit_entry WHERE draft_id=$2)`, qID, draftID)
 	})
 
+	t.Run("custom_effect_waits_for_inflight_delivery", func(t *testing.T) {
+		draftID := uuid.New().String()
+		d := newDelivery(t, 8, draftID)
+		qID := captureQuarantine(t, pool, d, inbox.Exhausted)
+		winner, err := pool.Begin(ctx)
+		check(t, err)
+		var wg sync.WaitGroup
+		defer func() {
+			_ = postgres.Rollback(ctx, winner)
+			wg.Wait()
+		}()
+		check(t, consumer.Apply(ctx, winner, d))
+		called := false
+		result := make(chan error, 1)
+		wg.Go(func() {
+			result <- inbox.Transact(ctx, pool, func(tx pgx.Tx) error {
+				return inbox.RedriveTx(ctx, tx, qID, func(context.Context, pgx.Tx, inbox.Delivery) error {
+					called = true
+					return nil
+				})
+			})
+		})
+		observer, err := pool.Acquire(ctx)
+		check(t, err)
+		defer observer.Release()
+		pgtest.AwaitSQL(t, observer.Conn(), 3*time.Second, 5*time.Millisecond,
+			`SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, winner.Conn().PgConn().PID())
+		check(t, winner.Commit(ctx))
+		check(t, <-result)
+		if called {
+			t.Fatal("custom redrive repeated an in-flight delivery")
+		}
+		verify(t, pool, `SELECT (SELECT resolution_state='resolved_redriven' FROM app.inbox_quarantine WHERE quarantine_id=$1)
+			AND (SELECT count(*)=1 FROM app.audit_entry WHERE draft_id=$2)`, qID, draftID)
+	})
+
 	t.Run("conflicting_inbox_row_refused_and_rolls_back", func(t *testing.T) {
 		d1 := newDelivery(t, 5, uuid.New().String())
 		check(t, inbox.Process(ctx, pool, d1, consumer.Apply))
@@ -182,6 +225,22 @@ func TestRedriveTx(t *testing.T) {
 			t.Fatalf("conflicting RedriveTx = %v, want ErrConflict", err)
 		}
 		verify(t, pool, `SELECT resolution_state='investigating' FROM app.inbox_quarantine WHERE quarantine_id=$1`, qID)
+	})
+
+	t.Run("changed_identity_inside_redrive_rolls_back", func(t *testing.T) {
+		d := newDelivery(t, 9, uuid.New().String())
+		qID := captureQuarantine(t, pool, d, inbox.Exhausted)
+		err := inbox.Transact(ctx, pool, func(tx pgx.Tx) error {
+			return inbox.RedriveTx(ctx, tx, qID, func(ctx context.Context, tx pgx.Tx, got inbox.Delivery) error {
+				got.Message.Header["ce-time"] = []string{"2024-01-02T03:04:05.123456Z"}
+				return consumer.Apply(ctx, tx, got)
+			})
+		})
+		if !errors.Is(err, inbox.ErrConflict) {
+			t.Fatalf("changed event = %v, want ErrConflict", err)
+		}
+		verify(t, pool, `SELECT (SELECT resolution_state='investigating' FROM app.inbox_quarantine WHERE quarantine_id=$1)
+			AND NOT EXISTS (SELECT FROM app.inbox WHERE stream_sequence=9)`, qID)
 	})
 
 	t.Run("missing_and_discarded_cases_rejected", func(t *testing.T) {

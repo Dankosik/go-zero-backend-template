@@ -117,9 +117,6 @@ func checkTarget(ctx context.Context, modulePrefix string, target []string) erro
 	if err != nil {
 		return fmt.Errorf("go list (%s): %w", label, err)
 	}
-	if modulePrefix == "" {
-		return fmt.Errorf("go list (%s): go.mod: missing module declaration", label)
-	}
 	dec := jsontext.NewDecoder(bytes.NewReader(out))
 	for {
 		var pkg listedPackage
@@ -264,7 +261,7 @@ func checkGoMod(modPath string, data []byte) (string, error) {
 		return "", err
 	}
 	if f.Module == nil || f.Module.Mod.Path == "" {
-		return "", nil
+		return "", fmt.Errorf("%s: missing module declaration", modPath)
 	}
 	return f.Module.Mod.Path + "/", nil
 }

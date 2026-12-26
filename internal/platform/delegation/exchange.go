@@ -269,7 +269,6 @@ func (e *Exchanger) requestExchange(ctx, callCtx context.Context, tokenURL, subj
 		return "", err
 	}
 	if resp.ContentLength > e.maxBytes {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		recordExchange(ctx, "invalid_reply")
 		return "", ErrInvalidReply
 	}

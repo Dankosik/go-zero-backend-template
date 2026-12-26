@@ -29,15 +29,14 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 	d, id := target.delivery, target.identity
 	ctx, span := d.Message.StartRetryAttempt(ctx, "inbox.redrive")
 	defer span.End()
-	matchingReceipt, err := Match(ctx, tx, d.LogicalConsumer, id)
+	inserted, err := recordReceiptTx(ctx, tx, d, id)
 	if err != nil {
 		return err
 	}
-	if !matchingReceipt {
+	if inserted {
+		claim := &redriveClaim{tx: tx, consumer: d.LogicalConsumer, identity: id}
+		ctx = context.WithValue(ctx, redriveKey{}, claim)
 		if err := apply(ctx, tx, d); err != nil {
-			return err
-		}
-		if _, err := recordReceiptTx(ctx, tx, d, id); err != nil {
 			return err
 		}
 	}
@@ -49,6 +48,22 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 	}
 	if tag.RowsAffected() != 1 {
 		return ErrQuarantineClosed
+	}
+	return nil
+}
+
+type redriveKey struct{}
+
+type redriveClaim struct {
+	tx       pgx.Tx
+	consumer string
+	identity event.Identity
+}
+
+func pendingRedrive(ctx context.Context, db RowQuerier, consumer string, id event.Identity) *redriveClaim {
+	claim, _ := ctx.Value(redriveKey{}).(*redriveClaim)
+	if claim != nil && claim.tx != nil && claim.tx == db && claim.consumer == consumer && claim.identity == id {
+		return claim
 	}
 	return nil
 }

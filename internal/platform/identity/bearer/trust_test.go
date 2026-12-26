@@ -236,6 +236,34 @@ func TestKeyRotationReplacesWarmSnapshots(t *testing.T) {
 	}
 }
 
+func TestReadyAtRefreshBoundary(t *testing.T) {
+	iss := bearertest.NewIssuer(t)
+	var ticking atomic.Bool
+	trust := iss.Trust(t, func(c *identity.Config) {
+		c.MaxAge = time.Minute
+		c.RefreshInterval = time.Minute
+		c.Now = func() time.Time {
+			if ticking.Load() {
+				return time.Unix(iss.Clock.Add(1), 0)
+			}
+			return time.Unix(iss.Clock.Load(), 0)
+		}
+	})
+	if err := trust.Ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	iss.Clock.Add(58)
+	ticking.Store(true)
+	for range 2 {
+		if err := trust.Ready(t.Context()); err != nil {
+			t.Fatalf("healthy issuer became unavailable at refresh boundary: %v", err)
+		}
+	}
+	if got := iss.JWKSRequests.Load(); got != 2 {
+		t.Fatalf("JWKS requests = %d, want initial fetch and one refresh", got)
+	}
+}
+
 func TestKeyOutageHasBoundedTrustAndColdRecovery(t *testing.T) {
 	iss := bearertest.NewIssuer(t)
 	iss.SetCertsHandler(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
@@ -386,6 +414,26 @@ func TestJWKSRejectsRedirectAndOversizeBody(t *testing.T) {
 	iss.Clock.Add(60)
 	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("oversize body = %v", err)
+	}
+}
+
+func TestTrustRejectsOversizeHeadersWithoutWaitingForBody(t *testing.T) {
+	iss := bearertest.NewIssuer(t)
+	release := make(chan struct{})
+	defer close(release)
+	iss.SetCertsHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1048576")
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+	trust := iss.Trust(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := trust.Ready(ctx); !errors.Is(err, identity.ErrUnavailable) || ctx.Err() != nil || iss.JWKSRequests.Load() != 1 {
+		t.Fatalf("oversized JWKS response = %v, caller = %v", err, ctx.Err())
 	}
 }
 
