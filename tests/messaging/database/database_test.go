@@ -325,13 +325,17 @@ func TestPoolCheckTargetOnceAndTimeouts(t *testing.T) {
 	check(t, freshPool.Ping(ctx))
 	assertWriteTimeouts := func(t *testing.T, conn *pgxpool.Conn, obs postgres.Observer, wantLock, wantStmt string) {
 		t.Helper()
-		var lock, stmt string
+		var lock, stmt, isolation string
 		_, err := postgres.Write(ctx, conn, 250*time.Millisecond, obs,
 			func(wctx context.Context, tx pgx.Tx) (struct{}, bool, error) {
-				err := tx.QueryRow(wctx, `SELECT current_setting('lock_timeout'), current_setting('statement_timeout')`).Scan(&lock, &stmt)
+				err := tx.QueryRow(wctx, `SELECT current_setting('lock_timeout'), current_setting('statement_timeout'),
+					current_setting('transaction_isolation')`).Scan(&lock, &stmt, &isolation)
 				return struct{}{}, true, err
 			})
 		check(t, err)
+		if isolation != "read committed" {
+			t.Fatalf("write isolation = %q, want read committed", isolation)
+		}
 		if lock != wantLock || stmt != wantStmt {
 			t.Fatalf("write timeouts: lock=%q stmt=%q, want %s / %s", lock, stmt, wantLock, wantStmt)
 		}
@@ -346,12 +350,24 @@ func TestPoolCheckTargetOnceAndTimeouts(t *testing.T) {
 		assertWriteTimeouts(t, conn, postgres.Observer{Pool: freshPool}, "820ms", "930ms")
 	})
 	t.Run("outside_platform_pool_uses_defaults", func(t *testing.T) {
-		rawPool, err := pgxpool.New(ctx, c.DSN("orders_app"))
+		config, err := pgxpool.ParseConfig(c.DSN("orders_app"))
+		check(t, err)
+		config.MaxConns = 1
+		config.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
+		config.ConnConfig.RuntimeParams["lock_timeout"] = "200ms"
+		config.ConnConfig.RuntimeParams["statement_timeout"] = "2s"
+		rawPool, err := pgxpool.NewWithConfig(ctx, config)
 		check(t, err)
 		defer rawPool.Close()
 		conn, err := rawPool.Acquire(ctx)
 		check(t, err)
 		assertWriteTimeouts(t, conn, postgres.Observer{Pool: freshPool}, "650ms", "750ms")
+		var restored bool
+		check(t, rawPool.QueryRow(ctx, `SELECT current_setting('transaction_isolation') = 'repeatable read'
+			AND current_setting('lock_timeout') = '200ms' AND current_setting('statement_timeout') = '2s'`).Scan(&restored))
+		if !restored {
+			t.Fatal("write settings leaked into the next operation")
+		}
 	})
 	t.Run("closing_pool_keeps_timeout_on_borrowed_connection", func(t *testing.T) {
 		closeCtx, cancel := context.WithCancel(ctx)

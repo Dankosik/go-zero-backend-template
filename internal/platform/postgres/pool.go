@@ -49,19 +49,14 @@ const (
 	maxLockTimeoutMillis         = 60000
 	maxStatementTimeoutMillis    = 300000
 	maxIdleInTxTimeoutMillis     = 300000
-	writeTimeoutsKey             = "example.com/backend/internal/platform/postgres.writeTimeouts"
+	writeOptionsKey              = "example.com/backend/internal/platform/postgres.writeOptions"
 )
-
-type writeTimeouts struct {
-	lockMillis      int
-	statementMillis int
-}
 
 type poolTimeouts struct {
 	lockMillis      int
 	statementMillis int
 	idleInTxMillis  int
-	write           writeTimeouts
+	write           pgx.TxOptions
 }
 
 var (
@@ -106,8 +101,14 @@ func resolveTimeouts(cfg Config, lockDefault, statementDefault int) (poolTimeout
 		lockMillis:      lock,
 		statementMillis: stmt,
 		idleInTxMillis:  idle,
-		write:           writeTimeouts{lockMillis: writeLock, statementMillis: writeStmt},
+		write:           writeOptions(writeLock, writeStmt),
 	}, nil
+}
+
+func writeOptions(lockMillis, statementMillis int) pgx.TxOptions {
+	return pgx.TxOptions{BeginQuery: fmt.Sprintf(
+		"BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout='%s'; SET LOCAL statement_timeout='%s'",
+		formatPGMillis(lockMillis), formatPGMillis(statementMillis))}
 }
 
 func formatPGMillis(ms int) string {
@@ -205,7 +206,7 @@ func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool
 	var verified atomic.Bool
 	check := checkTarget(owner, login, false)
 	poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		conn.PgConn().CustomData()[writeTimeoutsKey] = timeouts.write
+		conn.PgConn().CustomData()[writeOptionsKey] = timeouts.write
 		if verified.Load() {
 			return nil
 		}

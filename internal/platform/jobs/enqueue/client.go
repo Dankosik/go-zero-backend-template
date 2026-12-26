@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"log/slog"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
@@ -40,19 +41,35 @@ func NewInserter() (*river.Client[pgx.Tx], error) {
 func injectTraceMetadata(ctx context.Context, manyParams []*rivertype.JobInsertParams, doInner func(context.Context) ([]*rivertype.JobInsertResult, error)) ([]*rivertype.JobInsertResult, error) {
 	tp := correlation.Traceparent(ctx)
 	opRef := correlation.OperationRef(ctx)
-	if tp != "" || opRef != "" {
-		for _, params := range manyParams {
+	if tp == "" && opRef == "" {
+		return doInner(ctx)
+	}
+	var defaults []byte
+	for _, params := range manyParams {
+		if len(params.Metadata) != 0 && string(params.Metadata) != "{}" {
 			params.Metadata = mergeMetadata(params.Metadata, tp, opRef)
+			continue
 		}
+		if defaults != nil {
+			params.Metadata = slices.Clone(defaults)
+			continue
+		}
+		encoded, err := json.Marshal(&struct {
+			OperationRef string `json:"op_ref,omitzero"`
+			Traceparent  string `json:"traceparent,omitzero"`
+		}{opRef, tp})
+		if err != nil {
+			continue
+		}
+		defaults = encoded
+		params.Metadata = encoded
 	}
 	return doInner(ctx)
 }
 
 func mergeMetadata(raw []byte, traceparent, opRef string) []byte {
 	var data map[string]jsontext.Value
-	if len(raw) == 0 {
-		data = make(map[string]jsontext.Value, 2)
-	} else if err := json.Unmarshal(raw, &data); err != nil || data == nil {
+	if err := json.Unmarshal(raw, &data); err != nil || data == nil {
 		return raw
 	}
 	changed := false

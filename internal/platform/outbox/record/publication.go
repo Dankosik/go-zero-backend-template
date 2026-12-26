@@ -95,8 +95,8 @@ func producerHeaders(h map[string][]string, id string) bool {
 func (pub PublishEventV1) Binding() [32]byte {
 	canonical := pub
 	canonical.ApprovedTraceparent = ""
-	data, _ := json.Marshal( //nolint:errchkjson // PublishEventV1 contains only JSON-serializable fields
-		canonical,
+	h := sha256.New()
+	_ = json.MarshalWrite(h, &canonical, //nolint:errchkjson // PublishEventV1 contains only JSON-serializable fields
 		json.Deterministic(true),
 		json.FormatNilMapAsNull(true),
 		json.FormatNilSliceAsNull(true),
@@ -105,7 +105,9 @@ func (pub PublishEventV1) Binding() [32]byte {
 		jsontext.AllowInvalidUTF8(true),
 		jsontext.AllowDuplicateNames(true),
 	)
-	return sha256.Sum256(data)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 func (pub PublishEventV1) Message() (event.Message, error) {

@@ -1,11 +1,11 @@
 package correlation
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"slices"
-	"strings"
 
 	"go.opentelemetry.io/otel/trace"
 )
@@ -133,8 +133,7 @@ func isSensitiveKey(key string) bool {
 	if key == "" {
 		return false
 	}
-	var b strings.Builder
-	b.Grow(len(key))
+	normalized := make([]byte, 0, len(key))
 	for i := range len(key) {
 		c := key[i]
 		if c == '-' || c == '_' || c == '.' {
@@ -143,11 +142,10 @@ func isSensitiveKey(key string) bool {
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
 		}
-		b.WriteByte(c)
+		normalized = append(normalized, c)
 	}
-	norm := b.String()
 	for _, token := range sensitiveKeyTokens {
-		if strings.Contains(norm, token) {
+		if bytes.Contains(normalized, []byte(token)) {
 			return true
 		}
 	}
