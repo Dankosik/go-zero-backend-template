@@ -40,5 +40,15 @@ CREATE TABLE app.inbox_quarantine (
     UNIQUE (logical_consumer, stream, stream_generation, stream_sequence)
 );
 
-GRANT SELECT, INSERT ON app.inbox TO __OWNER___worker;
-GRANT SELECT, INSERT, UPDATE (last_seen_at, attempt_count, resolution_state) ON app.inbox_quarantine TO __OWNER___worker;
+-- +goose StatementBegin
+DO $$
+DECLARE
+    worker_role text := current_database() || '_worker';
+BEGIN
+    IF NOT has_schema_privilege(worker_role, 'app', 'USAGE') THEN
+        RAISE EXCEPTION 'runtime worker role % lacks USAGE on app', worker_role;
+    END IF;
+    EXECUTE format('GRANT SELECT, INSERT ON app.inbox TO %I', worker_role);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE (last_seen_at, attempt_count, resolution_state) ON app.inbox_quarantine TO %I', worker_role);
+END $$;
+-- +goose StatementEnd

@@ -9,10 +9,11 @@ import (
 
 func main() {
 	migrate.Options{
-		Owner: "invitations",
-		Roles: []string{"app", "worker"},
-		Base:  invitations.Migrations(),
-		Extra: []migrate.Input{{FS: events.MigrationsFS, VerifySQL: events.VerifySQL}},
-		River: jobsmigrate.Apply,
+		Owner:           "invitations",
+		Roles:           []string{"app", "worker"},
+		Base:            invitations.Migrations(),
+		Extra:           []migrate.Input{{FS: events.MigrationsFS, VerifySQL: events.VerifySQL}},
+		River:           jobsmigrate.Apply,
+		SchemaVerifySQL: []string{jobsmigrate.VerifyAppWorkerSQL},
 	}.Main()
 }

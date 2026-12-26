@@ -278,6 +278,126 @@ func TestMigrationChecksumsAndPostconditions(t *testing.T) {
 	}
 }
 
+func TestWorkerOnlyRiver(t *testing.T) {
+	c := pgtest.Start(t)
+	c.Prepare(t, "dispatch", "app,worker")
+	o := migrate.Options{
+		Owner: "dispatch", Roles: []string{"app", "worker"}, Config: c.Config("dispatch_migrator"),
+		Base: migrate.Input{FS: fstest.MapFS{
+			"00001_river.sql": &fstest.MapFile{Data: []byte(platformSchema(t, "jobs/migrate/schema.sql"))},
+		}},
+		River:           jobsmigrate.Apply,
+		SchemaVerifySQL: []string{jobsmigrate.VerifyWorkerSQL},
+	}
+	if n, err := migrate.Run(t.Context(), o); n != 1 || err != nil {
+		t.Fatalf("install River: applied=%d err=%v", n, err)
+	}
+	app := connect(t, c.DSN("dispatch_app"))
+	deny(t, app, "SELECT * FROM app.river_job")
+	admin := connect(t, c.AdminDSN("dispatch"))
+	sql(t, admin, "GRANT UPDATE(args) ON app.river_job TO dispatch_worker")
+	if n, err := migrate.Run(t.Context(), o); n != 0 || !errors.Is(err, migrate.ErrPostconditions) {
+		t.Fatalf("extra worker update: applied=%d err=%v", n, err)
+	}
+	sql(t, admin, "REVOKE UPDATE(args) ON app.river_job FROM dispatch_worker")
+	o.Extra = []migrate.Input{{FS: fstest.MapFS{
+		"00002_enqueue_app.sql": &fstest.MapFile{Data: []byte(platformSchema(t, "jobs/migrate/enqueue_app.sql"))},
+	}}}
+	o.SchemaVerifySQL = []string{jobsmigrate.VerifyAppWorkerSQL}
+	if n, err := migrate.Run(t.Context(), o); n != 1 || err != nil {
+		t.Fatalf("add producer: applied=%d err=%v", n, err)
+	}
+	sql(t, app, "SELECT * FROM app.river_job")
+	deny(t, app, "UPDATE app.river_job SET state='completed'")
+}
+
+func TestPlatformSnapshots(t *testing.T) {
+	c := pgtest.Start(t)
+	c.Prepare(t, "service", "app,worker")
+	snapshot := func(path string) *fstest.MapFile {
+		return &fstest.MapFile{Data: []byte(platformSchema(t, path))}
+	}
+	files := fstest.MapFS{
+		"00001_receipt.sql":      snapshot("idempotency/schema.sql"),
+		"00002_inbox.sql":        snapshot("inbox/consume/schema.sql"),
+		"00003_sessions.sql":     snapshot("identity/browser/schema.sql"),
+		"00004_sessions_app.sql": snapshot("identity/browser/grant_app.sql"),
+	}
+	checks := func(extra ...string) []string {
+		return append([]string{migrate.VerifyReceiptSQL, migrate.VerifyInboxSQL, migrate.VerifySessionsSQL}, extra...)
+	}
+	o := migrate.Options{
+		Owner: "service", Roles: []string{"app", "worker"}, Config: c.Config("service_migrator"),
+		Base:            migrate.Input{FS: files},
+		SchemaVerifySQL: checks(),
+	}
+	if n, err := migrate.Run(t.Context(), o); n != 4 || err != nil {
+		t.Fatalf("install without River: applied=%d err=%v", n, err)
+	}
+	app := connect(t, c.DSN("service_app"))
+	worker := connect(t, c.DSN("service_worker"))
+	assert(t, app, "SELECT to_regclass('app.river_job') IS NULL")
+	sql(t, app, `INSERT INTO app.identity_sessions VALUES ('h', gen_random_uuid(), 'issuer', 'client', 'subject', 'id', now(), now())`)
+	sql(t, worker, "SELECT * FROM app.inbox")
+	deny(t, worker, "SELECT * FROM app.request_receipt")
+	deny(t, worker, "SELECT * FROM app.identity_sessions")
+	deny(t, app, "SELECT * FROM app.inbox")
+	deny(t, app, "DELETE FROM app.request_receipt")
+
+	files["00005_river.sql"] = snapshot("jobs/migrate/schema.sql")
+	files["00006_mail.sql"] = snapshot("mail/enqueue/schema.sql")
+	o.River = jobsmigrate.Apply
+	o.SchemaVerifySQL = checks(jobsmigrate.VerifyWorkerSQL, migrate.VerifyMailDeliverySQL)
+	if n, err := migrate.Run(t.Context(), o); n != 2 || err != nil {
+		t.Fatalf("add worker: applied=%d err=%v", n, err)
+	}
+	assert(t, app, "SELECT subject='subject' FROM app.identity_sessions")
+	deny(t, app, "INSERT INTO app.mail_deliveries(delivery_id) VALUES (gen_random_uuid())")
+	deny(t, worker, "INSERT INTO app.mail_deliveries(delivery_id) VALUES (gen_random_uuid())")
+	sql(t, worker, "SELECT * FROM app.mail_deliveries")
+	files["00007_enqueue_app.sql"] = snapshot("jobs/migrate/enqueue_app.sql")
+	files["00008_mail_app.sql"] = snapshot("mail/enqueue/enqueue_app.sql")
+	o.SchemaVerifySQL = checks(jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyMailAppSQL)
+	if n, err := migrate.Run(t.Context(), o); n != 2 || err != nil {
+		t.Fatalf("add API producer: applied=%d err=%v", n, err)
+	}
+	const enqueue = `INSERT INTO app.mail_deliveries
+		(delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
+		VALUES (gen_random_uuid(), current_user, 'transaction', gen_random_uuid(), 'receipt', 1, now())`
+	sql(t, app, enqueue)
+	deny(t, worker, enqueue)
+	deny(t, app, "SELECT * FROM app.mail_deliveries")
+	deny(t, app, "CREATE TABLE app.unexpected(id integer)")
+	files["00009_mail_worker.sql"] = snapshot("mail/enqueue/enqueue_worker.sql")
+	o.SchemaVerifySQL = checks(jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyMailBothSQL)
+	if n, err := migrate.Run(t.Context(), o); n != 1 || err != nil {
+		t.Fatalf("add worker producer: applied=%d err=%v", n, err)
+	}
+	sql(t, worker, enqueue)
+	assert(t, worker, "SELECT count(*)=2 FROM app.mail_deliveries")
+	deny(t, worker, "UPDATE app.mail_deliveries SET source_id=gen_random_uuid()")
+	deny(t, worker, "ALTER TABLE app.mail_deliveries DROP COLUMN source_id")
+	admin := connect(t, c.AdminDSN("service"))
+	plan, err := o.Plan()
+	check(t, err)
+	assertSQL(t, t.Context(), admin, "SELECT array_agg(filename ORDER BY version)=$1 FROM migrations.applied_checksums", plan.Files)
+	for _, drift := range []string{
+		"INSERT(status) ON app.mail_deliveries",
+		"UPDATE(response) ON app.request_receipt",
+		"SELECT(event_id) ON app.inbox",
+		"TRUNCATE ON app.identity_sessions",
+	} {
+		sql(t, admin, "GRANT "+drift+" TO service_app")
+		if n, err := migrate.Run(t.Context(), o); n != 0 || !errors.Is(err, migrate.ErrPostconditions) {
+			t.Fatalf("unexpected %s: applied=%d err=%v", drift, n, err)
+		}
+		sql(t, admin, "REVOKE "+drift+" FROM service_app")
+	}
+	if n, err := migrate.Run(t.Context(), o); n != 0 || err != nil {
+		t.Fatalf("repeat: applied=%d err=%v", n, err)
+	}
+}
+
 func populated(t *testing.T) {
 	c := pgtest.Start(t)
 	c.Prepare(t, "orders", "app")
