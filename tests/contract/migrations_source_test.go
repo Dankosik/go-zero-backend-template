@@ -114,19 +114,16 @@ func TestRepositoryMigrationSourcesContract(t *testing.T) {
 			if walkErr != nil {
 				return walkErr
 			}
-			info, err := os.Lstat(path)
-			if err != nil {
-				return err
-			}
-			if d.IsDir() && d.Name() == "migrations" {
-				if info.Mode()&os.ModeSymlink != 0 {
-					t.Errorf("%s: migration directory must not be a symlink", path)
+			if d.Name() == "migrations" {
+				if !d.IsDir() {
+					t.Errorf("%s: migrations must be a non-symlink directory", path)
+					return nil
 				}
 				migDirs = append(migDirs, path)
 				return nil
 			}
 			if !d.IsDir() && strings.HasSuffix(d.Name(), ".sql") {
-				if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				if !d.Type().IsRegular() {
 					t.Errorf("%s: SQL file must be a regular non-symlink file", path)
 				}
 				if filepath.Base(filepath.Dir(path)) != "migrations" && migrationFilePattern.MatchString(d.Name()) {

@@ -248,14 +248,16 @@ func (e *journeyEnv) serveMux(w http.ResponseWriter, r *http.Request) {
 			e.crossSite.Store(true)
 		}
 	case "/auth/backchannel-logout":
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			e.notificationErr.CompareAndSwap(nil, &err)
-		}
+		body, readErr := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		form, err := url.ParseQuery(string(body))
-		if err != nil {
-			e.notificationErr.CompareAndSwap(nil, &err)
+		if readErr != nil {
+			e.notificationErr.CompareAndSwap(nil, &readErr)
+			break
+		}
+		form, parseErr := url.ParseQuery(string(body))
+		if parseErr != nil {
+			e.notificationErr.CompareAndSwap(nil, &parseErr)
+			break
 		}
 		raw := form.Get("logout_token")
 		e.notification.Store(&raw)

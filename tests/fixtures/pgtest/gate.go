@@ -16,7 +16,6 @@ import (
 type Gate struct {
 	Config  postgres.Config
 	mu      sync.Mutex
-	holding bool
 	dropped bool
 	release chan struct{}
 	waiting chan struct{}
@@ -77,16 +76,15 @@ type replies struct {
 func (r *replies) Write(b []byte) (int, error) {
 	g := r.gate
 	g.mu.Lock()
-	var release chan struct{}
-	if g.holding {
-		release = g.release
-	}
-	g.mu.Unlock()
+	release := g.release
 	if release != nil {
 		select {
 		case g.waiting <- struct{}{}:
 		default:
 		}
+	}
+	g.mu.Unlock()
+	if release != nil {
 		select {
 		case <-release:
 		case <-r.ctx.Done():
@@ -102,14 +100,13 @@ func (r *replies) Write(b []byte) (int, error) {
 func (g *Gate) Hold() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.dropped || g.holding {
+	if g.dropped || g.release != nil {
 		return
 	}
 	select {
 	case <-g.waiting:
 	default:
 	}
-	g.holding = true
 	g.release = make(chan struct{})
 }
 
@@ -128,8 +125,7 @@ func (g *Gate) Wait(t *testing.T) {
 
 func (g *Gate) Release() {
 	g.mu.Lock()
-	if g.holding {
-		g.holding = false
+	if g.release != nil {
 		close(g.release)
 		g.release = nil
 	}
@@ -140,8 +136,7 @@ func (g *Gate) Drop() {
 	g.cancel()
 	g.mu.Lock()
 	g.dropped = true
-	if g.holding {
-		g.holding = false
+	if g.release != nil {
 		close(g.release)
 		g.release = nil
 	}
