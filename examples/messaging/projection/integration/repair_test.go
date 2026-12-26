@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"example.com/backend/examples/messaging/projection"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
@@ -34,11 +35,16 @@ func TestRedriveRetainedProjectionChange(t *testing.T) {
 	var caseID uuid.UUID
 	check(t, pool.QueryRow(ctx, "SELECT quarantine_id FROM app.inbox_quarantine").Scan(&caseID))
 	check(t, inbox.Process(ctx, pool, d, store.Apply))
+	if err := store.Redrive(ctx, caseID); !errors.Is(err, projection.ErrPending) {
+		t.Fatalf("redrive without predecessor = %v, want pending", err)
+	}
+	inspect(t, cluster, `SELECT (SELECT resolution_state='investigating' FROM app.inbox_quarantine)
+		AND NOT EXISTS (SELECT FROM app.inbox)
+		AND NOT EXISTS (SELECT FROM app.river_job)
+		AND (SELECT count(*)=1 FROM app.pending_event)`)
 	d.Message, d.Sequence = message(t, entity, 1, 1), 2
 	check(t, inbox.Process(ctx, pool, d, store.Apply))
-	check(t, inbox.Transact(ctx, pool, func(tx pgx.Tx) error {
-		return inbox.RedriveTx(ctx, tx, caseID, store.Apply)
-	}))
+	check(t, store.Redrive(ctx, caseID))
 	inspect(t, cluster, `SELECT (SELECT resolution_state='resolved_redriven' FROM app.inbox_quarantine)
 		AND (SELECT count(*)=2 FROM app.inbox)
 		AND (SELECT revision=2 FROM app.projection)
