@@ -36,6 +36,10 @@ type Args struct {
 
 func (Args) Kind() string { return Kind }
 
+func (Args) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: Queue}
+}
+
 type Spec struct {
 	PaymentID     string
 	TenantID      string
@@ -100,7 +104,7 @@ func StartTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec 
 		}
 		return "", err
 	}
-	if _, err := client.InsertTx(ctx, tx, Args{PaymentID: paymentID}, &river.InsertOpts{Queue: Queue}); err != nil {
+	if _, err := client.InsertTx(ctx, tx, Args{PaymentID: paymentID}, nil); err != nil {
 		return "", err
 	}
 	return paymentID, nil

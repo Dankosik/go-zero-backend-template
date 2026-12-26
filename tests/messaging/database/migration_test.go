@@ -347,7 +347,7 @@ func TestPlatformSnapshots(t *testing.T) {
 	files["00005_river.sql"] = snapshot("jobs/migrate/schema.sql")
 	files["00006_mail.sql"] = snapshot("mail/enqueue/schema.sql")
 	o.River = jobsmigrate.Apply
-	o.SchemaVerifySQL = checks(jobsmigrate.VerifyWorkerOnlySQL, migrate.VerifyMailDeliverySQL)
+	o.SchemaVerifySQL = checks(jobsmigrate.VerifyWorkerOnlySQL, migrate.VerifyMailDeliveryOnlySQL)
 	if n, err := migrate.Run(t.Context(), o); n != 2 || err != nil {
 		t.Fatalf("add worker: applied=%d err=%v", n, err)
 	}

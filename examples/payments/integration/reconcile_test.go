@@ -91,11 +91,7 @@ func TestPaymentsReconciliation(t *testing.T) {
 		t.Helper()
 		var id int64
 		check(t, postgres.Transact(ctx, pool, func(tx pgx.Tx) error {
-			var opts *river.InsertOpts
-			if _, ordinary := args.(payenqueue.Args); ordinary {
-				opts = &river.InsertOpts{Queue: payenqueue.Queue}
-			}
-			inserted, err := client.InsertTx(ctx, tx, args, opts)
+			inserted, err := client.InsertTx(ctx, tx, args, nil)
 			if err == nil {
 				id = inserted.Job.ID
 			}
