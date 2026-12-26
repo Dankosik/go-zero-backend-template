@@ -12,19 +12,17 @@ import (
 
 const redactedValue = "[redacted]"
 
-var sensitiveKeyTokens = [...]string{
-	"authorization",
-	"cookie",
-	"token",
-	"secret",
-	"password",
-	"passwd",
-	"apikey",
-	"privatekey",
-	"session",
-	"csrf",
-	"signature",
-}
+var sensitiveByLastByte = func() [256][]string {
+	var tokens [256][]string
+	for _, token := range []string{
+		"authorization", "cookie", "token", "secret", "password", "passwd",
+		"apikey", "privatekey", "session", "csrf", "signature",
+	} {
+		last := token[len(token)-1]
+		tokens[last] = append(tokens[last], token)
+	}
+	return tokens
+}()
 
 type handlerOp struct {
 	group string
@@ -57,7 +55,7 @@ func (h *contextHandler) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 func (h *contextHandler) Handle(ctx context.Context, r slog.Record) error {
-	extra := contextAttrs(ctx)
+	extra := appendContextAttrs(ctx, make([]slog.Attr, 0, 3))
 	if len(extra) == 0 {
 		return h.fast.Handle(ctx, r)
 	}
@@ -66,7 +64,7 @@ func (h *contextHandler) Handle(ctx context.Context, r slog.Record) error {
 		cloned.AddAttrs(extra...)
 		return h.base.Handle(ctx, cloned)
 	}
-	target := h.base.WithAttrs(extra)
+	target := h.base.WithAttrs(slices.Clone(extra))
 	for _, op := range h.ops {
 		if op.group != "" {
 			target = target.WithGroup(op.group)
@@ -105,11 +103,10 @@ func (h *contextHandler) WithGroup(name string) slog.Handler {
 	}
 }
 
-func contextAttrs(ctx context.Context) []slog.Attr {
+func appendContextAttrs(ctx context.Context, attrs []slog.Attr) []slog.Attr {
 	if ctx == nil {
-		return nil
+		return attrs
 	}
-	var attrs []slog.Attr
 	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
 		attrs = append(attrs,
 			slog.String("trace_id", sc.TraceID().String()),
@@ -130,9 +127,6 @@ func redactAttr(groups []string, a slog.Attr) slog.Attr {
 }
 
 func isSensitiveKey(key string) bool {
-	if key == "" {
-		return false
-	}
 	normalized := make([]byte, 0, len(key))
 	for i := range len(key) {
 		c := key[i]
@@ -143,10 +137,10 @@ func isSensitiveKey(key string) bool {
 			c += 'a' - 'A'
 		}
 		normalized = append(normalized, c)
-	}
-	for _, token := range sensitiveKeyTokens {
-		if bytes.Contains(normalized, []byte(token)) {
-			return true
+		for _, token := range sensitiveByLastByte[c] {
+			if bytes.HasSuffix(normalized, []byte(token)) {
+				return true
+			}
 		}
 	}
 	return false
