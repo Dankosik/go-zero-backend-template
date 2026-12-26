@@ -454,7 +454,7 @@ func TestBookingMailDelivery(t *testing.T) {
 			t.Fatalf("expected exactly 2 distinct emails accepted (R1, R4), got %d", env.mailSrv.count())
 		}
 
-		// Rate limit 429 with Retry-After snoozes and succeeds on retry.
+		// A 429 with Retry-After delays the next attempt, which succeeds.
 		resR6 := env.postRoom(t, "R6", uuid.New().String(), http.StatusCreated)
 		delR6 := env.deliveryIDFor(t, resR6)
 		env.mailSrv.queue(delR6, stubAction{retryAfter: "1"})

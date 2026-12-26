@@ -39,7 +39,7 @@ const (
 //
 // A successful receipt must pass [mail.Receipt.Valid]. Return [mail.ErrPermanent]
 // for a permanent refusal and a *mail.RateLimitError for throttling, with a
-// positive RetryAfter to snooze the job.
+// positive RetryAfter to delay the next attempt within the job's retry budget.
 // Other failures use the normal River retry schedule. If the parent context
 // and the send both report cancellation, the worker returns context.Canceled
 // without recording an attempt.
@@ -101,7 +101,8 @@ func (w *Worker) ValidateWorker() error {
 	return ValidateTimeouts(w.PrepareTimeout, w.SendTimeout)
 }
 
-// Work executes one mail_send_v1 job attempt.
+// Work executes one mail_send_v1 job attempt. The send deadline gates dispatch.
+// Expiry cannot recall a message already submitted to a transport.
 func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) error {
 	if w.ValidateWorker() != nil {
 		return jobs.ErrRegistry
@@ -118,6 +119,9 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	if err != nil {
 		return w.finishPreparation(ctx, job, deliveryID, prepDecision{action: prepFailRender})
 	}
+	if !time.Now().Before(ready.delivery.sendDeadline) {
+		return w.finishPreparation(ctx, job, deliveryID, prepDecision{action: prepCancel, cancelReason: "expired"})
+	}
 	sendCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.SendTimeout, mail.DefaultSendTimeout))
 	receipt, sendErr := w.Sender.Send(sendCtx, msg)
 	cancel()
@@ -127,7 +131,13 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 		}
 		sendErr = mail.ErrRetryable
 	}
-	return w.handleSendError(ctx, deliveryID, job.ID, sendErr)
+	return w.handleSendError(ctx, job, sendErr)
+}
+
+// NextRetry honors Retry-After without refunding the attempt as JobSnooze would.
+// Zero delegates to River's retry policy.
+func (*Worker) NextRetry(job *river.Job[mailenqueue.Args]) time.Time {
+	return job.Args.RetryAt
 }
 
 type readyDelivery struct {
@@ -138,7 +148,6 @@ type readyDelivery struct {
 type deliveryRow struct {
 	delivery Delivery
 	status   string
-	expired  bool
 	found    bool
 }
 
@@ -160,7 +169,7 @@ func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mail
 			_, err = river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
 			return err
 		}
-		if row.expired {
+		if !time.Now().Before(row.delivery.sendDeadline) {
 			return cancelTx(ctx, tx, job, row.delivery.ID, "expired")
 		}
 		if !localMode {
@@ -256,7 +265,8 @@ func (w *Worker) markSent(ctx context.Context, job *river.Job[mailenqueue.Args],
 	})
 }
 
-func (w *Worker) handleSendError(ctx context.Context, deliveryID string, jobID int64, sendErr error) error {
+func (w *Worker) handleSendError(ctx context.Context, job *river.Job[mailenqueue.Args], sendErr error) error {
+	deliveryID, jobID := job.Args.DeliveryID, job.ID
 	if ctx.Err() == context.Canceled && errors.Is(sendErr, context.Canceled) {
 		return context.Canceled
 	}
@@ -267,34 +277,34 @@ func (w *Worker) handleSendError(ctx context.Context, deliveryID string, jobID i
 		return river.JobCancel(mail.ErrPermanent)
 	}
 	var code reason.Error
-	var delay time.Duration
 	if rl, ok := errors.AsType[*mail.RateLimitError](sendErr); ok && rl != nil {
-		code, delay = mail.ErrRateLimited, rl.RetryAfter
+		code = mail.ErrRateLimited
+		if rl.RetryAfter > 0 {
+			job.Args.RetryAt = time.Now().Add(rl.RetryAfter)
+		}
 	} else {
 		code = safeReason(sendErr, mail.ErrRetryable)
 	}
 	if err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error { return recordAttemptTx(ctx, tx, deliveryID, jobID, code) }); err != nil {
 		return err
 	}
-	if delay > 0 {
-		return river.JobSnooze(delay)
-	}
 	return code
 }
 
 func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliveryRow, error) {
 	query := `SELECT source_id, template_name, template_version,
-		send_by, status, (now() > send_by)
+		send_by, status, statement_timestamp()
 		FROM app.mail_deliveries WHERE delivery_id = $1`
 	if lock {
 		query += ` FOR UPDATE`
 	}
 	row := deliveryRow{delivery: Delivery{ID: id}, found: true}
 	// Decode send_by as time.Time so PostgreSQL infinity is rejected.
-	var sendBy time.Time
+	var sendBy, dbNow time.Time
+	start := time.Now()
 	err := tx.QueryRow(ctx, query, id).Scan(
 		&row.delivery.SourceID, &row.delivery.TemplateName, &row.delivery.TemplateVersion,
-		&sendBy, &row.status, &row.expired,
+		&sendBy, &row.status, &dbNow,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return deliveryRow{}, nil
@@ -302,6 +312,9 @@ func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliver
 	if err != nil {
 		return deliveryRow{}, err
 	}
+	// Use the database's remaining window on the worker's monotonic clock.
+	// Counting from query start includes time spent waiting for the row lock.
+	row.delivery.sendDeadline = start.Add(sendBy.Sub(dbNow))
 	return row, nil
 }
 
