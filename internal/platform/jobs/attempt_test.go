@@ -48,6 +48,9 @@ func TestAttemptMiddlewareOutcomesAndRedaction(t *testing.T) {
 		if !strings.Contains(logs.String(), `"outcome":"success"`) {
 			t.Fatalf("missing success attempt log: %s", logs.String())
 		}
+		if !strings.Contains(logs.String(), `"reason":""`) {
+			t.Fatalf("success reason is not empty: %s", logs.String())
+		}
 		if len(spans.Ended()) != 1 {
 			t.Fatalf("ended spans = %d, want 1", len(spans.Ended()))
 		}
@@ -84,13 +87,16 @@ func TestAttemptMiddlewareOutcomesAndRedaction(t *testing.T) {
 	t.Run("snooze_and_cancel_passthrough_with_redaction", func(t *testing.T) {
 		captureLogs(t)
 		oteltest.RecordMetrics(t)
+		spans := oteltest.RecordSpans(t)
 
-		snoozeErr := mw.Work(t.Context(), job, func(context.Context) error {
-			return river.JobSnooze(30 * time.Second)
-		})
-		snoozed, ok := errors.AsType[*river.JobSnoozeError](snoozeErr)
-		if !ok || snoozed.Duration != 30*time.Second {
-			t.Fatalf("snooze returned %v, want 30s JobSnoozeError", snoozeErr)
+		for _, duration := range []time.Duration{30 * time.Second, 0} {
+			snoozeErr := mw.Work(t.Context(), job, func(context.Context) error {
+				return river.JobSnooze(duration)
+			})
+			snoozed, ok := errors.AsType[*river.JobSnoozeError](snoozeErr)
+			if !ok || snoozed.Duration != duration {
+				t.Fatalf("snooze returned %v, want %s JobSnoozeError", snoozeErr, duration)
+			}
 		}
 
 		cancelReasonErr := mw.Work(t.Context(), job, func(context.Context) error {
@@ -107,6 +113,16 @@ func TestAttemptMiddlewareOutcomesAndRedaction(t *testing.T) {
 		cancelledSecret, ok := errors.AsType[*river.JobCancelError](cancelSecretErr)
 		if !ok || cancelledSecret.Unwrap().Error() != "job_failed" || strings.Contains(cancelSecretErr.Error(), secret) {
 			t.Fatalf("cancel secret leaked: %v", cancelSecretErr)
+		}
+		wantReasons := []string{"job_snoozed", "job_snoozed", "mail_permanent", "job_failed"}
+		ended := spans.Ended()
+		if len(ended) != len(wantReasons) {
+			t.Fatalf("ended spans = %d, want %d", len(ended), len(wantReasons))
+		}
+		for i, want := range wantReasons {
+			if got := ended[i].Status().Description; got != want {
+				t.Errorf("span %d status description = %q, want %q", i, got, want)
+			}
 		}
 	})
 
@@ -139,7 +155,11 @@ func TestAttemptMiddlewareOutcomesAndRedaction(t *testing.T) {
 			{"remote_cancel_snooze", remoteCtx, river.JobSnooze(time.Second), "job_failed", true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				spans := oteltest.RecordSpans(t)
 				got := mw.Work(tc.ctx, job, func(context.Context) error { return tc.in })
+				if len(spans.Ended()) != 1 || spans.Ended()[0].Status().Description != tc.wantText {
+					t.Fatalf("unexpected span, want status description %q: %+v", tc.wantText, spans.Ended())
+				}
 				if strings.Contains(got.Error(), secret) {
 					t.Fatalf("secret leaked in error %q", got.Error())
 				}
