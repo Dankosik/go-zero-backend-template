@@ -160,9 +160,12 @@ func stockDecision(pb *v1.PaymentOutcome) (stock.Outcome, stock.Reason, error) {
 				return "", "", inbox.ErrInvalid
 			}
 			return stock.OutcomeReleased, stock.ReasonCancelledBeforePayment, nil
+		default:
+			return "", "", inbox.ErrInvalid
 		}
+	default:
+		return "", "", inbox.ErrInvalid
 	}
-	return "", "", inbox.ErrInvalid
 }
 
 func NewApply(sagaPrincipal uuid.UUID, authorize stock.Authorizer) (inbox.Apply, error) {
