@@ -1,27 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="208" viewBox="0 0 1000 208" role="img" aria-labelledby="name">
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="152" viewBox="0 0 1000 152" role="img" aria-labelledby="name">
   <title id="name">nilshift</title>
-  <defs>
-    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse" x="10" y="4">
-      <circle r="1.25" cx="10" cy="10" fill="#334059"/>
-    </pattern>
-    <linearGradient id="fade">
-      <stop stop-color="#0b101b" stop-opacity="0"/>
-      <stop offset=".29" stop-color="#0b101b"/>
-      <stop offset=".71" stop-color="#0b101b"/>
-      <stop offset="1" stop-color="#0b101b" stop-opacity="0"/>
-    </linearGradient>
-  </defs>
-  <rect width="1000" height="208" rx="14" fill="#0b101b"/>
-  <rect width="1000" height="208" rx="14" fill="url(#grid)"/>
-  <rect width="1000" height="208" rx="14" fill="url(#fade)"/>
-  <path fill="#52e8cb" d="M56 50h8v8h-8zM116 130h8v8h-8zM876 70h8v8h-8zM936 150h8v8h-8z" opacity=".6"/>
-  <g transform="translate(390 65)">
-    <g fill="#52e8cb">
+  <style>
+    .mint { fill: #0eac97; }
+    .blue { fill: #1689d8; }
+    .wordmark { fill: #1f2328; }
+    @media (prefers-color-scheme: dark) {
+      .mint { fill: #52e8cb; }
+      .blue { fill: #34b0fb; }
+      .wordmark { fill: #f3f6fd; }
+    }
+  </style>
+  <g transform="translate(385.5 37.5)">
+    <g class="mint">
       <path d="M-112 36l18-32h65l-18 32z"/>
       <path d="M-112 76l18-32h65l-18 32z"/>
     </g>
-    <path d="M-67 4h38l-18 32h-38zM-94 44h38l-18 32h-38z" fill="#34b0fb"/>
-    <g fill="#f3f6fd">
+    <path d="M-67 4h38l-18 32h-38zM-94 44h38l-18 32h-38z" class="blue"/>
+    <g class="wordmark">
       <path d="M0 76V22h14v7q6-8 17-8c14 0 21 9 21 24v31H37V46q0-12-10-12c-8 0-12 5-12 14v28z"/>
       <path d="M64 22h15v54H64zM91 2h15v74H91z"/>
       <path d="M116 60h14q1 6 11 6 9 0 9-5c0-4-5-5-15-7-11-2-18-6-18-16 0-11 10-17 23-17 14 0 22 7 23 17h-14q-1-6-9-6-9 0-9 5c0 3 4 4 15 6 12 3 18 7 18 17 0 11-10 17-24 17-15 0-23-6-24-17z"/>
