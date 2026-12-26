@@ -23,10 +23,10 @@ func Handle(ctx context.Context, w http.ResponseWriter, err error) bool {
 		web.PayloadMismatch(w)
 	case errors.Is(err, idempotency.ErrInProgress):
 		web.InProgress(w)
+	case errors.Is(ctx.Err(), context.Canceled):
+		return true
 	case kind == postgres.Timeout:
 		web.Problem(w, http.StatusGatewayTimeout)
-	case kind == postgres.Canceled && ctx.Err() != nil:
-		return true
 	case kind == postgres.Unavailable, kind == postgres.Target, errors.Is(err, postgres.ErrCommitAborted):
 		web.DependencyUnavailable(w)
 	default:

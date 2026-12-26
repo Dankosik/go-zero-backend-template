@@ -48,6 +48,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 	}{
 		{"unauthorized", identity.ErrInvalid, http.StatusUnauthorized, "unauthorized"},
 		{"forbidden", pgx.ErrNoRows, http.StatusForbidden, "forbidden"},
+		{"unclassified", errors.New("db down"), http.StatusInternalServerError, "internal"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := mountCount(&svc.ServiceContext{
@@ -114,7 +115,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 	t.Run("customer-unavailable", func(t *testing.T) {
 		mux := http.NewServeMux()
 		handler.Mount(mux, &svc.ServiceContext{
-			Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil(), errors.New("db down") },
+			Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil(), pgconn.ErrConnClosed },
 		})
 		server, err := web.New(
 			local.Server{ListenOn: "127.0.0.1:8080", MaxConcurrent: 1, TimeoutMillis: 1000, ShutdownWaitMillis: 5000, MaxBytes: 4096},
