@@ -26,7 +26,7 @@ func TestInvitationEnqueueFailure(t *testing.T) {
 	}
 	for _, permission := range permissions {
 		execSQL(t, db, "REVOKE "+permission+" FROM invitations_app")
-		defer execCleanupSQL(t, db, "GRANT "+permission+" TO invitations_app")
+		t.Cleanup(func() { execCleanupSQL(t, db, "GRANT "+permission+" TO invitations_app") })
 		c.request(t.Context(), "/livez", "", "").expect(t, 200, "")
 		c.request(t.Context(), "/readyz", "", "").expect(t, 503, "unavailable")
 		c.request(t.Context(), invitationsPath, invitationKey, invitationEmail).expect(t, 503, "dependency_unavailable")
