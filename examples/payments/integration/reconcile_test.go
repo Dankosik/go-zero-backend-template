@@ -54,8 +54,8 @@ func TestPaymentsReconciliation(t *testing.T) {
 
 	locked, overdue, active := uuid.NewV7().String(), uuid.NewV7().String(), uuid.NewV7().String()
 	expiring, processing, deadline := uuid.NewV7().String(), uuid.NewV7().String(), uuid.NewV7().String()
-	malformed := uuid.NewV7().String()
-	for _, id := range []string{locked, overdue, active, expiring, processing, deadline, malformed} {
+	malformed, late, finalized := uuid.NewV7().String(), uuid.NewV7().String(), uuid.NewV7().String()
+	for _, id := range []string{locked, overdue, active, expiring, processing, deadline, malformed, late, finalized} {
 		_, err = db.Exec(ctx, `INSERT INTO app.payments
 			(payment_id, tenant_id, principal_id, reservation_id, order_id, amount_minor, currency,
 				payment_token, status, dispatch_count, uncertain_since, pay_by)
@@ -64,8 +64,8 @@ func TestPaymentsReconciliation(t *testing.T) {
 				CASE WHEN $1 IN ($2::uuid, $3::uuid) THEN now() - interval '5 minutes' ELSE now() + interval '1 hour' END)`, id, locked, overdue)
 		check(t, err)
 	}
-	_, err = db.Exec(ctx, `UPDATE app.payments SET status='processing', provider_name='stub',
-		provider_charge_id='ref_processing' WHERE payment_id=$1`, processing)
+	_, err = db.Exec(ctx, `UPDATE app.payments SET status='pending', dispatch_count=0, uncertain_since=NULL
+		WHERE payment_id IN ($1, $2, $3)`, deadline, late, finalized)
 	check(t, err)
 	service, err := svc.New(openPool(t, "payments", c.Config("payments_app")))
 	check(t, err)
@@ -161,15 +161,28 @@ func TestPaymentsReconciliation(t *testing.T) {
 	})
 
 	stale, release := make(chan struct{}), make(chan struct{})
+	charging, respond := make(chan struct{}, 1), make(chan struct{})
 	inFlight, finish := make(chan struct{}, 3), make(chan struct{})
 	clock := connectAdmin(t, ctx, c.AdminDSN("payments"))
 	gw := newStubGateway()
-	gw.chargeFn = func(payworker.ChargeRequest) (payworker.ChargeResult, error) {
+	gw.chargeFn = func(req payworker.ChargeRequest) (payworker.ChargeResult, error) {
+		if req.PaymentID == late || req.PaymentID == finalized {
+			charging <- struct{}{}
+			select {
+			case <-respond:
+				return payworker.ChargeResult{Status: payworker.StatusProcessing, ProviderName: "stub", ProviderChargeID: "late"}, nil
+			case <-ctx.Done():
+				return payworker.ChargeResult{}, ctx.Err()
+			}
+		}
 		t.Error("attempted a second charge")
 		return payworker.ChargeResult{}, errors.New("unexpected charge")
 	}
 	gw.statusFn = func(call context.Context, id string) (payworker.ChargeResult, bool, error) {
 		_, calls := gw.counts(id)
+		if id == late {
+			return payworker.ChargeResult{}, false, nil
+		}
 		if id == locked {
 			inFlight <- struct{}{}
 			select {
@@ -181,12 +194,14 @@ func TestPaymentsReconciliation(t *testing.T) {
 		if id == processing {
 			switch calls {
 			case 1:
-				return payworker.ChargeResult{Status: payworker.StatusNotAccepted}, true, nil
+				return payworker.ChargeResult{Status: payworker.StatusProcessing, ProviderName: "stub", ProviderChargeID: "ref_processing"}, true, nil
 			case 2:
-				return payworker.ChargeResult{Status: payworker.StatusProcessing, ProviderName: "stub", ProviderChargeID: "different"}, true, nil
+				return payworker.ChargeResult{Status: payworker.StatusNotAccepted}, true, nil
 			case 3:
-				return payworker.ChargeResult{Status: payworker.StatusDeclined, ProviderName: "stub", ProviderChargeID: "different", DeclineCode: "refused"}, true, nil
+				return payworker.ChargeResult{Status: payworker.StatusProcessing, ProviderName: "stub", ProviderChargeID: "different"}, true, nil
 			case 4:
+				return payworker.ChargeResult{Status: payworker.StatusDeclined, ProviderName: "stub", ProviderChargeID: "different", DeclineCode: "refused"}, true, nil
+			case 5:
 				return payworker.ChargeResult{Status: payworker.StatusDeclined, ProviderName: "other", ProviderChargeID: "ref_processing", DeclineCode: "refused"}, true, nil
 			}
 			return payworker.ChargeResult{Status: payworker.StatusSucceeded, ProviderName: "stub", ProviderChargeID: "ref_processing"}, true, nil
@@ -246,11 +261,15 @@ func TestPaymentsReconciliation(t *testing.T) {
 		if charges, statuses := gw.counts(overdue); charges != 0 || statuses != count {
 			t.Fatalf("review called Charge=%d Status=%d, want 0/%d", charges, statuses, count)
 		}
+		status := "uncertain"
+		if count >= 3 {
+			status = "processing"
+		}
 		var held bool
-		check(t, reader.QueryRow(ctx, `SELECT needs_review AND status='uncertain' AND inquiry_count=$2
+		check(t, reader.QueryRow(ctx, `SELECT needs_review AND status=$3 AND inquiry_count=$2
 			AND overdue_for >= interval '5 minutes' AND fact_event_id IS NULL AND outbox_job_id IS NULL
 			AND strpos(to_jsonb(p)::text, 'secret') = 0 FROM diagnostics.payments_saga p WHERE payment_id=$1`,
-			overdue, count).Scan(&held))
+			overdue, count, status).Scan(&held))
 		if !held {
 			t.Fatalf("missing redacted review after inquiry %d", count)
 		}
@@ -264,6 +283,30 @@ func TestPaymentsReconciliation(t *testing.T) {
 	waitJob(enqueueJob(payworker.ReconcileArgs{}), "completed")
 	assertReview(1)
 	check(t, lock.Rollback(ctx))
+	for _, tc := range []struct {
+		id, reviewState, status, reference string
+	}{
+		{late, "cancelled", "processing", "late"},
+		{finalized, "completed", "declined", "ref_" + finalized},
+	} {
+		original := enqueueJob(payenqueue.Args{PaymentID: tc.id})
+		select {
+		case <-charging:
+		case <-time.After(5 * time.Second):
+			t.Fatal("charge did not start")
+		}
+		waitJob(enqueueJob(payworker.ReconcileArgs{PaymentID: tc.id}), tc.reviewState)
+		respond <- struct{}{}
+		waitJob(original, "discarded")
+		var intact bool
+		check(t, db.QueryRow(ctx, `SELECT river_job_id=$2 AND dispatch_count=1 AND inquiry_count=1 AND provider_name='stub'
+			AND status=$3 AND provider_charge_id=$4 AND (last_error_code IS NOT DISTINCT FROM 'payment_review')=$5
+			AND (outcome_event_id IS NULL)=$5 FROM app.payments WHERE payment_id=$1`,
+			tc.id, original, tc.status, tc.reference, tc.id == late).Scan(&intact))
+		if !intact {
+			t.Errorf("late charge reply lost review evidence or overwrote settlement after %s review", tc.reviewState)
+		}
+	}
 	for count := 2; count <= 6; count++ {
 		waitJob(enqueueJob(payworker.ReconcileArgs{PaymentID: overdue}), "cancelled")
 		assertReview(count)
@@ -312,13 +355,14 @@ func TestPaymentsReconciliation(t *testing.T) {
 	waitJob(retry, "completed")
 	waitJob(enqueueJob(payenqueue.Args{PaymentID: expiring}), "discarded")
 	waitJob(enqueueJob(payenqueue.Args{PaymentID: processing}), "discarded")
+	waitJob(enqueueJob(payenqueue.Args{PaymentID: processing}), "discarded")
 	for i, args := range []river.JobArgs{
 		payenqueue.Args{PaymentID: processing},
 		payworker.ReconcileArgs{PaymentID: processing},
 		payworker.ReconcileArgs{PaymentID: processing},
 	} {
 		waitJob(enqueueJob(args), "cancelled")
-		count := i + 2
+		count := i + 3
 		var held bool
 		check(t, db.QueryRow(ctx, `SELECT status='processing' AND dispatch_count=1 AND inquiry_count=$2
 			AND provider_name='stub' AND provider_charge_id='ref_processing'
@@ -331,15 +375,12 @@ func TestPaymentsReconciliation(t *testing.T) {
 	}
 	waitJob(enqueueJob(payworker.ReconcileArgs{PaymentID: processing}), "completed")
 	var recovered bool
-	check(t, reader.QueryRow(ctx, `SELECT status='succeeded' AND dispatch_count=1 AND inquiry_count=5
+	check(t, reader.QueryRow(ctx, `SELECT status='succeeded' AND dispatch_count=1 AND inquiry_count=6
 		AND NOT needs_review AND fact_event_id=outcome_event_id AND outbox_job_id IS NOT NULL
 		FROM diagnostics.payments_saga WHERE payment_id=$1`, processing).Scan(&recovered))
 	if !recovered {
 		t.Fatal("matching provider proof did not settle the processing payment")
 	}
-	_, err = db.Exec(ctx, `UPDATE app.payments SET status='pending', dispatch_count=0, uncertain_since=NULL
-		WHERE payment_id=$1`, deadline)
-	check(t, err)
 	blocker, err := clock.Begin(ctx)
 	check(t, err)
 	defer func() { _ = postgres.Rollback(ctx, blocker) }()

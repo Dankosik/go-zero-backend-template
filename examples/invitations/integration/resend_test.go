@@ -68,15 +68,6 @@ func TestInvitationResend(t *testing.T) {
 		AND (SELECT count(*) FROM app.mail_deliveries)=2
 		AND (SELECT count(*) FROM app.river_job)=2`)
 
-	s.exec(t, "REVOKE UPDATE (requested_at) ON app.invitation_resends FROM invitations_app")
-	if opened.Ready(ctx) || opened.CheckStartup(ctx) == nil {
-		t.Fatal("resend ready without cooldown update privileges")
-	}
-	s.exec(t, "GRANT UPDATE (requested_at) ON app.invitation_resends TO invitations_app")
-	if !opened.Ready(ctx) {
-		t.Fatal("restored cooldown update privileges did not restore readiness")
-	}
-
 	id := initial.ID
 	requireRefusal := func(who svc.Actor, key, target string, want error) {
 		t.Helper()

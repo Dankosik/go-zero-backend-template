@@ -108,6 +108,15 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 		}
 	})
 
+	deliveryGrants := []string{"UPDATE (requested_at) ON app.invitation_resends", "INSERT (args) ON app.river_job"}
+	for _, permission := range deliveryGrants {
+		_, err = admin.Exec(ctx, "REVOKE "+permission+" FROM invitations_app")
+		check(t, err)
+		refuseStartup(t, apiBin, validAPICfg, "postgres_target", nil)
+		_, err = admin.Exec(ctx, "GRANT "+permission+" TO invitations_app")
+		check(t, err)
+	}
+
 	apiCfgPath := writeJSONFile(t, t.TempDir(), "invitations.yaml", validAPICfg)
 	apiProc := probe.StartProcess(t, probe.ProcessConfig{WaitDelay: 8 * time.Second}, apiBin, "-f", apiCfgPath)
 
@@ -162,7 +171,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	}
 	verifyStatus(http.MethodGet, "/unknown", http.StatusUnauthorized)
 	verifyStatus(http.MethodDelete, "/v1/invitations", http.StatusUnauthorized)
-	for _, permission := range []string{"INSERT (email) ON app.invitations", "INSERT ON app.request_receipt", "INSERT (delivery_id) ON app.mail_deliveries", "INSERT (args) ON app.river_job"} {
+	for _, permission := range append(deliveryGrants, "INSERT (email) ON app.invitations", "INSERT ON app.request_receipt", "INSERT (delivery_id) ON app.mail_deliveries") {
 		_, err = admin.Exec(ctx, "REVOKE "+permission+" FROM invitations_app")
 		check(t, err)
 		verifyStatus(http.MethodGet, "/readyz", http.StatusServiceUnavailable)

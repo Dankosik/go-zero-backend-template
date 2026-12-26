@@ -11,7 +11,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -29,10 +28,17 @@ import (
 	"github.com/jackc/pgx/v5"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/mod/modfile"
+	"google.golang.org/grpc"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 
+	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 	"example.com/backend/internal/platform/mail/resend"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/adoptiontest"
+	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
@@ -41,7 +47,6 @@ import (
 const bookingProductApp = "services/booking"
 
 func TestBookingAdoption(t *testing.T) {
-	t.Parallel()
 	root, err := filepath.Abs("../..")
 	check(t, err)
 	dir := t.TempDir()
@@ -105,7 +110,7 @@ func TestBookingAdoption(t *testing.T) {
 	_, err = admin.Exec(baseCtx, `WITH staff AS (
 		INSERT INTO app.customers (issuer, subject) VALUES ($1, 'employee'), ($1, 'colleague') RETURNING account_id
 	) INSERT INTO app.office_staff (customer_id, office, rooms, manages)
-		SELECT account_id, 'west', ARRAY['R1','R2'], '{}'::text[] FROM staff`, provider.Issuer)
+		SELECT account_id, 'west', ARRAY['R1','R2','R3','R4'], '{}'::text[] FROM staff`, provider.Issuer)
 	check(t, err)
 
 	tlsDir := t.TempDir()
@@ -159,10 +164,12 @@ func TestBookingAdoption(t *testing.T) {
 	riverDriverVer := requiredModuleVersion(t, rootGoMod, "github.com/riverqueue/river/riverdriver/riverpgxv5")
 	resendVer := requiredModuleVersion(t, rootGoMod, "github.com/resend/resend-go/v4")
 	smtpVer := requiredModuleVersion(t, rootGoMod, "github.com/wneessen/go-mail")
+	const otelGRPC = "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	const productExclusion = "github.com/riverqueue/river@v0.0.1"
 	run(t, dir, "go", "mod", "edit", "-exclude="+productExclusion)
 	copyBookingJobs(t, root, dir)
 	rewriteProduct(t, dir, bookingMove)
+	regenerateProto(t, filepath.Join(serviceDir, "rpc"), "api/proto", "gen")
 	workerMain := filepath.Join(dir, bookingProductApp, "jobs", "cmd", "worker", "main.go")
 	write(t, workerMain, bytes.ReplaceAll(read(t, workerMain),
 		[]byte("examples/booking/jobs/cmd/worker/worker.yaml"),
@@ -173,6 +180,7 @@ func TestBookingAdoption(t *testing.T) {
 		"github.com/riverqueue/river/riverdriver/riverpgxv5@"+riverDriverVer,
 		"github.com/resend/resend-go/v4@"+resendVer,
 		"github.com/wneessen/go-mail@"+smtpVer,
+		otelGRPC+"@"+requiredModuleVersion(t, rootGoMod, otelGRPC),
 	)
 	run(t, dir, "go", "mod", "tidy")
 	run(t, dir, "go", "mod", "verify")
@@ -191,6 +199,11 @@ func TestBookingAdoption(t *testing.T) {
 	)
 
 	verifyAdoptedCommands(t, dir, bin, []adoptedCommandSpec{
+		{
+			name:    "booking-rpc-jobs",
+			pkg:     "./" + bookingProductApp + "/cmd/rpc",
+			reqMods: []string{"github.com/riverqueue/river", "google.golang.org/grpc"},
+		},
 		{
 			name:       "booking-api-jobs",
 			pkg:        "./" + bookingProductApp + "/jobs/cmd/api",
@@ -250,33 +263,75 @@ func TestBookingAdoption(t *testing.T) {
 		client:    client,
 		forbidden: jobsForbidden,
 	}, jobsAPI, "-f", apiCfgFile)
-	first, second := contendForRoom(t, admin, client,
-		bookingRequest(t, jobsCtx, "https://"+apiAddr, token, keyR2, "R2"),
-		bookingRequest(t, jobsCtx, "https://"+apiAddr, otherToken, otherKey, "R2"))
-	recipient := "employee@example.test"
-	if second.Status == http.StatusCreated {
-		first, second = second, first
-		recipient = "colleague@example.test"
+	var expected []bookingConfirmation
+	t.Run("RoomContention", func(t *testing.T) {
+		first, second := contendForRoom(t, admin, client,
+			bookingRequest(t, jobsCtx, "https://"+apiAddr, token, keyR2, "R2"),
+			bookingRequest(t, jobsCtx, "https://"+apiAddr, otherToken, otherKey, "R2"))
+		recipient := "employee@example.test"
+		if second.Status == http.StatusCreated {
+			first, second = second, first
+			recipient = "colleague@example.test"
+		}
+		idR2 := createdBookingID(t, first)
+		check(t, second.Err)
+		var problem struct {
+			Code string `json:"code"`
+		}
+		check(t, json.Unmarshal(second.Body, &problem))
+		if second.Status != http.StatusConflict || problem.Code != "conflict" {
+			t.Fatalf("losing reservation returned %d %s, want 409 conflict", second.Status, second.Body)
+		}
+		winner := queuedBooking(t, admin, idR2, "R2", recipient, 1)
+		expected = append(expected, winner)
+		jobsForbidden = append(jobsForbidden, idR2)
+	})
+
+	delegated := provider.SignAccess(t, map[string]any{
+		"sub": "employee", "sid": "sess-b1", "aud": "booking-rpc",
+		"client_id": "booking-portal", "azp": "booking-portal", "scope": "booking.read booking.write",
+	})
+	rpcProc, rpc := startBookingRPC(t, filepath.Join(bin, "booking-rpc-jobs"), apiCfgFile)
+	httpReserve := func(t *testing.T, key, room string) string {
+		t.Helper()
+		req := bookingRequest(t, jobsCtx, "https://"+apiAddr, token, key, room)
+		return createdBookingID(t, probe.SendWith(client, req, 4096))
 	}
-	idR2 := createdBookingID(t, first)
-	check(t, second.Err)
-	var problem struct {
-		Code string `json:"code"`
+	rpcReserve := func(t *testing.T, key, room string) string {
+		t.Helper()
+		ctx := metadata.NewOutgoingContext(jobsCtx, metadata.Pairs("authorization", "Bearer "+delegated))
+		result, err := rpc.CreateReservation(ctx, &bookingv1.CreateReservationRequest{RequestKey: &key, Room: &room})
+		check(t, err)
+		return result.GetId()
 	}
-	check(t, json.Unmarshal(second.Body, &problem))
-	if second.Status != http.StatusConflict || problem.Code != "conflict" {
-		t.Fatalf("losing reservation returned %d %s, want 409 conflict", second.Status, second.Body)
+	jobsForbidden = append(jobsForbidden, delegated)
+	for _, tc := range []struct {
+		name, room     string
+		create, replay func(*testing.T, string, string) string
+	}{
+		{"HTTPThenRPC", "R3", httpReserve, rpcReserve},
+		{"RPCThenHTTP", "R4", rpcReserve, httpReserve},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := uuid.New().String()
+			id := tc.create(t, key, tc.room)
+			want := queuedBooking(t, admin, id, tc.room, "employee@example.test", len(expected)+1)
+			expected = append(expected, want)
+			jobsForbidden = append(jobsForbidden, key, id)
+			if got := tc.replay(t, key, tc.room); got != id {
+				t.Fatalf("replayed reservation %q, want %q", got, id)
+			}
+			if got := queuedBooking(t, admin, id, tc.room, want.recipient, len(expected)); got != want {
+				t.Fatalf("replay changed confirmation from %+v to %+v", want, got)
+			}
+		})
 	}
-	jobsLogs := stopHostProc(t, jobsProc, "jobs-api", append(jobsForbidden, idR2)...)
+	stopHostProc(t, rpcProc, "jobs-rpc", jobsForbidden...)
+	jobsLogs := stopHostProc(t, jobsProc, "jobs-api", jobsForbidden...)
 	assertShutdownPhases(t, jobsLogs, "booking", standardShutdownPhases...)
 	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = 'booking_app'")
-	var single bool
-	check(t, admin.QueryRow(jobsCtx, `SELECT
-		(SELECT count(*) FROM app.reservations WHERE office='west' AND room='R2')=1
-		AND (SELECT count(*) FROM app.mail_deliveries)=1
-		AND (SELECT count(*) FROM app.river_job)=1`).Scan(&single))
-	if !single {
-		t.Fatal("expected one reservation for R2, one delivery and one job")
+	if t.Failed() || len(expected) == 0 {
+		return
 	}
 
 	workerCtx, workerCancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -309,26 +364,21 @@ func TestBookingAdoption(t *testing.T) {
 	pollCtx, pollCancel := context.WithTimeout(workerCtx, 20*time.Second)
 	defer pollCancel()
 	pending := errors.New("delivery not yet completed")
-	deliveryID, err := backoff.Retry(pollCtx, func() (string, error) {
+	_, err = backoff.Retry(pollCtx, func() (bool, error) {
 		select {
 		case <-workerProc.Done():
-			return "", backoff.Permanent(errors.New("booking worker exited before completing delivery"))
+			return false, backoff.Permanent(errors.New("booking worker exited before completing delivery"))
 		default:
 		}
-		var id string
 		var ok bool
-		err := admin.QueryRow(pollCtx, `SELECT d.delivery_id::text,
-			d.status='sent' AND d.provider_name='resend' AND d.provider_message_id IS NOT NULL
-			AND d.finalized_at IS NOT NULL AND j.state='completed'
-			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-			WHERE d.source_id=$1`, idR2).Scan(&id, &ok)
-		if err == nil && ok {
-			return id, nil
+		err := admin.QueryRow(pollCtx, `SELECT count(*)=$1
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.id=d.river_job_id
+			WHERE d.status='sent' AND d.provider_name='resend' AND d.provider_message_id='adopt-booking-' || d.delivery_id::text
+			AND d.finalized_at IS NOT NULL AND j.state='completed'`, len(expected)).Scan(&ok)
+		if err == nil && !ok {
+			return false, pending
 		}
-		if err != nil {
-			return "", err
-		}
-		return "", pending
+		return ok, err
 	}, backoff.WithBackOff(backoff.NewConstantBackOff(50*time.Millisecond)), backoff.WithMaxElapsedTime(0))
 	if err != nil {
 		workerLogs := workerProc.Output()
@@ -338,17 +388,64 @@ func TestBookingAdoption(t *testing.T) {
 	stopHostProc(t, workerProc, "jobs-worker", workerForbidden...)
 	pgtest.AwaitSQL(t, admin, 2*time.Second, 20*time.Millisecond, "SELECT count(*) = 0 FROM pg_stat_activity WHERE usename = 'booking_worker'")
 
-	stored, found, count := mailSrv.byKey(deliveryID)
-	if !found || count != 1 || len(stored.To) != 1 || stored.To[0] != recipient ||
-		stored.Subject != "Booking confirmed: west / R2" || !strings.Contains(stored.Text, idR2) {
-		t.Fatalf("unexpected delivered booking email: found=%v count=%d stored=%+v", found, count, stored)
+	for _, want := range expected {
+		stored, found, count := mailSrv.byKey(want.deliveryID)
+		if !found || count != len(expected) || stored.calls != 1 || len(stored.To) != 1 || stored.To[0] != want.recipient ||
+			stored.Subject != "Booking confirmed: west / "+want.room || !strings.Contains(stored.Text, want.id) {
+			t.Fatalf("unexpected booking email for %s: found=%v count=%d stored=%+v", want.room, found, count, stored)
+		}
 	}
+}
+
+type bookingConfirmation struct {
+	id, room, recipient, deliveryID string
+	jobID                           int64
+}
+
+func queuedBooking(t *testing.T, admin *pgx.Conn, id, room, recipient string, total int) bookingConfirmation {
+	t.Helper()
+	want := bookingConfirmation{id: id, room: room, recipient: recipient}
+	var single bool
+	check(t, admin.QueryRow(t.Context(), `SELECT d.delivery_id::text, j.id,
+		(SELECT count(*) FROM app.reservations)=$3+1
+		AND (SELECT count(*) FROM app.mail_deliveries)=$3
+		AND (SELECT count(*) FROM app.river_job)=$3
+		FROM app.reservations r JOIN app.mail_deliveries d ON d.source_id=r.reservation_id
+		JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE r.reservation_id=$1 AND r.office='west' AND r.room=$2`, id, room, total).Scan(&want.deliveryID, &want.jobID, &single))
+	if !single {
+		t.Fatalf("expected one reservation for %s and %d total deliveries and jobs", room, total)
+	}
+	return want
+}
+
+func startBookingRPC(t *testing.T, binary, configFile string) (*probe.Process, bookingv1.BookingServiceClient) {
+	t.Helper()
+	dir := filepath.Dir(configFile)
+	check(t, mtls.Write(dir, "portal.test"))
+	addr := freeLoopbackAddr(t)
+	proc := startHostProc(t, hostProcConfig{env: cleanPGEnv(os.Environ())}, binary, configFile, addr)
+	conn, err := rpcclient.ConnectWorkerTLS("booking", 4096,
+		rpcclient.Target{Target: addr, TimeoutMillis: 5000},
+		peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, "portal.test.pem"), KeyFile: filepath.Join(dir, "portal.test.key")},
+		"server.test",
+	)
+	check(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ready, err := health.NewHealthClient(conn).Check(ctx, &health.HealthCheckRequest{}, grpc.WaitForReady(true))
+	if err != nil || ready.GetStatus() != health.HealthCheckResponse_SERVING {
+		t.Fatalf("booking RPC is not ready: status=%s err=%v\n%s", ready.GetStatus(), err, proc.Output())
+	}
+	return proc, bookingv1.NewBookingServiceClient(conn)
 }
 
 type adoptedResendPayload struct {
 	To      []string `json:"to"`
 	Subject string   `json:"subject"`
 	Text    string   `json:"text"`
+	calls   int
 }
 
 type adoptedResendStub struct {
@@ -387,12 +484,14 @@ func startAdoptedResendStub(t *testing.T) *adoptedResendStub {
 			return
 		}
 		s.mu.Lock()
-		if _, exists := s.accepted[key]; !exists {
-			s.accepted[key] = payload
+		if accepted, exists := s.accepted[key]; exists {
+			payload = accepted
 		}
+		payload.calls++
+		s.accepted[key] = payload
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":"adopt-booking-1"}`)
+		_, _ = fmt.Fprintf(w, `{"id":"adopt-booking-%s"}`, key)
 	}))
 	t.Cleanup(s.server.Close)
 	dir := t.TempDir()
@@ -440,10 +539,13 @@ func copyBookingBase(t *testing.T, root, dir string) {
 
 func copyBookingJobs(t *testing.T, root, dir string) {
 	t.Helper()
-	for _, pkg := range []string{"jobs", "mail", "mailjob", "worker"} {
+	for _, pkg := range []string{"jobs", "mail", "mailjob", "worker", "peer", "delegation"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
-	check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, "jobs"), os.DirFS(filepath.Join(root, "examples", "booking", "jobs"))))
+	for _, pkg := range []string{"jobs", "rpc"} {
+		check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, pkg), os.DirFS(filepath.Join(root, "examples", "booking", pkg))))
+	}
+	write(t, filepath.Join(dir, bookingProductApp, "cmd", "rpc", "main.go"), read(t, "testdata/bookingrpc/main.go"))
 }
 
 func runAdoptedMigrate(t *testing.T, binary, workdir string, cfg postgres.Config, expect string) {
