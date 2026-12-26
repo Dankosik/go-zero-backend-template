@@ -14,16 +14,16 @@ import (
 )
 
 type Op[T any] struct {
-	Scope       idempotency.Scope
-	Timeout     time.Duration
-	Message     string
-	Denied      error
-	TimedOut    error
-	Unavailable error
-	Check       func() error
-	PrepareTx   func(context.Context, pgx.Tx) (T, idempotency.Receipt, error)
-	ApplyTx     func(context.Context, pgx.Tx, T) error
-	Replay      func(context.Context, idempotency.RowQuerier, idempotency.Receipt) (T, error)
+	Scope              idempotency.Scope
+	Timeout            time.Duration
+	Message            string
+	Denied             error
+	TimedOut           error
+	Unavailable        error
+	CheckBeforeLookup  func() error
+	PrepareCandidateTx func(context.Context, pgx.Tx) (T, idempotency.Receipt, error)
+	ApplyWinnerTx      func(context.Context, pgx.Tx, T) error
+	Replay             func(context.Context, idempotency.RowQuerier, idempotency.Receipt) (T, error)
 }
 
 func Run[T any](parent context.Context, db postgres.Operation, op Op[T]) (T, idempotency.Outcome, error) {
@@ -40,7 +40,7 @@ func Run[T any](parent context.Context, db postgres.Operation, op Op[T]) (T, ide
 }
 
 func (op Op[T]) execute(ctx context.Context, db postgres.Operation) (T, idempotency.Outcome, error) {
-	if err := op.Check(); err != nil {
+	if err := op.CheckBeforeLookup(); err != nil {
 		var zero T
 		return zero, ErrorOutcome(err, op.Denied), err
 	}
@@ -61,11 +61,11 @@ func (op Op[T]) execute(ctx context.Context, db postgres.Operation) (T, idempote
 	}
 	var applyAttempted bool
 	got, err := db.Write(ctx, lookup, func(ctx context.Context, tx pgx.Tx) (result, bool, error) {
-		value, receipt, err := op.PrepareTx(ctx, tx)
+		value, candidateReceipt, err := op.PrepareCandidateTx(ctx, tx)
 		if err != nil {
 			return result{}, false, err
 		}
-		saved, inserted, err := idempotency.SaveTx(ctx, tx, op.Scope, receipt)
+		saved, inserted, err := idempotency.SaveTx(ctx, tx, op.Scope, candidateReceipt)
 		if err != nil {
 			return result{}, false, err
 		}
@@ -79,7 +79,7 @@ func (op Op[T]) execute(ctx context.Context, db postgres.Operation) (T, idempote
 			return result{value: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil
 		}
 		applyAttempted = true
-		if err := op.ApplyTx(ctx, tx, value); err != nil {
+		if err := op.ApplyWinnerTx(ctx, tx, value); err != nil {
 			return result{}, false, err
 		}
 		return result{value: value, outcome: idempotency.OutcomeCreated}, true, nil

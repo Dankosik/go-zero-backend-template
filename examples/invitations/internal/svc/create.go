@@ -29,21 +29,21 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 		Denied:      ErrForbidden,
 		TimedOut:    ErrDependencyTimeout,
 		Unavailable: ErrDependencyUnavailable,
-		Check: func() error {
+		CheckBeforeLookup: func() error {
 			if !actor.valid() || !CanInviteEmail(email) {
 				return ErrForbidden
 			}
 			return nil
 		},
-		PrepareTx: func(ctx context.Context, tx pgx.Tx) (api.Created, idempotency.Receipt, error) {
+		PrepareCandidateTx: func(ctx context.Context, tx pgx.Tx) (api.Created, idempotency.Receipt, error) {
 			if err := RecheckCreateTx(ctx, tx, actor); err != nil {
 				return api.Created{}, idempotency.Receipt{}, err
 			}
 			created := api.Created{ID: uuid.New().String()}
-			saved, err := receipt(created, email)
-			return created, saved, err
+			candidateReceipt, err := receipt(created, email)
+			return created, candidateReceipt, err
 		},
-		ApplyTx: func(ctx context.Context, tx pgx.Tx, created api.Created) error {
+		ApplyWinnerTx: func(ctx context.Context, tx pgx.Tx, created api.Created) error {
 			return inv.insert(ctx, tx, actor, created.ID, email)
 		},
 		Replay: func(ctx context.Context, db idempotency.RowQuerier, saved idempotency.Receipt) (api.Created, error) {

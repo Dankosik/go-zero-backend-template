@@ -161,7 +161,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		Denied:      ErrForbidden,
 		TimedOut:    ErrDependencyTimeout,
 		Unavailable: ErrDependencyUnavailable,
-		Check: func() error {
+		CheckBeforeLookup: func() error {
 			if !actor.valid() {
 				return ErrForbidden
 			}
@@ -176,7 +176,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 			}
 			return nil
 		},
-		PrepareTx: func(context.Context, pgx.Tx) (AcceptedPayment, idempotency.Receipt, error) {
+		PrepareCandidateTx: func(context.Context, pgx.Tx) (AcceptedPayment, idempotency.Receipt, error) {
 			if req.OrderID == "" {
 				return AcceptedPayment{}, idempotency.Receipt{}, ErrInvalid
 			}
@@ -186,13 +186,13 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 				OrderID:       req.OrderID,
 				Status:        api.AcceptedPaymentStatusPending,
 			}
-			saved, err := marshalReceipt(req, accepted)
+			candidateReceipt, err := marshalReceipt(req, accepted)
 			if err != nil {
 				return AcceptedPayment{}, idempotency.Receipt{}, ErrInvalid
 			}
-			return accepted, saved, nil
+			return accepted, candidateReceipt, nil
 		},
-		ApplyTx: func(ctx context.Context, tx pgx.Tx, accepted AcceptedPayment) error {
+		ApplyWinnerTx: func(ctx context.Context, tx pgx.Tx, accepted AcceptedPayment) error {
 			return s.startPaymentTx(ctx, tx, actor, accepted.PaymentID, req)
 		},
 		Replay: func(ctx context.Context, db idempotency.RowQuerier, saved idempotency.Receipt) (AcceptedPayment, error) {
