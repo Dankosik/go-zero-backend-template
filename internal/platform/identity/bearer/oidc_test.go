@@ -72,6 +72,9 @@ func TestVerifyLoginIDBindsNonceAtHashAndAlgorithms(t *testing.T) {
 	check("different", "access", identity.ErrInvalid)
 	check("nonce", "another-access", identity.ErrInvalid)
 	check("nonce", "", identity.ErrInvalid)
+	c["at_hash"] = sha256AtHash("")
+	check("nonce", "", identity.ErrInvalid)
+	c["at_hash"] = sha256AtHash("access")
 
 	for _, badHash := range []any{nil, "", 123} {
 		bad := iss.Claims("JWT")

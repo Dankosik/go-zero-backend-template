@@ -43,6 +43,14 @@ func TestTrustRejectsIncompleteSettings(t *testing.T) {
 		MaxBytes:        4096,
 		Now:             func() time.Time { return time.Unix(iss.Clock.Load(), 0) },
 	}
+	edge := baseCfg
+	edge.ClockSkew = 2 * time.Minute
+	edge.MaxAge = edge.RefreshInterval
+	atLimit, err := identity.NewTrust(edge)
+	if err != nil {
+		t.Fatalf("valid trust limits rejected: %v", err)
+	}
+	atLimit.Close()
 	for _, issuer := range []string{
 		"", "http://host/oidc", "https://host/tenant/",
 		"https://host:99999/oidc", "https://host:09443/oidc", "https://127.0.0.1:09443/oidc",
@@ -416,6 +424,7 @@ func TestTrustBoundsDiscoveryAndJWKSResponses(t *testing.T) {
 				want  error
 			}{
 				{name: "at_limit", size: limit, flush: true},
+				{name: "at_limit_with_length", size: limit},
 				{name: "one_over_limit_streamed", size: limit + 1, flush: true, want: identity.ErrUnavailable},
 				{name: "one_over_limit_with_length", size: limit + 1, want: identity.ErrUnavailable},
 			} {
@@ -703,7 +712,7 @@ func TestOpenTrustDistinguishesConfigFromProviderOutageAndSupportsSystemCA(t *te
 		t.Fatal(err)
 	}
 
-	valid := identity.TrustSource{Issuer: iss.URL, CAFile: caFile}
+	valid := identity.TrustSource{Issuer: iss.URL, CAFile: caFile, ClockSkewMillis: 120_000}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid TrustSource failed Validate: %v", err)
 	}
@@ -764,6 +773,9 @@ func TestOpenTrustDistinguishesConfigFromProviderOutageAndSupportsSystemCA(t *te
 		t.Fatalf("OpenTrust during outage failed: %v", err)
 	}
 	defer trust.Close()
+	if got := trust.ClockSkew(); got != 2*time.Minute {
+		t.Fatalf("configured clock skew = %v, want 2m", got)
+	}
 	if iss.JWKSRequests.Load() != 0 {
 		t.Fatal("OpenTrust contacted provider before Ready")
 	}

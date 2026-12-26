@@ -124,9 +124,10 @@ func TestAccessClockSkewLeeway(t *testing.T) {
 		}
 		now := iss.Clock.Load()
 		withinExp := iss.Claims("at+jwt")
-		withinExp["exp"] = now - 29
-		if _, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", withinExp), p); err != nil {
-			t.Fatalf("exp within 30s skew rejected: %v", err)
+		withinExp["exp"] = float64(now) - 29.5
+		got, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", withinExp), p)
+		if err != nil || !got.ExpiresAt.Equal(time.Unix(now-30, 500_000_000)) {
+			t.Fatalf("fractional expiry within skew = (%v, %v)", got.ExpiresAt, err)
 		}
 		pastExp := iss.Claims("at+jwt")
 		pastExp["exp"] = now - 30
@@ -173,6 +174,13 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 		c.AllowedAlgs = []string{"RS256"}
 	})
 	p := identity.Profile{ClientID: "web", Audience: "api"}
+
+	claims := iss.Claims("at+jwt")
+	claims["aud"] = []string{"api"}
+	claims["scope"] = "!read~"
+	if got, err := trust.Access(t.Context(), key.Sign(t, "at+jwt", claims), p); err != nil || !got.HasScope("!read~") {
+		t.Fatalf("single audience access = (%+v, %v)", got, err)
+	}
 
 	minimal := iss.Claims("at+jwt")
 	delete(minimal, "scope")

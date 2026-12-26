@@ -137,9 +137,15 @@ func TestLocalServer(t *testing.T) {
 	if _, err := web.New(bad.Server(), http.NewServeMux()); err == nil {
 		t.Fatal("accepted invalid listen address")
 	}
-	if got := get(mounted(t, nil, nil), "/readyz").Code; got != 200 {
+	withoutChecks := mounted(t, nil, nil)
+	if got := get(withoutChecks, "/readyz").Code; got != 200 {
 		t.Fatalf("local readiness returned %d", got)
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	w := httptest.NewRecorder()
+	withoutChecks.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/readyz", http.NoBody))
+	checkProblem(t, w, http.StatusServiceUnavailable, "unavailable")
 	peerReady := false
 	serve := mounted(t, func(ctx context.Context) bool {
 		if _, ok := ctx.Deadline(); !ok {
@@ -300,6 +306,25 @@ func TestCancellationDuringBodyRead(t *testing.T) {
 	}
 }
 
+func TestHandlerDeadlineCapsLongerParent(t *testing.T) {
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+			deadline, ok := r.Context().Deadline()
+			if !ok || time.Until(deadline) > 100*time.Millisecond {
+				t.Fatalf("handler deadline = %v, want at most 100ms from admission", deadline)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	w := httptest.NewRecorder()
+	serve.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/", http.NoBody))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("handler returned %d", w.Code)
+	}
+}
+
 func TestDeadlinePreservesServiceResponse(t *testing.T) {
 	serve := mounted(t, nil, func(mux *http.ServeMux) {
 		mux.HandleFunc("POST /{outcome}", func(w http.ResponseWriter, r *http.Request) {
@@ -355,11 +380,17 @@ func TestImplicitOKAfterEarlyHints(t *testing.T) {
 			if r.URL.RawQuery == "hints" {
 				w.WriteHeader(http.StatusEarlyHints)
 			}
+			if r.URL.RawQuery == "explicit" {
+				w.Header().Set("Content-Type", "application/octet-stream")
+			}
 			_, _ = io.WriteString(w, "ready")
 		})
 	})
 	if got := get(serve, "/").Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
 		t.Fatalf("ordinary implicit response lost content type: %q", got)
+	}
+	if got := get(serve, "/?explicit").Result().Header.Get("Content-Type"); got != "application/octet-stream" {
+		t.Fatalf("implicit response replaced explicit content type: %q", got)
 	}
 	recorder.Reset()
 	logs := captureLogs(t)
@@ -457,6 +488,9 @@ func TestTransparentWritersPreserveUploadAndProblemCode(t *testing.T) {
 
 func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
 	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("/lookup/{id}", func(w http.ResponseWriter, _ *http.Request) {
+			web.Problem(w, http.StatusNotFound)
+		})
 		mux.HandleFunc("POST /example/{id}", func(w http.ResponseWriter, r *http.Request) {
 			switch r.PathValue("id") {
 			case "unknown":
@@ -483,6 +517,7 @@ func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
 	}{
 		{"GET", "/livez?secret", "GET", "/livez", 200, ""},
 		{"GET", "/secret?token=secret", "GET", "unmatched", 404, "not_found"},
+		{"GET", "/lookup/secret", "GET", "/lookup/{id}", 404, "not_found"},
 		{"GET", "/example/secret", "GET", "unmatched", 405, "method_not_allowed"},
 		{"POST", "/example/secret", "POST", "/example/{id}", 500, "internal"},
 		{"POST", "/example/broken", "POST", "/example/{id}", 500, "internal"},
@@ -924,6 +959,7 @@ func TestAllowAndMethodNotAllowedContracts(t *testing.T) {
 		})
 		mux.HandleFunc("PATCH /items/{id}", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Allow", "GET")
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			_, _ = io.WriteString(w, "handler rejection")
 		})
@@ -1224,6 +1260,11 @@ func TestErrorHeaderBoundaries(t *testing.T) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			web.Problem(w, http.StatusForbidden)
 		})
+		mux.HandleFunc("POST /bad-request", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Allow", "GET")
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			web.Problem(w, http.StatusBadRequest)
+		})
 		mux.HandleFunc("POST /marshal", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("X-Private", "secret")
 			w.Header().Set("WWW-Authenticate", "Bearer")
@@ -1244,6 +1285,7 @@ func TestErrorHeaderBoundaries(t *testing.T) {
 	}{
 		{"/panic", http.StatusInternalServerError, "internal"},
 		{"/problem", http.StatusForbidden, "forbidden"},
+		{"/bad-request", http.StatusBadRequest, "invalid_request"},
 		{"/marshal", http.StatusInternalServerError, "internal"},
 	} {
 		recorder.Reset()
