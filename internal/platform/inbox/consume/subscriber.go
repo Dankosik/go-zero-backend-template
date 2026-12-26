@@ -23,31 +23,18 @@ const (
 	ackReserve    = 500 * time.Millisecond
 )
 
+var (
+	// ErrPull reports that JetStream could not start the pull iterator.
+	ErrPull = errors.New("inbox pull failed")
+	// ErrFetch reports that the iterator could not read the next delivery.
+	ErrFetch = errors.New("inbox fetch failed")
+	// ErrMetadataMismatch reports missing or inconsistent delivery metadata.
+	ErrMetadataMismatch = errors.New("inbox metadata mismatch")
+)
+
 // ValidSubscriptionName reports whether name is non-empty and free of surrounding whitespace.
 func ValidSubscriptionName(name string) bool {
 	return name != "" && strings.TrimSpace(name) == name
-}
-
-// ValidConsumer reports whether consumer carries cached JetStream configuration
-// meeting the minimum pull limits checked by [jetstream.CheckPullLimits].
-func ValidConsumer(consumer js.Consumer) bool {
-	info, _ := checkedConsumerInfo(consumer)
-	return info != nil
-}
-
-func checkedConsumerInfo(consumer js.Consumer) (*js.ConsumerInfo, uint64) {
-	if consumer == nil {
-		return nil, 0
-	}
-	info := consumer.CachedInfo()
-	if info == nil {
-		return nil, 0
-	}
-	limit, ok := jetstream.CheckPullLimits(info.Config)
-	if !ok {
-		return nil, 0
-	}
-	return info, limit
 }
 
 // Run consumes deliveries sequentially from consumer using native Consumer.Messages
@@ -58,7 +45,7 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 	if s == nil || s.pool == nil {
 		return ErrConfig
 	}
-	info, maxDeliver := checkedConsumerInfo(consumer)
+	info, maxDeliver := jetstream.CheckedPullInfo(consumer)
 	if info == nil || apply == nil ||
 		!ValidSubscriptionName(logicalConsumer) || !ValidSubscriptionName(generation) {
 		return ErrConfig
@@ -73,7 +60,7 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 		js.WithMessagesErrOnMissingHeartbeat(false),
 	)
 	if err != nil {
-		return errors.New("inbox pull failed")
+		return ErrPull
 	}
 	defer iter.Stop()
 	stopOnCancel := context.AfterFunc(ctx, iter.Stop)
@@ -85,11 +72,11 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 			if ctx.Err() != nil {
 				return nil
 			}
-			return errors.New("inbox fetch failed")
+			return ErrFetch
 		}
 		md, mdErr := msg.Metadata()
 		if mdErr != nil || md.Stream != info.Stream || md.Consumer != info.Name || md.Sequence.Stream == 0 || md.NumDelivered == 0 {
-			return errors.New("inbox metadata mismatch")
+			return ErrMetadataMismatch
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -133,13 +120,7 @@ func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg
 			failure = errors.New("inbox delivery interrupted")
 		}
 	}()
-	log := slog.Default().With(
-		slog.String("logical_consumer", d.LogicalConsumer),
-		slog.String("stream", d.Stream),
-		slog.String("stream_generation", d.Generation),
-		slog.Uint64("sequence", d.Sequence),
-		slog.Uint64("attempt", attempt),
-	)
+	log := deliveryLogger(d).With(slog.Uint64("attempt", attempt))
 	log.InfoContext(ctx, "inbox_received")
 	if retry {
 		log.InfoContext(ctx, "inbox_redelivery")

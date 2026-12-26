@@ -47,12 +47,16 @@ func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effe
 	if inserted {
 		return effect(ctx, tx)
 	}
-	slog.InfoContext(ctx, "inbox_duplicate",
+	deliveryLogger(d).InfoContext(ctx, "inbox_duplicate")
+	return nil
+}
+
+func deliveryLogger(d Delivery) *slog.Logger {
+	return slog.Default().With(
 		slog.String("logical_consumer", d.LogicalConsumer),
 		slog.String("stream", d.Stream),
 		slog.String("stream_generation", d.Generation),
 		slog.Uint64("sequence", d.Sequence))
-	return nil
 }
 
 func recordReceiptTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity) (bool, error) {

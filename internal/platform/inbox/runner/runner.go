@@ -187,6 +187,12 @@ func (s Subscriber) reason(err error) string {
 		return s.logPrefix() + "_failed"
 	case errors.Is(err, jetstream.ErrDrain):
 		return jetstream.ErrDrain.Error()
+	case errors.Is(err, inbox.ErrPull):
+		return "inbox_pull_failed"
+	case errors.Is(err, inbox.ErrFetch):
+		return "inbox_fetch_failed"
+	case errors.Is(err, inbox.ErrMetadataMismatch):
+		return "inbox_metadata_mismatch"
 	default:
 		return s.logPrefix() + "_failed"
 	}

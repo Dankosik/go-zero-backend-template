@@ -104,6 +104,24 @@ func CheckPullLimits(cfg js.ConsumerConfig) (maxDeliver uint64, ok bool) {
 	return uint64(limit), true
 }
 
+// CheckedPullInfo reads the consumer's cached info once and returns that snapshot
+// with its delivery limit if it meets [CheckPullLimits]. It returns nil and zero
+// if the consumer or its cached info is missing or the limits are invalid.
+func CheckedPullInfo(consumer js.Consumer) (*js.ConsumerInfo, uint64) {
+	if consumer == nil {
+		return nil, 0
+	}
+	info := consumer.CachedInfo()
+	if info == nil {
+		return nil, 0
+	}
+	limit, ok := CheckPullLimits(info.Config)
+	if !ok {
+		return nil, 0
+	}
+	return info, limit
+}
+
 func validLimits(cfg js.ConsumerConfig, spec ConsumerSpec) bool {
 	if spec.HandlerBudget <= 0 || spec.MaxAckPending < 0 || spec.MaxRequestBytes < 0 {
 		return false

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -266,6 +267,13 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		{"startup_canceled", errors.Join(context.Canceled, jetstream.ErrDrain), "startup_canceled"},
 		{"startup_timeout", context.DeadlineExceeded, "startup_timeout"},
 		{"jetstream_drain", jetstream.ErrDrain, jetstream.ErrDrain.Error()},
+		{"pull_failed", fmt.Errorf("broker tls://user:canary@broker.test: %w", inbox.ErrPull), "inbox_pull_failed"},
+		{"fetch_failed", errors.Join(errors.New("broker tls://user:canary@broker.test"), inbox.ErrFetch), "inbox_fetch_failed"},
+		{"metadata_mismatch", inbox.ErrMetadataMismatch, "inbox_metadata_mismatch"},
+		{"config_over_pull", errors.Join(inbox.ErrPull, ErrConfig), ErrConfig.Error()},
+		{"startup_over_fetch", errors.Join(inbox.ErrFetch, errStartup, jetstream.ErrDrain), "orders_subscriber_failed"},
+		{"drain_over_metadata", errors.Join(inbox.ErrMetadataMismatch, jetstream.ErrDrain), jetstream.ErrDrain.Error()},
+		{"unrecognized_error_with_pull_text", errors.New("inbox pull failed"), "orders_subscriber_failed"},
 		{"unexpected_error_redacted", errors.New("raw sql secret"), "orders_subscriber_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
