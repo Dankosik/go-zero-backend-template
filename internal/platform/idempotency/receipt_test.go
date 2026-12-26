@@ -106,6 +106,8 @@ func TestRecordOutcomeValidationAndMeterProviderIsolation(t *testing.T) {
 		{"unknown", "cancel_draft", OutcomeUnknown},
 		{"in_progress", "create_draft", OutcomeInProgress},
 		{"aborted", "booking.reserve", OutcomeAborted},
+		{"max_length", "az09" + strings.Repeat("x", 60), OutcomeCreated},
+		{"last_initial", "zone.create", OutcomeCreated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := oteltest.RecordMetrics(t)
