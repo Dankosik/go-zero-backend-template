@@ -24,6 +24,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/internal/app"
+	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/bearerapi"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/pgapi"
@@ -213,7 +214,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 				if err := extra.OnClose(func() { released++ }); err != nil {
 					return bearerapi.Checks{}, err
 				}
-				return app.Mount(nil)(mux, pool, config, extra)
+				return app.Mount(svc.NoDelivery)(mux, pool, config, extra)
 			})
 			if released != 1 {
 				t.Fatalf("release count %d", released)
@@ -240,7 +241,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			cfg.Postgres = gate.Config
 			startup, cancel := context.WithTimeout(t.Context(), tc.budget)
 			defer cancel()
-			err := bearerapi.Run(startup, app.Options(), cfg, app.Mount(nil))
+			err := bearerapi.Run(startup, app.Options(), cfg, app.Mount(svc.NoDelivery))
 			gate.Wait(t)
 			phase, cause := bearerapi.Failure(err)
 			if phase != "startup" || cause != tc.cause || (startup.Err() != nil) != (tc.cause == "startup_timeout") {
@@ -265,7 +266,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 				jwksHits.Store(0)
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 				defer cancel()
-				err := bearerapi.Run(ctx, app.Options(), cfg, app.Mount(nil))
+				err := bearerapi.Run(ctx, app.Options(), cfg, app.Mount(svc.NoDelivery))
 				if !errors.Is(err, identity.ErrConfig) || errors.Is(err, web.ErrTrust) {
 					t.Fatalf("bearerapi.Run(%s) = %v, want identity.ErrConfig", tc.name, err)
 				}
@@ -283,7 +284,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			defer provider.Down(false)
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			err := bearerapi.Run(ctx, app.Options(), c, app.Mount(nil))
+			err := bearerapi.Run(ctx, app.Options(), c, app.Mount(svc.NoDelivery))
 			if !errors.Is(err, web.ErrTrust) || errors.Is(err, identity.ErrConfig) {
 				t.Fatalf("bearerapi.Run(outage) = %v, want web.ErrTrust", err)
 			}

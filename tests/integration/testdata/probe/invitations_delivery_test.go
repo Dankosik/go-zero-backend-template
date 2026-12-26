@@ -16,23 +16,28 @@ func TestInvitationEnqueueFailure(t *testing.T) {
 	c := invitationClient(t)
 	c.ready(t)
 	db := invitationAdmin(t)
-	permission := "INSERT (args) ON app.river_job"
+	permissions := []string{"INSERT (email) ON app.invitations", "INSERT ON app.request_receipt", "INSERT (args) ON app.river_job"}
 	var hasMail bool
 	if err := db.QueryRow(t.Context(), "SELECT to_regclass('app.mail_deliveries') IS NOT NULL").Scan(&hasMail); err != nil {
 		t.Fatal("cannot inspect delivery schema")
 	}
-	execSQL(t, db, "REVOKE "+permission+" FROM invitations_app")
-	defer execCleanupSQL(t, db, "GRANT "+permission+" TO invitations_app")
-	c.request(t.Context(), "/livez", "", "").expect(t, 200, "")
-	c.request(t.Context(), "/readyz", "", "").expect(t, 503, "unavailable")
-	c.request(t.Context(), invitationsPath, invitationKey, invitationEmail).expect(t, 503, "dependency_unavailable")
-	assertSQL(t, db, `SELECT NOT EXISTS(TABLE app.invitations) AND NOT EXISTS(TABLE app.request_receipt)
-		AND NOT EXISTS(TABLE app.river_job)`)
 	if hasMail {
-		assertSQL(t, db, `SELECT NOT EXISTS(TABLE app.mail_deliveries)`)
+		permissions = append(permissions, "INSERT (send_by) ON app.mail_deliveries")
 	}
-	execSQL(t, db, "GRANT "+permission+" TO invitations_app")
-	c.request(t.Context(), "/readyz", "", "").expect(t, 200, "")
+	for _, permission := range permissions {
+		execSQL(t, db, "REVOKE "+permission+" FROM invitations_app")
+		t.Cleanup(func() { execCleanupSQL(t, db, "GRANT "+permission+" TO invitations_app") })
+		c.request(t.Context(), "/livez", "", "").expect(t, 200, "")
+		c.request(t.Context(), "/readyz", "", "").expect(t, 503, "unavailable")
+		c.request(t.Context(), invitationsPath, invitationKey, invitationEmail).expect(t, 503, "dependency_unavailable")
+		assertSQL(t, db, `SELECT NOT EXISTS(TABLE app.invitations) AND NOT EXISTS(TABLE app.request_receipt)
+			AND NOT EXISTS(TABLE app.river_job)`)
+		if hasMail {
+			assertSQL(t, db, `SELECT NOT EXISTS(TABLE app.mail_deliveries)`)
+		}
+		execSQL(t, db, "GRANT "+permission+" TO invitations_app")
+		c.request(t.Context(), "/readyz", "", "").expect(t, 200, "")
+	}
 }
 
 func TestInvitationMailProvider(t *testing.T) {

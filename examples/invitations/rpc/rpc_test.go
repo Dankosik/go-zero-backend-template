@@ -53,7 +53,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 			if _, err := invitationsrpc.NewServer(t.Context(), invitationsrpc.ServerConfig{
 				Server: local.Server{ListenOn: "127.0.0.1:8443", TimeoutMillis: timeout, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
 				TeamID: uuid.New().String(),
-			}, nil, svc.Invitations{}); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
+			}, nil, nil); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
 				t.Fatalf("timeout=%d: got %v, want TimeoutMillis rejection", timeout, err)
 			}
 		}

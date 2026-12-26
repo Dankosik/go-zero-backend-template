@@ -18,7 +18,6 @@ import (
 	"example.com/backend/examples/payments"
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/events/jobregistry"
-	"example.com/backend/examples/payments/events/outcome"
 	"example.com/backend/examples/payments/internal/app"
 	"example.com/backend/examples/payments/internal/svc"
 	payworker "example.com/backend/examples/payments/worker"
@@ -34,9 +33,10 @@ func TestPaymentsReconciliation(t *testing.T) {
 	ctx := t.Context()
 	c := pgtest.Start(t)
 	c.Prepare(t, "payments", "app,worker")
-	opts := payments.MigrationOptions()
+	opts := payments.EventsMigrations()
 	opts.Config = c.Config("payments_migrator")
 	old := opts
+	old.Extra = nil
 	first, err := fs.ReadFile(opts.Base.FS, "migrations/00001_river.sql")
 	check(t, err)
 	old.Base = migrate.Input{FS: fstest.MapFS{"00001_river.sql": {Data: first}}}
@@ -46,8 +46,6 @@ func TestPaymentsReconciliation(t *testing.T) {
 	reader := pgtest.DiagnosticReader(t, db, "payments_saga.sql")
 	pool := openWorkerPool(t, "payments", c.Config("payments_worker"))
 	client, err := enqueue.NewInserter()
-	check(t, err)
-	sink, err := outcome.NewOnSettledTx()
 	check(t, err)
 
 	locked, overdue, active := uuid.NewV7().String(), uuid.NewV7().String(), uuid.NewV7().String()
@@ -136,10 +134,10 @@ func TestPaymentsReconciliation(t *testing.T) {
 		}
 		return res, true, nil
 	}
+	registry, err := jobregistry.PaymentWorker(ctx, pool, 2, gw)
+	check(t, err)
 	done, runErr, stop := startBackground(t, ctx, func(ctx context.Context) error {
-		return jobs.Run(ctx, pool, jobregistry.PaymentWorker(2, &payworker.Worker{
-			Pool: pool, Gateway: gw, OnSettledTx: sink,
-		}))
+		return jobs.Run(ctx, pool, registry)
 	})
 	await := func(query string, args ...any) {
 		t.Helper()

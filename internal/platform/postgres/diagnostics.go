@@ -147,6 +147,12 @@ func (o Observer) Acquire(ctx context.Context, maxWait, slowThreshold time.Durat
 	return nil, o.Observe(ctx, "acquire", start, err)
 }
 
+func (o Observer) CheckPredicate(ctx context.Context, phase, query string) error {
+	start := time.Now()
+	err := CheckPredicate(ctx, o.Pool, query)
+	return o.Observe(ctx, phase, start, err)
+}
+
 func (o Observer) Observe(ctx context.Context, phase string, start time.Time, err error) error {
 	return o.observe(ctx, phase, time.Since(start), err)
 }

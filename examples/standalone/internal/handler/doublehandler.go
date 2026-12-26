@@ -15,10 +15,8 @@ type server struct {
 
 func Mount(mux *http.ServeMux, cfg local.Config) {
 	api.HandlerWithOptions(&server{maxBytes: cfg.MaxBytes}, api.StdHTTPServerOptions{
-		BaseRouter: mux,
-		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			web.Problem(w, http.StatusBadRequest)
-		},
+		BaseRouter:       mux,
+		ErrorHandlerFunc: web.BindingError,
 	})
 }
 

@@ -52,12 +52,14 @@ func NewServer(ctx context.Context, cfg ServerConfig, inv svc.Invitations) (*pee
 	if err != nil {
 		return nil, err
 	}
-	if err := inv.CheckStartup(ctx); err != nil {
+	if err := inv.CheckMailSource(ctx); err != nil {
 		return nil, err
 	}
 	return peer.NewTLSServer(cfg.Server, cfg.TLS, cfg.AllowedPeers, func(g *grpc.Server) {
 		invitationsmailv1.RegisterInvitationsMailServiceServer(g, handler)
-	}, peer.WithUnaryInterceptors(serviceOnly), peer.WithReadiness(inv.Ready))
+	}, peer.WithUnaryInterceptors(serviceOnly), peer.WithReadiness(func(ctx context.Context) bool {
+		return inv.CheckMailSource(ctx) == nil
+	}))
 }
 
 func (h *Handler) GetInvitationMailData(ctx context.Context, req *invitationsmailv1.GetInvitationMailDataRequest) (*invitationsmailv1.GetInvitationMailDataResponse, error) {

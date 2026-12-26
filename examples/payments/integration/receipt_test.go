@@ -30,7 +30,7 @@ func TestPaymentReceipt(t *testing.T) {
 	ctx := t.Context()
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "payments", "app,worker")
-	opts := payments.MigrationOptions()
+	opts := payments.LocalMigrations()
 	opts.Config = cluster.Config("payments_migrator")
 	_, err := migrate.Run(ctx, opts)
 	check(t, err)

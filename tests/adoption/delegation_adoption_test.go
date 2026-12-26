@@ -20,7 +20,7 @@ func TestDelegationAdoption(t *testing.T) {
 	for _, file := range []string{"LICENSE", "go.mod", "go.sum"} {
 		write(t, dir+"/"+file, read(t, root+"/"+file))
 	}
-	for _, pkg := range []string{"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "web", "peer", "postgres", "idempotency", "identity/bearer", "delegation"} {
+	for _, pkg := range []string{"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "web", "peer", "postgres", "proc", "idempotency", "identity/bearer", "delegation"} {
 		check(t, os.CopyFS(dir+"/internal/platform/"+pkg, os.DirFS(root+"/internal/platform/"+pkg)))
 	}
 	for _, tree := range []string{

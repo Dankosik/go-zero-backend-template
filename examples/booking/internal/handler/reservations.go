@@ -26,10 +26,8 @@ type server struct {
 func Mount(mux *http.ServeMux, s *svc.ServiceContext) {
 	srv := &server{svc: s}
 	routes := api.ServerInterfaceWrapper{
-		Handler: srv,
-		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			web.Problem(w, http.StatusBadRequest)
-		},
+		Handler:          srv,
+		ErrorHandlerFunc: web.BindingError,
 	}
 	read := srv.staffPolicy(svc.ReadScopes()...)
 	routes.Register(web.MustProtect(mux, map[string]web.RoutePolicy{

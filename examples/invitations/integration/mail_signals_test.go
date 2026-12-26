@@ -112,8 +112,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 	appPool := openPool(t, "invitations", cluster.Config("invitations_app"))
 	workerPool := openWorkerPool(t, "invitations", cluster.Config("invitations_worker"))
 
-	enqueueMail, err := producer.New()
-	check(t, err)
+	enqueueMail := openProducer(t, appPool, producer.Attach)
 	mailSrv := startResendStub(t)
 	workerClient := newResendClient(t, mailSrv.config("Invitations <no-reply@example.test>"))
 

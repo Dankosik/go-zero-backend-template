@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/jobs/intent"
@@ -40,12 +41,10 @@ import (
 )
 
 func TestInvitationRequiresNewMail(t *testing.T) {
-	cluster := pgtest.Start(t)
-	provisionDelivery(t, cluster, "../jobs")
+	s := newDispatchSuite(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	admin := connectConn(t, cluster.AdminDSN("invitations"))
-	app := openPool(t, "invitations", cluster.Config("invitations_app"))
+	admin := s.admin
 
 	provider, trust, profile := invitationIssuer(t)
 	team, account := uuid.New().String(), uuid.New().String()
@@ -54,13 +53,13 @@ func TestInvitationRequiresNewMail(t *testing.T) {
 	_, err = admin.Exec(ctx, `INSERT INTO app.team_members (team_id,account_id,active,can_invite,can_read_invitations)
 		VALUES ($1,$2,true,true,true)`, team, account)
 	check(t, err)
-	enqueue, err := producer.New()
+	opened, err := svc.WithDelivery(producer.Attach).Open(s.app)
 	check(t, err)
-	inv := svc.Invitations{DB: app, AfterCreate: enqueue, DeliveryAccessSQL: producer.AccessSQL}
-	check(t, inv.CheckStartup(ctx))
-	service, err := newServiceContext(4096, trust, profile, team, inv)
+	t.Cleanup(opened.Close)
+	check(t, opened.CheckStartup(ctx))
+	service, err := newServiceContext(4096, trust, profile, team, opened.Service())
 	check(t, err)
-	api := mountInvitations(t, service, inv.Ready, new(atomic.Int32))
+	api := mountInvitations(t, service, opened.Ready, new(atomic.Int32))
 	token := provider.Access(t, "admin", "session", profile.Audience)
 	invite := func(key, body string) *http.Request {
 		t.Helper()
@@ -82,7 +81,15 @@ func TestInvitationRequiresNewMail(t *testing.T) {
 			JOIN app.river_job j ON j.args->>'delivery_id' = d.delivery_id::text`, want)
 	}
 
-	create(t, api, invite(uuid.New().String(), payload))
+	first := create(t, api, invite(uuid.New().String(), payload))
+	var delivery string
+	check(t, admin.QueryRow(ctx, "SELECT delivery_id FROM app.mail_deliveries WHERE source_id=$1", first).Scan(&delivery))
+	s.mailSrv.queue(delivery, stubMailAction{status: 422, errorName: "validation_error"})
+	s.runUntil(t, s.client, "SELECT status='failed' AND last_error_code='mail_permanent' FROM app.mail_deliveries WHERE delivery_id=$1", delivery)
+	if s.mailSrv.callsFor(delivery) != 1 {
+		t.Fatal("expected provider rejection")
+	}
+	send(t, api, request(t, api, "GET", "/readyz", ""), http.StatusOK, "")
 	_, err = admin.Exec(ctx, "CREATE UNIQUE INDEX one_notice_per_kind ON app.mail_deliveries (source_kind)")
 	check(t, err)
 	defer func() {
@@ -135,8 +142,7 @@ func newDispatchSuite(t *testing.T) *dispatchSuite {
 	admin := connectConn(t, cluster.AdminDSN("invitations"))
 	app := openPool(t, "invitations", cluster.Config("invitations_app"))
 	pool := openWorkerPool(t, "invitations", cluster.Config("invitations_worker"))
-	enqueue, err := producer.New()
-	check(t, err)
+	enqueue := openProducer(t, app, producer.Attach)
 
 	mailSrv := startResendStub(t)
 	client := newResendClient(t, mailSrv.config("Invitations <no-reply@example.test>"))
@@ -484,8 +490,10 @@ func (s *dispatchSuite) testCoreDispatchOutcomesAndRetries(t *testing.T) {
 		exhaustedID   = "ee5cd30f-cea4-4c33-9bbc-247cd68a0529"
 	)
 
-	activeDelivery := createInvitationWithMail(t, correlation.WithOperationRef(ctx, opRef), s.app, s.admin, s.enqueue, active, "active@example.test")
-	s.assertSQL(t, `SELECT metadata->>'op_ref'=$1 FROM app.river_job WHERE args->>'delivery_id'=$2`, opRef, activeDelivery)
+	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01"
+	traced := trace.ContextWithSpanContext(ctx, correlation.ParseTraceparent(parent))
+	activeDelivery := createInvitationWithMail(t, correlation.WithOperationRef(traced, opRef), s.app, s.admin, s.enqueue, active, "active@example.test")
+	s.assertSQL(t, `SELECT metadata->>'op_ref'=$1 AND metadata->>'traceparent'=$2 FROM app.river_job WHERE args->>'delivery_id'=$3`, opRef, parent, activeDelivery)
 	inserter, err := jobenqueue.NewInserter()
 	check(t, err)
 	txDup, err := s.app.Begin(ctx)

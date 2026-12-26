@@ -9,6 +9,7 @@ import (
 	"github.com/riverqueue/river"
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/examples/payments/internal/paymentstate"
 	"example.com/backend/internal/platform/jobs"
 )
 
@@ -23,22 +24,46 @@ func ResolveMaxWorkers(configured int) (int, error) {
 	return cmp.Or(configured, defaultMaxWorkers), nil
 }
 
-func CheckStartupAccess(ctx context.Context, pool *pgxpool.Pool, checkSink func(context.Context, *pgxpool.Pool) error) error {
+func LocalWorker(ctx context.Context, pool *pgxpool.Pool, maxWorkers int, gateway Gateway) (*jobs.Registry, error) {
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := CheckAccess(startup, pool); err != nil {
-		return err
+	if err := checkMode(startup, pool, paymentstate.SettlementLocal); err != nil {
+		return nil, err
 	}
-	return checkSink(startup, pool)
+	if err := CheckFactAccess(startup, pool); err != nil {
+		return nil, err
+	}
+	return registerWorker(startup, maxWorkers, &Worker{Pool: pool, Gateway: gateway, OnSettledTx: RecordFactTx})
 }
 
-func NewRegistry(maxWorkers int, worker *Worker) *jobs.Registry {
+func EventsWorker(ctx context.Context, pool *pgxpool.Pool, maxWorkers int, gateway Gateway,
+	publication func(context.Context, *pgxpool.Pool) (OnSettledTx, error),
+) (*jobs.Registry, error) {
+	if publication == nil {
+		return nil, jobs.ErrRegistry
+	}
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := CheckEventsMode(startup, pool); err != nil {
+		return nil, err
+	}
+	onSettled, err := publication(startup, pool)
+	if err != nil {
+		return nil, err
+	}
+	return registerWorker(startup, maxWorkers, &Worker{Pool: pool, Gateway: gateway, OnSettledTx: onSettled})
+}
+
+func registerWorker(ctx context.Context, maxWorkers int, worker *Worker) (*jobs.Registry, error) {
+	if err := CheckAccess(ctx, worker.Pool); err != nil {
+		return nil, err
+	}
 	r := jobs.NewRegistry()
 	r.SetStopBudget(6*time.Second, 8*time.Second)
 	jobs.Register(r, payenqueue.Queue, maxWorkers, worker)
 	jobs.Register(r, payenqueue.Queue, maxWorkers, river.WorkFunc(worker.reconcile))
 	registerReconciliationSchedule(r)
-	return r
+	return r, nil
 }
 
 func RegisterMaintenance(r *jobs.Registry) {

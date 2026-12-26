@@ -1,7 +1,10 @@
 package main
 
-import "example.com/backend/examples/invitations/internal/app"
+import (
+	"example.com/backend/examples/invitations/internal/app"
+	"example.com/backend/examples/invitations/internal/svc"
+)
 
 func main() {
-	app.Main(nil)
+	app.Main(svc.NoDelivery)
 }

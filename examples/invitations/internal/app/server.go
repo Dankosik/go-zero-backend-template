@@ -1,11 +1,9 @@
 package app
 
 import (
-	"context"
 	"net/http"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/internal/handler"
@@ -27,11 +25,6 @@ func (c Config) Validate() error {
 	return nil
 }
 
-type Delivery struct {
-	AccessSQL string
-	Enqueue   func(context.Context, pgx.Tx, string) error
-}
-
 func Options() bearerapi.Options {
 	return bearerapi.Options{
 		Owner: "invitations", ServiceName: "invitations", StartupTimeout: 3 * time.Second,
@@ -39,27 +32,18 @@ func Options() bearerapi.Options {
 	}
 }
 
-func Main(buildDelivery func() (*Delivery, error)) {
-	bearerapi.Main(Options(), Mount(buildDelivery))
+func Main(profile svc.Profile) {
+	bearerapi.Main(Options(), Mount(profile))
 }
 
-func Mount(buildDelivery func() (*Delivery, error)) bearerapi.Mount[Config] {
-	var delivery *Delivery
-	if buildDelivery != nil {
-		d, err := buildDelivery()
-		if err != nil || d == nil || d.Enqueue == nil || d.AccessSQL == "" {
-			return nil
-		}
-		delivery = d
+func Mount(profile svc.Profile) bearerapi.Mount[Config] {
+	if profile == nil {
+		return nil
 	}
 	return func(mux *http.ServeMux, pool *pgxpool.Pool, c Config, extra *proc.Scope) (bearerapi.Checks, error) {
-		inv := svc.Invitations{DB: pool}
-		if delivery != nil {
-			inv.AfterCreate = delivery.Enqueue
-			inv.DeliveryAccessSQL = delivery.AccessSQL
-			if err := extra.Require(inv.CheckDeliveryAccess); err != nil {
-				return bearerapi.Checks{}, err
-			}
+		inv, err := profile(extra, pool)
+		if err != nil {
+			return bearerapi.Checks{}, err
 		}
 		service, err := svc.NewServiceContext(c.MaxBytes, c.TeamID, inv)
 		if err != nil {

@@ -41,11 +41,11 @@ func NewHandler(teamID string, inv svc.Invitations) (*Handler, error) {
 	return &Handler{teamID: teamID, inv: inv}, nil
 }
 
-func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv svc.Invitations) (*peer.Server, error) {
+func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, opened *svc.OpenedInvitations) (*peer.Server, error) {
 	if cfg.Server.TimeoutMillis <= svc.WriteReserve.Milliseconds() {
 		return nil, errors.New("TimeoutMillis must leave time for a write")
 	}
-	handler, err := NewHandler(cfg.TeamID, inv)
+	handler, err := NewHandler(cfg.TeamID, opened.Service())
 	if err != nil {
 		return nil, err
 	}
@@ -56,13 +56,13 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv
 	if err != nil {
 		return nil, err
 	}
-	if err := inv.CheckStartup(ctx); err != nil {
+	if err := opened.CheckStartup(ctx); err != nil {
 		return nil, err
 	}
 	return peer.NewTLSServer(cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
 		invitationsv1.RegisterInvitationsServiceServer(g, handler)
 	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
-		return (trust == nil || trust.Ready(ctx) == nil) && inv.Ready(ctx)
+		return (trust == nil || trust.Ready(ctx) == nil) && opened.Ready(ctx)
 	}))
 }
 

@@ -98,11 +98,11 @@ func serveInvitationsRPCChild(t *testing.T) {
 	trust := loadTrustFromFile(t, os.Getenv("TEST_DELEG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
 	defer trust.Close()
 
-	inv := svc.Invitations{DB: pool}
+	var beforeCommit svc.EnqueueTx
 	if armURL := os.Getenv("TEST_DELEG_ARM_URL"); armURL != "" {
 		armClient := &http.Client{Timeout: time.Second}
 		defer armClient.CloseIdleConnections()
-		inv.AfterCreate = func(ctx context.Context, _ pgx.Tx, _ string) error {
+		beforeCommit = func(ctx context.Context, _ pgx.Tx, _ string) error {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, armURL, http.NoBody)
 			if err != nil {
 				return err
@@ -116,6 +116,7 @@ func serveInvitationsRPCChild(t *testing.T) {
 		}
 	}
 
+	opened := openInvitations(t, pool, true, beforeCommit)
 	maxConcurrent := 8
 	if raw := os.Getenv("TEST_DELEG_MAX_CONCURRENT"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -159,7 +160,7 @@ func serveInvitationsRPCChild(t *testing.T) {
 				},
 			},
 		},
-	}, trust, inv)
+	}, trust, opened)
 	check(t, err)
 	defer server.Stop()
 	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
@@ -212,7 +213,7 @@ func servePortalChild(t *testing.T) {
 
 func newDelegationSuite(t *testing.T) *delegationSuite {
 	t.Helper()
-	site := newSite(t)
+	site := newMailSite(t)
 	site.issuer = identitytest.New(t, "frontend-web", "portal-api", "invitations.get invitations.create")
 	site.issuer.EnableTokenExchange("portal-api", portalExchangeSecret, 90*time.Second, "invitations-rpc")
 	site.exec(t, "DELETE FROM app.invitation_accounts")
@@ -409,12 +410,28 @@ func TestInvitationsDelegation(t *testing.T) {
 
 	s := newDelegationSuite(t)
 	t.Run("S02_ServiceOnlyAndRefusals", s.testS02ServiceOnlyAndRefusals)
+	t.Run("DeliveryReadiness", s.testDeliveryReadiness)
 	t.Run("S03b_WrongAudiencePeerMismatchAndForgedClaims", s.testS03bWrongAudiencePeerMismatchAndForgedClaims)
 	t.Run("S03a_AllowedDelegatedCreateAndReadLocation", s.testS03aAllowedDelegatedCreateAndReadLocation)
 	t.Run("DirectAndDelegatedWrite", s.testDirectAndDelegatedWrite)
 	t.Run("S03d_LostCommitReplyAndReplicaReplayAfterRevocation", s.testS03dLostCommitReplyAndReplicaReplayAfterRevocation)
 	t.Run("S03f_OverloadConfirmedUncommitted", s.testS03fOverloadConfirmedUncommitted)
 	t.Run("S03g_DrainRefusesWriteAndReplicaAcceptsSameKey", s.testS03gDrainRefusesWriteAndReplicaAcceptsSameKey)
+}
+
+func (s *delegationSuite) testDeliveryReadiness(t *testing.T) {
+	conn := s.dialRPC(t, s.rpc1Addr, "probe.test")
+	if !rpcclient.Ready(t.Context(), conn) {
+		t.Fatal("RPC not ready with all grants")
+	}
+	for _, permission := range []string{"INSERT (email) ON app.invitations", "INSERT ON app.request_receipt", "INSERT (send_by) ON app.mail_deliveries", "INSERT (args) ON app.river_job"} {
+		s.site.exec(t, "REVOKE "+permission+" FROM invitations_app")
+		ready := rpcclient.Ready(t.Context(), conn)
+		s.site.exec(t, "GRANT "+permission+" TO invitations_app")
+		if ready || !rpcclient.Ready(t.Context(), conn) {
+			t.Fatalf("RPC did not follow revocation and restoration of %s", permission)
+		}
+	}
 }
 
 func (s *delegationSuite) testDirectAndDelegatedWrite(t *testing.T) {

@@ -1,16 +1,18 @@
 package app_test
 
 import (
-	"context"
 	"errors"
+	"net/http"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/internal/app"
+	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/bearerapi"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/telemetry"
 )
 
@@ -37,7 +39,7 @@ func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := validConfig()
 			mutate(&c)
-			err := bearerapi.Run(t.Context(), app.Options(), c, app.Mount(nil))
+			err := bearerapi.Run(t.Context(), app.Options(), c, app.Mount(svc.NoDelivery))
 			if !errors.Is(err, bearerapi.ErrConfig) {
 				t.Fatalf("invalid configuration reached PostgreSQL: %v", err)
 			}
@@ -46,19 +48,40 @@ func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 			}
 		})
 	}
-	for _, delivery := range []*app.Delivery{nil, {AccessSQL: "SELECT true"}, {Enqueue: func(context.Context, pgx.Tx, string) error { return nil }}} {
-		mount := app.Mount(func() (*app.Delivery, error) { return delivery, nil })
-		if err := bearerapi.Run(t.Context(), app.Options(), validConfig(), mount); !errors.Is(err, bearerapi.ErrConfig) {
-			t.Fatal("incomplete delivery must stop startup before opening PostgreSQL")
-		}
+	if err := bearerapi.Run(t.Context(), app.Options(), validConfig(), app.Mount(nil)); !errors.Is(err, bearerapi.ErrConfig) {
+		t.Fatal("missing delivery profile did not prevent startup")
 	}
-	failed := app.Mount(func() (*app.Delivery, error) {
-		return &app.Delivery{AccessSQL: "SELECT true", Enqueue: func(context.Context, pgx.Tx, string) error { return nil }}, errors.New("producer unavailable")
-	})
-	if err := bearerapi.Run(t.Context(), app.Options(), validConfig(), failed); !errors.Is(err, bearerapi.ErrConfig) {
-		t.Fatal("delivery factory error did not prevent startup")
-	}
-	if err := bearerapi.Run(t.Context(), app.Options(), validConfig(), app.Mount(nil)); !errors.Is(err, postgres.ErrConfig) {
+	if err := bearerapi.Run(t.Context(), app.Options(), validConfig(), app.Mount(svc.NoDelivery)); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatalf("expected PostgreSQL configuration check after validating server settings, got %v", err)
+	}
+}
+
+func TestRequiredDelivery(t *testing.T) {
+	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/invitations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	mount := func(profile svc.Profile) error {
+		resources, err := proc.Assemble(func(extra *proc.Scope) error {
+			_, err := app.Mount(profile)(http.NewServeMux(), pool, validConfig(), extra)
+			return err
+		})
+		resources.Close()
+		return err
+	}
+	if err := mount(svc.NoDelivery); err != nil {
+		t.Fatal(err)
+	}
+	if err := mount(svc.WithDelivery(nil)); !errors.Is(err, proc.ErrRegistration) {
+		t.Fatalf("missing producer returned %v", err)
+	}
+	for _, failure := range []error{nil, errors.New("producer unavailable")} {
+		err := mount(svc.WithDelivery(func(*proc.Scope, *pgxpool.Pool) (svc.EnqueueTx, error) {
+			return nil, failure
+		}))
+		if err == nil || failure != nil && !errors.Is(err, failure) {
+			t.Fatalf("invalid producer returned %v", err)
+		}
 	}
 }
