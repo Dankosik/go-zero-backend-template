@@ -423,6 +423,13 @@ func TestBearerTelemetry(t *testing.T) {
 		if len(spans) != 1 || len(spans[0].Events()) != 1 || !strings.Contains(logs.String(), `"outcome":"`+tc.outcome+`"`) {
 			t.Fatalf("missing authentication telemetry for %s", tc.outcome)
 		}
+		route := "unmatched"
+		if tc.outcome == "accepted" {
+			route = "/items"
+		}
+		if !strings.Contains(logs.String(), `"route":"`+route+`"`) {
+			t.Fatalf("expected route %q for %s", route, tc.outcome)
+		}
 		span := spans[0]
 		event := span.Events()[0]
 		if event.Name != "bearer authentication" || len(event.Attributes) != 1 || event.Attributes[0].Value.AsString() != tc.outcome {

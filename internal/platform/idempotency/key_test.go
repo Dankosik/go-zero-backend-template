@@ -14,6 +14,8 @@ func TestKey(t *testing.T) {
 		nil,
 		{""},
 		{id},
+		{`"` + id},
+		{id + `"`},
 		{key, key},
 		{key + ", " + key},
 		{key + ";param"},
