@@ -268,8 +268,8 @@ type settlementWrite struct {
 func (w *Worker) settleTx(ctx context.Context, payment paymentIdentity, res ChargeResult, evidence string, write settlementWrite) error {
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
 	defer cancel()
-	// Reconciliation has no live settlement job. Keep its original diagnostic
-	// reference and let River finish the repeatable scan independently.
+	// Reconciliation preserves the original settlement job reference.
+	// River completes the reconciliation job separately.
 	var settlementJobID *int64
 	if write.jobToComplete != nil {
 		settlementJobID = &write.jobToComplete.ID

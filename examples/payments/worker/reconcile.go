@@ -14,9 +14,9 @@ import (
 )
 
 // ReconcileArgs requests a status inquiry for an uncertain or processing payment.
-// An operator can repeat it with the original PaymentID after provider recovery.
 // The zero value scans for one overdue payment without a review marker or a live
-// settlement job.
+// settlement job. An explicit PaymentID bypasses these scan filters so an operator
+// can repeat the inquiry after provider recovery.
 type ReconcileArgs struct {
 	PaymentID string `json:"payment_id,omitempty"`
 }
