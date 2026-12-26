@@ -12,8 +12,6 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// Load replaces the pointed-to struct only after decoding one strict YAML
-// mapping and running its optional Validate method successfully.
 func Load(file string, config any) error {
 	rv := reflect.ValueOf(config)
 	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {
@@ -55,7 +53,6 @@ func decodeStrictMapping(data []byte, target any) error {
 		!errors.Is(docDec.Decode(new(yaml.Node)), io.EOF) || !validMappingKeys(root) {
 		return errors.New(invalidMapping)
 	}
-	// Decode the bytes again to enforce KnownFields, which yaml.Node.Decode does not use.
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	return dec.Decode(target)

@@ -1,5 +1,3 @@
-// Package outbox encodes immutable transactional outbox publication jobs for
-// River.
 package outbox
 
 import (
@@ -94,10 +92,6 @@ func producerHeaders(h map[string][]string, id string) bool {
 	return len(h["ce-id"]) == 1 && h["ce-id"][0] == id
 }
 
-// Binding returns the deterministic SHA-256 digest of pub excluding ApprovedTraceparent.
-// The encoding/json/v2 options pin canonical formatting (including v1-compatible escaping,
-// nil-as-null, and AllowInvalidUTF8 so non-UTF8 inputs cannot cause Marshal errors).
-// Verify that upgrades preserve the digests of previously recorded publications.
 func (pub PublishEventV1) Binding() [32]byte {
 	canonical := pub
 	canonical.ApprovedTraceparent = ""
@@ -149,9 +143,6 @@ func (pub PublishEventV1) message(parse func(event.Message) (event.Identity, err
 	return msg, id, nil
 }
 
-// Record enqueues a publication to the caller's chosen destination in tx.
-// The returned Recording identifies the event and job for callers that persist
-// their own publication receipts. Other callers may discard it.
 func Record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], destination string, msg event.Message) (Recording, error) {
 	pub, err := New(destination, msg)
 	if err != nil {

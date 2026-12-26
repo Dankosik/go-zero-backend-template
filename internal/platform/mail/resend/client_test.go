@@ -66,7 +66,6 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, nil)))
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-	// Default BaseURL + system roots work without error.
 	sysCfg := valid
 	sysCfg.BaseURL = ""
 	sysCfg.CAFile = ""

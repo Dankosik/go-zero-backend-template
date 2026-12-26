@@ -13,8 +13,6 @@ import (
 
 const startupAccessTimeout = 5 * time.Second
 
-// ResolveWorkerCount validates a configured mail worker count between 1 and 10.
-// Zero selects two workers.
 func ResolveWorkerCount(configured int) (int, error) {
 	if configured < 0 || configured > 10 {
 		return 0, jobs.ErrConfig
@@ -22,8 +20,6 @@ func ResolveWorkerCount(configured int) (int, error) {
 	return cmp.Or(configured, 2), nil
 }
 
-// NewRegistry registers the mail worker with the standard mail shutdown budgets.
-// Zero selects one worker for callers that supply a count directly.
 func NewRegistry(w *Worker, maxWorkers int) *jobs.Registry {
 	r := jobs.NewRegistry()
 	r.SetStopBudget(DefaultSoftStop, DefaultDrain)
@@ -31,9 +27,6 @@ func NewRegistry(w *Worker, maxWorkers int) *jobs.Registry {
 	return r
 }
 
-// Run validates w and starts River until ctx cancels. Zero maxWorkers selects
-// one worker. If checkSource is supplied, it runs before the mail privilege
-// check within the same five-second budget.
 func Run(ctx context.Context, w *Worker, maxWorkers int, checkSource func(context.Context, *pgxpool.Pool) error) error {
 	if maxWorkers < 0 {
 		return jobs.ErrRegistry

@@ -7,7 +7,10 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/build/constraint"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"os"
@@ -82,7 +85,7 @@ func run(ctx context.Context) error {
 	}
 	defer func() { _ = root.Close() }()
 
-	if err := checkTestBuildTags(root); err != nil {
+	if err := checkGoTree(root); err != nil {
 		return err
 	}
 	modData, err := root.ReadFile("go.mod")
@@ -261,7 +264,6 @@ func checkGoMod(modPath string, data []byte) (string, error) {
 		return "", err
 	}
 	if f.Module == nil || f.Module.Mod.Path == "" {
-		// Let go list report module loading errors with its normal diagnostics.
 		return "", nil
 	}
 	return f.Module.Mod.Path + "/", nil
@@ -276,7 +278,7 @@ func matchesPrefix(p string, prefixes ...string) bool {
 	return false
 }
 
-func checkTestBuildTags(dir *os.Root) error {
+func checkGoTree(dir *os.Root) error {
 	var errs []error
 	walkErr := fs.WalkDir(dir.FS(), ".", func(p string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -288,7 +290,7 @@ func checkTestBuildTags(dir *os.Root) error {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(entry.Name(), "_test.go") {
+		if !strings.HasSuffix(entry.Name(), ".go") {
 			return nil
 		}
 		data, err := dir.ReadFile(p)
@@ -296,12 +298,43 @@ func checkTestBuildTags(dir *os.Root) error {
 			errs = append(errs, err)
 			return nil
 		}
-		if err := checkTestFileBuildTags(p, data); err != nil {
+		if err := checkGoComments(p, data); err != nil {
 			errs = append(errs, err)
+		}
+		if strings.HasSuffix(entry.Name(), "_test.go") {
+			if err := checkTestFileBuildTags(p, data); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		return nil
 	})
 	return errors.Join(append(errs, walkErr)...)
+}
+
+func checkGoComments(p string, data []byte) error {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, p, data, parser.ParseComments)
+	if err != nil {
+		return fmt.Errorf("%s: %w", p, err)
+	}
+	if ast.IsGenerated(f) {
+		return nil
+	}
+	var errs []error
+	for _, group := range f.Comments {
+		for _, comment := range group.List {
+			if allowedGoComment(comment.Text) {
+				continue
+			}
+			pos := fset.Position(comment.Pos())
+			errs = append(errs, fmt.Errorf("%s:%d: non-directive comment not allowed in handwritten Go", pos.Filename, pos.Line))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func allowedGoComment(text string) bool {
+	return strings.HasPrefix(text, "//go:") || strings.HasPrefix(text, "//nolint:")
 }
 
 func checkTestFileBuildTags(p string, data []byte) error {

@@ -1,5 +1,3 @@
-// Package inbox implements transactional event consumption, deduplication,
-// durable quarantine, and atomic single-transaction redrive over PostgreSQL and NATS JetStream.
 package inbox
 
 import (
@@ -18,29 +16,20 @@ import (
 )
 
 const (
-	// HandlerBudget bounds total processing and acknowledgement time for one delivery.
 	HandlerBudget = 2 * time.Second
 	ackReserve    = 500 * time.Millisecond
 )
 
 var (
-	// ErrPull reports that JetStream could not start the pull iterator.
-	ErrPull = errors.New("inbox pull failed")
-	// ErrFetch reports that the iterator could not read the next delivery.
-	ErrFetch = errors.New("inbox fetch failed")
-	// ErrMetadataMismatch reports missing or inconsistent delivery metadata.
+	ErrPull             = errors.New("inbox pull failed")
+	ErrFetch            = errors.New("inbox fetch failed")
 	ErrMetadataMismatch = errors.New("inbox metadata mismatch")
 )
 
-// ValidSubscriptionName reports whether name is non-empty and free of surrounding whitespace.
 func ValidSubscriptionName(name string) bool {
 	return name != "" && strings.TrimSpace(name) == name
 }
 
-// Run consumes deliveries sequentially from consumer using native Consumer.Messages
-// until ctx is canceled or an unrecoverable subscription error occurs.
-// Cancellation stops new reads. Run waits for any delivery already being handled
-// to finish within [HandlerBudget], which includes time reserved for acknowledgement.
 func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, apply Apply) error {
 	if s == nil || s.pool == nil {
 		return ErrConfig
@@ -56,7 +45,6 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 	iter, err := consumer.Messages(
 		js.PullMaxMessagesWithBytesLimit(1, info.Config.MaxRequestMaxBytes),
 		js.PullExpiry(jetstream.PullExpiry),
-		// Let the iterator issue another pull after a missing heartbeat.
 		js.WithMessagesErrOnMissingHeartbeat(false),
 	)
 	if err != nil {

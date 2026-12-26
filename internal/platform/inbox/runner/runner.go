@@ -1,4 +1,3 @@
-// Package runner runs transactional inbox subscribers over the shared worker lifecycle.
 package runner
 
 import (
@@ -22,15 +21,12 @@ import (
 const defaultStartupTimeout = worker.StartupTimeout
 
 var (
-	// ErrConfig reports invalid subscriber CLI flags, YAML, or specification fields.
 	ErrConfig = inbox.ErrConfig
-	// ErrAccess reports missing database privileges required by the subscriber.
 	ErrAccess = inbox.ErrAccess
 
 	errStartup = errors.New("subscriber_startup_failed")
 )
 
-// Config is the YAML configuration shape for a transactional inbox subscriber process.
 type Config struct {
 	Postgres        postgres.Config   `yaml:"Postgres"`
 	JetStream       jetstream.Config  `yaml:"JetStream"`
@@ -40,7 +36,6 @@ type Config struct {
 	Telemetry       *telemetry.Config `yaml:"Telemetry"`
 }
 
-// Validate checks that logical consumer, durable name, and stream generation are non-empty and trimmed.
 func (c Config) Validate() error {
 	if !inbox.ValidSubscriptionName(c.LogicalConsumer) || !inbox.ValidSubscriptionName(c.Durable) ||
 		!inbox.ValidSubscriptionName(c.Generation) {
@@ -49,7 +44,6 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// Subscriber wires a JetStream durable pull consumer to a transactional inbox handler.
 type Subscriber struct {
 	Owner       string
 	ServiceName string
@@ -59,7 +53,6 @@ type Subscriber struct {
 	Apply       func(logicalConsumer string) (inbox.Apply, error)
 }
 
-// Main runs the subscriber CLI process until signaled or failed.
 func (s Subscriber) Main(defaultConfig string) {
 	worker.Main(func(ctx context.Context, args []string, stderr io.Writer) int {
 		noticeDone := make(chan struct{})
@@ -83,7 +76,6 @@ func (s Subscriber) Main(defaultConfig string) {
 	})
 }
 
-// Run validates s and cfg, connects PostgreSQL and JetStream, and consumes until ctx ends.
 func (s Subscriber) Run(ctx context.Context, cfg Config) error {
 	return s.run(ctx, cfg, defaultStartupTimeout)
 }
@@ -102,8 +94,6 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 	if apply == nil {
 		return ErrConfig
 	}
-	// NewSubscriber checks inbox privileges under the worker's startup deadline.
-	// The run callback uses the same subscriber after all access checks pass.
 	var subscriber *inbox.Subscriber
 	err = worker.Run(ctx, worker.Options{
 		Owner:          s.Owner,

@@ -13,7 +13,6 @@ import (
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
-// CreateInvitationScope identifies the same receipt for request logs and replay.
 func (a Actor) CreateInvitationScope(key string) idempotency.Scope {
 	return idempotency.Scope{
 		TenantID:    a.TenantID,

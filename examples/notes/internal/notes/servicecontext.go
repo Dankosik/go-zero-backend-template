@@ -84,10 +84,6 @@ func (s *ServiceContext) Ready(parent context.Context) bool {
 	return s.Notes.Check(ctx) == nil
 }
 
-// Close waits for shared preview work that continues after request cancellation,
-// then closes the cache. It uses the remaining cleanup budget to wait for the
-// database pool to close. Pool closure can continue in the background if that
-// budget expires. Stop request admission and drain handlers before calling Close.
 func (s *ServiceContext) Close(parent context.Context) error {
 	if s == nil {
 		return nil

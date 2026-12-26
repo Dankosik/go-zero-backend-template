@@ -12,32 +12,24 @@ import (
 
 const backchannelLogoutEvent = "http://schemas.openid.net/event/backchannel-logout"
 
-// Principal identifies a verified OIDC subject and session from an ID or logout token.
 type Principal struct {
 	Issuer  string
 	Subject string
 	SID     string
 }
 
-// IDBinding binds a login ID token to the client, nonce, and access token from the callback.
-// AccessToken is required when the ID token contains an at_hash claim.
 type IDBinding struct {
 	ClientID    string
 	Nonce       string
 	AccessToken string
 }
 
-// verifiedPayloadKeySet carries the verified payload for the same raw token
-// passed immediately to one go-oidc Verify call. Verification runs first to
-// preserve Trust errors, since go-oidc formats KeySet errors with %v.
 type verifiedPayloadKeySet []byte
 
 func (p verifiedPayloadKeySet) VerifySignature(context.Context, string) ([]byte, error) {
 	return p, nil
 }
 
-// VerifyLoginID verifies an OIDC login ID token using go-oidc and enforces nonce, at_hash,
-// exact audience, unique JSON fields, and Trust ClockSkew bounds.
 func (t *Trust) VerifyLoginID(ctx context.Context, raw string, want IDBinding) (Principal, error) {
 	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
 		return Principal{}, ErrUnavailable
@@ -59,8 +51,6 @@ func (t *Trust) VerifyLoginID(ctx context.Context, raw string, want IDBinding) (
 	if err != nil {
 		return Principal{}, err
 	}
-	// SkipExpiryCheck is set because parseOIDCClaims enforces exp, iat, and nbf
-	// against t.cfg.Now() with t.cfg.ClockSkew leeway.
 	tok, err := oidc.NewVerifier(t.cfg.Issuer, verifiedPayloadKeySet(payload), &oidc.Config{
 		ClientID:             want.ClientID,
 		SupportedSigningAlgs: t.allowedStrings,
@@ -88,10 +78,6 @@ func (t *Trust) VerifyLoginID(ctx context.Context, raw string, want IDBinding) (
 	return Principal{Issuer: t.cfg.Issuer, Subject: sub, SID: sid}, nil
 }
 
-// VerifyLogout verifies an OIDC Back-Channel Logout token (typ == "logout+jwt"),
-// enforcing jti, sid, backchannel-logout event, and absence of nonce.
-// Subject is empty when the sub claim is absent. Session revocation can then
-// match the issuer, client, and SID without a subject check.
 func (t *Trust) VerifyLogout(ctx context.Context, raw, clientID string) (Principal, error) {
 	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
 		return Principal{}, ErrUnavailable

@@ -58,7 +58,6 @@ func (a Actor) valid() bool {
 	return strict.ValidUUID(a.TenantID) && strict.ValidUUID(a.PrincipalID)
 }
 
-// StartPaymentScope defines the receipt and operation reference scope for key.
 func (a Actor) StartPaymentScope(key string) idempotency.Scope {
 	return idempotency.Scope{
 		TenantID:    a.TenantID,
@@ -168,7 +167,6 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
 	prepare := func(context.Context, pgx.Tx) (command.Candidate[AcceptedPayment], error) {
-		// Old receipts without an order are replayable, but new payments require one.
 		if req.OrderID == "" {
 			return command.Candidate[AcceptedPayment]{}, ErrInvalid
 		}

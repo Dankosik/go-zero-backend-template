@@ -31,14 +31,10 @@ const (
 )
 
 const (
-	// CauseConnection identifies a connection or network failure.
 	CauseConnection = "connection"
-	// CauseTrust identifies a TLS certificate verification failure.
-	CauseTrust = "trust"
+	CauseTrust      = "trust"
 )
 
-// Classify maps ctx/err to a coarse PostgreSQL failure Kind and a redacted low-cardinality
-// cause string (such as a SQLSTATE code or "deadline"/"connection"/"trust").
 func Classify(ctx context.Context, err error) (kind Kind, cause string) {
 	if interrupted := ctx.Err(); interrupted != nil {
 		err = interrupted
@@ -129,9 +125,6 @@ func TechnicalOutcome(ctx context.Context, err error) (kind Kind, outcome, cause
 	}
 }
 
-// Acquire borrows a connection from o.Pool bounded by maxWait.
-// Acquire emits an "acquire" observation on error or whenever elapsed >= slowThreshold;
-// passing slowThreshold <= 0 emits an observation on every successful acquire.
 func (o Observer) Acquire(ctx context.Context, maxWait, slowThreshold time.Duration) (*pgxpool.Conn, error) {
 	start := time.Now()
 	conn, err := acquire(ctx, o.Pool, maxWait)
@@ -233,8 +226,6 @@ func (o Observer) emit(ctx context.Context, phase string, elapsed time.Duration,
 	)
 }
 
-// ObservePool registers OTel observable pool-connection gauges and wait counters for pool
-// labeled by role and returns an unregister callback that must be invoked before closing pool.
 func ObservePool(pool *pgxpool.Pool, role string) (unregister func()) {
 	if pool == nil || role == "" {
 		return func() {}

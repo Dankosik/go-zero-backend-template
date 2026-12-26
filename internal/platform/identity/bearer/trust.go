@@ -1,4 +1,3 @@
-// Package identity validates OIDC/OAuth2 issuers and RFC 9068 Bearer access tokens.
 package identity
 
 import (
@@ -30,28 +29,13 @@ const (
 )
 
 var (
-	// ErrConfig reports invalid issuer, CA, algorithm, or timing configuration.
-	ErrConfig = errors.New("identity_config")
-	// ErrUnavailable reports that discovery or JWKS verification cannot reach a healthy trust anchor.
-	ErrUnavailable = errors.New("identity dependency unavailable")
-	// ErrRefreshLimited reports that a JWKS refresh is throttled by RefreshInterval after a failure.
+	ErrConfig         = errors.New("identity_config")
+	ErrUnavailable    = errors.New("identity dependency unavailable")
 	ErrRefreshLimited = fmt.Errorf("refresh limited: %w", ErrUnavailable)
-	// ErrInvalid reports a malformed, untrusted, or semantically invalid token.
-	ErrInvalid = errors.New("invalid identity token")
-	// ErrExpired reports a structurally valid token whose expiration time plus ClockSkew has elapsed.
-	ErrExpired = fmt.Errorf("expired: %w", ErrInvalid)
+	ErrInvalid        = errors.New("invalid identity token")
+	ErrExpired        = fmt.Errorf("expired: %w", ErrInvalid)
 )
 
-// TrustSource configures an OIDC/OAuth2 trust anchor from external service configuration.
-//
-// CAFile names a regular file containing a PEM certificate bundle or is "system"
-// to use the host certificate pool.
-// When JWKSURL is set, Trust skips OIDC discovery and populates only JWKSURL in Endpoints.
-// Browser login requires the discovered authorization URL. The callback and token exchange
-// require the discovered token URL. Local logout works independently of discovery.
-// SSO logout uses the discovered end-session URL when present.
-// A zero ClockSkewMillis defaults to 30s; an empty AllowedAlgs enables all safe asymmetric
-// algorithms (RS256/384/512, PS256/384/512, ES256/384/512, EdDSA).
 type TrustSource struct {
 	Issuer          string   `json:"Issuer" yaml:"Issuer"`
 	CAFile          string   `json:"CAFile" yaml:"CAFile"`
@@ -60,10 +44,8 @@ type TrustSource struct {
 	AllowedAlgs     []string `json:"AllowedAlgs,omitempty" yaml:"AllowedAlgs,omitempty"`
 }
 
-// LogValue redacts TrustSource to avoid disclosing CA paths or issuer internals in structured logs.
 func (TrustSource) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// Validate checks TrustSource syntax and bounds without reading from disk or the network.
 func (s TrustSource) Validate() error {
 	if !validHTTPSURL(s.Issuer) {
 		return fmt.Errorf("identity issuer must be a canonical HTTPS URL: %w", ErrConfig)
@@ -83,8 +65,6 @@ func (s TrustSource) Validate() error {
 	return nil
 }
 
-// OpenTrust validates src, loads roots via tlsroots.Load (supporting "system" and PEM files),
-// and constructs a lazy, fail-closed Trust instance.
 func OpenTrust(src TrustSource) (*Trust, error) {
 	if err := src.Validate(); err != nil {
 		return nil, err
@@ -109,12 +89,6 @@ func OpenTrust(src TrustSource) (*Trust, error) {
 	})
 }
 
-// Config configures a Trust verifier directly with parsed TLS roots and operational bounds.
-//
-// When JWKSURL is non-empty, OIDC discovery is disabled and only JWKSURL is populated in Endpoints.
-// A zero ClockSkew defaults to 30s (leeway applied to exp, nbf, and iat).
-// An empty AllowedAlgs enables all supported asymmetric algorithms (RS*, PS*, ES*, EdDSA).
-// A nil Now defaults to time.Now.
 type Config struct {
 	Issuer          string
 	Roots           *x509.CertPool
@@ -128,8 +102,6 @@ type Config struct {
 	Now             func() time.Time
 }
 
-// Trust manages OIDC discovery and bounded-lifetime JWKS signature verification for one issuer.
-// Its zero value fails closed on every operation. Call Close when shutting down.
 type Trust struct {
 	cfg            Config
 	allowedAlgs    []jose.SignatureAlgorithm
@@ -152,7 +124,6 @@ type Trust struct {
 	failed      bool
 }
 
-// LogValue redacts Trust to avoid exposing internal client state in structured logs.
 func (*Trust) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 type keySnapshot struct {
@@ -160,7 +131,6 @@ type keySnapshot struct {
 	refreshErr error
 }
 
-// NewTrust validates cfg and returns a Trust instance that discovers endpoints and fetches JWKS lazily.
 func NewTrust(cfg Config) (*Trust, error) {
 	if !validHTTPSURL(cfg.Issuer) {
 		return nil, fmt.Errorf("identity issuer must be a canonical HTTPS URL: %w", ErrConfig)
@@ -239,7 +209,6 @@ func validHTTPSURL(raw string) bool {
 	return true
 }
 
-// Issuer returns the configured canonical HTTPS issuer URL, or "" for a nil/zero Trust.
 func (t *Trust) Issuer() string {
 	if t == nil {
 		return ""
@@ -247,7 +216,6 @@ func (t *Trust) Issuer() string {
 	return t.cfg.Issuer
 }
 
-// ClockSkew returns the configured leeway applied to exp, nbf, and iat claims.
 func (t *Trust) ClockSkew() time.Duration {
 	if t == nil {
 		return 0
@@ -255,7 +223,6 @@ func (t *Trust) ClockSkew() time.Duration {
 	return t.cfg.ClockSkew
 }
 
-// Now returns the current time from the configured clock.
 func (t *Trust) Now() time.Time {
 	if t == nil || t.cfg.Now == nil {
 		return time.Now()
@@ -263,8 +230,6 @@ func (t *Trust) Now() time.Time {
 	return t.cfg.Now()
 }
 
-// Close cancels in-flight discovery and JWKS requests, waits for active refreshes to stop,
-// and closes idle HTTP connections.
 func (t *Trust) Close() {
 	if t == nil || t.cancel == nil {
 		return
@@ -283,9 +248,6 @@ func (t *Trust) Close() {
 	t.client.CloseIdleConnections()
 }
 
-// Ready checks that Trust has usable JWKS keys within MaxAge. It can succeed
-// after a failed refresh while cached keys remain valid. Callers must check
-// Endpoints for the URLs required by their own operations.
 func (t *Trust) Ready(ctx context.Context) error {
 	snap := t.snapshot(ctx)
 	if len(snap.keys) > 0 {

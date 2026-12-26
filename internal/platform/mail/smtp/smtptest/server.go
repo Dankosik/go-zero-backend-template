@@ -1,4 +1,3 @@
-// Package smtptest provides a local SMTP receiver for transport and worker tests.
 package smtptest
 
 import (
@@ -21,7 +20,6 @@ import (
 	"time"
 )
 
-// Mode selects transport negotiation for the receiver.
 type Mode int
 
 const (
@@ -30,7 +28,6 @@ const (
 	PlaintextOnly
 )
 
-// Server records SMTP DATA submissions to a loopback listener.
 type Server struct {
 	Port     int
 	CAFile   string
@@ -40,7 +37,6 @@ type Server struct {
 	dropNext bool
 }
 
-// Start starts a receiver and optionally overrides its RCPT response.
 func Start(t *testing.T, mode Mode, rcptCode string) *Server {
 	t.Helper()
 	cert, caPEM := generateLocalCert(t)
@@ -80,14 +76,12 @@ func Start(t *testing.T, mode Mode, rcptCode string) *Server {
 	return s
 }
 
-// DropNextReply closes the next connection after recording DATA but before sending 250.
 func (s *Server) DropNextReply() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.dropNext = true
 }
 
-// Messages returns a snapshot of submissions in acceptance order.
 func (s *Server) Messages() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -145,7 +139,6 @@ func (s *Server) serve(conn net.Conn, mode Mode, tlsCfg *tls.Config) {
 	}
 }
 
-// accept records the message and reports whether to acknowledge it.
 func (s *Server) accept(body string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

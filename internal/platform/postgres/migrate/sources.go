@@ -13,9 +13,6 @@ import (
 
 var fileName = regexp.MustCompile(`^([0-9]{5})_[a-z][a-z0-9_]*\.sql$`)
 
-// Input pairs a migration filesystem with its optional postcondition query.
-// FS contains versioned SQL files at its root or inside a single migrations/
-// directory at its root. VerifySQL supplies the postcondition query separately.
 type Input struct {
 	FS        fs.FS
 	VerifySQL string

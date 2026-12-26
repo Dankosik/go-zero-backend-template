@@ -59,13 +59,11 @@ func TestObserveRuntimeAndProducerMetrics(t *testing.T) {
 	}
 	t.Cleanup(stop)
 
-	// Collect with unlimited GOMEMLIMIT: go.memory.limit must be omitted.
 	metrics := collectManualMetrics(t, reader)
 	if _, ok := metrics["go.memory.limit"]; ok {
 		t.Fatalf("expected go.memory.limit to be omitted when unlimited, got %+v", metrics["go.memory.limit"])
 	}
 
-	// Set a finite limit and re-collect: go.memory.limit must report the exact configured limit.
 	const testLimit int64 = 512 << 20
 	debug.SetMemoryLimit(testLimit)
 	metrics = collectManualMetrics(t, reader)
@@ -195,7 +193,6 @@ func TestObserveRuntimeAndProducerMetrics(t *testing.T) {
 		t.Fatalf("go.memory.gc.goal = %+v, want > 0", metrics["go.memory.gc.goal"].Data)
 	}
 
-	// GOGC=off (-1) must be decoded to -1 rather than overflowing to MaxInt64.
 	debug.SetGCPercent(-1)
 	offMetrics := collectManualMetrics(t, reader)
 	offGOGC, ok := offMetrics["go.config.gogc"].Data.(metricdata.Sum[int64])
@@ -204,7 +201,6 @@ func TestObserveRuntimeAndProducerMetrics(t *testing.T) {
 	}
 	debug.SetGCPercent(prevGOGC)
 
-	// Concurrent collections must remain race-free across observer and producer.
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
@@ -216,7 +212,6 @@ func TestObserveRuntimeAndProducerMetrics(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Unregister removes only the observers, even when called concurrently.
 	wg.Go(stop)
 	wg.Go(stop)
 	wg.Wait()

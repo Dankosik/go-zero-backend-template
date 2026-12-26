@@ -168,7 +168,6 @@ func TestRelayWorksWithoutOptionalAuthorize(t *testing.T) {
 	if err := w.Work(ctx, job); !errors.Is(err, context.Canceled) || called != 0 {
 		t.Fatalf("Work with cancellation and no Authorize returned %v after %d publishes", err, called)
 	}
-	// river.MetadataSet requires River's execution context; verify Publish ran before MetadataSet.
 	_ = w.Work(t.Context(), job)
 	if called != 1 {
 		t.Fatalf("Publish called %d times without Authorize, want 1", called)

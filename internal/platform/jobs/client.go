@@ -1,5 +1,3 @@
-// Package jobs runs River background workers with startup safety checks,
-// bounded shutdown, panic/error redaction, and OpenTelemetry instrumentation.
 package jobs
 
 import (
@@ -21,23 +19,15 @@ import (
 )
 
 var (
-	// ErrConfig reports invalid worker CLI flags or YAML configuration.
-	ErrConfig = enqueue.ErrConfig
-	// ErrRegistry reports invalid worker or queue registration.
-	ErrRegistry = enqueue.ErrRegistry
-	// ErrUnknownKind reports retained app.river_job rows whose kind is unregistered.
-	ErrUnknownKind = errors.New("job_kind_unregistered")
-	// ErrDrainTimeout reports that in-flight River jobs exceeded the shutdown drain budget.
+	ErrConfig       = enqueue.ErrConfig
+	ErrRegistry     = enqueue.ErrRegistry
+	ErrUnknownKind  = errors.New("job_kind_unregistered")
 	ErrDrainTimeout = worker.ErrDrainTimeout
-	// ErrAccess reports missing database privileges required by a River worker.
-	ErrAccess = enqueue.ErrAccess
+	ErrAccess       = enqueue.ErrAccess
 
 	errStartup = errors.New("job_startup_failed")
 )
 
-// StartupReason returns safe operator-facing text for worker startup and shutdown errors.
-// For [ErrUnknownKind], it instructs operators to restore a worker with compatible
-// job decoders before retrying.
 func StartupReason(err error) string {
 	switch {
 	case errors.Is(err, ErrConfig):
@@ -65,7 +55,6 @@ const (
 	drainTimeout                     = 3 * time.Second
 )
 
-// CheckWorkerAccess verifies that pool holds all privileges required by a River worker.
 func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	var allowed bool
 	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.river_job', 'SELECT')
@@ -90,8 +79,6 @@ func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// Run validates r, checks retained kinds and periodic insert privileges, starts
-// a River client on pool, and waits for cancellation and bounded drain.
 func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if err := ctx.Err(); err != nil {
 		return err

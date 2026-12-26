@@ -50,8 +50,6 @@ func TestPaymentsReconciliation(t *testing.T) {
 	sink, err := outcome.NewOnSettledTx()
 	check(t, err)
 
-	// Restore uncertain payments without River history. Lock the oldest,
-	// leave the next for automatic inquiry and race the remaining retries.
 	locked, overdue, active := uuid.NewV7().String(), uuid.NewV7().String(), uuid.NewV7().String()
 	expiring := uuid.NewV7().String()
 	for _, id := range []string{locked, overdue, active, expiring} {
@@ -109,7 +107,6 @@ func TestPaymentsReconciliation(t *testing.T) {
 	gw.statusFn = func(id string) (payworker.ChargeResult, bool, error) {
 		_, calls := gw.counts(id)
 		if id == expiring {
-			// The provider confirms absence only after the dispatch deadline.
 			_, err := clock.Exec(ctx, "UPDATE app.payments SET pay_by=clock_timestamp() WHERE payment_id=$1", id)
 			return payworker.ChargeResult{}, false, err
 		}

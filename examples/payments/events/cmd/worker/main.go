@@ -31,7 +31,6 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	if err := payworker.CheckStartupAccess(ctx, pool, outcome.CheckAccess); err != nil {
 		return err
 	}
-	// Real products plug their payment SDK adapter implementing payworker.Gateway here.
 	r := jobregistry.PaymentWorker(maxWorkers, &payworker.Worker{
 		Pool:        pool,
 		Gateway:     payworker.DemoGateway{},

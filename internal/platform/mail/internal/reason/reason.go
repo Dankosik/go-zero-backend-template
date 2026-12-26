@@ -1,7 +1,5 @@
-// Package reason defines the closed set of mail failure codes safe for persistence and telemetry.
 package reason
 
-// Error is a mail failure code.
 type Error uint8
 
 const (
@@ -32,5 +30,4 @@ func (e Error) Error() string {
 	}
 }
 
-// JobReason returns the low-cardinality code used by the job runner.
 func (e Error) JobReason() string { return e.Error() }

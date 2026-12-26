@@ -165,7 +165,6 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir string
 	diag := pgtest.DiagnosticReader(t, payments, "payments_saga.sql")
 	tenant, buyer := uuid.NewV7(), uuid.NewV7()
 	reservation, order := uuid.NewV7(), uuid.NewV7()
-	// Inventory has no API executable. Start with its last unit already reserved.
 	_, err := inventory.Exec(ctx, "INSERT INTO app.stock_item (tenant_id, sku, available) VALUES ($1, 'last', 0)", tenant)
 	check(t, err)
 	_, err = inventory.Exec(ctx, `INSERT INTO app.stock_reservation
@@ -207,8 +206,6 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir string
 	check(t, json.Unmarshal(resp.Body, &accepted))
 	stopHostProc(t, api, "payments-api")
 
-	// A local worker can settle the same job on a fresh database. Check the
-	// publication obligation at settlement, before the relay or broker exists.
 	workerCfg := map[string]any{"Postgres": cluster.Config("payments_worker"), "MaxWorkers": 2}
 	worker := start("payments-worker", "", workerCfg)
 	pgtest.AwaitSQL(t, diag, 20*time.Second, 50*time.Millisecond,
@@ -223,7 +220,6 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir string
 	}
 	stopHostProc(t, worker, "payments-worker")
 
-	// Both maintenance leaders must still start with publication jobs retained.
 	var restart time.Time
 	check(t, payments.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&restart))
 	worker = start("payments-worker", "", workerCfg)
@@ -246,7 +242,6 @@ func verifyAdoptedSaga(t *testing.T, cluster *pgtest.Cluster, dir, binDir string
 	check(t, err)
 	for pass := range 2 {
 		if pass == 1 {
-			// Lose only the consumer offset. Replay the original retained bytes.
 			info, err := consumer.Info(ctx)
 			check(t, err)
 			check(t, provisioner.JS.DeleteConsumer(ctx, stream, durable))

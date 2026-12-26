@@ -1,5 +1,3 @@
-// Package delegation implements RFC 8693 OAuth 2.0 token exchange and mTLS-bound
-// gRPC delegation verification between services.
 package delegation
 
 import (
@@ -29,19 +27,12 @@ const (
 )
 
 var (
-	// ErrMissingSubject reports that the request context carries no verified Bearer subject token for this issuer.
 	ErrMissingSubject = errors.New("missing verified subject token")
-	// ErrScopeDenied reports that the caller's subject token lacks a requested delegation scope.
-	ErrScopeDenied = errors.New("requested delegation scope denied")
-	// ErrExchangeDenied reports that the target, scopes, or authorization server denied token exchange.
+	ErrScopeDenied    = errors.New("requested delegation scope denied")
 	ErrExchangeDenied = errors.New("token exchange denied")
-	// ErrInvalidReply reports that the token endpoint returned a malformed or inconsistent delegated token.
-	ErrInvalidReply = errors.New("invalid token exchange reply")
+	ErrInvalidReply   = errors.New("invalid token exchange reply")
 )
 
-// Target defines one downstream delegation audience. AudienceScope is an
-// optional selector sent to the token endpoint without expanding the scope
-// set required in the returned token.
 type Target struct {
 	Audience      string
 	AudienceScope string
@@ -52,7 +43,6 @@ type frozenTarget struct {
 	audienceScope string
 }
 
-// ExchangerConfig configures RFC 8693 token exchange for a delegating service.
 type ExchangerConfig struct {
 	ClientID     string
 	ClientSecret string
@@ -61,12 +51,8 @@ type ExchangerConfig struct {
 	Targets      map[string]Target
 }
 
-// LogValue redacts ExchangerConfig to protect ClientSecret in structured logs.
 func (ExchangerConfig) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// Credentials carries a verified delegated access token as gRPC PerRPCCredentials.
-// String formatting and structured logging redact the credentials. Text
-// marshaling returns an error.
 type Credentials struct {
 	Access identity.Access
 	raw    string
@@ -82,7 +68,6 @@ func (Credentials) MarshalText() ([]byte, error) {
 }
 func (Credentials) RequireTransportSecurity() bool { return true }
 
-// GetRequestMetadata attaches the delegated Bearer token to outgoing gRPC metadata.
 func (c Credentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
 	if c.raw == "" {
 		return nil, identity.ErrInvalid
@@ -90,8 +75,6 @@ func (c Credentials) GetRequestMetadata(context.Context, ...string) (map[string]
 	return map[string]string{"authorization": "Bearer " + c.raw}, nil
 }
 
-// Exchanger performs RFC 8693 token exchange using OIDC-discovered token endpoints.
-// Its zero value fails closed with identity.ErrUnavailable.
 type Exchanger struct {
 	trust      *identity.Trust
 	client     *http.Client
@@ -105,10 +88,6 @@ func (Exchanger) String() string        { return "[redacted]" }
 func (Exchanger) GoString() string      { return "delegation.Exchanger{[redacted]}" }
 func (*Exchanger) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// NewExchanger validates cfg and constructs an Exchanger bound to trust.
-// Exchange resolves endpoints on demand and returns identity.ErrUnavailable
-// if TokenURL is missing. Configuring an explicit JWKSURL skips discovery
-// and provides only the key endpoint.
 func NewExchanger(trust *identity.Trust, cfg ExchangerConfig) (*Exchanger, error) {
 	if trust == nil || trust.Issuer() == "" {
 		return nil, fmt.Errorf("token exchange requires an initialized trust source: %w", identity.ErrConfig)
@@ -148,7 +127,6 @@ func NewExchanger(trust *identity.Trust, cfg ExchangerConfig) (*Exchanger, error
 	}, nil
 }
 
-// HasTarget reports whether name is configured on this Exchanger.
 func (e *Exchanger) HasTarget(name string) bool {
 	if e == nil {
 		return false
@@ -170,10 +148,6 @@ type exchangeError struct {
 	ErrorDescription string `json:"error_description"`
 }
 
-// Exchange exchanges the verified Bearer subject token in ctx for a delegated
-// access token for targetName. At least one scope is required, and the subject
-// token must grant every requested scope. The delegated token must grant
-// exactly that set of scopes.
 func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...string) (Credentials, error) {
 	if e == nil || e.trust == nil || e.client == nil {
 		return Credentials{}, identity.ErrUnavailable

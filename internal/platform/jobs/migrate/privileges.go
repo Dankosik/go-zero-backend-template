@@ -1,13 +1,7 @@
 package jobsmigrate
 
-// VerifyWorkerOnlySQL checks that only the worker login has River access.
-// The application login may exist without River access. Choose this or
-// VerifyWorkerWithAppEnqueueSQL as the River check in migrate.Options.SchemaVerifySQL.
 const VerifyWorkerOnlySQL = "WITH profile(app_enqueue) AS (VALUES (false))" + verifyPrivileges
 
-// VerifyWorkerWithAppEnqueueSQL checks worker access and requires the
-// application login to have enqueue-only River access. Use it in place
-// of VerifyWorkerOnlySQL when the application enqueues River jobs.
 const VerifyWorkerWithAppEnqueueSQL = "WITH profile(app_enqueue) AS (VALUES (true))" + verifyPrivileges
 
 const verifyPrivileges = `,

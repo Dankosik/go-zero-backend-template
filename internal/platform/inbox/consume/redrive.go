@@ -11,20 +11,10 @@ import (
 )
 
 var (
-	// ErrQuarantineNotFound reports that no app.inbox_quarantine row exists for the given ID.
 	ErrQuarantineNotFound = errors.New("inbox quarantine row not found")
-	// ErrQuarantineClosed reports that a quarantine row is already resolved and cannot be redriven.
-	ErrQuarantineClosed = errors.New("inbox quarantine row already closed")
+	ErrQuarantineClosed   = errors.New("inbox quarantine row already closed")
 )
 
-// RedriveTx locks one open app.inbox_quarantine row under FOR UPDATE inside tx,
-// validates its stored headers, payload digest, and event identity, and marks
-// the row resolved_redriven once a matching inbox receipt is present.
-// If the caller handles multiple consumers, apply must select the handler
-// using Delivery.LogicalConsumer from the locked row. A matching receipt skips
-// apply. After apply succeeds, RedriveTx records the receipt or verifies the
-// matching receipt already present, including one created by [Handle].
-// The caller owns commit on success and rollback on error.
 func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply Apply) error {
 	if quarantineID == uuid.Nil() || apply == nil {
 		return ErrConfig

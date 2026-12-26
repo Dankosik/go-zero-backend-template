@@ -304,12 +304,10 @@ func (s authSuite) testCrossOriginProtectionAndUnambiguousCredentials(t *testing
 	}
 	f.count(t, "SELECT count(*) FROM confirmations", 0)
 
-	// Origin alone (legacy browser without Sec-Fetch-Site) is allowed when matching cfg.Origin.
 	originOnly := post(confirm, c, body)
 	originOnly.Header.Del("Sec-Fetch-Site")
 	expect(t, peer, originOnly, 200)
 
-	// Sec-Fetch-Site: same-origin alone (without Origin) is allowed.
 	sfsOnly := post(confirm, c, body)
 	sfsOnly.Header.Del("Origin")
 	w := expect(t, peer, sfsOnly, 200)
@@ -513,14 +511,12 @@ func (s authSuite) testCookieKeyRotationAcrossReplicas(t *testing.T) {
 	loc, binding := begin(t, f.api)
 	cb := f.idp.Authorize(t, loc, "employee", "device-a")
 
-	// Replica with new primary key k2 and fallback k1 accepts in-flight k1 cookie.
 	f.cfg.CookieKey = k2
 	f.cfg.CookieKeys = [][]byte{k1}
 	rotated := f.replica(t)
 	w := expect(t, rotated, get(cb, binding), http.StatusSeeOther)
 	checkSession(t, rotated, cookie(t, w, http.SameSiteStrictMode))
 
-	// Replica with k1 retired rejects cookies sealed under k1.
 	locOld, bindingOld := begin(t, f.api)
 	cbOld := f.idp.Authorize(t, locOld, "employee", "device-b")
 	f.cfg.CookieKey = k2

@@ -35,7 +35,6 @@ const (
 	extendIdleDeadline idleDeadlineMode = true
 )
 
-// Ready reports whether pool can read and mutate the identity_sessions schema on a primary node.
 func Ready(ctx context.Context, pool *pgxpool.Pool) bool {
 	if pool == nil {
 		return false
@@ -55,8 +54,6 @@ func cookieHash(cookie string) []byte {
 	return sum[:]
 }
 
-// sidLock returns the transaction lock key shared by session creation and revocation
-// for the same issuer, client, and SID.
 func sidLock(issuer, clientID, sid string) int64 {
 	sum := sha256.Sum256([]byte(issuer + "\x00" + clientID + "\x00" + sid))
 	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // G115: bit-preserving advisory lock key
@@ -139,8 +136,6 @@ func (s *Server) revokeSID(ctx context.Context, id identity.Principal) error {
 	})
 }
 
-// withSIDTransaction classifies database errors before rollback can delay the return
-// past request cancellation. work returns its own classified errors.
 func (s *Server) withSIDTransaction(ctx context.Context, id identity.Principal, work func(pgx.Tx) error) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -159,7 +154,6 @@ func (s *Server) withSIDTransaction(ctx context.Context, id identity.Principal, 
 	return nil
 }
 
-// PruneSessions deletes expired identity_sessions rows in bounded batches.
 func PruneSessions(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return fmt.Errorf("prune identity sessions: pool is nil: %w", identity.ErrUnavailable)

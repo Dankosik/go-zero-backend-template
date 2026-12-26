@@ -48,9 +48,6 @@ func displayKey(space, id int64) string {
 	return fmt.Sprintf("local:notes:display:v2:%d:public:ru:%d", space, id)
 }
 
-// NewPreview builds a preview backed by notes and an optional cache. Stop
-// admission to Show, drain its callers, and call [Preview.Wait] before closing
-// the database or cache.
 func NewPreview(notes Notes, cache *redis.Client) *Preview {
 	return newPreview(notes, cache, nil)
 }
@@ -63,9 +60,6 @@ func (p *Preview) isDraining() bool {
 	return p.draining != nil && p.draining()
 }
 
-// Wait joins shared loads and their cache writes, including work that continues
-// after Show returns on cancellation. Call Wait after stopping admission to
-// Show and draining its callers.
 func (p *Preview) Wait() {
 	if p != nil {
 		p.inFlight.Wait()
@@ -111,7 +105,6 @@ func (p *Preview) waitForSharedLoad(ctx context.Context, key string, id int64, d
 		defer cancel()
 		load := p.load
 		if load == nil {
-			// A zero Preview uses the immutable notes source.
 			load = (Notes{}).Get
 		}
 		loaded, err := load(loadCtx, id)
@@ -125,7 +118,6 @@ func (p *Preview) waitForSharedLoad(ctx context.Context, key string, id int64, d
 	})
 	select {
 	case <-ctx.Done():
-		// Keep the load tracked until it finishes, even after Show returns.
 		go func() {
 			<-ch
 			p.inFlight.Done()

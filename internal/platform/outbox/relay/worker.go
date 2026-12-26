@@ -1,4 +1,3 @@
-// Package relay publishes immutable transactional outbox River jobs to NATS JetStream.
 package relay
 
 import (
@@ -20,8 +19,6 @@ import (
 
 var errConfiguration = errors.New("publication_worker_incomplete")
 
-// Worker executes outbox PublishEventV1 River jobs by publishing immutable bytes to JetStream.
-// When provided, Authorize verifies the job before publication.
 type Worker struct {
 	river.WorkerDefaults[outbox.PublishEventV1]
 	Authorize func(ctx context.Context, jobID int64, pub outbox.PublishEventV1) error
@@ -34,7 +31,6 @@ type confirmation struct {
 	Duplicate bool   `json:"duplicate"`
 }
 
-// ValidateWorker checks that Publish is wired before River registration.
 func (w *Worker) ValidateWorker() error {
 	if w == nil || w.Publish == nil {
 		return errConfiguration
@@ -42,7 +38,6 @@ func (w *Worker) ValidateWorker() error {
 	return nil
 }
 
-// Work validates, optionally authorizes, and publishes one immutable outbox job.
 func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]) error {
 	pub := job.Args
 	msg, err := pub.Message()

@@ -6,8 +6,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// EncodeProto encodes a new occurrence after the caller validates the fact.
-// Retry a stored publication with its original bytes.
 func (b Binding) EncodeProto(id, entity string, revision int64, at time.Time, payload proto.Message) (Message, error) {
 	data, err := proto.Marshal(payload)
 	if err != nil || data == nil {
@@ -16,8 +14,6 @@ func (b Binding) EncodeProto(id, entity string, revision int64, at time.Time, pa
 	return b.Encode(id, entity, revision, at, data)
 }
 
-// DecodeProto checks the binding before decoding a fresh generated message.
-// The caller must still check the entity, revision and business rules.
 func (b Binding) DecodeProto[T any, P interface {
 	*T
 	proto.Message

@@ -1,4 +1,3 @@
-// Package mailenqueue records transactional mail delivery intents and enqueues River jobs atomically.
 package mailenqueue
 
 import (
@@ -16,12 +15,9 @@ import (
 )
 
 const (
-	// Kind is the River job kind processed by mailworker.Worker.
-	Kind = "mail_send_v1"
-	// Queue is the River queue dedicated to outbound mail delivery.
+	Kind  = "mail_send_v1"
 	Queue = "mail"
 
-	// AccessSQL verifies least-privilege insert permissions for transactional mail enqueuers.
 	AccessSQL = enqueue.InsertAccess + `
 	AND (SELECT bool_and(has_column_privilege('app.mail_deliveries', col, 'INSERT'))
 		FROM unnest(ARRAY['delivery_id','delivery_key','source_kind','source_id',
@@ -29,27 +25,21 @@ const (
 )
 
 var (
-	// ErrInvalid indicates an invalid delivery specification or missing transaction handles.
 	ErrInvalid   = errors.New("mail_spec_invalid")
 	templateName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
 
-// Args identifies a recorded mail delivery row for River execution.
 type Args struct {
-	DeliveryID string `json:"delivery_id"`
-	// RetryAt carries a provider delay from Work to River's NextRetry for this attempt only.
-	RetryAt time.Time `json:"-"`
+	DeliveryID string    `json:"delivery_id"`
+	RetryAt    time.Time `json:"-"`
 }
 
-// Kind implements river.JobArgs.
 func (Args) Kind() string { return Kind }
 
-// InsertOpts pins mail jobs to the dedicated mail queue.
 func (Args) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: Queue}
 }
 
-// Spec describes a business intent to send one transactional email.
 type Spec struct {
 	DeliveryKey     string
 	SourceKind      string
@@ -59,7 +49,6 @@ type Spec struct {
 	SendBy          time.Time
 }
 
-// Validate checks Spec invariants before database insertion.
 func (s Spec) Validate() error {
 	if s.DeliveryKey == "" || len(s.DeliveryKey) > 256 || !strict.CleanText(s.DeliveryKey) {
 		return ErrInvalid
@@ -76,10 +65,6 @@ func (s Spec) Validate() error {
 	return nil
 }
 
-// RecordTx inserts a unique delivery intent and its River job within tx.
-// When delivery_key already exists, it returns (false, nil) without enqueuing a duplicate job.
-// On error, roll back tx or return the error to the transaction owner. The delivery
-// row may already have been inserted when enqueuing fails.
 func RecordTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec Spec) (created bool, err error) {
 	if tx == nil || client == nil {
 		return false, ErrInvalid

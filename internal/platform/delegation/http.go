@@ -15,7 +15,6 @@ import (
 	"example.com/backend/internal/platform/web"
 )
 
-// WriteExchangeProblem translates an Exchanger.Exchange error into an HTTP problem response.
 func WriteExchangeProblem(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
@@ -36,23 +35,6 @@ func WriteExchangeProblem(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
-// RPCFailure carries the inputs needed to translate a downstream delegated gRPC error
-// into an HTTP problem response.
-//
-// Pass the Credentials and response Trailer metadata from the same RPC, using
-// grpc.Trailer(&trailer) to collect the metadata. For codes.Unauthenticated,
-// ExpiresAt at or before Now yields HTTP 401, and a later ExpiresAt yields
-// HTTP 503. The comparison uses no clock skew. Zero Creds yields HTTP 401
-// and a nil Now defaults to time.Now.
-//
-// For write RPCs the uncommitted trailer marker maps codes.Unavailable and
-// codes.ResourceExhausted to HTTP 503 and codes.DeadlineExceeded to HTTP 504.
-// It maps codes.Internal and codes.Canceled with a live caller to HTTP 500
-// internal. With no marker, including a nil Trailer, these write failures yield
-// OutcomeUnknown. A write RPC returning codes.Canceled after the incoming
-// request context is done produces no response regardless of the marker.
-// For read RPCs the marker maps codes.ResourceExhausted to HTTP 503.
-// Without it, that read failure yields HTTP 502.
 type RPCFailure struct {
 	Err     error
 	Creds   Credentials

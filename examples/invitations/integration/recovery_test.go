@@ -517,7 +517,6 @@ func (s *dispatchSuite) testCoreDispatchOutcomesAndRetries(t *testing.T) {
 		t.Fatalf("missing correlated op_ref or job_id in river attempt logs: %s", s.logs.String())
 	}
 
-	// Idempotent skip when a duplicate River job executes for an already-cancelled delivery.
 	var replayJobID int64
 	check(t, s.admin.QueryRow(ctx, `INSERT INTO app.river_job (kind,queue,args,max_attempts)
 		VALUES ($1,'mail',jsonb_build_object('delivery_id',$2::text),1) RETURNING id`, mailenqueue.Kind, revokedDelivery).Scan(&replayJobID))

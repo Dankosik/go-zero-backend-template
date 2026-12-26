@@ -209,7 +209,6 @@ func (r *Runtime) Shutdown(timeout time.Duration) error {
 		}
 	}
 	wg.Wait()
-	// Keep observers registered through the periodic reader's final collection.
 	if r.unregisterRuntimeObservers != nil {
 		r.unregisterRuntimeObservers()
 	}

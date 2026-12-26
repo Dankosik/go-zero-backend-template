@@ -6,7 +6,6 @@ import (
 	"strings"
 )
 
-// Access verifies a direct RFC 9068 Bearer access token (typ == "at+jwt") against p.
 func (t *Trust) Access(ctx context.Context, raw string, p Profile) (Access, error) {
 	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
 		return Access{}, ErrUnavailable
@@ -17,8 +16,6 @@ func (t *Trust) Access(ctx context.Context, raw string, p Profile) (Access, erro
 	return t.access(ctx, raw, p.ClientID, p.Audience, false)
 }
 
-// DelegatedAccess verifies an RFC 8693 / RFC 9068 delegated access token against p,
-// requiring both a non-empty sid and azp == p.DelegatorClientID.
 func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProfile) (Access, error) {
 	if t == nil || t.ctx == nil || len(t.allowedAlgs) == 0 {
 		return Access{}, ErrUnavailable

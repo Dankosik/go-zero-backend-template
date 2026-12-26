@@ -27,25 +27,6 @@ var (
 	errSession        = errors.New("migration_session")
 )
 
-// Options configures a PostgreSQL schema migration run or CLI entrypoint.
-//
-// Base and every entry in Extra require a migration filesystem. The SQL files
-// run in version order and must have unique, positive five-digit versions
-// across all filesystems. After migration, verification queries run in Base,
-// Extra, then SchemaVerifySQL order.
-// Each non-empty check must be a single query returning exactly one row with boolean true.
-// Diagnostic check numbers count non-empty queries starting at 1.
-//
-// Roles declares the runtime roles for configuration validation and the plan.
-// It must be one of the exact ordered slices ["app"], ["worker"], or ["app", "worker"].
-// When River is non-nil, Roles must include "worker" and the merged sources
-// must contain a *_river.sql file. The hook creates River objects before the
-// service SQL runs, so that SQL can grant access to them.
-//
-// For new platform tables, copy the brick's schema.sql and any selected grants
-// once into the service's numbered files. For example, copy jobs/migrate/schema.sql
-// as 00002_river.sql and optionally enqueue_app.sql as 00003_enqueue_app.sql.
-// Include matching privilege checks in SchemaVerifySQL even for existing tables.
 type Options struct {
 	Owner           string
 	Roles           []string
@@ -81,10 +62,6 @@ func (o Options) Plan() (Plan, error) {
 	}, nil
 }
 
-// Main runs the migrator CLI entrypoint.
-// With "--plan", it prints the JSON migration Plan to stdout without connecting.
-// With no arguments, it overwrites Config from DATA_ADDRESS, DATA_PASSWORD_FILE,
-// DATA_CA_FILE, Owner, and Owner+"_migrator", then runs Run under a 35s watchdog.
 func (o Options) Main() {
 	opts := o
 	if len(os.Args) == 2 && os.Args[1] == "--plan" {
@@ -140,10 +117,6 @@ func errorCode(err error) string {
 	}
 }
 
-// Run applies migrations and verifies schema postconditions. Applied counts
-// new Goose migrations whose checksums were successfully recorded. River
-// migrations and checksum backfill are excluded from the count. An error can
-// follow durable changes, including a Goose migration whose checksum is missing.
 func Run(ctx context.Context, o Options) (applied int, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -161,9 +134,6 @@ func Run(ctx context.Context, o Options) (applied int, err error) {
 		return 0, err
 	}
 	defer pool.Close()
-	// OpenDBFromPool keeps zero idle connections in database/sql, so closing the
-	// sql.Conn after locking returns the sole physical session to pgxpool for River
-	// and Goose. The session keeps its lock, and NewMigrationPool forbids replacement.
 	db := stdlib.OpenDBFromPool(pool)
 	defer func() { err = errors.Join(err, db.Close()) }()
 

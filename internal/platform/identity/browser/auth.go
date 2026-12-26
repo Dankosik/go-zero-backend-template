@@ -46,13 +46,11 @@ var authRoutes = []authRoute{
 
 type accountKey struct{}
 
-// AccountID returns the authenticated account UUID attached by Server.Handler.
 func AccountID(ctx context.Context) (uuid.UUID, bool) {
 	id, ok := ctx.Value(accountKey{}).(uuid.UUID)
 	return id, ok && id != uuid.Nil()
 }
 
-// Handler wraps protected with browser session authentication, CSRF protection, and /auth/* routes.
 func (s *Server) Handler(protected http.Handler) http.Handler {
 	if s == nil || s.pool == nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

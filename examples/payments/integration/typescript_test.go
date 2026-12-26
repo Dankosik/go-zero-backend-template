@@ -34,7 +34,6 @@ func TestTypeScriptClient(t *testing.T) {
 	}, service, actor)
 	check(t, err)
 
-	// Lose the original acceptance on the wire, after the handler has committed.
 	var first atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !first.Swap(true) {

@@ -26,17 +26,12 @@ const startupTimeout = worker.StartupTimeout
 
 var errStartup = errors.New("job_startup_failed")
 
-// Config is the YAML configuration shape for an outbox relay worker process.
 type Config struct {
 	Postgres  postgres.Config   `yaml:"Postgres"`
 	JetStream broker.Config     `yaml:"JetStream"`
 	Telemetry *telemetry.Config `yaml:"Telemetry"`
 }
 
-// Runner wires an outbox relay process over the shared worker lifecycle.
-// CheckAccess can verify additional database privileges at startup. The relay
-// always validates the publication envelope. If set, Authorize also verifies
-// the job against application rules before publication.
 type Runner struct {
 	Owner       string
 	ServiceName string
@@ -45,7 +40,6 @@ type Runner struct {
 	Register    func(*Worker) *jobs.Registry
 }
 
-// SingleQueue builds a Register callback polling outbox.Queue with maxWorkers workers.
 func SingleQueue(maxWorkers int) func(*Worker) *jobs.Registry {
 	if maxWorkers <= 0 {
 		return nil
@@ -57,14 +51,12 @@ func SingleQueue(maxWorkers int) func(*Worker) *jobs.Registry {
 	}
 }
 
-// Main runs the relay CLI process until signaled or failed.
 func (r Runner) Main(defaultConfig string) {
 	worker.Main(func(ctx context.Context, args []string, stderr io.Writer) int {
 		return r.execute(ctx, args, stderr, defaultConfig)
 	})
 }
 
-// Run validates r, initializes telemetry, PostgreSQL, and JetStream, and runs the relay.
 func (r Runner) Run(ctx context.Context, cfg Config) error {
 	if err := r.validateProcess(); err != nil {
 		return err
@@ -105,7 +97,6 @@ func (r Runner) runProcess(ctx context.Context, cfg Config) error {
 	return err
 }
 
-// RunWithPublisher runs the relay against an already opened pool and custom publish callback.
 func (r Runner) RunWithPublisher(
 	ctx context.Context,
 	pool *pgxpool.Pool,

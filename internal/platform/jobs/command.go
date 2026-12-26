@@ -13,16 +13,13 @@ import (
 	"example.com/backend/internal/platform/worker"
 )
 
-// Config is the default YAML configuration shape for a standalone River job worker.
 type Config struct {
 	Postgres  postgres.Config   `yaml:"Postgres"`
 	Telemetry *telemetry.Config `yaml:"Telemetry"`
 }
 
-// NoTelemetry disables optional telemetry selection on Command configurations without a Telemetry block.
 func NoTelemetry[C any](*C) *telemetry.Config { return nil }
 
-// Command configures a standalone River job worker CLI backed by configuration type C.
 type Command[C any] struct {
 	Owner      string
 	ConfigFile string
@@ -31,7 +28,6 @@ type Command[C any] struct {
 	Run        func(context.Context, *pgxpool.Pool, C) error
 }
 
-// Main runs a River job worker process using the standard Config shape.
 func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) error) {
 	var runCfg func(context.Context, *pgxpool.Pool, Config) error
 	if run != nil {
@@ -46,7 +42,6 @@ func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) err
 	}.Main()
 }
 
-// Main runs the configured job worker CLI until signaled or failed.
 func (c Command[C]) Main() {
 	worker.Main(c.execute)
 }

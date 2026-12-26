@@ -15,20 +15,16 @@ import (
 )
 
 var (
-	ErrListen = errors.New("listen_failed")
-	ErrServe  = errors.New("serve_failed")
-	// ErrDrainTimeout also matches ErrServe when returned by Serve. Handlers
-	// may still be using their dependencies after transport connections close.
+	ErrListen       = errors.New("listen_failed")
+	ErrServe        = errors.New("serve_failed")
 	ErrDrainTimeout = errors.New("http_drain_timeout")
 )
 
 const (
-	headerLimit  = time.Second
-	writeReserve = 500 * time.Millisecond
-	wrapUp       = time.Second
-	shutdownPoll = 550 * time.Millisecond
-	// CleanupTimeout is the portion of the shutdown budget reserved for
-	// releasing application dependencies after a successful HTTP drain.
+	headerLimit    = time.Second
+	writeReserve   = 500 * time.Millisecond
+	wrapUp         = time.Second
+	shutdownPoll   = 550 * time.Millisecond
 	CleanupTimeout = time.Second
 )
 
@@ -97,8 +93,6 @@ func (s *Server) httpServer() *http.Server {
 	return server
 }
 
-// Serve withdraws readiness and stops admitting requests on cancellation.
-// On ErrDrainTimeout, exit the process without closing handler dependencies.
 func (s *Server) Serve(ctx context.Context) error {
 	if s == nil || s.otel == nil {
 		return errors.New("HTTP server is not initialized")

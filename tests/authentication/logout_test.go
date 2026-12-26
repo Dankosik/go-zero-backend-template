@@ -63,7 +63,6 @@ func (s authSuite) testSSOReturnAndGracefulDegradationWithoutEndSession(t *testi
 	expect(t, f.api, get(session, c), 401)
 	f.count(t, "SELECT count(*) FROM identity_sessions", 0)
 
-	// Provider without end_session_endpoint degrades cleanly to local logout + 303 /.
 	noEnd := s.setup(t)
 	noEnd.idp.DisableEndSession(true)
 	c2 := noEnd.login(t, "device-no-end")

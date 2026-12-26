@@ -1,4 +1,3 @@
-// Package pgproblem renders PostgreSQL and receipt failures as HTTP problems.
 package pgproblem
 
 import (
@@ -12,9 +11,6 @@ import (
 	"example.com/backend/internal/platform/web"
 )
 
-// Handle reports whether err settled the response, including cancellation
-// by the caller. On false, handle domain errors and default to HTTP 500.
-// For write errors, the operation must classify uncertain commits before calling Handle.
 func Handle(ctx context.Context, w http.ResponseWriter, err error) bool {
 	kind, _ := postgres.Classify(context.WithoutCancel(ctx), err)
 	switch {

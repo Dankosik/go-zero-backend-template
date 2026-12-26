@@ -45,7 +45,6 @@ run_probe() {
   if grep -q -- '--- SKIP:' "$scratch/probe.log"; then return 1; fi
 }
 
-# 1. Default build (Standalone)
 docker build --iidfile "$scratch/standalone.id" -f build/Dockerfile .
 standalone_image=$(<"$scratch/standalone.id")
 check_image "$standalone_image"
@@ -63,7 +62,6 @@ stop_clean "$app"
 logs=$(docker logs "$app" 2>&1)
 [[ "$logs" != *smoke-sensitive-probe* ]]
 
-# 2. Representative one-shot migrator (no default -f CMD passed against its CLI contract)
 docker build --iidfile "$scratch/migrate.id" -f build/Dockerfile \
   --build-arg TARGET=./examples/invitations/cmd/migrate .
 migrate_image=$(<"$scratch/migrate.id")
@@ -74,7 +72,6 @@ migrate_rc=0
 migrate_err=$(docker run --rm "${options[@]}" --network none "$migrate_image" 2>&1) || migrate_rc=$?
 [[ "$migrate_rc" -eq 1 && "$migrate_err" == postgres_config ]]
 
-# 3. Representative RPC pair (Quotes calling Rates over gRPC in isolated loopback namespace)
 docker build --iidfile "$scratch/rates.id" -f build/Dockerfile \
   --build-arg TARGET=./examples/rpc/rates/cmd/rates .
 rates_image=$(<"$scratch/rates.id")

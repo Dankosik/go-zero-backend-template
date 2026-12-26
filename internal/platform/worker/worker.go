@@ -1,5 +1,3 @@
-// Package worker provides the shared startup, telemetry, PostgreSQL worker-pool,
-// and bounded-shutdown lifecycle for background job, relay, and subscriber processes.
 package worker
 
 import (
@@ -21,24 +19,17 @@ import (
 )
 
 const (
-	// StartupTimeout bounds initial PostgreSQL pool setup and startup checks.
 	StartupTimeout           = 5 * time.Second
 	poolCloseTimeout         = time.Second
 	telemetryShutdownTimeout = 500 * time.Millisecond
 )
 
 var (
-	// ErrConfig reports invalid CLI flags or YAML configuration.
-	ErrConfig = errors.New("worker_config_invalid")
-	// ErrStartup reports an unexpected dependency or startup failure.
-	ErrStartup = errors.New("worker_startup_failed")
-	// ErrDrainTimeout reports that in-flight work exceeded the shutdown drain budget.
-	// When Run returns an error matching ErrDrainTimeout, blocking cleanup steps are
-	// skipped so the process exits within its shutdown budget.
+	ErrConfig       = errors.New("worker_config_invalid")
+	ErrStartup      = errors.New("worker_startup_failed")
 	ErrDrainTimeout = errors.New("job_drain_timeout")
 )
 
-// Options configures a background worker process managed by Run.
 type Options struct {
 	Owner          string
 	ServiceName    string
@@ -48,18 +39,6 @@ type Options struct {
 	CheckAccess    func(context.Context, *pgxpool.Pool) error
 }
 
-// Run starts telemetry, opens and observes a PostgreSQL worker pool, optionally
-// runs CheckAccess within StartupTimeout, and invokes run(ctx, pool).
-//
-// The run callback must stop all work using the pool within its drain budget
-// and release any outbound clients it owns before returning.
-// If the drain budget expires with work still active, run must return an error
-// matching [ErrDrainTimeout].
-//
-// Once the callback is entered, Run flushes telemetry, unregisters pool metrics,
-// and closes the pool within bounded deadlines. Startup failures unwind these
-// dependencies in reverse acquisition order. An error matching ErrDrainTimeout
-// skips cleanup.
 func Run(ctx context.Context, opts Options, run func(context.Context, *pgxpool.Pool) error) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -127,7 +106,6 @@ func Run(ctx context.Context, opts Options, run func(context.Context, *pgxpool.P
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Keep pool observations available for the final export after the callback.
 	defer ifDrained(shutdownTelemetry)
 	handedOff = true
 	local.LogRuntime(ctx, "worker")
@@ -144,9 +122,6 @@ func classifyStartupError(parent, startup context.Context, err error) error {
 	return err
 }
 
-// Main runs a standard CLI worker process with structured stdout logging,
-// SIGINT/SIGTERM cancellation, and the exit code returned by exec.
-// The exec callback is responsible for writing only safe diagnostics to stderr.
 func Main(exec func(ctx context.Context, args []string, stderr io.Writer) int) {
 	slog.SetDefault(local.NewLogger(os.Stdout))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -161,10 +136,6 @@ func Main(exec func(ctx context.Context, args []string, stderr io.Writer) int) {
 	}
 }
 
-// ReportFailure writes one failure line to stderr and returns 1 for a non-nil
-// error. It returns 0 without writing for a nil error. Supply a safe label and,
-// for a non-nil error, a reason function that returns safe text. Both strings
-// are written verbatim.
 func ReportFailure(stderr io.Writer, label string, err error, reason func(error) string) int {
 	if err == nil {
 		return 0
