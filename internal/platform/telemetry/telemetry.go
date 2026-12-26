@@ -70,10 +70,11 @@ func (c Config) loadRoots() (*x509.CertPool, error) {
 }
 
 type Runtime struct {
-	tracerProvider *sdktrace.TracerProvider
-	traceExporter  sdktrace.SpanExporter
-	meterProvider  *sdkmetric.MeterProvider
-	transport      *http.Transport
+	tracerProvider             *sdktrace.TracerProvider
+	traceExporter              sdktrace.SpanExporter
+	meterProvider              *sdkmetric.MeterProvider
+	unregisterRuntimeObservers func()
+	transport                  *http.Transport
 }
 
 func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error) {
@@ -154,18 +155,34 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 			sdktrace.WithExportTimeout(exportTimeout),
 		),
 	)
-	otel.SetTracerProvider(tp)
-	local.ConfigureTrace()
 	mp := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
 		sdkmetric.WithView(local.MetricViews()...),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp,
 			sdkmetric.WithInterval(interval),
 			sdkmetric.WithTimeout(exportTimeout),
+			sdkmetric.WithProducer(NewSchedulerLatencyProducer()),
 		)),
 	)
+	unregisterRuntimeObservers, err := ObserveRuntime(mp)
+	if err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exportTimeout)
+		defer cancel()
+		_ = mp.Shutdown(shutdownCtx)
+		_ = tp.Shutdown(shutdownCtx)
+		transport.CloseIdleConnections()
+		return nil, ErrConfig
+	}
+	otel.SetTracerProvider(tp)
+	local.ConfigureTrace()
 	otel.SetMeterProvider(mp)
-	return &Runtime{tracerProvider: tp, traceExporter: traceExp, meterProvider: mp, transport: transport}, nil
+	return &Runtime{
+		tracerProvider:             tp,
+		traceExporter:              traceExp,
+		meterProvider:              mp,
+		unregisterRuntimeObservers: unregisterRuntimeObservers,
+		transport:                  transport,
+	}, nil
 }
 
 func (r *Runtime) Shutdown(timeout time.Duration) error {
@@ -192,6 +209,10 @@ func (r *Runtime) Shutdown(timeout time.Duration) error {
 		}
 	}
 	wg.Wait()
+	// Keep observers registered through the periodic reader's final collection.
+	if r.unregisterRuntimeObservers != nil {
+		r.unregisterRuntimeObservers()
+	}
 	err = errors.Join(metricErr, err)
 	if r.transport != nil {
 		r.transport.CloseIdleConnections()

@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/postgrestest"
+	local "example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/worker"
@@ -178,5 +181,44 @@ func TestReportFailure(t *testing.T) {
 	code := worker.ReportFailure(&buf, "orders jobs", errors.New("raw secret"), func(error) string { return "job_startup_failed" })
 	if code != 1 || buf.String() != "orders jobs failed job_startup_failed\n" {
 		t.Fatalf("error got code=%d buf=%q", code, buf.String())
+	}
+}
+
+func TestRunLogsProcessRuntimeOnlyAfterStartup(t *testing.T) {
+	isolateTelemetry(t)
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	fix := postgrestest.WriteFixture(t, "worker-runtime-log-canary\n")
+	opts := worker.Options{
+		Owner:       "orders",
+		ServiceName: "orders-worker",
+		Postgres:    fix.Config("orders", "orders_worker"),
+	}
+
+	denied := opts
+	denied.CheckAccess = func(context.Context, *pgxpool.Pool) error {
+		return errors.New("access_denied")
+	}
+	if err := worker.Run(t.Context(), denied, func(context.Context, *pgxpool.Pool) error {
+		t.Fatal("run entered after failed CheckAccess")
+		return nil
+	}); err == nil {
+		t.Fatal("expected CheckAccess error")
+	}
+	if strings.Contains(logs.String(), `"process_runtime"`) {
+		t.Fatalf("failed CheckAccess emitted process_runtime log: %s", logs.String())
+	}
+
+	if err := worker.Run(t.Context(), opts, func(context.Context, *pgxpool.Pool) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	out := logs.String()
+	if !strings.Contains(out, `"msg":"process_runtime"`) || !strings.Contains(out, `"role":"worker"`) {
+		t.Fatalf("missing process_runtime worker log: %s", out)
 	}
 }

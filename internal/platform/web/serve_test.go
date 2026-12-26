@@ -547,3 +547,71 @@ func TestServeBoundReturnsErrServeOnStuckHandler(t *testing.T) {
 		t.Fatal("serveBound did not bound stuck handler shutdown")
 	}
 }
+
+func TestServeLogsProcessRuntimeOnlyAfterBind(t *testing.T) {
+	logs := &syncServeLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(logs))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	occupied, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	badSrv, err := New(local.Server{
+		ListenOn:           occupied.Addr().String(),
+		TimeoutMillis:      1000,
+		ShutdownWaitMillis: 4000,
+		MaxBytes:           1024,
+		MaxConcurrent:      2,
+	}, http.NewServeMux())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := badSrv.Serve(t.Context()); !errors.Is(err, ErrListen) {
+		t.Fatalf("Serve(occupied) = %v, want ErrListen", err)
+	}
+	if strings.Contains(logs.String(), `"process_runtime"`) {
+		t.Fatalf("failed bind emitted process_runtime log: %s", logs.String())
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	srv, err := New(local.Server{
+		ListenOn:           addr,
+		TimeoutMillis:      1000,
+		ShutdownWaitMillis: 4000,
+		MaxBytes:           1024,
+		MaxConcurrent:      2,
+	}, http.NewServeMux())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logs.String(), `"process_runtime"`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve() = %v", err)
+	}
+	out := logs.String()
+	if !strings.Contains(out, `"msg":"process_runtime"`) || !strings.Contains(out, `"role":"http"`) {
+		t.Fatalf("missing process_runtime http log: %s", out)
+	}
+}

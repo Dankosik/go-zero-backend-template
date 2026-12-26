@@ -336,6 +336,7 @@ func (s *Server) serveBound(ctx context.Context, lis net.Listener) error {
 	s.mu.Unlock()
 
 	defer func() { _ = lis.Close() }()
+	local.LogRuntime(ctx, "rpc")
 
 	serveDone := make(chan struct{})
 	var watcher sync.WaitGroup

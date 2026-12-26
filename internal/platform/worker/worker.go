@@ -130,6 +130,7 @@ func Run(ctx context.Context, opts Options, run func(context.Context, *pgxpool.P
 	// Keep pool observations available for the final export after the callback.
 	defer ifDrained(shutdownTelemetry)
 	handedOff = true
+	local.LogRuntime(ctx, "worker")
 	return run(ctx, pool)
 }
 
