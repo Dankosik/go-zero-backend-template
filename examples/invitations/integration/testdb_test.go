@@ -26,11 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations"
-	invevents "example.com/backend/examples/invitations/events"
-	invmail "example.com/backend/examples/invitations/events/mail"
-	invjobs "example.com/backend/examples/invitations/jobs"
 	"example.com/backend/internal/platform/jetstream"
-	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -245,38 +241,12 @@ func startDB(t *testing.T) *testDB {
 
 func provisionDelivery(t *testing.T, cluster *pgtest.Cluster, variant string) {
 	t.Helper()
-	cluster.Prepare(t, "invitations", "app,worker")
-	var extra migrate.Input
-	switch variant {
-	case "../jobs", "jobs":
-		extra = migrate.Input{FS: invjobs.MigrationsFS, VerifySQL: invjobs.VerifySQL}
-	case "../events", "events":
-		extra = migrate.Input{FS: invevents.MigrationsFS, VerifySQL: invevents.VerifySQL}
-	default:
-		t.Fatalf("unknown invitations delivery variant %q", variant)
-	}
-	_, err := migrate.Run(t.Context(), migrate.Options{
-		Owner:  "invitations",
-		Roles:  []string{"app", "worker"},
-		River:  jobsmigrate.Apply,
-		Base:   invitations.Migrations(),
-		Extra:  []migrate.Input{extra},
-		Config: cluster.Config("invitations_migrator"),
-	})
-	check(t, err)
+	cluster.Provision(t, variant, "invitations", "app,worker")
 }
 
 func provisionMailDB(t *testing.T, cluster *pgtest.Cluster) {
 	t.Helper()
-	cluster.Prepare(t, "mail", "worker")
-	_, err := migrate.Run(t.Context(), migrate.Options{
-		Owner:  "mail",
-		Roles:  []string{"worker"},
-		River:  jobsmigrate.Apply,
-		Base:   migrate.Input{FS: invmail.MigrationsFS, VerifySQL: invmail.VerifySQL},
-		Config: cluster.Config("mail_migrator"),
-	})
-	check(t, err)
+	cluster.Provision(t, "../events/mail", "mail", "worker")
 }
 
 func createInvitationWithMail(t *testing.T, enqueueCtx context.Context, appPool *pgxpool.Pool, admin *pgx.Conn, enqueue func(context.Context, pgx.Tx, string) error, invID, recipient string) string {

@@ -1,9 +1,17 @@
 package jobs
 
-import "embed"
+import (
+	"embed"
+
+	"example.com/backend/internal/platform/postgres/migrate"
+)
 
 //go:embed migrations/*.sql
-var MigrationsFS embed.FS
+var migrationFiles embed.FS
 
 //go:embed verify.sql
-var VerifySQL string
+var verifySQL string
+
+func Migrations() migrate.Input {
+	return migrate.Input{FS: migrationFiles, VerifySQL: verifySQL}
+}
