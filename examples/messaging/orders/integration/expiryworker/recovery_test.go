@@ -402,7 +402,8 @@ func (l *lab) lookupFailures(t *testing.T) {
 	}
 	l.save(t, time.Now().Add(time.Hour), true)
 	l.exec(t, "UPDATE app.order_draft SET revision=revision+1")
-	for _, lock := range []string{"SELECT FROM app.order_draft FOR UPDATE", "LOCK app.river_job IN ACCESS EXCLUSIVE MODE"} {
+	blockLookup := func(lock string) {
+		t.Helper()
 		tx, err := l.db.Begin(ctx)
 		check(t, err)
 		defer rollback(t, tx)
@@ -411,8 +412,9 @@ func (l *lab) lookupFailures(t *testing.T) {
 		if err := w.Work(ctx, job); err == nil || err.Error() != "expiry_failed" {
 			t.Errorf("blocked lookup (%s) = %v, want expiry_failed", lock, err)
 		}
-		check(t, tx.Rollback(ctx))
 	}
+	blockLookup("SELECT FROM app.order_draft FOR UPDATE")
+	blockLookup("LOCK app.river_job IN ACCESS EXCLUSIVE MODE")
 }
 
 func (l *lab) uncovered(t *testing.T) {
