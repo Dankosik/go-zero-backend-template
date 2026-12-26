@@ -26,6 +26,7 @@ const (
 	MaxPrepareTimeout = 3 * time.Second
 	maxWorkTimeout    = 8500 * time.Millisecond
 	persistTimeout    = 1500 * time.Millisecond
+	expiredReason     = "expired"
 	// DefaultSoftStop is the recommended River soft-stop budget for mail workers.
 	DefaultSoftStop = 6 * time.Second
 	// DefaultDrain is the recommended River drain budget for mail workers.
@@ -114,20 +115,20 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	if err != nil || ready == nil {
 		return err
 	}
-	deliveryID := ready.delivery.ID
-	msg, err := buildMessage(ready.delivery, ready.prepared)
+	delivery := ready.attempt.delivery
+	msg, err := buildMessage(delivery, ready.prepared)
 	if err != nil {
-		return w.finishPreparation(ctx, job, deliveryID, prepDecision{action: prepFailRender})
+		return w.finishPreparation(ctx, job, delivery.ID, prepDecision{action: prepFailRender})
 	}
-	if !time.Now().Before(ready.delivery.sendDeadline) {
-		return w.finishPreparation(ctx, job, deliveryID, prepDecision{action: prepCancel, cancelReason: "expired"})
+	if ready.attempt.expiredAt(time.Now()) {
+		return w.finishPreparation(ctx, job, delivery.ID, prepDecision{action: prepCancel, cancelReason: expiredReason})
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.SendTimeout, mail.DefaultSendTimeout))
 	receipt, sendErr := w.Sender.Send(sendCtx, msg)
 	cancel()
 	if sendErr == nil {
 		if receipt.Valid() {
-			return w.markSent(ctx, job, deliveryID, receipt)
+			return w.markSent(ctx, job, delivery.ID, receipt)
 		}
 		sendErr = mail.ErrRetryable
 	}
@@ -140,20 +141,29 @@ func (*Worker) NextRetry(job *river.Job[mailenqueue.Args]) time.Time {
 	return job.Args.RetryAt
 }
 
+type deliveryAttempt struct {
+	delivery     Delivery
+	sendDeadline time.Time
+}
+
+func (a deliveryAttempt) expiredAt(now time.Time) bool {
+	return !now.Before(a.sendDeadline)
+}
+
 type readyDelivery struct {
-	delivery Delivery
+	attempt  deliveryAttempt
 	prepared Prepared
 }
 
 type deliveryRow struct {
-	delivery Delivery
-	status   string
-	found    bool
+	attempt deliveryAttempt
+	status  string
+	found   bool
 }
 
 func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mailenqueue.Args]) (*readyDelivery, error) {
 	var ready *readyDelivery
-	var pendingRPC *Delivery
+	var pendingRPC *deliveryAttempt
 	var jobErr error
 	localMode := w.PrepareTx != nil
 	err := postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
@@ -169,26 +179,26 @@ func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mail
 			_, err = river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
 			return err
 		}
-		if !time.Now().Before(row.delivery.sendDeadline) {
-			return cancelTx(ctx, tx, job, row.delivery.ID, "expired")
+		if row.attempt.expiredAt(time.Now()) {
+			return cancelTx(ctx, tx, job, row.attempt.delivery.ID, expiredReason)
 		}
 		if !localMode {
-			pendingRPC = &row.delivery
+			pendingRPC = &row.attempt
 			return nil
 		}
 		prepCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.PrepareTimeout, defaultPrepareTimeout))
-		prep, prepErr := w.PrepareTx(prepCtx, tx, row.delivery)
+		prep, prepErr := w.PrepareTx(prepCtx, tx, row.attempt.delivery)
 		cancel()
 		decision, err := classifyPrepared(prep, prepErr)
 		if err != nil {
 			return err
 		}
 		if decision.action == prepProceed {
-			ready = &readyDelivery{delivery: row.delivery, prepared: prep}
+			ready = &readyDelivery{attempt: row.attempt, prepared: prep}
 			return nil
 		}
 		var txErr error
-		jobErr, txErr = finishPreparationTx(ctx, tx, job, row.delivery.ID, decision)
+		jobErr, txErr = finishPreparationTx(ctx, tx, job, row.attempt.delivery.ID, decision)
 		return txErr
 	})
 	if err != nil {
@@ -201,9 +211,9 @@ func (w *Worker) prepareOrFinishAttempt(ctx context.Context, job *river.Job[mail
 	return w.prepareRemote(ctx, job, *pendingRPC)
 }
 
-func (w *Worker) prepareRemote(ctx context.Context, job *river.Job[mailenqueue.Args], delivery Delivery) (*readyDelivery, error) {
+func (w *Worker) prepareRemote(ctx context.Context, job *river.Job[mailenqueue.Args], attempt deliveryAttempt) (*readyDelivery, error) {
 	prepCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.PrepareTimeout, defaultPrepareTimeout))
-	prep, prepErr := w.Prepare(prepCtx, delivery)
+	prep, prepErr := w.Prepare(prepCtx, attempt.delivery)
 	cancel()
 	if ctx.Err() == context.Canceled && errors.Is(prepErr, context.Canceled) {
 		return nil, context.Canceled
@@ -213,9 +223,9 @@ func (w *Worker) prepareRemote(ctx context.Context, job *river.Job[mailenqueue.A
 		decision = prepDecision{action: prepRecordRetry, reason: safeReason(err, ErrSourceUnavailable)}
 	}
 	if decision.action == prepProceed {
-		return &readyDelivery{delivery: delivery, prepared: prep}, nil
+		return &readyDelivery{attempt: attempt, prepared: prep}, nil
 	}
-	return nil, w.finishPreparation(ctx, job, delivery.ID, decision)
+	return nil, w.finishPreparation(ctx, job, attempt.delivery.ID, decision)
 }
 
 func (w *Worker) finishPreparation(ctx context.Context, job *river.Job[mailenqueue.Args], deliveryID string, decision prepDecision) error {
@@ -298,13 +308,14 @@ func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliver
 	if lock {
 		query += ` FOR UPDATE`
 	}
-	row := deliveryRow{delivery: Delivery{ID: id}, found: true}
+	delivery := Delivery{ID: id}
+	var status string
 	// Decode send_by as time.Time so PostgreSQL infinity is rejected.
-	var sendBy, dbNow time.Time
-	start := time.Now()
+	var sendBy, dbStatementStart time.Time
+	queryStart := time.Now()
 	err := tx.QueryRow(ctx, query, id).Scan(
-		&row.delivery.SourceID, &row.delivery.TemplateName, &row.delivery.TemplateVersion,
-		&sendBy, &row.status, &dbNow,
+		&delivery.SourceID, &delivery.TemplateName, &delivery.TemplateVersion,
+		&sendBy, &status, &dbStatementStart,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return deliveryRow{}, nil
@@ -314,8 +325,11 @@ func loadDelivery(ctx context.Context, tx pgx.Tx, id string, lock bool) (deliver
 	}
 	// Use the database's remaining window on the worker's monotonic clock.
 	// Counting from query start includes time spent waiting for the row lock.
-	row.delivery.sendDeadline = start.Add(sendBy.Sub(dbNow))
-	return row, nil
+	return deliveryRow{
+		attempt: deliveryAttempt{delivery: delivery, sendDeadline: queryStart.Add(sendBy.Sub(dbStatementStart))},
+		status:  status,
+		found:   true,
+	}, nil
 }
 
 func cancelTx(ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args], deliveryID, reason string) error {

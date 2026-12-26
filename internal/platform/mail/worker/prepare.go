@@ -3,7 +3,6 @@ package mailworker
 import (
 	"cmp"
 	"errors"
-	"time"
 
 	"example.com/backend/internal/platform/mail"
 	"example.com/backend/internal/platform/mail/internal/reason"
@@ -16,7 +15,6 @@ type Delivery struct {
 	SourceID        string
 	TemplateName    string
 	TemplateVersion int64
-	sendDeadline    time.Time
 }
 
 type preparedKind uint8
