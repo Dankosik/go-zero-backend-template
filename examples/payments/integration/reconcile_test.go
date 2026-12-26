@@ -5,7 +5,10 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"net/http/httptest"
 	"testing"
+	"testing/fstest"
 	"time"
 	"uuid"
 
@@ -16,11 +19,14 @@ import (
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/events/jobregistry"
 	"example.com/backend/examples/payments/events/outcome"
+	"example.com/backend/examples/payments/internal/app"
+	"example.com/backend/examples/payments/internal/svc"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -30,7 +36,11 @@ func TestPaymentsReconciliation(t *testing.T) {
 	c.Prepare(t, "payments", "app,worker")
 	opts := payments.MigrationOptions()
 	opts.Config = c.Config("payments_migrator")
-	_, err := migrate.Run(ctx, opts)
+	old := opts
+	first, err := fs.ReadFile(opts.Base.FS, "migrations/00001_river.sql")
+	check(t, err)
+	old.Base = migrate.Input{FS: fstest.MapFS{"00001_river.sql": {Data: first}}}
+	_, err = migrate.Run(ctx, old)
 	check(t, err)
 	db := connectAdmin(t, ctx, c.AdminDSN("payments"))
 	reader := pgtest.DiagnosticReader(t, db, "payments_saga.sql")
@@ -53,6 +63,24 @@ func TestPaymentsReconciliation(t *testing.T) {
 				CASE WHEN $1 IN ($2::uuid, $3::uuid) THEN now() + interval '1 hour' ELSE now() - interval '5 minutes' END)`, id, active, expiring)
 		check(t, err)
 	}
+	service, err := svc.New(openPool(t, "payments", c.Config("payments_app")))
+	check(t, err)
+	if !errors.Is(service.CheckAccess(ctx), postgres.ErrTarget) {
+		t.Fatal("API accepted a database without payment review access")
+	}
+	var owner svc.Actor
+	check(t, db.QueryRow(ctx, "SELECT tenant_id::text, principal_id::text FROM app.payments WHERE payment_id=$1", overdue).Scan(&owner.TenantID, &owner.PrincipalID))
+	_, err = migrate.Run(ctx, opts)
+	check(t, err)
+	check(t, service.CheckAccess(ctx))
+	handler, err := app.Mount(local.Config{
+		Profile: "local", ListenOn: freePort(t), TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 16,
+	}, service, owner)
+	check(t, err)
+	api := httptest.NewServer(handler)
+	defer api.Close()
+	location := api.URL + "/v1/payments/" + overdue
+	assertPayment(t, location, "processing", "1")
 	lock, err := connectAdmin(t, ctx, c.AdminDSN("payments")).Begin(ctx)
 	check(t, err)
 	defer func() { _ = postgres.Rollback(ctx, lock) }()
@@ -99,7 +127,7 @@ func TestPaymentsReconciliation(t *testing.T) {
 		}
 		res := payworker.ChargeResult{
 			ProviderName: "stub", ProviderChargeID: "ref_" + id,
-			Status: payworker.StatusDeclined, DeclineCode: "declined",
+			Status: payworker.StatusDeclined, DeclineCode: "private_provider_canary",
 		}
 		if id == overdue {
 			switch calls {
@@ -137,6 +165,7 @@ func TestPaymentsReconciliation(t *testing.T) {
 		}
 	}
 	assertReview(1)
+	assertPayment(t, location, "under_review", "")
 	waitJob := func(id int64, state string) {
 		t.Helper()
 		await(`SELECT state::text=$2 FROM app.river_job WHERE id=$1`, id, state)
@@ -149,6 +178,7 @@ func TestPaymentsReconciliation(t *testing.T) {
 		assertReview(count)
 	}
 	waitJob(enqueueJob(payworker.ReconcileArgs{PaymentID: overdue}), "completed")
+	assertPayment(t, location, "declined", "")
 	waitJob(enqueueJob(payworker.ReconcileArgs{PaymentID: overdue}), "completed")
 
 	retry := enqueueJob(payenqueue.Args{PaymentID: active})

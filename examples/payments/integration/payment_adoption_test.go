@@ -184,7 +184,7 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 	planOut := strings.TrimSpace(runInDir(t, serviceDir, migrateBin, "--plan"))
 	if err := json.Unmarshal([]byte(planOut), &plan); err != nil ||
 		!slices.Equal(plan.Roles, []string{"app", "worker"}) ||
-		!plan.River || len(plan.Files) != 1 {
+		!plan.River || len(plan.Files) != 2 {
 		t.Fatalf("unexpected standalone payments-migrate --plan output: %s (err=%v)", planOut, err)
 	}
 
@@ -211,7 +211,7 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 	payAdmin := connectAdmin(t, ctx, cluster.AdminDSN("payments"))
 
 	migCfg := cluster.Config("payments_migrator")
-	for _, want := range []string{"applied=1", "applied=0"} {
+	for _, want := range []string{"applied=2", "applied=0"} {
 		out, migErr := runCommandCleanPG(t, serviceDir, migrateBin,
 			"DATA_ADDRESS="+migCfg.Address,
 			"DATA_PASSWORD_FILE="+migCfg.PasswordFile,

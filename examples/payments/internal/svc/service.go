@@ -77,7 +77,6 @@ type PaymentView struct {
 	AmountMinor   int64      `json:"amount_minor"`
 	Currency      string     `json:"currency"`
 	Status        string     `json:"status"`
-	DeclineCode   string     `json:"decline_code,omitzero"`
 	CreatedAt     time.Time  `json:"created_at"`
 	FinalizedAt   *time.Time `json:"finalized_at,omitzero"`
 }
@@ -223,15 +222,16 @@ func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID stri
 	return s.db().Read(ctx, "read", func(conn *pgx.Conn) (PaymentView, error) {
 		v := PaymentView{PaymentID: paymentID}
 		var dbStatus string
+		var review bool
 		err := conn.QueryRow(ctx, `SELECT reservation_id::text, COALESCE(order_id::text, ''), amount_minor, currency, status,
-			COALESCE(decline_code, ''), created_at, finalized_at
+			last_error_code IS NOT DISTINCT FROM 'payment_review', created_at, finalized_at
 		FROM app.payments
 		WHERE payment_id = $1 AND tenant_id = $2 AND principal_id = $3`,
 			paymentID, actor.TenantID, actor.PrincipalID).Scan(
 			&v.ReservationID, &v.OrderID, &v.AmountMinor, &v.Currency, &dbStatus,
-			&v.DeclineCode, &v.CreatedAt, &v.FinalizedAt,
+			&review, &v.CreatedAt, &v.FinalizedAt,
 		)
-		v.Status = publicStatus(dbStatus)
+		v.Status = publicStatus(dbStatus, review)
 		return v, err
 	})
 }
@@ -297,19 +297,16 @@ func marshalReceipt(req StartRequest, accepted AcceptedPayment) (idempotency.Rec
 	}, nil
 }
 
-func publicStatus(dbStatus string) string {
+func publicStatus(dbStatus string, review bool) string {
 	switch dbStatus {
-	case "pending":
-		return "pending"
+	case "pending", "succeeded", "declined":
+		return dbStatus
 	case "uncertain", "processing":
-		return "processing"
-	case "succeeded":
-		return "succeeded"
-	case "declined":
-		return "declined"
-	default:
-		return "under_review"
+		if !review {
+			return "processing"
+		}
 	}
+	return "under_review"
 }
 
 func validateStartRequest(req StartRequest) error {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"example.com/backend/examples/payments/internal/api"
 	"example.com/backend/examples/payments/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/idempotency/pgproblem"
@@ -87,56 +88,80 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// The local demo shares one configured actor across requests. A product must
+// authenticate each caller and authorize the order before accepting payment.
+type demoServer struct {
+	service *svc.Service
+	actor   svc.Actor
+	limit   int64
+}
+
 func Mount(c local.Config, service *svc.Service, actor svc.Actor) (*web.Server, error) {
 	if service == nil {
 		return nil, ErrConfig
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/payments", func(w http.ResponseWriter, r *http.Request) {
-		key, err := idempotency.Key(r.Header)
-		if err != nil {
+	api.HandlerWithOptions(&demoServer{service: service, actor: actor, limit: c.MaxBytes}, api.StdHTTPServerOptions{
+		BaseRouter: mux,
+		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			web.Problem(w, http.StatusBadRequest)
-			return
-		}
-		opRef := idempotency.Scope{
-			TenantID:    actor.TenantID,
-			PrincipalID: actor.PrincipalID,
-			Operation:   svc.OperationStartPayment,
-			Key:         key,
-		}.Ref()
-		ctx := correlation.WithOperationRef(r.Context(), opRef)
-		var req svc.StartRequest
-		if !web.Decode(w, r, c.MaxBytes, &req) {
-			return
-		}
-		accepted, outcome, err := service.StartPayment(ctx, actor, key, req)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		slog.InfoContext(ctx, "payment start", slog.String("op_outcome", string(outcome)))
-		web.JSON(w, http.StatusAccepted, accepted, "/v1/payments/"+accepted.PaymentID)
-	})
-	mux.HandleFunc("GET /v1/payments/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !web.NoBody(w, r) {
-			return
-		}
-		id := r.PathValue("id")
-		if r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 || !strict.ValidUUID(id) {
-			web.Problem(w, http.StatusBadRequest)
-			return
-		}
-		view, err := service.GetPayment(r.Context(), actor, id)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		if view.Status == "pending" || view.Status == "processing" {
-			w.Header().Set("Retry-After", "1")
-		}
-		web.JSON(w, http.StatusOK, view, "")
+		},
 	})
 	return web.New(c.Server(), mux, web.WithNoStore(), web.WithReady(service.Ready))
+}
+
+func (s *demoServer) StartPayment(w http.ResponseWriter, r *http.Request, _ api.StartPaymentParams) {
+	key, err := idempotency.Key(r.Header)
+	if err != nil {
+		web.Problem(w, http.StatusBadRequest)
+		return
+	}
+	opRef := idempotency.Scope{
+		TenantID:    s.actor.TenantID,
+		PrincipalID: s.actor.PrincipalID,
+		Operation:   svc.OperationStartPayment,
+		Key:         key,
+	}.Ref()
+	ctx := correlation.WithOperationRef(r.Context(), opRef)
+	var req api.StartPaymentRequest
+	if !web.Decode(w, r, s.limit, &req) {
+		return
+	}
+	if req.PaymentToken == nil {
+		web.Problem(w, http.StatusBadRequest)
+		return
+	}
+	accepted, outcome, err := s.service.StartPayment(ctx, s.actor, key, svc.StartRequest{
+		ReservationID: req.ReservationID, OrderID: req.OrderID,
+		AmountMinor: req.AmountMinor, Currency: req.Currency,
+		PaymentToken: *req.PaymentToken, PayBySeconds: req.PayBySeconds,
+	})
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	slog.InfoContext(ctx, "payment start", slog.String("op_outcome", string(outcome)))
+	w.Header().Set("Retry-After", "1")
+	web.JSON(w, http.StatusAccepted, accepted, "/v1/payments/"+accepted.PaymentID)
+}
+
+func (s *demoServer) GetPayment(w http.ResponseWriter, r *http.Request, id api.Identifier) {
+	if !web.NoBody(w, r) {
+		return
+	}
+	if r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 || !strict.ValidUUID(id) {
+		web.Problem(w, http.StatusBadRequest)
+		return
+	}
+	view, err := s.service.GetPayment(r.Context(), s.actor, id)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	if view.Status == "pending" || view.Status == "processing" {
+		w.Header().Set("Retry-After", "1")
+	}
+	web.JSON(w, http.StatusOK, view, "")
 }
 
 func Run(ctx context.Context, c Config) error {
