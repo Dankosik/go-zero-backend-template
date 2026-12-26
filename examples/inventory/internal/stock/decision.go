@@ -62,8 +62,7 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 	start := time.Now()
 	saved, found, err := readDecision(work, conn, actor, outcome, req, s.Authorize)
 	if err != nil || found {
-		conn.Release()
-		if err := db.Observe(work, "replay", start, err); err != nil {
+		if err := db.ReleaseAndObserveReplay(work, conn, start, err); err != nil {
 			return Decision{}, err
 		}
 		return saved, nil

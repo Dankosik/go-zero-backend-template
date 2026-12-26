@@ -259,6 +259,9 @@ func TestConstructorsRequireLiveBoundedContext(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	requireRefusal(t, canceled, cfg.Database, cfg, context.Canceled)
+	badConnectTimeout := cfg
+	badConnectTimeout.ConnectTimeoutMillis = -1
+	requireRefusal(t, canceled, cfg.Database, badConnectTimeout, context.Canceled)
 	expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
 	defer cancel()
 	requireRefusal(t, expired, cfg.Database, cfg, context.DeadlineExceeded)
@@ -466,25 +469,47 @@ func TestConfigCustomAndInvalidTimeouts(t *testing.T) {
 
 	for _, tc := range []struct {
 		name  string
+		field string
 		apply func(*postgres.Config)
 	}{
-		{"negative_connect", func(c *postgres.Config) { c.ConnectTimeoutMillis = -1 }},
-		{"excessive_connect", func(c *postgres.Config) { c.ConnectTimeoutMillis = 60001 }},
-		{"negative_lock", func(c *postgres.Config) { c.LockTimeoutMillis = -1 }},
-		{"excessive_lock", func(c *postgres.Config) { c.LockTimeoutMillis = 60001 }},
-		{"negative_statement", func(c *postgres.Config) { c.StatementTimeoutMillis = -1 }},
-		{"excessive_statement", func(c *postgres.Config) { c.StatementTimeoutMillis = 300001 }},
-		{"negative_idle", func(c *postgres.Config) { c.IdleInTxTimeoutMillis = -1 }},
-		{"excessive_idle", func(c *postgres.Config) { c.IdleInTxTimeoutMillis = 300001 }},
-		{"negative_write_lock", func(c *postgres.Config) { c.WriteLockTimeoutMillis = -1 }},
-		{"excessive_write_lock", func(c *postgres.Config) { c.WriteLockTimeoutMillis = 60001 }},
-		{"negative_write_statement", func(c *postgres.Config) { c.WriteStatementTimeoutMillis = -1 }},
-		{"excessive_write_statement", func(c *postgres.Config) { c.WriteStatementTimeoutMillis = 300001 }},
+		{"negative_connect", "ConnectTimeoutMillis", func(c *postgres.Config) { c.ConnectTimeoutMillis = -1 }},
+		{"excessive_connect", "ConnectTimeoutMillis", func(c *postgres.Config) { c.ConnectTimeoutMillis = 60001 }},
+		{"negative_lock", "LockTimeoutMillis", func(c *postgres.Config) { c.LockTimeoutMillis = -1 }},
+		{"excessive_lock", "LockTimeoutMillis", func(c *postgres.Config) { c.LockTimeoutMillis = 60001 }},
+		{"negative_statement", "StatementTimeoutMillis", func(c *postgres.Config) { c.StatementTimeoutMillis = -1 }},
+		{"excessive_statement", "StatementTimeoutMillis", func(c *postgres.Config) { c.StatementTimeoutMillis = 300001 }},
+		{"negative_idle", "IdleInTxTimeoutMillis", func(c *postgres.Config) { c.IdleInTxTimeoutMillis = -1 }},
+		{"excessive_idle", "IdleInTxTimeoutMillis", func(c *postgres.Config) { c.IdleInTxTimeoutMillis = 300001 }},
+		{"negative_write_lock", "WriteLockTimeoutMillis", func(c *postgres.Config) { c.WriteLockTimeoutMillis = -1 }},
+		{"excessive_write_lock", "WriteLockTimeoutMillis", func(c *postgres.Config) { c.WriteLockTimeoutMillis = 60001 }},
+		{"negative_write_statement", "WriteStatementTimeoutMillis", func(c *postgres.Config) { c.WriteStatementTimeoutMillis = -1 }},
+		{"excessive_write_statement", "WriteStatementTimeoutMillis", func(c *postgres.Config) { c.WriteStatementTimeoutMillis = 300001 }},
+		{"multiple_invalid", "LockTimeoutMillis", func(c *postgres.Config) {
+			c.LockTimeoutMillis = -1
+			c.StatementTimeoutMillis = -1
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base
 			tc.apply(&cfg)
-			requireRefusal(t, ctx, cfg.Database, cfg, postgres.ErrConfig)
+			for _, ctor := range []struct {
+				role string
+				open func(context.Context, string, postgres.Config) (*pgxpool.Pool, error)
+			}{
+				{"ledger2_app", postgres.NewPool},
+				{"ledger2_worker", postgres.NewWorkerPool},
+				{"ledger2_migrator", postgres.NewMigrationPool},
+			} {
+				cfg.User = ctor.role
+				pool, err := ctor.open(ctx, cfg.Database, cfg)
+				if pool != nil {
+					pool.Close()
+				}
+				want := tc.field + " (milliseconds): postgres_config"
+				if pool != nil || !errors.Is(err, postgres.ErrConfig) || err.Error() != want {
+					t.Errorf("%s returned handle=%t, err=%v, want nil and %q wrapping ErrConfig", ctor.role, pool != nil, err, want)
+				}
+			}
 		})
 	}
 }

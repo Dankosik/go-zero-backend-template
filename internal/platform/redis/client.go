@@ -5,6 +5,7 @@ package redis
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"math"
 	"regexp"
 	"time"
@@ -33,7 +34,7 @@ const (
 // file path. User must be a valid ACL role name (^[a-z][a-z0-9_-]{0,62}$) and
 // MaxConns must be between 1 and math.MaxInt32. Zero timeout fields use safe
 // defaults (15ms pool, 100ms dial, 120ms read, 90ms write); negative or
-// overflowing values fail closed with ErrConfig.
+// overflowing values wrap ErrConfig and identify the invalid field.
 type Config struct {
 	Address            string `yaml:"Address"`
 	User               string `yaml:"User"`
@@ -71,12 +72,21 @@ func NewClient(cfg Config) (*goredis.Client, error) {
 	if !roleName.MatchString(cfg.User) || cfg.MaxConns < 1 || cfg.MaxConns > math.MaxInt32 {
 		return nil, ErrConfig
 	}
-	poolTimeout, okPool := timeoutOrDefault(cfg.PoolTimeoutMillis, defaultPoolTimeout)
-	dialTimeout, okDial := timeoutOrDefault(cfg.DialTimeoutMillis, defaultDialTimeout)
-	readTimeout, okRead := timeoutOrDefault(cfg.ReadTimeoutMillis, defaultReadTimeout)
-	writeTimeout, okWrite := timeoutOrDefault(cfg.WriteTimeoutMillis, defaultWriteTimeout)
-	if !okPool || !okDial || !okRead || !okWrite {
-		return nil, ErrConfig
+	poolTimeout, ok := timeoutOrDefault(cfg.PoolTimeoutMillis, defaultPoolTimeout)
+	if !ok {
+		return nil, fmt.Errorf("PoolTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	dialTimeout, ok := timeoutOrDefault(cfg.DialTimeoutMillis, defaultDialTimeout)
+	if !ok {
+		return nil, fmt.Errorf("DialTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	readTimeout, ok := timeoutOrDefault(cfg.ReadTimeoutMillis, defaultReadTimeout)
+	if !ok {
+		return nil, fmt.Errorf("ReadTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	writeTimeout, ok := timeoutOrDefault(cfg.WriteTimeoutMillis, defaultWriteTimeout)
+	if !ok {
+		return nil, fmt.Errorf("WriteTimeoutMillis (milliseconds): %w", ErrConfig)
 	}
 	host, _, err := endpoint.Target(cfg.Address)
 	if err != nil {

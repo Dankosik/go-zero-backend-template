@@ -46,8 +46,7 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 	start := time.Now()
 	saved, found, err := s.lookupReservation(work, conn, actor, req)
 	if err != nil || found {
-		conn.Release()
-		if err := db.Observe(work, "replay", start, err); err != nil {
+		if err := db.ReleaseAndObserveReplay(work, conn, start, err); err != nil {
 			recordInventoryReserveOutcome(parent, err)
 			return Reservation{}, "", err
 		}

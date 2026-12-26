@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"regexp"
@@ -23,7 +24,10 @@ import (
 //
 // Pool constructors require ctx to carry a deadline, reject ambient PG* environment
 // variables, and require CAFile to be an explicit PEM regular file path (never "system").
-// Zero timeout fields select platform defaults; out-of-range values fail with ErrConfig.
+// Zero timeout fields select platform defaults. Application and worker pools
+// default to 75 ms for LockTimeoutMillis and 250 ms for StatementTimeoutMillis.
+// Migration pools default to 1000 ms and 5000 ms, respectively. Out-of-range
+// timeouts wrap ErrConfig and identify the invalid field.
 // The write timeouts apply to Write on connections borrowed from runtime pools.
 // Transact uses the pool's session timeouts.
 type Config struct {
@@ -88,13 +92,25 @@ func resolveMillis(val, def, maxVal int) (int, bool) {
 }
 
 func resolveTimeouts(cfg Config, lockDefault, statementDefault int) (poolTimeouts, error) {
-	lock, lockOK := resolveMillis(cfg.LockTimeoutMillis, lockDefault, maxLockTimeoutMillis)
-	stmt, stmtOK := resolveMillis(cfg.StatementTimeoutMillis, statementDefault, maxStatementTimeoutMillis)
-	idle, idleOK := resolveMillis(cfg.IdleInTxTimeoutMillis, defaultIdleInTxTimeoutMillis, maxIdleInTxTimeoutMillis)
-	writeLock, writeLockOK := resolveMillis(cfg.WriteLockTimeoutMillis, defaultWriteLockTimeoutMs, maxLockTimeoutMillis)
-	writeStmt, writeStmtOK := resolveMillis(cfg.WriteStatementTimeoutMillis, defaultWriteStatementMs, maxStatementTimeoutMillis)
-	if !lockOK || !stmtOK || !idleOK || !writeLockOK || !writeStmtOK {
-		return poolTimeouts{}, ErrConfig
+	lock, ok := resolveMillis(cfg.LockTimeoutMillis, lockDefault, maxLockTimeoutMillis)
+	if !ok {
+		return poolTimeouts{}, fmt.Errorf("LockTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	stmt, ok := resolveMillis(cfg.StatementTimeoutMillis, statementDefault, maxStatementTimeoutMillis)
+	if !ok {
+		return poolTimeouts{}, fmt.Errorf("StatementTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	idle, ok := resolveMillis(cfg.IdleInTxTimeoutMillis, defaultIdleInTxTimeoutMillis, maxIdleInTxTimeoutMillis)
+	if !ok {
+		return poolTimeouts{}, fmt.Errorf("IdleInTxTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	writeLock, ok := resolveMillis(cfg.WriteLockTimeoutMillis, defaultWriteLockTimeoutMs, maxLockTimeoutMillis)
+	if !ok {
+		return poolTimeouts{}, fmt.Errorf("WriteLockTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	writeStmt, ok := resolveMillis(cfg.WriteStatementTimeoutMillis, defaultWriteStatementMs, maxStatementTimeoutMillis)
+	if !ok {
+		return poolTimeouts{}, fmt.Errorf("WriteStatementTimeoutMillis (milliseconds): %w", ErrConfig)
 	}
 	return poolTimeouts{
 		lockMillis:      lock,
@@ -111,10 +127,18 @@ func formatPGMillis(ms int) string {
 	return strconv.Itoa(ms) + "ms"
 }
 
+// NewPool creates a lazy application pool. It can return before the database
+// target is checked. Use Ping or Acquire to trigger the initial check.
+// New connections may skip the check after its first success in the pool.
+// Concurrent initial connections may each check the target.
 func NewPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	return runtimePool(ctx, owner, owner+"_app", cfg)
 }
 
+// NewWorkerPool creates a lazy worker pool. It can return before the database
+// target is checked. Use Ping or Acquire to trigger the initial check.
+// New connections may skip the check after its first success in the pool.
+// Concurrent initial connections may each check the target.
 func NewWorkerPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	return runtimePool(ctx, owner, owner+"_worker", cfg)
 }
@@ -252,7 +276,10 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 		return nil, err
 	}
 	connectMs, ok := resolveMillis(cfg.ConnectTimeoutMillis, defaultConnectTimeoutMillis, maxConnectTimeoutMillis)
-	if !ok || !ownerName.MatchString(owner) || cfg.Database != owner || cfg.User != user ||
+	if !ok {
+		return nil, fmt.Errorf("ConnectTimeoutMillis (milliseconds): %w", ErrConfig)
+	}
+	if !ownerName.MatchString(owner) || cfg.Database != owner || cfg.User != user ||
 		cfg.MaxConns < 1 || cfg.MaxConns > maxPostgresBackends {
 		return nil, ErrConfig
 	}

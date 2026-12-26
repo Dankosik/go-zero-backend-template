@@ -152,6 +152,13 @@ func (o Observer) Acquire(ctx context.Context, maxWait, slowThreshold time.Durat
 	return nil, o.Observe(ctx, "acquire", start, err)
 }
 
+// ReleaseAndObserveReplay releases conn before recording the replay observation
+// and returns the mapped error. Callers must stop using conn after this call.
+func (o Observer) ReleaseAndObserveReplay(ctx context.Context, conn *pgxpool.Conn, start time.Time, err error) error {
+	conn.Release()
+	return o.Observe(ctx, "replay", start, err)
+}
+
 func (o Observer) Observe(ctx context.Context, phase string, start time.Time, err error) error {
 	return o.observe(ctx, phase, time.Since(start), err)
 }

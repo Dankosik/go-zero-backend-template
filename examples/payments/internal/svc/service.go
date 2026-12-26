@@ -175,8 +175,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	lookupStart := time.Now()
 	if saved, err := idempotency.Lookup(work, conn, scope); err == nil {
 		replayed, err := s.replay(work, conn, actor, saved, req)
-		conn.Release()
-		if err := db.Observe(work, "replay", lookupStart, err); err != nil {
+		if err := db.ReleaseAndObserveReplay(work, conn, lookupStart, err); err != nil {
 			recordPaymentOutcome(parent, err)
 			return AcceptedPayment{}, "", err
 		}

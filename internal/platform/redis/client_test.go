@@ -332,7 +332,7 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 	base, _ := testConfig(t)
 	dir := t.TempDir()
 	const canary = "redisConfigSecretCanary91"
-	requireRefusal := func(t *testing.T, cfg redis.Config) {
+	requireRefusal := func(t *testing.T, cfg redis.Config) error {
 		t.Helper()
 		client, err := redis.NewClient(cfg)
 		if client != nil {
@@ -344,6 +344,7 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 		if strings.Contains(err.Error(), canary) {
 			t.Fatalf("error disclosed sensitive input: %q", err.Error())
 		}
+		return err
 	}
 	for _, user := range []string{"", "2service", "-role", "_role", "Upper", "bad role", "role\n", "a" + strings.Repeat("x", 63)} {
 		cfg := base
@@ -367,15 +368,26 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 	}
 	const overflowMillis = math.MaxInt64/int64(time.Millisecond) + 1
 	for _, bad := range []int64{-1, overflowMillis} {
-		for _, mutate := range []func(*redis.Config){
-			func(c *redis.Config) { c.PoolTimeoutMillis = bad },
-			func(c *redis.Config) { c.DialTimeoutMillis = bad },
-			func(c *redis.Config) { c.ReadTimeoutMillis = bad },
-			func(c *redis.Config) { c.WriteTimeoutMillis = bad },
+		for _, tc := range []struct {
+			field  string
+			mutate func(*redis.Config)
+		}{
+			{"PoolTimeoutMillis", func(c *redis.Config) { c.PoolTimeoutMillis = bad }},
+			{"DialTimeoutMillis", func(c *redis.Config) { c.DialTimeoutMillis = bad }},
+			{"ReadTimeoutMillis", func(c *redis.Config) { c.ReadTimeoutMillis = bad }},
+			{"WriteTimeoutMillis", func(c *redis.Config) { c.WriteTimeoutMillis = bad }},
+			{"PoolTimeoutMillis", func(c *redis.Config) {
+				c.PoolTimeoutMillis = bad
+				c.DialTimeoutMillis = bad
+			}},
 		} {
 			cfg := base
-			mutate(&cfg)
-			requireRefusal(t, cfg)
+			tc.mutate(&cfg)
+			err := requireRefusal(t, cfg)
+			want := tc.field + " (milliseconds): redis_config"
+			if err.Error() != want {
+				t.Errorf("NewClient error = %q, want %q", err, want)
+			}
 		}
 	}
 	for _, caPath := range []string{"", filepath.Join(dir, "missing-"+canary), testFile(t, "ca.pem", "invalid "+canary)} {
