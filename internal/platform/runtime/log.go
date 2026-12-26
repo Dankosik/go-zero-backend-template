@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"math"
 	goruntime "runtime"
 	"runtime/metrics"
 
@@ -19,45 +18,29 @@ func NewLogger(w io.Writer) *slog.Logger {
 	return correlation.NewLogger(w)
 }
 
-// LogRuntime emits one structured INFO record describing the active Go runtime
-// envelope (version, GOMAXPROCS, GOGC, and whether GOMEMLIMIT is configured)
-// read via runtime/metrics without mutating runtime settings.
+// LogRuntime records the active Go settings without changing them.
+// A gogc of -1 means GOGC=off. gomemlimit_configured indicates a finite soft limit.
 func LogRuntime(ctx context.Context, role string) {
-	samples := []metrics.Sample{
-		{Name: "/sched/gomaxprocs:threads"},
-		{Name: "/gc/gogc:percent"},
-		{Name: "/gc/gomemlimit:bytes"},
+	const (
+		procs = iota
+		gc
+		memory
+	)
+	samples := [...]metrics.Sample{
+		procs:  {Name: MetricGOMAXPROCS},
+		gc:     {Name: MetricGOGC},
+		memory: {Name: MetricGOMEMLIMIT},
 	}
-	metrics.Read(samples)
+	metrics.Read(samples[:])
 
-	var gomaxprocs int64
-	if samples[0].Value.Kind() == metrics.KindUint64 {
-		v := samples[0].Value.Uint64()
-		if v > math.MaxInt64 {
-			gomaxprocs = math.MaxInt64
-		} else {
-			gomaxprocs = int64(v)
-		}
-	}
+	gomaxprocs := ProcessorLimit(samples[procs].Value)
 	var gogc int64
-	if samples[1].Value.Kind() == metrics.KindUint64 {
-		v := samples[1].Value.Uint64()
-		if v > math.MaxInt64 {
-			gogc = -1
-		} else {
-			gogc = int64(v)
-		}
+	if v := samples[gc].Value; v.Kind() == metrics.KindUint64 {
+		gogc = GOGCPercent(v.Uint64())
 	}
-	memLimit := int64(math.MaxInt64)
-	if samples[2].Value.Kind() == metrics.KindUint64 {
-		v := samples[2].Value.Uint64()
-		if v < math.MaxInt64 {
-			memLimit = int64(v)
-		}
-	}
-	configured := memLimit < math.MaxInt64
+	memLimit, configured := ConfiguredMemoryLimit(samples[memory].Value)
 
-	attrs := make([]any, 0, 6)
+	attrs := make([]slog.Attr, 0, 6)
 	if role != "" {
 		attrs = append(attrs, slog.String("role", role))
 	}
@@ -70,5 +53,5 @@ func LogRuntime(ctx context.Context, role string) {
 	if configured {
 		attrs = append(attrs, slog.Int64("gomemlimit_bytes", memLimit))
 	}
-	slog.InfoContext(ctx, "process_runtime", attrs...)
+	slog.LogAttrs(ctx, slog.LevelInfo, "process_runtime", attrs...)
 }

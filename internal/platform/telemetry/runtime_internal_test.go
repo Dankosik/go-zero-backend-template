@@ -8,18 +8,6 @@ import (
 	"time"
 )
 
-func TestGogcPercentDecoding(t *testing.T) {
-	if got := gogcPercent(100); got != 100 {
-		t.Fatalf("gogcPercent(100) = %d, want 100", got)
-	}
-	if got := gogcPercent(0); got != 0 {
-		t.Fatalf("gogcPercent(0) = %d, want 0", got)
-	}
-	if got := gogcPercent(math.MaxUint64); got != -1 {
-		t.Fatalf("gogcPercent(MaxUint64 / GOGC=off) = %d, want -1", got)
-	}
-}
-
 func TestRebinRuntimeHistogram(t *testing.T) {
 	// Native buckets: [-Inf, 0, 0.0005, 0.001, 0.002, 0.01, 0.05, 0.2, 2.0, +Inf]
 	// Counts:            3    5       7      11    13    17    19   23   29

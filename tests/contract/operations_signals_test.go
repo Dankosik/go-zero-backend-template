@@ -327,7 +327,7 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 	prevLimit := debug.SetMemoryLimit(512 << 20)
 	t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
 
-	reader := oteltest.RecordMetrics(t, sdkmetric.WithProducer(telemetry.NewRuntimeProducer()))
+	reader := oteltest.RecordMetrics(t, sdkmetric.WithProducer(telemetry.NewSchedulerLatencyProducer()))
 	stopRuntime, err := telemetry.ObserveRuntime(otel.GetMeterProvider())
 	if err != nil {
 		t.Fatal(err)

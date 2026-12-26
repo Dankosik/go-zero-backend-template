@@ -49,7 +49,7 @@ func TestObserveRuntimeAndProducerMetrics(t *testing.T) {
 	prevGOGC := debug.SetGCPercent(150)
 	t.Cleanup(func() { debug.SetGCPercent(prevGOGC) })
 
-	reader := sdkmetric.NewManualReader(sdkmetric.WithProducer(telemetry.NewRuntimeProducer()))
+	reader := sdkmetric.NewManualReader(sdkmetric.WithProducer(telemetry.NewSchedulerLatencyProducer()))
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
 
@@ -216,12 +216,16 @@ func TestObserveRuntimeAndProducerMetrics(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Unregister must be idempotent and stop observable callback metrics.
-	stop()
-	stop()
+	// Unregister removes only the observers, even when called concurrently.
+	wg.Go(stop)
+	wg.Go(stop)
+	wg.Wait()
 	afterStop := collectManualMetrics(t, reader)
 	if _, ok := afterStop["go.goroutine.count"]; ok {
 		t.Fatalf("expected observable runtime metrics to stop after unregister")
+	}
+	if _, ok := afterStop["go.schedule.duration"]; !ok {
+		t.Fatal("unregister removed the reader's scheduler histogram")
 	}
 }
 

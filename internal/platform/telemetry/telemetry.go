@@ -70,11 +70,11 @@ func (c Config) loadRoots() (*x509.CertPool, error) {
 }
 
 type Runtime struct {
-	tracerProvider *sdktrace.TracerProvider
-	traceExporter  sdktrace.SpanExporter
-	meterProvider  *sdkmetric.MeterProvider
-	stopRuntime    func()
-	transport      *http.Transport
+	tracerProvider             *sdktrace.TracerProvider
+	traceExporter              sdktrace.SpanExporter
+	meterProvider              *sdkmetric.MeterProvider
+	unregisterRuntimeObservers func()
+	transport                  *http.Transport
 }
 
 func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error) {
@@ -161,10 +161,10 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp,
 			sdkmetric.WithInterval(interval),
 			sdkmetric.WithTimeout(exportTimeout),
-			sdkmetric.WithProducer(NewRuntimeProducer()),
+			sdkmetric.WithProducer(NewSchedulerLatencyProducer()),
 		)),
 	)
-	stopRuntime, err := ObserveRuntime(mp)
+	unregisterRuntimeObservers, err := ObserveRuntime(mp)
 	if err != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exportTimeout)
 		defer cancel()
@@ -177,11 +177,11 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 	local.ConfigureTrace()
 	otel.SetMeterProvider(mp)
 	return &Runtime{
-		tracerProvider: tp,
-		traceExporter:  traceExp,
-		meterProvider:  mp,
-		stopRuntime:    stopRuntime,
-		transport:      transport,
+		tracerProvider:             tp,
+		traceExporter:              traceExp,
+		meterProvider:              mp,
+		unregisterRuntimeObservers: unregisterRuntimeObservers,
+		transport:                  transport,
 	}, nil
 }
 
@@ -209,8 +209,9 @@ func (r *Runtime) Shutdown(timeout time.Duration) error {
 		}
 	}
 	wg.Wait()
-	if r.stopRuntime != nil {
-		r.stopRuntime()
+	// Keep observers registered through the periodic reader's final collection.
+	if r.unregisterRuntimeObservers != nil {
+		r.unregisterRuntimeObservers()
 	}
 	err = errors.Join(metricErr, err)
 	if r.transport != nil {

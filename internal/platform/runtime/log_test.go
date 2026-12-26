@@ -317,6 +317,18 @@ func TestLoggerRedactsSecretsAndCorrelatesContext(t *testing.T) {
 	})
 }
 
+func TestGOGCPercentDecoding(t *testing.T) {
+	if got := local.GOGCPercent(100); got != 100 {
+		t.Fatalf("GOGCPercent(100) = %d, want 100", got)
+	}
+	if got := local.GOGCPercent(0); got != 0 {
+		t.Fatalf("GOGCPercent(0) = %d, want 0", got)
+	}
+	if got := local.GOGCPercent(math.MaxUint64); got != -1 {
+		t.Fatalf("GOGCPercent(MaxUint64 / GOGC=off) = %d, want -1", got)
+	}
+}
+
 func TestLogRuntimeEnvelope(t *testing.T) {
 	prevLimit := debug.SetMemoryLimit(math.MaxInt64)
 	t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
