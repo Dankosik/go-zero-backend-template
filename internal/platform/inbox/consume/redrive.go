@@ -29,15 +29,13 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 	d, id := target.delivery, target.identity
 	ctx, span := d.Message.StartRetryAttempt(ctx, "inbox.redrive")
 	defer span.End()
-	matchingReceipt, err := Match(ctx, tx, d.LogicalConsumer, id)
+	inserted, err := recordReceiptTx(ctx, tx, d, id)
 	if err != nil {
 		return err
 	}
-	if !matchingReceipt {
+	if inserted {
+		d.redrive = &redriveClaim{tx: tx, consumer: d.LogicalConsumer, identity: id}
 		if err := apply(ctx, tx, d); err != nil {
-			return err
-		}
-		if _, err := recordReceiptTx(ctx, tx, d, id); err != nil {
 			return err
 		}
 	}
@@ -51,6 +49,12 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 		return ErrQuarantineClosed
 	}
 	return nil
+}
+
+type redriveClaim struct {
+	tx       pgx.Tx
+	consumer string
+	identity event.Identity
 }
 
 type redriveTarget struct {

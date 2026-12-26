@@ -23,6 +23,7 @@ type Delivery struct {
 	Sequence        uint64        `json:"Sequence"`
 	Message         event.Message `json:"Message"`
 	Final           bool          `json:"Final"`
+	redrive         *redriveClaim
 }
 
 type Apply func(context.Context, pgx.Tx, Delivery) error
@@ -40,6 +41,10 @@ func Handle[T any](decode func(event.Message) (event.Identity, T, error), effect
 }
 
 func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effect func(context.Context, pgx.Tx) error) error {
+	if claim := d.redrive; claim != nil && claim.tx == tx && claim.consumer == d.LogicalConsumer && claim.identity == id {
+		claim.tx = nil
+		return effect(ctx, tx)
+	}
 	inserted, err := recordReceiptTx(ctx, tx, d, id)
 	if err != nil {
 		return err
