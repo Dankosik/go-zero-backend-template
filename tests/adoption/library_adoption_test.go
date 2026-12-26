@@ -77,10 +77,8 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 	serviceDir := filepath.Join(dir, standaloneProductApp)
 	check(t, os.CopyFS(serviceDir, os.DirFS(filepath.Join(root, "examples", "standalone"))))
 
-	rewriteProductModule(t, dir, module, pathRewrite{
-		old: "example.com/backend/examples/standalone",
-		new: module + "/" + standaloneProductApp,
-	})
+	rewriteProductModule(t, dir, module, pathRewrite{old: "examples/standalone/", new: standaloneProductApp + "/"})
+	regenerateOpenAPI(t, root, serviceDir)
 	assertNoTemplateReferences(t, dir)
 
 	run(t, dir, "go", "mod", "tidy")
@@ -290,13 +288,13 @@ func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone) {
 	t.Helper()
 	missingCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
-	missingCmd := exec.CommandContext(missingCtx, product.bin)
+	missingCmd := exec.CommandContext(missingCtx, product.bin, "-f", "missing.yaml")
 	missingCmd.Dir = product.dir
 	missingCmd.Env = strippedStandaloneEnv(t)
 	out, err := missingCmd.CombinedOutput()
 	exitErr, ok := errors.AsType[*exec.ExitError](err)
 	if missingCtx.Err() != nil || !ok || exitErr.ExitCode() != 1 || !strings.Contains(string(out), "standalone failed to start or close") {
-		t.Fatalf("%s without -f got err=%v out=%q, want startup failure", product.name, err, out)
+		t.Fatalf("%s with missing configuration got err=%v out=%q, want startup failure", product.name, err, out)
 	}
 
 	addr := freeLoopbackAddr(t)
@@ -307,7 +305,7 @@ func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone) {
 		dir:      product.dir,
 		env:      strippedStandaloneEnv(t),
 		readyURL: "http://" + addr,
-	}, product.bin, "-f", cfgRel)
+	}, product.bin)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
