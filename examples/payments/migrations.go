@@ -21,6 +21,6 @@ func MigrationOptions() migrate.Options {
 		Roles:           []string{"app", "worker"},
 		Base:            migrate.Input{FS: migrationFiles, VerifySQL: verifySQL},
 		River:           jobsmigrate.Apply,
-		SchemaVerifySQL: []string{jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyReceiptSQL},
+		SchemaVerifySQL: []string{jobsmigrate.VerifyWorkerWithAppEnqueueSQL, migrate.VerifyReceiptSQL},
 	}
 }

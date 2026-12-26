@@ -14,6 +14,6 @@ func main() {
 		Base:            invitations.Migrations(),
 		Extra:           []migrate.Input{{FS: events.MigrationsFS, VerifySQL: events.VerifySQL}},
 		River:           jobsmigrate.Apply,
-		SchemaVerifySQL: []string{jobsmigrate.VerifyAppWorkerSQL},
+		SchemaVerifySQL: []string{jobsmigrate.VerifyWorkerWithAppEnqueueSQL},
 	}.Main()
 }

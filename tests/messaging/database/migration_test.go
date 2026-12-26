@@ -287,7 +287,7 @@ func TestWorkerOnlyRiver(t *testing.T) {
 			"00001_river.sql": &fstest.MapFile{Data: []byte(platformSchema(t, "jobs/migrate/schema.sql"))},
 		}},
 		River:           jobsmigrate.Apply,
-		SchemaVerifySQL: []string{jobsmigrate.VerifyWorkerSQL},
+		SchemaVerifySQL: []string{jobsmigrate.VerifyWorkerOnlySQL},
 	}
 	if n, err := migrate.Run(t.Context(), o); n != 1 || err != nil {
 		t.Fatalf("install River: applied=%d err=%v", n, err)
@@ -303,7 +303,7 @@ func TestWorkerOnlyRiver(t *testing.T) {
 	o.Extra = []migrate.Input{{FS: fstest.MapFS{
 		"00002_enqueue_app.sql": &fstest.MapFile{Data: []byte(platformSchema(t, "jobs/migrate/enqueue_app.sql"))},
 	}}}
-	o.SchemaVerifySQL = []string{jobsmigrate.VerifyAppWorkerSQL}
+	o.SchemaVerifySQL = []string{jobsmigrate.VerifyWorkerWithAppEnqueueSQL}
 	if n, err := migrate.Run(t.Context(), o); n != 1 || err != nil {
 		t.Fatalf("add producer: applied=%d err=%v", n, err)
 	}
@@ -347,7 +347,7 @@ func TestPlatformSnapshots(t *testing.T) {
 	files["00005_river.sql"] = snapshot("jobs/migrate/schema.sql")
 	files["00006_mail.sql"] = snapshot("mail/enqueue/schema.sql")
 	o.River = jobsmigrate.Apply
-	o.SchemaVerifySQL = checks(jobsmigrate.VerifyWorkerSQL, migrate.VerifyMailDeliverySQL)
+	o.SchemaVerifySQL = checks(jobsmigrate.VerifyWorkerOnlySQL, migrate.VerifyMailDeliverySQL)
 	if n, err := migrate.Run(t.Context(), o); n != 2 || err != nil {
 		t.Fatalf("add worker: applied=%d err=%v", n, err)
 	}
@@ -357,7 +357,7 @@ func TestPlatformSnapshots(t *testing.T) {
 	sql(t, worker, "SELECT * FROM app.mail_deliveries")
 	files["00007_enqueue_app.sql"] = snapshot("jobs/migrate/enqueue_app.sql")
 	files["00008_mail_app.sql"] = snapshot("mail/enqueue/enqueue_app.sql")
-	o.SchemaVerifySQL = checks(jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyMailWithAppEnqueueSQL)
+	o.SchemaVerifySQL = checks(jobsmigrate.VerifyWorkerWithAppEnqueueSQL, migrate.VerifyMailWithAppEnqueueSQL)
 	if n, err := migrate.Run(t.Context(), o); n != 2 || err != nil {
 		t.Fatalf("add API producer: applied=%d err=%v", n, err)
 	}
@@ -369,7 +369,7 @@ func TestPlatformSnapshots(t *testing.T) {
 	deny(t, app, "SELECT * FROM app.mail_deliveries")
 	deny(t, app, "CREATE TABLE app.unexpected(id integer)")
 	files["00009_mail_worker.sql"] = snapshot("mail/enqueue/enqueue_worker.sql")
-	o.SchemaVerifySQL = checks(jobsmigrate.VerifyAppWorkerSQL, migrate.VerifyMailWithAppAndWorkerEnqueueSQL)
+	o.SchemaVerifySQL = checks(jobsmigrate.VerifyWorkerWithAppEnqueueSQL, migrate.VerifyMailWithAppAndWorkerEnqueueSQL)
 	if n, err := migrate.Run(t.Context(), o); n != 1 || err != nil {
 		t.Fatalf("add worker producer: applied=%d err=%v", n, err)
 	}

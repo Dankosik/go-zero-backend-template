@@ -52,19 +52,19 @@ AND attnum > 0 AND NOT attisdropped`
 // Mail privileges always include worker delivery. Choose the producer set
 // explicitly, independently of the provisioned logins.
 const (
-	VerifyMailDeliverySQL                = runtimeRoles + ", producers(app, background) AS (VALUES (false, false))" + mailRights
-	VerifyMailWithAppEnqueueSQL          = runtimeRoles + ", producers(app, background) AS (VALUES (true, false))" + mailRights
-	VerifyMailWithWorkerEnqueueSQL       = runtimeRoles + ", producers(app, background) AS (VALUES (false, true))" + mailRights
-	VerifyMailWithAppAndWorkerEnqueueSQL = runtimeRoles + ", producers(app, background) AS (VALUES (true, true))" + mailRights
+	VerifyMailDeliverySQL                = runtimeRoles + ", producers(app_enqueue, worker_enqueue) AS (VALUES (false, false))" + mailRights
+	VerifyMailWithAppEnqueueSQL          = runtimeRoles + ", producers(app_enqueue, worker_enqueue) AS (VALUES (true, false))" + mailRights
+	VerifyMailWithWorkerEnqueueSQL       = runtimeRoles + ", producers(app_enqueue, worker_enqueue) AS (VALUES (false, true))" + mailRights
+	VerifyMailWithAppAndWorkerEnqueueSQL = runtimeRoles + ", producers(app_enqueue, worker_enqueue) AS (VALUES (true, true))" + mailRights
 )
 
 const mailRights = `
-SELECT bool_or(worker) AND bool_or(NOT app OR NOT worker) AND bool_and(scoped
+SELECT bool_or(worker) AND bool_or(NOT app_enqueue OR NOT worker) AND bool_and(scoped
     AND NOT has_table_privilege(login, attrelid, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
     AND NOT has_column_privilege(login, attrelid, attnum, 'REFERENCES')
     AND has_column_privilege(login, attrelid, attnum, 'SELECT') = worker
     AND has_column_privilege(login, attrelid, attnum, 'INSERT') =
-        (CASE WHEN worker THEN background ELSE app END AND attname IN (
+        (CASE WHEN worker THEN worker_enqueue ELSE app_enqueue END AND attname IN (
             'delivery_id','delivery_key','source_kind','source_id','template_name','template_version','send_by'))
     AND has_column_privilege(login, attrelid, attnum, 'UPDATE') =
         (worker AND attname IN (
