@@ -77,4 +77,4 @@ Contrast with the repo’s [independent-delivery profile](../../decisions/005-de
 * **Current state only:** Periodic refresh or CDC + snapshot repair (*DBLog* alg. 1).
 * **Different caller promise:** Best-effort hints when loss is harmless; wait for Warehouse or expose pending state when callers need `Cw` (a faster relay never turns `L` into `Cw`).
 
-Use an outbox when publication must survive caller and producer crashes, delay is acceptable, and an owner recovers stalls. Cited reports establish no transferable outage window or duplicate rate for another workload. See [ADR 005](../../decisions/005-delivery-profile.md) and [Messaging architecture](../../architecture/messaging.md) for the template's PostgreSQL-plus-JetStream delivery boundary.
+Use an outbox when publication must survive caller and producer crashes, delay is acceptable, and an owner recovers stalls. Cited reports establish no transferable outage window or duplicate rate for another workload. See [ADR 005](../../decisions/005-delivery-profile.md) and [Messaging architecture](../../architecture/messaging.md) for the PostgreSQL and JetStream delivery boundary in nilshift.

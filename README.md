@@ -1,38 +1,36 @@
-# Go Backend Platform Template
+# ![nilshift](docs/assets/nilshift.svg)
 
-A Go backend factory combining independent standard production bricks with a thin, opinionated assembly chassis built strictly on Go stdlib and mature libraries. Products copy the full platform source once and own it directly—wiring only the capabilities each executable needs across a single service or independent services without umbrella frameworks, custom engines, or template release coupling.
+**Your first commit should be a feature.**
 
-## Core principles
+nilshift is a Go backend framework for developers and coding agents. Copy the platform into your product once, then use ordinary Go imports to choose what each service needs. You own the source and can change any layer.
 
-* **Two-layer platform (standard bricks + thin assembly chassis):** Package each technical capability once as an independent, fail-closed Layer 1 brick, and compose common process lifecycles and reliable workflows into a thin Layer 2 micro-framework—keeping every business-facing seam on standard Go types with a direct escape hatch to Layer 1.
-* **Stdlib and mature libraries first:** Build on Go stdlib, standard contract generators (OpenAPI and Protobuf), official OpenTelemetry instrumentation, and official SDKs for common external providers; never build custom routers, ORMs, DI containers, or protocol engines.
-* **High rigor without absurdity:** Bound waits and concurrency, serialize concurrent writes, survive restarts, classify uncertain commits explicitly, and redact secrets at the source—revisiting local constraints whenever enforcing them requires heavy workarounds around standard libraries.
-* **Source ownership:** Adopting products copy the platform library once and wire packages through ordinary Go imports; no umbrella framework, hidden code magic, or compatibility burden on the template.
+[Build a service](docs/building-a-service.md) · [Explore the architecture](docs/architecture/README.md) · [Read the vision](docs/vision.md)
 
-## Repository layout
+## Start with a feature
 
-Code, contracts, manifests, and tests are the single source of truth for implementation details and pinned versions:
+Suppose a team admin can invite a colleague. You decide who can send an invitation, when it expires, and what a retry should return. nilshift provides the HTTP boundary, identity checks, PostgreSQL transactions, and durable jobs. You can save the invitation and queue the email in the same transaction, without running a message broker.
 
-* `internal/platform` — portable, modular Go platform bricks with standalone tests.
-* `examples` — compact verification services proving platform contracts, wiring, migrations, and integration paths.
-* `deploy` — provisioning templates, broker profiles, diagnostic SQL views, and portable observability definitions.
-* `build` — parameterized multi-stage non-root container build.
-* `tests` — cross-service contract, authentication, resilience, adoption, and end-to-end suites.
-* `docs` — product vision, service assembly playbook, architectural decisions, operating boundaries, and distributed-systems pattern studies.
+Start with [one shared copy of the platform](docs/decisions/003-distribution.md) under your own Go module path. Give your coding agent the [assembly guide](docs/building-a-service.md) and a brief that describes the first user action, permissions, and expected behavior if the response is lost.
 
-## Local verification
+| What you need | What to use |
+| --- | --- |
+| A stateless API | OpenAPI, standard Go HTTP handlers, health checks, and telemetry |
+| A service with durable writes | PostgreSQL, explicit migrations, and idempotency receipts or domain keys |
+| Work that must survive a restart | Transactional jobs in the same database as the business change |
+| Independent services | Authenticated gRPC calls or [durable events](docs/architecture/messaging.md) with an outbox and inbox |
 
-Standard Go commands build and test committed source directly; repository checks run through `just` (`just check` without Docker, `just test-integration` with disposable local containers).
+## How the framework fits together
 
-## Documentation
+Start with the **assembly layer** for common workflows. It connects the standard components and handles recurring work such as startup, readiness, and shutdown. When an endpoint needs different behavior, use the **individual components** directly. Both paths keep your handlers, contexts, transactions, and clients familiar to Go developers.
 
-* [Building a service](docs/building-a-service.md)
-* [Product vision](docs/vision.md)
-* [Architecture and ownership](docs/architecture/README.md)
-* [Messaging and durable delivery](docs/architecture/messaging.md)
-* [Technology stack](docs/technology.md)
-* [Architecture decision records](docs/decisions/README.md)
-* [Distributed pattern studies](docs/patterns/README.md)
-* [Operations and recovery](docs/operations/README.md)
-* [Contributing and testing principles](docs/development/contributing.md)
-* [Security boundaries](SECURITY.md)
+The source lives in `internal/platform`. The services in `examples` and the suites in `tests` verify how the components work together. Use `build` and `deploy` for container builds, provisioning, diagnostics, and observability.
+
+## Verify the checkout
+
+With the repository toolchain installed, run `just check` for the Docker-free checks. Run `just test-integration` with Docker available to exercise the backend against disposable dependencies.
+
+## Further reading
+
+* [Technology choices](docs/technology.md) · [Architecture decisions](docs/decisions/README.md) · [Distributed systems patterns](docs/patterns/README.md)
+* [Operations and recovery](docs/operations/README.md) · [Security and deployment](SECURITY.md)
+* [Contributing to nilshift](docs/development/contributing.md) · [MIT license](LICENSE)

@@ -74,6 +74,6 @@ Separate demand, dispatched attempts, unfinished calls, trials, refusals, and bu
 | Replay authorized draft; vary identity/input | Matching request returns snapshot with `0` Catalog calls or second writes; unauthorized/conflicting fail. |
 | Restore 1 replica, then full capacity under load | Aggregate trials fit spare capacity; failed trial reopens; healthy partitions work; fresh drafts recover. |
 
-**Design boundary:** The template's [runtime defaults](../../decisions/012-runtime.md) avoid default route-wide circuit breakers so a downstream outage cannot block local idempotent replay; readiness covers the full routed promise, so routers ejecting unready instances can still hide local operations if readiness is scoped too broadly.
+**Design boundary:** The [runtime defaults in nilshift](../../decisions/012-runtime.md) avoid default route-wide circuit breakers so a downstream outage cannot block local idempotent replay; readiness covers the full routed promise, so routers ejecting unready instances can still hide local operations if readiness is scoped too broadly.
 
 **Keep it simple:** Use bounded waits and isolated capacity for slow calls or non-predictive history, retry budgets for retry storms, and server-side selective shedding when the server knows available capacity.
