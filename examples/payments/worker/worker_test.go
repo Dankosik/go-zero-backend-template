@@ -3,6 +3,8 @@ package payworker_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres/postgrestest"
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestStartupChecksPreserveCancellation(t *testing.T) {
@@ -27,6 +30,49 @@ func TestStartupChecksPreserveCancellation(t *testing.T) {
 	}
 	if registry, err := payworker.EventsWorker(t.Context(), nil, 1, nil, nil); registry != nil || !errors.Is(err, jobs.ErrRegistry) {
 		t.Fatalf("missing publication returned registry=%v, err=%v", registry, err)
+	}
+}
+
+func TestWorkerConfigBeforeStartup(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "worker.yaml")
+	for _, raw := range []string{"MaxWorkers: -1", "MaxWorkers: 11"} {
+		if err := os.WriteFile(file, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var cfg payworker.WorkerConfig
+		if err := local.Load(file, &cfg); !errors.Is(err, jobs.ErrConfig) {
+			t.Errorf("%s loaded with error %v, want invalid config", raw, err)
+		}
+	}
+	if err := os.WriteFile(file, []byte("MaxWorkers: 0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Load(file, new(payworker.WorkerConfig)); err != nil {
+		t.Fatalf("default concurrency rejected: %v", err)
+	}
+	if cmd := payworker.WorkerCommand(file, nil); cmd.Run != nil {
+		t.Fatal("missing registry builder produced a runnable command")
+	}
+}
+
+func TestWorkerAssemblyRejectsInvalidInputsBeforeAccess(t *testing.T) {
+	pool := postgrestest.ClosedPool(t)
+	for _, tc := range []struct {
+		workers int
+		gateway payworker.Gateway
+	}{
+		{0, payworker.DemoGateway{}},
+		{1, nil},
+	} {
+		if r, err := payworker.LocalWorker(t.Context(), pool, tc.workers, tc.gateway); r != nil || !errors.Is(err, jobs.ErrRegistry) {
+			t.Errorf("local worker: %v, want invalid registry", err)
+		}
+		if r, err := payworker.EventsWorker(t.Context(), pool, tc.workers, tc.gateway, func(context.Context, *pgxpool.Pool) (payworker.OnSettledTx, error) {
+			t.Fatal("publication initialized with invalid worker settings")
+			return nil, nil
+		}); r != nil || !errors.Is(err, jobs.ErrRegistry) {
+			t.Errorf("events worker: %v, want invalid registry", err)
+		}
 	}
 }
 

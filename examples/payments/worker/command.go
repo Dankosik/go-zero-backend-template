@@ -16,7 +16,15 @@ type WorkerConfig struct {
 	Telemetry  *telemetry.Config `yaml:"Telemetry"`
 }
 
+func (c WorkerConfig) Validate() error {
+	_, err := ResolveMaxWorkers(c.MaxWorkers)
+	return err
+}
+
 func WorkerCommand(configFile string, assemble func(context.Context, *pgxpool.Pool, int, Gateway) (*jobs.Registry, error)) jobs.Command[WorkerConfig] {
+	if assemble == nil {
+		return jobs.Command[WorkerConfig]{}
+	}
 	return jobs.Command[WorkerConfig]{
 		Owner:      "payments",
 		ConfigFile: configFile,

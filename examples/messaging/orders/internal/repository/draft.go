@@ -178,10 +178,6 @@ func recordCreateDraftOutcome(ctx context.Context, err error) {
 		idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeUnknown)
 	case errors.Is(err, postgres.ErrCommitAborted):
 		idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeAborted)
-	default:
-		if _, ok := errors.AsType[*MismatchError](err); ok {
-			idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeMismatch)
-		}
 	}
 }
 

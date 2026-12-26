@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/idempotency/command"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
@@ -52,7 +53,8 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 	lookup := func(ctx context.Context, conn *pgx.Conn) (value Decision, found bool, lookupErr error) {
 		return readDecision(ctx, conn, actor, outcome, req, s.Authorize)
 	}
-	return s.db().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (value Decision, shouldCommit bool, saveErr error) {
+	result := idempotency.OutcomeReplayed
+	decision, err := s.db().Write(op, lookup, func(ctx context.Context, tx pgx.Tx) (value Decision, shouldCommit bool, saveErr error) {
 		dec, changed, err := decideTx(ctx, tx, actor, outcome, req, s.Authorize)
 		if err != nil {
 			return Decision{}, false, err
@@ -62,8 +64,17 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 				return Decision{}, false, err
 			}
 		}
+		result = idempotency.OutcomeCreated
+		if !changed {
+			result = idempotency.OutcomeReplayedRace
+		}
 		return dec, changed, nil
 	})
+	if err != nil {
+		result = command.ErrorOutcome(err, ErrForbidden)
+	}
+	idempotency.RecordOutcome(parent, string(action), result)
+	return decision, err
 }
 
 func decideTx(ctx context.Context, tx pgx.Tx, actor Actor, outcome Outcome, req DecisionRequest, authorize Authorizer) (Decision, bool, error) {

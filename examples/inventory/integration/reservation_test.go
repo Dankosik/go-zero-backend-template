@@ -25,6 +25,7 @@ import (
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -460,6 +461,7 @@ func (w *warehouse) testConfirmBlocksLateRelease(t *testing.T, tenant uuid.UUID,
 	if err != nil {
 		t.Fatal(err)
 	}
+	reader := oteltest.RecordMetrics(t)
 	confirmKey := uuid.NewV7()
 	dec, err := store.Confirm(ctx, actor1, stock.DecisionRequest{
 		ReservationID: res.ID, OrderID: orderID, Key: confirmKey,
@@ -501,6 +503,17 @@ func (w *warehouse) testConfirmBlocksLateRelease(t *testing.T, tenant uuid.UUID,
 		Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-1",
 	}); !errors.Is(err, idempotency.ErrMismatch) {
 		t.Fatalf("Confirm same key different orderID = %v, want ErrMismatch", err)
+	}
+	outcomes := map[string]int64{}
+	for _, point := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "idempotency_outcomes_total") {
+		op, _ := point.Attributes.Value("operation")
+		if op.AsString() == "stock.confirm" {
+			outcome, _ := point.Attributes.Value("op_outcome")
+			outcomes[outcome.AsString()] += point.Value
+		}
+	}
+	if outcomes["created"] != 1 || outcomes["replayed"] != 1 || outcomes["mismatch"] != 2 {
+		t.Fatalf("confirm outcomes = %v, want one creation, one replay and two mismatches", outcomes)
 	}
 	if _, err := store.Release(ctx, actor1, stock.DecisionRequest{
 		ReservationID: res.ID, OrderID: orderID, Key: uuid.NewV7(),
@@ -800,6 +813,7 @@ func (w *warehouse) testAfterHooksRollback(t *testing.T, tenant uuid.UUID, actor
 	if err != nil {
 		t.Fatal(err)
 	}
+	reader := oteltest.RecordMetrics(t)
 	failDecision := stock.Store{
 		DB:        w.app,
 		Authorize: allowAuthorizer,
@@ -814,6 +828,9 @@ func (w *warehouse) testAfterHooksRollback(t *testing.T, tenant uuid.UUID, actor
 		t.Fatal("expected error from failing AfterDecision")
 	}
 	w.assertConservation(t, tenant, sku, 1, 0)
+	if _, recorded := oteltest.CollectMetrics(t, reader)["idempotency_outcomes_total"]; recorded {
+		t.Fatal("rolled-back decision reported an idempotency outcome")
+	}
 }
 
 func (w *warehouse) testReadOnlyDecisionReplay(t *testing.T, tenant uuid.UUID, actor1 stock.Actor) {
