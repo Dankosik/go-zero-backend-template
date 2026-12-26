@@ -130,12 +130,9 @@ func checkResponse(t *testing.T, res *http.Response, status int, code string) re
 	if status == 401 && h.Get("WWW-Authenticate") != "Bearer" {
 		t.Fatalf("challenge: %v", h)
 	}
-	var problem struct {
-		Status int    `json:"status"`
-		Code   string `json:"code"`
-		Title  string `json:"title"`
-	}
-	if json.Unmarshal(body, &problem, json.RejectUnknownMembers(true)) != nil || problem.Status != status || problem.Code != code || problem.Title != problemTitle(status, code) {
+	var problem api.Problem
+	if json.Unmarshal(body, &problem, json.RejectUnknownMembers(true)) != nil || int(problem.Status) != status ||
+		problem.Code != code || !api.KnownProblemCode(problem.Code).Valid() || problem.Title != problemTitle(status, code) {
 		t.Fatalf("got problem %s, want %d %s", body, status, code)
 	}
 	return reply{h, body, res.Close}

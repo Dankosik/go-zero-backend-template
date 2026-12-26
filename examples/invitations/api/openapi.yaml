@@ -6,6 +6,15 @@ paths:
   /v1/invitations:
     post:
       operationId: createInvitation
+      description: |
+        Save the key and exact email before sending. After a lost reply or
+        500 outcome_unknown, repeat the original request with the same key
+        as the same principal in the same team while the receipt is retained.
+        Current permissions still apply. Stop on 403 forbidden.
+        If the recovery window is uncertain, keep the request for reconciliation.
+        A 500 internal response does not authorize an automatic retry.
+        On 409 idempotency_in_progress, wait before checking the same request.
+        On 422 idempotency_payload_mismatch, stop and check the original intent.
       summary: Create a team invitation idempotently
       security:
         - bearerAuth:
@@ -21,12 +30,15 @@ paths:
               $ref: '#/components/schemas/CreateInvitationRequest'
       responses:
         '201':
-          description: Invitation created
+          description: Invitation created or replayed. Read its current state at Location.
           headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
             Location:
               required: true
               schema:
                 type: string
+                pattern: '^/v1/invitations/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
           content:
             application/json:
               schema:
@@ -34,10 +46,12 @@ paths:
         '400':
           $ref: '#/components/responses/Problem'
         '401':
-          $ref: '#/components/responses/Problem'
+          $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Problem'
         '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '408':
           $ref: '#/components/responses/Problem'
         '409':
           $ref: '#/components/responses/Problem'
@@ -77,6 +91,9 @@ paths:
       responses:
         '200':
           description: Invitation details
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
           content:
             application/json:
               schema:
@@ -84,13 +101,13 @@ paths:
         '400':
           $ref: '#/components/responses/Problem'
         '401':
-          $ref: '#/components/responses/Problem'
+          $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Problem'
         '404':
           $ref: '#/components/responses/Problem'
         '405':
-          $ref: '#/components/responses/Problem'
+          $ref: '#/components/responses/MethodNotAllowed'
         '500':
           $ref: '#/components/responses/Problem'
         '502':
@@ -112,12 +129,52 @@ components:
       name: Idempotency-Key
       in: header
       required: true
-      description: Quoted RFC 8941 structured string containing a nonzero UUID
+      description: Send one nonzero UUID in double quotes, including both quotes in the header value.
       schema:
         type: string
+        pattern: '^"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"$'
+        not:
+          enum: ['"00000000-0000-0000-0000-000000000000"']
+        example: '"30000000-0000-4000-8000-000000000001"'
+  headers:
+    NoStore:
+      required: true
+      schema:
+        type: string
+        enum: [no-store]
   responses:
+    Unauthorized:
+      description: Authenticate as the original caller before continuing.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        WWW-Authenticate:
+          required: true
+          schema:
+            type: string
+            enum: [Bearer]
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    MethodNotAllowed:
+      description: Check the allowed methods.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Allow:
+          required: true
+          schema:
+            type: string
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
     Problem:
-      description: RFC 9457 problem details
+      description: RFC 9457 problem details. Use the status and code together.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
       content:
         application/problem+json:
           schema:
@@ -157,7 +214,32 @@ components:
         email:
           type: string
           format: email
+    KnownProblemCode:
+      type: string
+      enum:
+        - invalid_request
+        - unauthorized
+        - forbidden
+        - not_found
+        - method_not_allowed
+        - request_timeout
+        - idempotency_in_progress
+        - too_large
+        - unsupported_media_type
+        - idempotency_payload_mismatch
+        - internal
+        - outcome_unknown
+        - invalid_reply
+        - unavailable
+        - dependency_unavailable
+        - timeout
     Problem:
+      description: |
+        A 404 not_found response can conceal a resource. Stop on 403 forbidden.
+        On 503 unavailable or dependency_unavailable and 504 timeout, check
+        availability and the operation's recovery policy before retrying.
+        Never retry solely because of a 5xx. For an unknown code or an invalid
+        reply, keep the request for reconciliation and stop automatic attempts.
       type: object
       additionalProperties: false
       required:
@@ -169,6 +251,10 @@ components:
           type: integer
           format: int32
         code:
-          type: string
+          x-go-type: string
+          anyOf:
+            - $ref: '#/components/schemas/KnownProblemCode'
+            - type: string
         title:
+          description: Display text only. Never use it to choose the next action.
           type: string

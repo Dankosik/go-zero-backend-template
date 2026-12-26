@@ -14,6 +14,66 @@ import (
 	"github.com/oapi-codegen/runtime"
 )
 
+// Defines values for KnownProblemCode.
+const (
+	KnownProblemCodeDependencyUnavailable      KnownProblemCode = "dependency_unavailable"
+	KnownProblemCodeForbidden                  KnownProblemCode = "forbidden"
+	KnownProblemCodeIdempotencyInProgress      KnownProblemCode = "idempotency_in_progress"
+	KnownProblemCodeIdempotencyPayloadMismatch KnownProblemCode = "idempotency_payload_mismatch"
+	KnownProblemCodeInternal                   KnownProblemCode = "internal"
+	KnownProblemCodeInvalidReply               KnownProblemCode = "invalid_reply"
+	KnownProblemCodeInvalidRequest             KnownProblemCode = "invalid_request"
+	KnownProblemCodeMethodNotAllowed           KnownProblemCode = "method_not_allowed"
+	KnownProblemCodeNotFound                   KnownProblemCode = "not_found"
+	KnownProblemCodeOutcomeUnknown             KnownProblemCode = "outcome_unknown"
+	KnownProblemCodeRequestTimeout             KnownProblemCode = "request_timeout"
+	KnownProblemCodeTimeout                    KnownProblemCode = "timeout"
+	KnownProblemCodeTooLarge                   KnownProblemCode = "too_large"
+	KnownProblemCodeUnauthorized               KnownProblemCode = "unauthorized"
+	KnownProblemCodeUnavailable                KnownProblemCode = "unavailable"
+	KnownProblemCodeUnsupportedMediaType       KnownProblemCode = "unsupported_media_type"
+)
+
+// Valid indicates whether the value is a known member of the KnownProblemCode enum.
+func (e KnownProblemCode) Valid() bool {
+	switch e {
+	case KnownProblemCodeDependencyUnavailable:
+		return true
+	case KnownProblemCodeForbidden:
+		return true
+	case KnownProblemCodeIdempotencyInProgress:
+		return true
+	case KnownProblemCodeIdempotencyPayloadMismatch:
+		return true
+	case KnownProblemCodeInternal:
+		return true
+	case KnownProblemCodeInvalidReply:
+		return true
+	case KnownProblemCodeInvalidRequest:
+		return true
+	case KnownProblemCodeMethodNotAllowed:
+		return true
+	case KnownProblemCodeNotFound:
+		return true
+	case KnownProblemCodeOutcomeUnknown:
+		return true
+	case KnownProblemCodeRequestTimeout:
+		return true
+	case KnownProblemCodeTimeout:
+		return true
+	case KnownProblemCodeTooLarge:
+		return true
+	case KnownProblemCodeUnauthorized:
+		return true
+	case KnownProblemCodeUnavailable:
+		return true
+	case KnownProblemCodeUnsupportedMediaType:
+		return true
+	default:
+		return false
+	}
+}
+
 // CreateInvitationRequest defines model for CreateInvitationRequest.
 type CreateInvitationRequest struct {
 	Email *string `json:"email"`
@@ -30,19 +90,42 @@ type Invitation struct {
 	ID    string `json:"id"`
 }
 
-// Problem defines model for Problem.
+// KnownProblemCode defines model for KnownProblemCode.
+type KnownProblemCode string
+
+// Problem A 404 not_found response can conceal a resource. Stop on 403 forbidden.
+// On 503 unavailable or dependency_unavailable and 504 timeout, check
+// availability and the operation's recovery policy before retrying.
+// Never retry solely because of a 5xx. For an unknown code or an invalid
+// reply, keep the request for reconciliation and stop automatic attempts.
 type Problem struct {
 	Code   string `json:"code"`
 	Status int32  `json:"status"`
-	Title  string `json:"title"`
+
+	// Title Display text only. Never use it to choose the next action.
+	Title string `json:"title"`
 }
 
-// IdempotencyKey defines model for IdempotencyKey.
+// IdempotencyKey Example: "30000000-0000-4000-8000-000000000001"
 type IdempotencyKey = string
+
+// MethodNotAllowed A 404 not_found response can conceal a resource. Stop on 403 forbidden.
+// On 503 unavailable or dependency_unavailable and 504 timeout, check
+// availability and the operation's recovery policy before retrying.
+// Never retry solely because of a 5xx. For an unknown code or an invalid
+// reply, keep the request for reconciliation and stop automatic attempts.
+type MethodNotAllowed = Problem
+
+// Unauthorized A 404 not_found response can conceal a resource. Stop on 403 forbidden.
+// On 503 unavailable or dependency_unavailable and 504 timeout, check
+// availability and the operation's recovery policy before retrying.
+// Never retry solely because of a 5xx. For an unknown code or an invalid
+// reply, keep the request for reconciliation and stop automatic attempts.
+type Unauthorized = Problem
 
 // CreateInvitationParams defines parameters for CreateInvitation.
 type CreateInvitationParams struct {
-	// IdempotencyKey Quoted RFC 8941 structured string containing a nonzero UUID
+	// IdempotencyKey Send one nonzero UUID in double quotes, including both quotes in the header value.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
