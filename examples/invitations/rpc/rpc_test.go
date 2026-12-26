@@ -159,12 +159,18 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		}
 	})
 
-	srv, err := invitationsrpc.MountPortal(t.Context(), invitationsrpc.PortalConfig{
+	portal := invitationsrpc.PortalConfig{
 		Server:     local.Server{ListenOn: "127.0.0.1:8443", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
 		TLS:        web.TLS{CertFile: certFile, KeyFile: keyFile},
 		Profile:    identity.Profile{ClientID: "frontend-web", Audience: "portal-api"},
 		TargetName: "invitations",
-	}, trust, ex, client)
+	}
+	tooShort := portal
+	tooShort.Server.TimeoutMillis = (svc.WriteReserve + local.CallerReserve).Milliseconds()
+	if _, err := invitationsrpc.MountPortal(t.Context(), tooShort, trust, ex, client); err == nil {
+		t.Fatal("portal accepted a timeout with no remaining write budget")
+	}
+	srv, err := invitationsrpc.MountPortal(t.Context(), portal, trust, ex, client)
 	if err != nil {
 		t.Fatal(err)
 	}

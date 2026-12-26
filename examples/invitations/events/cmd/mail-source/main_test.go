@@ -21,6 +21,7 @@ func TestFailureCauseRedactsAndMaps(t *testing.T) {
 		{errPostgres, "postgres_startup_failed"},
 		{errStartup, "rpc_startup_failed"},
 		{peer.ErrListen, peer.ErrListen.Error()},
+		{errors.Join(peer.ErrServe, peer.ErrDrainTimeout), "rpc_drain_timeout"},
 		{peer.ErrServe, peer.ErrServe.Error()},
 		{context.Canceled, "startup_canceled"},
 		{context.DeadlineExceeded, "startup_timeout"},

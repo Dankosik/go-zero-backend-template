@@ -75,6 +75,7 @@ func (h *Handler) authorize(ctx context.Context, action svc.Action) (svc.Actor, 
 	}
 	d, ok := delegation.Caller(ctx)
 	if !ok {
+		peer.MarkUncommitted(ctx)
 		return svc.Actor{}, status.Error(codes.Internal, "internal")
 	}
 	caller := svc.Caller{

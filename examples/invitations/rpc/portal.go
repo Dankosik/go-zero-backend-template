@@ -37,6 +37,9 @@ func MountPortal(ctx context.Context, cfg PortalConfig, trust *identity.Trust, e
 	if exchanger == nil || client == nil || cfg.TargetName == "" || !exchanger.HasTarget(cfg.TargetName) {
 		return nil, errors.New("invitations portal requires an exchanger with the target name and an RPC client")
 	}
+	if cfg.Server.TimeoutMillis <= (svc.WriteReserve + local.CallerReserve).Milliseconds() {
+		return nil, errors.New("invitations portal TimeoutMillis must leave time for a write")
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}

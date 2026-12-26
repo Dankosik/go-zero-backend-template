@@ -3,13 +3,10 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -29,19 +26,8 @@ var (
 )
 
 func parseConfigFlag(args []string) (string, error) {
-	flags := flag.NewFlagSet("mail-source", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := defaultConfigFile
-	var sawFile bool
-	flags.Func("f", "mail source configuration", func(value string) error {
-		if sawFile || strings.TrimSpace(value) == "" {
-			return errConfig
-		}
-		sawFile = true
-		file = value
-		return nil
-	})
-	if flags.Parse(args) != nil || flags.NArg() != 0 || strings.TrimSpace(file) == "" {
+	file, err := local.ParseConfigFlag("mail-source", defaultConfigFile, args)
+	if err != nil {
 		return "", errConfig
 	}
 	return file, nil
@@ -73,6 +59,8 @@ func failureCause(err error) string {
 		return errStartup.Error()
 	case errors.Is(err, peer.ErrListen):
 		return peer.ErrListen.Error()
+	case errors.Is(err, peer.ErrDrainTimeout):
+		return peer.ErrDrainTimeout.Error()
 	case errors.Is(err, peer.ErrServe):
 		return peer.ErrServe.Error()
 	default:
@@ -100,7 +88,11 @@ func runWithContext(ctx context.Context, file string) error {
 		}
 		return errPostgres
 	}
-	defer pool.Close()
+	defer func() {
+		if !errors.Is(err, peer.ErrDrainTimeout) {
+			pool.Close()
+		}
+	}()
 	server, err := mailserver.NewServer(startup, c.RPC, svc.Invitations{DB: pool})
 	if err != nil {
 		if ctxErr := startup.Err(); ctxErr != nil {
@@ -108,10 +100,11 @@ func runWithContext(ctx context.Context, file string) error {
 		}
 		return errStartup
 	}
+	defer server.Stop()
 	if err := startup.Err(); err != nil {
 		return errors.Join(errStartup, err)
 	}
 	cancel()
-	defer server.Stop()
-	return server.Serve(ctx)
+	err = server.Serve(ctx)
+	return err
 }
