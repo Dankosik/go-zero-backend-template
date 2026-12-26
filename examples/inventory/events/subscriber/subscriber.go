@@ -9,7 +9,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/inventory/internal/stock"
 	v1 "example.com/backend/examples/payments/events/gen/events/payments/v1"
@@ -104,7 +103,7 @@ func AuthorizePrincipal(principal uuid.UUID) stock.Authorizer {
 }
 
 func Decode(msg event.Message) (event.Identity, Outcome, error) {
-	id, err := PaymentOutcome.Parse(msg)
+	id, pb, err := PaymentOutcome.DecodeProto[v1.PaymentOutcome](msg)
 	if err != nil {
 		return event.Identity{}, Outcome{}, err
 	}
@@ -113,10 +112,6 @@ func Decode(msg event.Message) (event.Identity, Outcome, error) {
 	}
 	eventID, ok := strict.ParseUUID(id.ID)
 	if !ok {
-		return event.Identity{}, Outcome{}, inbox.ErrInvalid
-	}
-	var pb v1.PaymentOutcome
-	if proto.Unmarshal(msg.Data, &pb) != nil {
 		return event.Identity{}, Outcome{}, inbox.ErrInvalid
 	}
 	tenantID, okTenant := strict.ParseUUID(pb.GetTenantId())
@@ -137,7 +132,7 @@ func Decode(msg event.Message) (event.Identity, Outcome, error) {
 	evidence := pb.GetEvidenceSource()
 	switch pb.GetStatus() {
 	case v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_SUCCEEDED:
-		if !isProviderEvidence(evidence) || !validProviderProof(&pb) || pb.GetDeclineCode() != "" {
+		if !isProviderEvidence(evidence) || !validProviderProof(pb) || pb.GetDeclineCode() != "" {
 			return event.Identity{}, Outcome{}, inbox.ErrInvalid
 		}
 		out.Outcome = stock.OutcomeConfirmed
@@ -148,7 +143,7 @@ func Decode(msg event.Message) (event.Identity, Outcome, error) {
 		}
 		switch {
 		case isProviderEvidence(evidence):
-			if !validProviderProof(&pb) {
+			if !validProviderProof(pb) {
 				return event.Identity{}, Outcome{}, inbox.ErrInvalid
 			}
 			out.Reason = stock.ReasonPaymentDeclined

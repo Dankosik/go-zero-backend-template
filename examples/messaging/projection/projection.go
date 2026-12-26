@@ -12,7 +12,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/messaging/internal/drafted"
 	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
@@ -39,11 +38,7 @@ func Amended(id string, at time.Time, revision int64, payload *v1.OrderDrafted) 
 	if revision < 2 || drafted.Validate(payload) != nil {
 		return event.Message{}, event.ErrInvalid
 	}
-	data, err := proto.Marshal(payload)
-	if err != nil {
-		return event.Message{}, err
-	}
-	return amended.Encode(id, payload.GetDraftId(), revision, at, data)
+	return amended.EncodeProto(id, payload.GetDraftId(), revision, at, payload)
 }
 
 func decode(d inbox.Delivery) (event.Identity, *v1.OrderDrafted, error) {
@@ -53,12 +48,11 @@ func decode(d inbox.Delivery) (event.Identity, *v1.OrderDrafted, error) {
 	if d.Message.Subject == drafted.Subject {
 		return drafted.Decode(d.Message)
 	}
-	id, err := amended.Parse(d.Message)
+	id, p, err := amended.DecodeProto[v1.OrderDrafted](d.Message)
 	if err != nil {
 		return event.Identity{}, nil, err
 	}
-	p := new(v1.OrderDrafted)
-	if id.Revision < 2 || id.CausationID != "" || proto.Unmarshal(d.Message.Data, p) != nil ||
+	if id.Revision < 2 || id.CausationID != "" ||
 		id.Entity != p.GetDraftId() || drafted.Validate(p) != nil {
 		return event.Identity{}, nil, inbox.ErrInvalid
 	}
