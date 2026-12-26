@@ -215,7 +215,7 @@ func TestBookingAdoption(t *testing.T) {
 		ALTER ROLE booking_worker IN DATABASE booking SET search_path = app, pg_temp;`, workerPass))
 	check(t, err)
 
-	runAdoptedMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=1")
+	runAdoptedMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=2")
 	runAdoptedMigrate(t, jobsMigrate, serviceDir, migCfg, "applied=0")
 
 	_, err = admin.Exec(jobsCtx, `INSERT INTO app.booking_contacts (customer_id, email)
