@@ -45,6 +45,8 @@ func mapError(ctx context.Context, err error) postgres.Result {
 		return postgres.Result{Outcome: "mismatch", Cause: "mismatch", Err: idempotency.ErrMismatch}
 	case errors.Is(err, ErrReplayDenied):
 		return postgres.Result{Outcome: "denied", Cause: "replay_denied", Err: ErrReplayDenied}
+	case errors.Is(err, ErrResendLimited):
+		return postgres.Result{Outcome: "denied", Cause: "rate_limit", Err: ErrResendLimited}
 	case errors.Is(err, ErrForbidden):
 		return postgres.Result{Outcome: "denied", Cause: "denied", Err: ErrForbidden}
 	case errors.Is(err, ErrNotFound), errors.Is(err, pgx.ErrNoRows):

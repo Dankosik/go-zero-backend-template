@@ -124,6 +124,14 @@ func TestBookingAdoption(t *testing.T) {
 	apiCfgFile := filepath.Join(tlsDir, "booking.yaml")
 	writeBookingAPIConfig(t, apiCfgFile, apiAddr, filepath.Join(tlsDir, "booking_api"), issuerCAFile, provider.Issuer, appCfg)
 
+	invalidCLI, stopCLI := context.WithTimeout(baseCtx, 5*time.Second)
+	defer stopCLI()
+	cmd := exec.CommandContext(invalidCLI, baseAPI, "-f", apiCfgFile, "-f", apiCfgFile)
+	cmd.Env = cleanPGEnv(os.Environ())
+	if out, err := cmd.CombinedOutput(); err == nil || strings.TrimSpace(string(out)) != "booking phase=startup outcome=failed cause=configuration_invalid" {
+		t.Fatalf("duplicate booking configuration flags did not produce a safe startup rejection: %v", err)
+	}
+
 	token := provider.SignAccess(t, map[string]any{"sub": "employee", "scope": "booking.read booking.write"})
 	baseForbidden := []string{probe.Marker, token}
 	baseProc := startHostProc(t, hostProcConfig{
@@ -381,7 +389,7 @@ func copyBookingBase(t *testing.T, root, dir string) {
 	for _, file := range []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql"} {
 		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
 	}
-	for _, pkg := range []string{"endpoint", "idempotency", "regfile", "runtime", "secretfile", "tlsroots", "pgapi", "postgres", "telemetry", "web", "identity/bearer"} {
+	for _, pkg := range []string{"bearerapi", "endpoint", "idempotency", "regfile", "runtime", "secretfile", "tlsroots", "pgapi", "postgres", "proc", "telemetry", "web", "identity/bearer"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	dst := filepath.Join(dir, bookingProductApp)
@@ -396,7 +404,7 @@ func copyBookingBase(t *testing.T, root, dir string) {
 
 func copyBookingJobs(t *testing.T, root, dir string) {
 	t.Helper()
-	for _, pkg := range []string{"jobs", "mail", "worker"} {
+	for _, pkg := range []string{"jobs", "mail", "mailjob", "worker"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, "jobs"), os.DirFS(filepath.Join(root, "examples", "booking", "jobs"))))

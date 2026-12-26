@@ -171,7 +171,6 @@ type bookingMailEnv struct {
 	workerPool *pgxpool.Pool
 	provider   *identitytest.Provider
 	trust      *identity.Trust
-	delivery   *booking.Delivery
 	httpServe  http.HandlerFunc
 	mailSrv    *resendStub
 	client     *resend.Client
@@ -216,20 +215,7 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 		SELECT customer_id, 'employee@example.test' FROM staff`, p.Issuer, rooms)
 	check(t, err)
 
-	enqueue, err := producer.New()
-	check(t, err)
-	delivery := &booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue}
-	api, err := booking.NewAPI(booking.APIConfig{
-		Config: local.Config{
-			Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8,
-			TimeoutMillis: 2000, MaxBytes: 4096,
-		},
-		Profile:  identity.Profile{ClientID: "booking-web", Audience: "booking-api"},
-		Scope:    "booking.read",
-		Trust:    trust,
-		Pool:     appPool,
-		Delivery: delivery,
-	})
+	api, err := newProtectedAPI(t, appPool, trust, &booking.Delivery{Attach: producer.Attach})
 	check(t, err)
 
 	mailSrv := startResendStub(t)
@@ -243,7 +229,6 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 		workerPool: workerPool,
 		provider:   p,
 		trust:      trust,
-		delivery:   delivery,
 		httpServe:  api.ServeHTTP,
 		mailSrv:    mailSrv,
 		client:     client,
@@ -506,6 +491,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	check(t, mtls.Write(dir, "portal.test"))
 	rpcAddr := bookingFreeAddr(t)
 	rpcCfg := bookingrpc.ServerConfig{
+		Delivery: &bookingrpc.Delivery{Attach: producer.Attach},
 		Server: local.Server{
 			ListenOn: rpcAddr, TimeoutMillis: 2000,
 			MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
@@ -531,14 +517,14 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	for _, timeout := range []int64{500, 600} {
 		short := rpcCfg
 		short.Server.TimeoutMillis = timeout
-		if _, err := bookingrpc.NewServer(t.Context(), short, env.trust, env.appPool); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
+		if _, _, err := bookingrpc.NewServer(t.Context(), short, env.trust, env.appPool); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
 			t.Errorf("RPC with TimeoutMillis=%d returned %v, want timeout configuration error", timeout, err)
 		}
 	}
 
-	rpcCfg.Delivery = env.delivery
-	rpcServer, err := bookingrpc.NewServer(t.Context(), rpcCfg, env.trust, env.appPool)
+	rpcServer, closeResources, err := bookingrpc.NewServer(t.Context(), rpcCfg, env.trust, env.appPool)
 	check(t, err)
+	t.Cleanup(closeResources)
 	serveCtx, stopServe := context.WithCancel(context.WithoutCancel(t.Context()))
 	rpcDone := make(chan error, 1)
 	go func() { rpcDone <- rpcServer.Serve(serveCtx) }()
@@ -594,6 +580,23 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		}
 	})
 
+	t.Run("ReservationGrant", func(t *testing.T) {
+		ctx := t.Context()
+		_, err := env.admin.Exec(ctx, "REVOKE INSERT ON app.reservations FROM booking_app")
+		check(t, err)
+		expect(t, env.httpServe, get(t, "/readyz", nil), http.StatusServiceUnavailable)
+		if rpcclient.Ready(ctx, conn) {
+			t.Fatal("RPC reported ready without reservation INSERT")
+		}
+		_, err = env.admin.Exec(ctx, "GRANT INSERT ON app.reservations TO booking_app")
+		check(t, err)
+		expect(t, env.httpServe, get(t, "/readyz", nil), http.StatusOK)
+		if !rpcclient.Ready(ctx, conn) {
+			t.Fatal("RPC did not recover after restoring reservation INSERT")
+		}
+	})
+
+	keyRPCFirst := uuid.New().String()
 	t.Run("MissingMailGrantRollsBackRPC", func(t *testing.T) {
 		ctx := t.Context()
 		_, err := env.admin.Exec(ctx, "REVOKE INSERT (send_by) ON app.mail_deliveries FROM booking_app")
@@ -603,14 +606,18 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 			defer cancel()
 			_, _ = env.admin.Exec(cleanCtx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
 		})
+		expect(t, env.httpServe, get(t, "/readyz", nil), http.StatusServiceUnavailable)
+		if _, _, err := bookingrpc.NewServer(ctx, rpcCfg, env.trust, env.appPool); !errors.Is(err, postgres.ErrTarget) {
+			t.Fatalf("RPC startup without mail grant = %v, want postgres.ErrTarget", err)
+		}
 		hc, err := healthClient.Check(ctx, &health.HealthCheckRequest{})
 		check(t, err)
 		if hc.GetStatus() != health.HealthCheckResponse_NOT_SERVING {
 			t.Fatalf("RPC health without mail grant = %v, want NOT_SERVING", hc.GetStatus())
 		}
 		_, rpcErr := rpcClient.CreateReservation(rpcCtx(t), &bookingv1.CreateReservationRequest{
-			RequestKey: new(uuid.New().String()),
-			Room:       new("R3"),
+			RequestKey: new(keyRPCFirst),
+			Room:       new("R1"),
 		})
 		if status.Code(rpcErr) != codes.Unavailable {
 			t.Fatalf("RPC CreateReservation without mail grant = %v, want Unavailable", rpcErr)
@@ -623,6 +630,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		}
 		_, err = env.admin.Exec(ctx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
 		check(t, err)
+		expect(t, env.httpServe, get(t, "/readyz", nil), http.StatusOK)
 		if !rpcclient.Ready(ctx, conn) {
 			t.Fatal("booking RPC did not recover after the mail grant was restored")
 		}
@@ -630,7 +638,6 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 
 	t.Run("CrossTransportReplayAndDelivery", func(t *testing.T) {
 		ctx := t.Context()
-		keyRPCFirst := uuid.New().String()
 		rpcCreated, err := rpcClient.CreateReservation(rpcCtx(t), &bookingv1.CreateReservationRequest{
 			RequestKey: new(keyRPCFirst),
 			Room:       new("R1"),

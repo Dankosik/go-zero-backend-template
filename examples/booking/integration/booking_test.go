@@ -19,7 +19,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/backend/examples/booking"
 	bookingsite "example.com/backend/examples/booking/site"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
@@ -72,15 +71,7 @@ func newBookingSiteEnv(t *testing.T, dsn string) *bookingSiteEnv {
 	}
 	site, err := bookingsite.New(c, cfg, trust, pool)
 	check(t, err)
-	apiCfg := c
-	apiCfg.ListenOn = "127.0.0.1:8081"
-	api, err := booking.NewAPI(booking.APIConfig{
-		Config:  apiCfg,
-		Profile: identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience},
-		Scope:   cfg.Scope,
-		Trust:   trust,
-		Pool:    pool,
-	})
+	api, err := newProtectedAPI(t, pool, trust, nil)
 	check(t, err)
 	return &bookingSiteEnv{
 		pool:      pool,
@@ -170,7 +161,8 @@ func TestBooking(t *testing.T) {
 		e := newBookingSiteEnv(t, dsn)
 		a := callback(t, e.site, e.provider, "device-a")
 		b := callback(t, e.site, e.provider, "device-b")
-		first, second := concurrentLogin(t, e.site, e.pool, a, b)
+		loginA, loginB := concurrentInserts(t, e.site, e.pool, "customers", a, b)
+		first, second := sessionCookie(t, loginA), sessionCookie(t, loginB)
 		id := account(t, e.site, first)
 		if account(t, e.site, second) != id || first.Value == second.Value {
 			t.Fatal("concurrent first logins must create separate sessions for one customer")
@@ -361,10 +353,14 @@ func TestBookingReadiness(t *testing.T) {
 	location := o.reserve(t)
 	_, err := o.owner.Exec(t.Context(), "REVOKE INSERT ON reservations FROM "+o.role)
 	check(t, err)
-	probe(http.StatusOK)
+	probe(http.StatusServiceUnavailable)
 	if o.reserve(t) != location {
 		t.Fatal("failed to replay with INSERT unavailable")
 	}
+	_, err = o.owner.Exec(t.Context(), "GRANT INSERT ON reservations TO "+o.role)
+	check(t, err)
+	probe(http.StatusOK)
+	o.book(t, "employee", "R2", uuid.New().String(), http.StatusCreated)
 }
 
 func issuer(t *testing.T) (*identitytest.Provider, *identity.Trust) {
@@ -379,7 +375,7 @@ func issuer(t *testing.T) (*identitytest.Provider, *identity.Trust) {
 	return p, trust
 }
 
-func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a, b *http.Request) (*http.Cookie, *http.Cookie) {
+func concurrentInserts(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, table string, a, b *http.Request) (*httptest.ResponseRecorder, *httptest.ResponseRecorder) {
 	t.Helper()
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -388,7 +384,7 @@ func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a
 	tx, err := pool.Begin(ctx)
 	check(t, err)
 	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	_, err = tx.Exec(ctx, "LOCK TABLE customers IN SHARE MODE")
+	_, err = tx.Exec(ctx, "LOCK TABLE "+pgx.Identifier{table}.Sanitize()+" IN SHARE MODE")
 	check(t, err)
 	first, second := httptest.NewRecorder(), httptest.NewRecorder()
 	wg.Go(func() { serve(first, a) })
@@ -398,8 +394,8 @@ func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a
 	pending := errors.New("waiting for concurrent inserts")
 	if waiting, err := backoff.Retry(waitCtx, func() (int, error) {
 		var waiting int
-		if err := tx.QueryRow(waitCtx, `SELECT count(*) FROM pg_locks WHERE relation = 'customers'::regclass
-			AND mode = 'RowExclusiveLock' AND NOT granted`).Scan(&waiting); err != nil {
+		if err := tx.QueryRow(waitCtx, `SELECT count(*) FROM pg_locks WHERE relation = $1::text::regclass
+			AND mode = 'RowExclusiveLock' AND NOT granted`, table).Scan(&waiting); err != nil {
 			return waiting, backoff.Permanent(err)
 		}
 		if waiting == 2 {
@@ -410,11 +406,11 @@ func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a
 		if errors.Is(err, backoff.ErrPermanent) {
 			t.Fatal(err)
 		}
-		t.Fatalf("expected two concurrent customer inserts, saw %d", waiting)
+		t.Fatalf("expected two concurrent inserts into %s, saw %d", table, waiting)
 	}
 	check(t, tx.Commit(ctx))
 	wg.Wait()
-	return sessionCookie(t, first), sessionCookie(t, second)
+	return first, second
 }
 
 func callback(t *testing.T, serve http.HandlerFunc, p *identitytest.Provider, sid string) *http.Request {

@@ -21,6 +21,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"go.opentelemetry.io/otel/trace"
 
+	"example.com/backend/examples/invitations/internal/notice"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/jobs/intent"
 	"example.com/backend/examples/invitations/jobs/prepare"
@@ -54,7 +55,7 @@ func TestInvitationRequiresNewMail(t *testing.T) {
 	_, err = admin.Exec(ctx, `INSERT INTO app.team_members (team_id,account_id,active,can_invite,can_read_invitations)
 		VALUES ($1,$2,true,true,true)`, team, account)
 	check(t, err)
-	opened, err := svc.WithDelivery(producer.Attach).Open(s.app)
+	opened, err := svc.WithMail(producer.Attach).Open(s.app)
 	check(t, err)
 	t.Cleanup(opened.Close)
 	check(t, opened.CheckStartup(ctx))
@@ -128,7 +129,7 @@ type dispatchSuite struct {
 	admin      *pgx.Conn
 	app        *pgxpool.Pool
 	pool       *pgxpool.Pool
-	enqueue    func(context.Context, pgx.Tx, string) error
+	enqueue    svc.EnqueueMailTx
 	mailSrv    *resendStub
 	client     *resend.Client
 	mailWorker resendworker.Local
@@ -492,7 +493,7 @@ func (s *dispatchSuite) testSchemaAndAccessGuards(t *testing.T) {
 	_, err = tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
 		VALUES ($1, gen_random_uuid(), gen_random_uuid(), 'rollback@example.test')`, rollbackID)
 	check(t, err)
-	if err := s.enqueue(ctx, tx, rollbackID); err == nil {
+	if err := s.enqueue(ctx, tx, notice.Initial(rollbackID)); err == nil {
 		t.Fatal("expected enqueue failure without send_by INSERT privilege")
 	}
 	check(t, tx.Rollback(ctx))
@@ -541,7 +542,7 @@ func (s *dispatchSuite) testCoreDispatchOutcomesAndRetries(t *testing.T) {
 		defer cancel()
 		_ = postgres.Rollback(cleanCtx, txDup)
 	}()
-	created, err := mailenqueue.RecordTx(ctx, txDup, inserter, intent.DeliverySpec(active, time.Now().UTC()))
+	created, err := mailenqueue.RecordTx(ctx, txDup, inserter, intent.DeliverySpec(notice.Initial(active), time.Now().UTC()))
 	check(t, err)
 	if created {
 		t.Fatal("duplicate delivery key created another invitation email")

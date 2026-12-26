@@ -139,11 +139,12 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 	}
 
 	if row.status == paymentstate.StatusUncertain || row.status == paymentstate.StatusProcessing {
-		res, exists, inqErr := w.inquire(ctx, row.id)
-		if inqErr != nil || (!exists && row.status == paymentstate.StatusProcessing) {
+		res, exists, inqErr := w.settlement().inquire(ctx, row.id)
+		if inqErr != nil || !exists {
 			return w.recordUnconfirmed(ctx, row.id, job.ID, inquiryAttempt)
 		}
-		if exists {
+		canRedispatch := row.status == paymentstate.StatusUncertain && confirmsNotAccepted(res)
+		if !canRedispatch {
 			return w.applyResult(ctx, job, row.paymentIdentity, res, inquiryAttempt)
 		}
 		if err := w.recordAttempt(ctx, row.id, job.ID, inquiryAttempt, ""); err != nil {
@@ -179,15 +180,9 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[payenqueue.Args]) erro
 	return w.applyResult(ctx, job, row.paymentIdentity, res, dispatchAttempt)
 }
 
-func (w *Worker) inquire(ctx context.Context, paymentID string) (ChargeResult, bool, error) {
-	callCtx, cancel := context.WithTimeout(ctx, cmp.Or(w.CallTimeout, defaultCallTimeout))
-	defer cancel()
-	return w.Gateway.Status(callCtx, paymentID)
-}
-
 func (w *Worker) settlePreSendDecline(ctx context.Context, job *river.Job[payenqueue.Args], row paymentRow, code string) error {
-	return w.settleTx(ctx, row.paymentIdentity, ChargeResult{Status: StatusDeclined, DeclineCode: code},
-		EvidencePreSendRejected, settlementWrite{jobToComplete: job, preSendSnapshot: &row.dispatchSnapshot})
+	return w.settlement().settleTx(ctx, row.paymentIdentity, ChargeResult{Status: StatusDeclined, DeclineCode: code},
+		preSendWrite(job, row.dispatchSnapshot))
 }
 
 func (w *Worker) applyResult(ctx context.Context, job *river.Job[payenqueue.Args], payment paymentIdentity, res ChargeResult, kind attemptKind) error {
@@ -203,11 +198,7 @@ func (w *Worker) applyResult(ctx context.Context, job *river.Job[payenqueue.Args
 		}
 		return ErrProcessing
 	}
-	evidence := EvidenceProviderDirect
-	if kind == inquiryAttempt {
-		evidence = EvidenceProviderInquiry
-	}
-	return w.settleTx(ctx, payment, res, evidence, settlementWrite{jobToComplete: job, inquiryIncrement: kind.inquiryIncrement()})
+	return w.settlement().settleTx(ctx, payment, res, providerWrite(job, kind))
 }
 
 func (w *Worker) loadRow(ctx context.Context, id string) (paymentRow, error) {
@@ -278,15 +269,30 @@ func claimDispatchTx(ctx context.Context, tx pgx.Tx, row paymentRow, jobID int64
 }
 
 func (w *Worker) markProcessing(ctx context.Context, id string, jobID int64, res ChargeResult, kind attemptKind) error {
-	return postgres.Transact(ctx, w.Pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE app.payments
-			SET status = '`+string(paymentstate.StatusProcessing)+`', inquiry_count = inquiry_count + $5,
-				provider_name = $2, provider_charge_id = $3,
-				last_error_code = $6, river_job_id = $4
-			WHERE payment_id = $1 AND `+automaticPaymentSQL,
-			id, res.ProviderName, res.ProviderChargeID, jobID, kind.inquiryIncrement(), string(ErrProcessing))
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+	defer cancel()
+	var markedForReview bool
+	err := postgres.Transact(persistCtx, w.Pool, func(tx pgx.Tx) error {
+		inquiryIncrement := kind.inquiryIncrement()
+		tag, err := tx.Exec(persistCtx, `UPDATE app.payments
+			SET status = '`+string(paymentstate.StatusProcessing)+`', inquiry_count = inquiry_count + @inquiry_increment,
+				provider_name = @provider_name, provider_charge_id = @provider_charge_id,
+				last_error_code = @last_error_code, river_job_id = @river_job_id
+			WHERE payment_id = @payment_id AND `+automaticPaymentSQL+`
+				AND `+processingProviderMatchSQL, pgx.StrictNamedArgs{
+			"payment_id":         id,
+			"provider_name":      res.ProviderName,
+			"provider_charge_id": res.ProviderChargeID,
+			"river_job_id":       jobID,
+			"inquiry_increment":  inquiryIncrement,
+			"last_error_code":    string(ErrProcessing),
+		})
+		if err == nil && tag.RowsAffected() == 0 {
+			markedForReview, err = markReviewOnProviderConflict(persistCtx, tx, id, res, inquiryIncrement)
+		}
 		return err
 	})
+	return settlementResult(markedForReview, err)
 }
 
 type attemptKind uint8

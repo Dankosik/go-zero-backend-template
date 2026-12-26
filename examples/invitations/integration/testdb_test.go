@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations"
+	"example.com/backend/examples/invitations/internal/notice"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/mail/resend"
@@ -256,9 +257,9 @@ func provisionMailDB(t *testing.T, cluster *pgtest.Cluster) {
 	cluster.Provision(t, "../events/mail", "mail", "worker")
 }
 
-func openProducer(t *testing.T, pool *pgxpool.Pool, attach func(*proc.Scope, *pgxpool.Pool) (svc.EnqueueTx, error)) svc.EnqueueTx {
+func openProducer[T any](t *testing.T, pool *pgxpool.Pool, attach func(*proc.Scope, *pgxpool.Pool) (func(context.Context, pgx.Tx, T) error, error)) func(context.Context, pgx.Tx, T) error {
 	t.Helper()
-	var enqueue svc.EnqueueTx
+	var enqueue func(context.Context, pgx.Tx, T) error
 	resources, err := proc.Assemble(func(extra *proc.Scope) error {
 		var err error
 		enqueue, err = attach(extra, pool)
@@ -270,7 +271,7 @@ func openProducer(t *testing.T, pool *pgxpool.Pool, attach func(*proc.Scope, *pg
 	return enqueue
 }
 
-func createInvitationWithMail(t *testing.T, enqueueCtx context.Context, appPool *pgxpool.Pool, admin *pgx.Conn, enqueue func(context.Context, pgx.Tx, string) error, invID, recipient string) string {
+func createInvitationWithMail(t *testing.T, enqueueCtx context.Context, appPool *pgxpool.Pool, admin *pgx.Conn, enqueue svc.EnqueueMailTx, invID, recipient string) string {
 	t.Helper()
 	ctx := t.Context()
 	check(t, pgx.BeginFunc(ctx, appPool, func(tx pgx.Tx) error {
@@ -278,7 +279,7 @@ func createInvitationWithMail(t *testing.T, enqueueCtx context.Context, appPool 
 			VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, recipient); err != nil {
 			return err
 		}
-		return enqueue(enqueueCtx, tx, invID)
+		return enqueue(enqueueCtx, tx, notice.Initial(invID))
 	}))
 	var deliveryID string
 	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&deliveryID))

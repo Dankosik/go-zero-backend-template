@@ -25,6 +25,7 @@ func TestDelegationAdoption(t *testing.T) {
 	}
 	for _, tree := range []string{
 		"examples/invitations/internal/api",
+		"examples/invitations/internal/notice",
 		"examples/invitations/internal/svc",
 		"examples/invitations/migrations",
 		"examples/invitations/rpc",

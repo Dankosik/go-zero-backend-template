@@ -9,12 +9,11 @@ import (
 )
 
 func CountHandler(s *svc.ServiceContext) http.HandlerFunc {
-	srv := &server{svc: s}
-	return srv.CountReservations
+	return newBrowserReadServer(s).CountReservations
 }
 
 func (s *server) CountReservations(w http.ResponseWriter, r *http.Request) {
-	member, ok := requireStaff(w, r, s.svc)
+	member, ok := s.requireReadStaff(w, r)
 	if !ok || !web.NoBody(w, r) {
 		return
 	}
@@ -22,9 +21,9 @@ func (s *server) CountReservations(w http.ResponseWriter, r *http.Request) {
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
-	count, err := svc.CountReservations(r.Context(), s.svc.Pool, member)
+	count, err := s.svc.CountReservations(r.Context(), member)
 	if err != nil {
-		problem(w, r, err)
+		problem(r.Context(), w, err)
 		return
 	}
 	web.JSON(w, http.StatusOK, api.ReservationCount{Count: count}, "")

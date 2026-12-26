@@ -1,6 +1,7 @@
 package svc
 
 import (
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime/strict"
 )
@@ -9,6 +10,7 @@ type Action string
 
 const (
 	CreateInvitation Action = "invitations.create"
+	ResendInvitation Action = "invitations.resend"
 	GetInvitation    Action = "invitations.get"
 )
 
@@ -59,6 +61,15 @@ func (a Actor) valid() bool {
 	return strict.ValidUUID(a.TenantID) && strict.ValidUUID(a.PrincipalID)
 }
 
+func (a Actor) InvitationScope(action Action, key string) idempotency.Scope {
+	return idempotency.Scope{
+		TenantID:    a.TenantID,
+		PrincipalID: a.PrincipalID,
+		Operation:   string(action),
+		Key:         key,
+	}
+}
+
 type Membership struct {
 	Active, CanInvite, CanRead bool
 }
@@ -75,7 +86,7 @@ func (a Action) requirements() permissions {
 	switch a {
 	case GetInvitation:
 		return permissions{read: true}
-	case CreateInvitation:
+	case CreateInvitation, ResendInvitation:
 		return permissions{read: true, create: true}
 	default:
 		return permissions{}
@@ -109,4 +120,8 @@ func (m Membership) CanReadInvitation(actor Actor, target InvitationAccess) bool
 	return m.Allows(GetInvitation) && actor.valid() &&
 		actor.TenantID == target.TeamID && actor.PrincipalID == target.CreatedBy &&
 		!target.AccessRevoked
+}
+
+func (m Membership) allowsInvitationAction(action Action, actor Actor, target InvitationAccess) bool {
+	return m.Allows(action) && m.CanReadInvitation(actor, target)
 }

@@ -34,6 +34,7 @@ func TestInvitationCaller(t *testing.T) {
 		action svc.Action
 	}{
 		{"direct", user, svc.CreateInvitation},
+		{"resend", user, svc.ResendInvitation},
 		{"read scope only", reader, svc.GetInvitation},
 		{"delegated", delegated, svc.CreateInvitation},
 	} {
@@ -57,6 +58,8 @@ func TestInvitationCaller(t *testing.T) {
 		{"zero team", user, svc.CreateInvitation, func(c *svc.Caller) { c.TeamID = "00000000-0000-0000-0000-000000000000" }},
 		{"team alias", user, svc.CreateInvitation, func(c *svc.Caller) { c.TeamID = "B2000000-0000-4000-8000-000000000001" }},
 		{"missing create scope", reader, svc.CreateInvitation, nil},
+		{"resend without create scope", reader, svc.ResendInvitation, nil},
+		{"resend without read scope", user, svc.ResendInvitation, func(c *svc.Caller) { c.Access.Scope = "invitations.create" }},
 		{"cannot read result", user, svc.CreateInvitation, func(c *svc.Caller) { c.Access.Scope = "invitations.create" }},
 		{"missing get scope", user, svc.GetInvitation, func(c *svc.Caller) { c.Access.Scope = "invitations.create" }},
 		{"scope prefix", user, svc.GetInvitation, func(c *svc.Caller) { c.Access.Scope = "invitations.get_all" }},
@@ -105,6 +108,7 @@ func TestInvitationRequiredScopes(t *testing.T) {
 	}{
 		{"read", svc.GetInvitation, []string{"invitations.get"}},
 		{"create", svc.CreateInvitation, []string{"invitations.get", "invitations.create"}},
+		{"resend", svc.ResendInvitation, []string{"invitations.get", "invitations.create"}},
 		{"unknown", "invitations.delete", nil},
 		{"zero", "", nil},
 	} {

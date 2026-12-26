@@ -176,7 +176,7 @@ func newInvitationsDBSuite(t *testing.T) *invitationsDBSuite {
 	}
 }
 
-func (*invitationsDBSuite) newSingleSlot(t *testing.T, cfg postgres.Config, tr pgx.QueryTracer) *pgxpool.Pool {
+func newSingleSlot(t *testing.T, cfg postgres.Config, tr pgx.QueryTracer) *pgxpool.Pool {
 	t.Helper()
 	cfg.MaxConns = 1
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -732,7 +732,7 @@ func (s *invitationsDBSuite) testLookupPanicReleasesSlot(t *testing.T) {
 func (s *invitationsDBSuite) testSingleAcquireHandoffAndContention(t *testing.T) {
 	ctx := t.Context()
 	member := s.seedMember(t)
-	pool := s.newSingleSlot(t, s.site.Cluster.Config("invitations_app"), nil)
+	pool := newSingleSlot(t, s.site.Cluster.Config("invitations_app"), nil)
 	invOwn := svc.Invitations{DB: pool}
 	before := pool.Stat().AcquireCount()
 	got, out, err := invOwn.Create(ctx, member, uuid.New().String(), "single-acq@example.test")
@@ -762,7 +762,7 @@ func (s *invitationsDBSuite) testSingleAcquireHandoffAndContention(t *testing.T)
 			})
 		},
 	}
-	contended = s.newSingleSlot(t, s.site.Cluster.Config("invitations_app"), tr)
+	contended = newSingleSlot(t, s.site.Cluster.Config("invitations_app"), tr)
 	defer func() {
 		release()
 		stealWG.Wait()
@@ -782,7 +782,7 @@ func (s *invitationsDBSuite) testSingleAcquireHandoffAndContention(t *testing.T)
 func (s *invitationsDBSuite) testBusyCancelAbortAndLostCommit(t *testing.T) {
 	ctx := t.Context()
 	member := s.seedMember(t)
-	pool := s.newSingleSlot(t, s.site.Cluster.Config("invitations_app"), nil)
+	pool := newSingleSlot(t, s.site.Cluster.Config("invitations_app"), nil)
 	invOwn := svc.Invitations{DB: pool}
 
 	held, err := pool.Acquire(ctx)
@@ -877,7 +877,7 @@ func (s *invitationsDBSuite) testBusyCancelAbortAndLostCommit(t *testing.T) {
 	}
 
 	gate := s.site.Cluster.Gate(t, "invitations_app")
-	gatedPool := s.newSingleSlot(t, gate.Config, &ownershipTracer{commitHook: gate.Hold})
+	gatedPool := newSingleSlot(t, gate.Config, &ownershipTracer{commitHook: gate.Hold})
 	lostKey := uuid.New().String()
 	done := make(chan error, 1)
 	var lostWG sync.WaitGroup
@@ -917,7 +917,7 @@ func (s *invitationsDBSuite) testRevocationBetweenLookupAndWrite(t *testing.T) {
 			}
 		},
 	}
-	pool := s.newSingleSlot(t, s.site.Cluster.Config("invitations_app"), tr)
+	pool := newSingleSlot(t, s.site.Cluster.Config("invitations_app"), tr)
 	got, _, err := (svc.Invitations{DB: pool}).Create(ctx, member, uuid.New().String(), "revoked-between@example.test")
 	select {
 	case <-revoked:
@@ -955,15 +955,15 @@ func (s *invitationsDBSuite) testAfterConnectTargetAndClosedPool(t *testing.T) {
 	if !errors.Is(targetErr, svc.ErrDependencyUnavailable) {
 		t.Fatalf("AfterConnect ErrTarget returned %v, want ErrDependencyUnavailable", targetErr)
 	}
-	requireInvitationOutcomes(t, s.logs.String(), member.CreateInvitationScope(key).Ref(), "unavailable")
+	requireInvitationOutcomes(t, s.logs.String(), member.InvitationScope(svc.CreateInvitation, key).Ref(), "unavailable")
 
-	closedPool := s.newSingleSlot(t, s.site.Cluster.Config("invitations_app"), nil)
+	closedPool := newSingleSlot(t, s.site.Cluster.Config("invitations_app"), nil)
 	closedPool.Close()
 	_, _, closedErr := (svc.Invitations{DB: closedPool}).Create(ctx, member, key, "closed-pool@example.test")
 	if !errors.Is(closedErr, svc.ErrDependencyUnavailable) {
 		t.Fatalf("closed pool Create returned %v, want ErrDependencyUnavailable", closedErr)
 	}
-	requireInvitationOutcomes(t, s.logs.String(), member.CreateInvitationScope(key).Ref(), "unavailable", "unavailable")
+	requireInvitationOutcomes(t, s.logs.String(), member.InvitationScope(svc.CreateInvitation, key).Ref(), "unavailable", "unavailable")
 }
 
 func (s *invitationsDBSuite) testAcquireDiagnosticPanicReleasesSlot(t *testing.T) {

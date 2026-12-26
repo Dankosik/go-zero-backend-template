@@ -52,7 +52,9 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 		VALUES ($1,$2,$3,$4)`, actor.TenantID, id, actor.PrincipalID, email)
 	exec(`INSERT INTO app.invitation_accounts (issuer,subject,account_id)
 		VALUES ($1,'author',$2)`, provider.Issuer, actor.PrincipalID)
-	service, err := newServiceContext(4096, trust, profile, actor.TenantID, svc.Invitations{DB: db.App})
+	inv := svc.Invitations{DB: db.App}
+	check(t, inv.CheckStoreAccess(ctx))
+	service, err := newServiceContext(4096, trust, profile, actor.TenantID, inv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +144,7 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 	read(id, 200, "")
 
 	t.Run("missingCallerFailsClosed", func(t *testing.T) {
-		unwrapped, err := svc.NewServiceContext(4096, actor.TenantID, svc.Invitations{DB: db.App})
+		unwrapped, err := svc.NewServiceContext(4096, actor.TenantID, inv)
 		if err != nil {
 			t.Fatal(err)
 		}

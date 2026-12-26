@@ -12,18 +12,9 @@ import (
 	"example.com/backend/internal/platform/postgres"
 )
 
-func (a Actor) CreateInvitationScope(key string) idempotency.Scope {
-	return idempotency.Scope{
-		TenantID:    a.TenantID,
-		PrincipalID: a.PrincipalID,
-		Operation:   string(CreateInvitation),
-		Key:         key,
-	}
-}
-
 func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (api.Created, idempotency.Outcome, error) {
 	return command.Run(parent, inv.db(), command.Op[api.Created]{
-		Scope:       actor.CreateInvitationScope(key),
+		Scope:       actor.InvitationScope(CreateInvitation, key),
 		Timeout:     writeTimeout,
 		Message:     "create invitation",
 		Denied:      ErrForbidden,
@@ -40,7 +31,7 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 				return api.Created{}, idempotency.Receipt{}, err
 			}
 			created := api.Created{ID: uuid.New().String()}
-			candidateReceipt, err := receipt(created, email)
+			candidateReceipt, err := createReceipt.encode(email, created)
 			return created, candidateReceipt, err
 		},
 		ApplyWinnerTx: func(ctx context.Context, tx pgx.Tx, created api.Created) error {

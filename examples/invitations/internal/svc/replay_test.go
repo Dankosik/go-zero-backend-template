@@ -65,7 +65,7 @@ func TestReplayRejectsCorruptReceipts(t *testing.T) {
 	authorizedRow := scanInvitationRow(invID, email, teamID, actorID, false)
 	revokedRow := scanInvitationRow(invID, email, teamID, actorID, true)
 
-	valid, err := receipt(api.Created{ID: invID}, email)
+	valid, err := createReceipt.encode(email, api.Created{ID: invID})
 	if err != nil {
 		t.Fatal(err)
 	}

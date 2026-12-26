@@ -26,6 +26,9 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	dir := l.checkout
 	service := filepath.Join(dir, productService)
 	invitationBindings(t, l.root, dir, productService)
+	if profile == "jobs" {
+		run(t, filepath.Join(service, "jobs", "api"), oapiCodegenBin(l.root), "-config", "oapi-codegen.yaml", "openapi.yaml")
+	}
 	if profile == "events" {
 		run(t, filepath.Join(service, "events"), "buf", "generate", "api/events")
 	}

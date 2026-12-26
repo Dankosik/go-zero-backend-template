@@ -22,19 +22,19 @@ func (ReconcileArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: payenqueue.Queue}
 }
 
-func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) error {
+func (s settlement) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) error {
 	id := job.Args.PaymentID
 	if id != "" && !strict.ValidUUID(id) {
 		return river.JobCancel(ErrRejected)
 	}
-	payment, err := w.beginReviewInquiry(ctx, id)
+	payment, err := s.beginReviewInquiry(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	res, found, err := w.inquire(ctx, payment.id)
+	res, found, err := s.inquire(ctx, payment.id)
 	if err != nil || !found {
 		return river.JobCancel(ErrUnconfirmed)
 	}
@@ -44,13 +44,13 @@ func (w *Worker) reconcile(ctx context.Context, job *river.Job[ReconcileArgs]) e
 	if !validTerminal(res) {
 		return river.JobCancel(ErrInvalidReply)
 	}
-	return w.settleTx(ctx, payment, res, EvidenceProviderInquiry, settlementWrite{})
+	return s.settleTx(ctx, payment, res, reviewInquiryWrite())
 }
 
-func (w *Worker) beginReviewInquiry(ctx context.Context, id string) (paymentIdentity, error) {
+func (s settlement) beginReviewInquiry(ctx context.Context, id string) (paymentIdentity, error) {
 	const reconcilableStatusesSQL = "('" + string(paymentstate.StatusUncertain) + "', '" + string(paymentstate.StatusProcessing) + "')"
 	var payment paymentIdentity
-	err := w.Pool.QueryRow(ctx, `UPDATE app.payments
+	err := s.pool.QueryRow(ctx, `UPDATE app.payments
 		SET last_error_code = '`+paymentstate.ReviewCode+`', inquiry_count = inquiry_count + 1
 		WHERE status IN `+reconcilableStatusesSQL+` AND payment_id = COALESCE($1::uuid, (
 			SELECT p.payment_id FROM app.payments p

@@ -26,10 +26,11 @@ import (
 	"example.com/backend/examples/booking/internal/api"
 	bookingsvc "example.com/backend/examples/booking/internal/svc"
 	bookingschema "example.com/backend/examples/booking/schema"
+	"example.com/backend/internal/platform/bearerapi"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/proc"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
@@ -46,6 +47,40 @@ type office struct {
 	provider *identitytest.Provider
 	serve    http.HandlerFunc
 	role     string
+}
+
+func newProtectedAPI(t *testing.T, pool *pgxpool.Pool, trust *identity.Trust, delivery *booking.Delivery) (*web.Server, error) {
+	t.Helper()
+	ctx := t.Context()
+	dir := t.TempDir()
+	check(t, mtls.Write(dir))
+	config := bearerapi.Config{
+		ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: 4096, MaxConcurrent: 8,
+		TLS: web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")},
+	}
+	auth, err := identity.Bearer(trust, identity.Profile{ClientID: "booking-web", Audience: "booking-api"}, bookingsvc.ScopeRead)
+	check(t, err)
+	mux := http.NewServeMux()
+	resources, err := proc.Assemble(func(extra *proc.Scope) error {
+		checks, err := booking.Mount(delivery)(mux, pool, config, extra)
+		if err != nil {
+			return err
+		}
+		if err := checks.Schema(ctx); err != nil {
+			return err
+		}
+		return extra.Require(checks.Access)
+	})
+	t.Cleanup(resources.Close)
+	if err != nil {
+		return nil, err
+	}
+	if err := resources.CheckAccess(ctx); err != nil {
+		return nil, err
+	}
+	return web.NewWithAuth(ctx, config.Server, mux, auth,
+		func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
+		web.WithTLS(config.TLS), web.WithReady(func(ctx context.Context) bool { return resources.CheckAccess(ctx) == nil }))
 }
 
 func newOffice(t *testing.T, dsn string) office {
@@ -88,16 +123,7 @@ func newOffice(t *testing.T, dsn string) office {
 	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
 		t.Fatal("expected the API role to lack permission to change room access")
 	}
-	api, err := booking.NewAPI(booking.APIConfig{
-		Config: local.Config{
-			Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8,
-			TimeoutMillis: 2000, MaxBytes: 4096,
-		},
-		Profile: identity.Profile{ClientID: "booking-web", Audience: "booking-api"},
-		Scope:   "booking.read",
-		Trust:   trust,
-		Pool:    apiPool,
-	})
+	api, err := newProtectedAPI(t, apiPool, trust, nil)
 	check(t, err)
 	return office{owner, p, api.ServeHTTP, role}
 }
@@ -296,6 +322,27 @@ func TestBookingAuthorization(t *testing.T) {
 
 func TestBookingContention(t *testing.T) {
 	dsn := setupDatabase(t)
+	t.Run("SameRoom", func(t *testing.T) {
+		o := newOffice(t, dsn)
+		first, _ := o.post(t, "employee", "R2", requestKey)
+		second, _ := o.post(t, "manager", "R2", requestKey)
+		winner, loser := concurrentInserts(t, o.serve, o.owner, "reservations", first, second)
+		if winner.Code == http.StatusConflict {
+			winner, loser = loser, winner
+		}
+		if winner.Code != http.StatusCreated || loser.Code != http.StatusConflict {
+			t.Fatalf("competing reservations returned %d and %d", winner.Code, loser.Code)
+		}
+		location := createdLocation(t, winner)
+		refusal(t, loser, location)
+		var ok bool
+		check(t, o.owner.QueryRow(t.Context(), `SELECT count(*) = 1 AND bool_and(
+			office = 'west' AND room = 'R2' AND '/v1/reservations/' || reservation_id = $1)
+			FROM reservations`, location).Scan(&ok))
+		if !ok {
+			t.Fatal("only the winning reservation must persist")
+		}
+	})
 	for _, tc := range []struct {
 		name, room string
 		status     int
@@ -389,6 +436,7 @@ func TestBookingContention(t *testing.T) {
 		check(t, err)
 		t.Cleanup(oneSlot.Close)
 
+		service := bookingsvc.Reservations{Pool: oneSlot}
 		member := bookingsvc.Staff{ID: custID, Office: "west"}
 		held, err := oneSlot.Acquire(ctx)
 		check(t, err)
@@ -396,14 +444,14 @@ func TestBookingContention(t *testing.T) {
 		defer releaseHeld()
 		callCtx, stop := context.WithTimeout(ctx, 1100*time.Millisecond)
 		start := time.Now()
-		_, busyErr := bookingsvc.Reserve(callCtx, oneSlot, member, uuid.New().String(), "R1", nil)
+		_, busyErr := service.Reserve(callCtx, member, uuid.New().String(), "R1")
 		elapsed := time.Since(start)
 		stop()
 		if !errors.Is(busyErr, postgres.ErrAcquireTimeout) || errors.Is(busyErr, context.DeadlineExceeded) || elapsed >= 500*time.Millisecond {
 			t.Fatalf("busy pool Reserve returned %v in %v, want ErrAcquireTimeout under 500ms", busyErr, elapsed)
 		}
 		shortCtx, stopShort := context.WithTimeout(ctx, 625*time.Millisecond)
-		_, parentErr := bookingsvc.Reserve(shortCtx, oneSlot, member, uuid.New().String(), "R1", nil)
+		_, parentErr := service.Reserve(shortCtx, member, uuid.New().String(), "R1")
 		stopShort()
 		if !errors.Is(parentErr, context.DeadlineExceeded) || errors.Is(parentErr, postgres.ErrAcquireTimeout) {
 			t.Fatalf("work deadline Reserve returned %v, want context.DeadlineExceeded", parentErr)
@@ -411,13 +459,13 @@ func TestBookingContention(t *testing.T) {
 		cancelCtx, stopCancel := context.WithCancel(ctx)
 		timer := time.AfterFunc(15*time.Millisecond, stopCancel)
 		defer timer.Stop()
-		_, cancelErr := bookingsvc.Reserve(cancelCtx, oneSlot, member, uuid.New().String(), "R1", nil)
+		_, cancelErr := service.Reserve(cancelCtx, member, uuid.New().String(), "R1")
 		stopCancel()
 		if !errors.Is(cancelErr, context.Canceled) {
 			t.Fatalf("canceled Reserve returned %v, want context.Canceled", cancelErr)
 		}
 		readStart := time.Now()
-		_, readErr := bookingsvc.OfficeStaff(ctx, oneSlot, custID)
+		_, readErr := service.OfficeStaff(ctx, custID)
 		readElapsed := time.Since(readStart)
 		releaseHeld()
 		if !errors.Is(readErr, postgres.ErrAcquireTimeout) || readElapsed >= 500*time.Millisecond {
@@ -426,11 +474,11 @@ func TestBookingContention(t *testing.T) {
 		if oneSlot.Stat().AcquiredConns() != 0 {
 			t.Fatalf("busy pool Reserve leaked %d connections", oneSlot.Stat().AcquiredConns())
 		}
-		id, err := bookingsvc.Reserve(ctx, oneSlot, member, requestKey, "R1", nil)
+		id, err := service.Reserve(ctx, member, requestKey, "R1")
 		if err != nil || id == "" {
 			t.Fatalf("follow-up Reserve failed: (%q, %v)", id, err)
 		}
-		gotRoom, err := bookingsvc.GetReservation(ctx, oneSlot, member, uuid.MustParse(id))
+		gotRoom, err := service.GetReservation(ctx, member, uuid.MustParse(id))
 		if err != nil || gotRoom != "R1" || oneSlot.Stat().AcquiredConns() != 0 {
 			t.Fatalf("follow-up GetReservation = (%q, %v) acquired=%d", gotRoom, err, oneSlot.Stat().AcquiredConns())
 		}
@@ -557,16 +605,7 @@ func TestBookingProtectedBoundary(t *testing.T) {
 		) grants(subject, office, rooms, manages) USING (subject)`, p.Issuer)
 	check(t, err)
 
-	dir := t.TempDir()
-	check(t, mtls.Write(dir))
-	protectedCfg := booking.ProtectedAPIConfig{
-		Server:  local.Server{ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: 4096, MaxConcurrent: 8},
-		TLS:     web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")},
-		Profile: identity.Profile{ClientID: "booking-web", Audience: "booking-api"},
-		Scope:   "booking.read",
-		Trust:   trust,
-		Pool:    appPool,
-	}
+	openAPI := func() (*web.Server, error) { return newProtectedAPI(t, appPool, trust, nil) }
 
 	_, err = admin.Exec(ctx, "REVOKE UPDATE (lock_anchor) ON app.office_staff FROM booking_app")
 	check(t, err)
@@ -576,16 +615,25 @@ func TestBookingProtectedBoundary(t *testing.T) {
 		_, _ = admin.Exec(cleanCtx, "GRANT UPDATE (lock_anchor) ON app.office_staff TO booking_app")
 	})
 	t.Cleanup(restoreLockAnchor)
-	if _, err := booking.NewProtectedAPI(ctx, protectedCfg); !errors.Is(err, postgres.ErrTarget) {
+	if _, err := openAPI(); !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("startup without lock_anchor grant = %v, want postgres.ErrTarget", err)
 	}
 	_, err = admin.Exec(ctx, "GRANT UPDATE (lock_anchor) ON app.office_staff TO booking_app")
 	check(t, err)
 
-	api, err := booking.NewProtectedAPI(ctx, protectedCfg)
+	api, err := openAPI()
 	check(t, err)
 
 	expect(t, api.ServeHTTP, get(t, "/livez", nil), http.StatusOK)
+	expect(t, api.ServeHTTP, get(t, "/readyz", nil), http.StatusOK)
+	_, err = admin.Exec(ctx, "REVOKE INSERT ON app.reservations FROM booking_app")
+	check(t, err)
+	expect(t, api.ServeHTTP, get(t, "/readyz", nil), http.StatusServiceUnavailable)
+	if _, err := openAPI(); !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("startup without reservation INSERT = %v, want postgres.ErrTarget", err)
+	}
+	_, err = admin.Exec(ctx, "GRANT INSERT ON app.reservations TO booking_app")
+	check(t, err)
 	expect(t, api.ServeHTTP, get(t, "/readyz", nil), http.StatusOK)
 
 	for _, r := range []*http.Request{
@@ -614,7 +662,22 @@ func TestBookingProtectedBoundary(t *testing.T) {
 		return r
 	}
 
+	for _, token := range []string{
+		readTok("employee"),
+		p.SignAccess(t, map[string]any{"sub": "stranger", "scope": "booking.read booking.write"}),
+	} {
+		body := strings.NewReader("{")
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, reservations+"?room=R2", body)
+		r.Header.Set("Authorization", "Bearer "+token)
+		assertProblem(t, serveRec(api.ServeHTTP, r), http.StatusForbidden, "forbidden", "")
+		if body.Len() != 1 {
+			t.Fatal("unauthorized reservation body was read")
+		}
+	}
 	assertProblem(t, serveRec(api.ServeHTTP, postReq(reservations+"?room=R2", `{"room":"R1"}`)), http.StatusBadRequest, "invalid_request", "")
+	duplicate := postReq(reservations, `{"room":"R1"}`)
+	duplicate.Header.Add("Idempotency-Key", `"`+requestKey+`"`)
+	assertProblem(t, serveRec(api.ServeHTTP, duplicate), http.StatusBadRequest, "invalid_request", "")
 	w := expect(t, api.ServeHTTP, postReq(reservations, `{"room":"R1"}`), http.StatusCreated)
 	location := createdLocation(t, w)
 	for _, reader := range []string{"employee", "manager"} {
@@ -684,5 +747,10 @@ func TestBookingProtectedBoundary(t *testing.T) {
 	check(t, admin.QueryRow(ctx, "SELECT count(*) FROM app.reservations").Scan(&rows))
 	if rows != 1 {
 		t.Fatalf("got %d reservations, want 1", rows)
+	}
+	_, err = admin.Exec(ctx, "ALTER TABLE app.reservations DROP CONSTRAINT reservations_office_room_key")
+	check(t, err)
+	if _, err := openAPI(); !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("startup without room uniqueness = %v, want postgres.ErrTarget", err)
 	}
 }

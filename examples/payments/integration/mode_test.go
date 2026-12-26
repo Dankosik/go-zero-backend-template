@@ -206,9 +206,7 @@ func verifyProviderCalls(t *testing.T, db *pgx.Conn, pool *pgxpool.Pool, mode, i
 	gw.chargeFn = func(req payworker.ChargeRequest) (payworker.ChargeResult, error) {
 		return payworker.DemoGateway{}.Charge(ctx, req)
 	}
-	gw.statusFn = func(key string) (payworker.ChargeResult, bool, error) {
-		return payworker.DemoGateway{}.Status(ctx, key)
-	}
+	gw.statusFn = payworker.DemoGateway{}.Status
 	matching, wrong := payworker.LocalWorker, jobregistry.PaymentWorker
 	if mode == "events" {
 		matching, wrong = wrong, matching
