@@ -2,7 +2,7 @@
 
 ## Decision
 
-Build the service foundation on Go standard library primitives, mature specialist libraries, and thin official SDK adapters—organized into two clear layers whose business-facing seams remain strictly standard Go types:
+nilshift combines Go standard library primitives, mature specialist libraries, and thin adapters for official SDKs. Both layers expose ordinary Go types to business code.
 
 * **Selection order:** Use Go stdlib first (HTTP serving and routing, structured logging, cooperative signal cancellation, strict JSON), then mature specialist libraries and official SDKs (gRPC, PostgreSQL, durable jobs, JetStream, Redis, official OpenTelemetry instrumentation, OpenAPI and Protobuf code generators, common SaaS SDKs), and add platform glue only for concrete production invariants missing out of the box.
 * **Layer 1 — Independent standard bricks:** Encapsulate each error-prone technical capability once inside a standalone, fail-closed brick (TLS, timeouts, admission limits, outer liveness/readiness probes, fail-closed auth wiring, standard OpenTelemetry instrumentation, secret redaction, graceful drain, database commit classification, durable delivery, external SaaS adapters). Layer 1 bricks stay independent so each binary pays only for what it imports.
@@ -21,7 +21,7 @@ Three extremes were explicitly evaluated and rejected:
 ## Trade-offs and reversal triggers
 
 * Accepting off-the-shelf library idioms (exact-case YAML, standard OpenTelemetry semantic conventions, OpenAPI tooling defaults) trades bespoke formatting for vastly lower glue code and immediate familiarity for both humans and AI agents.
-* **Revisit the constraint before writing a workaround:** Whenever enforcing a local template rule would require non-trivial reflection, forked adapters, or banning a Go stdlib package, challenge the local rule first before adding platform glue.
+* **Revisit the constraint before writing a workaround:** Whenever enforcing a nilshift rule would require non-trivial reflection, forked adapters, or banning a Go stdlib package, challenge the local rule first before adding platform glue.
 * Revisit an individual specialist library when its failure semantics, maintenance posture, or licensing no longer fit the platform's commercial invariants.
 
 [Building a service](../building-a-service.md) · [Runtime defaults](012-runtime.md) · [Technology stack](../technology.md)

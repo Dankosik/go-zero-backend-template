@@ -2,7 +2,7 @@
 
 [Building a service](../building-a-service.md) · [Product vision](../vision.md) · [Messaging](messaging.md) · [Technology stack](../technology.md) · [Decisions](../decisions/README.md)
 
-Backends built from this repository copy the full platform source ([ADR 003](../decisions/003-distribution.md)) and wire only the capabilities each executable needs through ordinary Go packages. Single-service and multi-service products are equally first-class from day one: start with one binary when one database and local jobs suffice, or split services whenever data ownership, failure isolation, or independent release cadence requires an explicit network boundary.
+Products built with nilshift copy the full platform source ([ADR 003](../decisions/003-distribution.md)) and wire only the capabilities each executable needs through ordinary Go packages. Single-service and multi-service products are equally first-class from day one: start with one binary when one database and local jobs suffice, or split services whenever data ownership, failure isolation, or independent release cadence requires an explicit network boundary.
 
 ## Four layers of ownership
 

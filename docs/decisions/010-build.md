@@ -11,4 +11,4 @@ Build every Go executable in the repository—or in an adopting product—throug
 ## Consequences
 
 * Launching any container requires explicit runtime flags and mounts rather than hidden defaults baked into images.
-* The template builds and smoke-tests representative commands only; image registries, SBOM generation, vulnerability scanning, cryptographic signing, third-party license notices, and deployment rollouts remain the adopting product's and infrastructure owner's responsibility ([ADR 007](007-release.md)).
+* nilshift builds and smoke-tests representative commands. Image registries, SBOM generation, vulnerability scanning, cryptographic signing, third-party license notices, and deployment rollouts remain the adopting product's and infrastructure owner's responsibility ([ADR 007](007-release.md)).

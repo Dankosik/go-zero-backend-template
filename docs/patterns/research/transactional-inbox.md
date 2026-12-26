@@ -22,7 +22,7 @@ When a broker delivers `E` (from a [Transactional Outbox](transactional-outbox.m
 
 ## What the ACK means in three designs
 
-The template's [delivery profile](../../decisions/005-delivery-profile.md) uses Design 1 (acknowledging the broker only after transactional inbox and effect commit).
+The [nilshift delivery profile](../../decisions/005-delivery-profile.md) uses Design 1 (acknowledging the broker only after transactional inbox and effect commit).
 
 | ACK point | Durable evidence | Crash recovery |
 | --- | --- | --- |
